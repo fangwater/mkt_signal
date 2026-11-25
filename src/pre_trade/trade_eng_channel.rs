@@ -708,6 +708,17 @@ struct TradeEngChannel {
     resp_subscriber: Subscriber<ipc::Service, [u8; TRADE_RESP_PAYLOAD], ()>,
 }
 
+#[derive(Debug)]
+pub(crate) struct CqgDispatchUncertain(iceoryx2::port::SendError);
+
+impl std::fmt::Display for CqgDispatchUncertain {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "CQG IPC delivery is unconfirmed: {}", self.0)
+    }
+}
+
+impl std::error::Error for CqgDispatchUncertain {}
+
 impl TradeEngChannel {
     fn new(exchange: &str, internal_open_terminate_enabled: bool) -> Result<Self> {
         let order_req_service = build_service_name(&format!("order_reqs/{}", exchange));
@@ -726,6 +737,12 @@ impl TradeEngChannel {
             .publish_subscribe::<TradeRequestIpcPayload>()
             .subscriber_max_buffer_size(TRADE_ENG_SUBSCRIBER_MAX_BUFFER_SIZE)
             .open_or_create()?;
+        if exchange == "cqg" {
+            anyhow::ensure!(
+                req_service.static_config().history_size() == 0,
+                "CQG order requests must not be replayed to new subscribers"
+            );
+        }
 
         let order_req_publisher = req_service.publisher_builder().create()?;
         info!(
@@ -823,7 +840,15 @@ impl TradeEngChannel {
                 )
             })?;
         let sample = unsafe { sample.assume_init() };
-        let delivered = sample.send()?;
+        let delivered = match sample.send() {
+            Ok(delivered) => delivered,
+            Err(error) if cqg => {
+                // Delivery can fail after an earlier subscriber received the sample.
+                super::cqg_routing::note_trade_published(request);
+                return Err(CqgDispatchUncertain(error).into());
+            }
+            Err(error) => return Err(error.into()),
+        };
         if cqg {
             anyhow::ensure!(delivered != 0, "CQG trade engine is not subscribed");
             super::cqg_routing::note_trade_published(request);
@@ -1025,15 +1050,7 @@ fn sanitize_node_suffix(exchange: &str) -> String {
 
 fn dispatch_trade_engine_response(response: &TradeEngineResponseMessage) {
     if response.exchange_enum() == Some(Exchange::Cqg) {
-        if super::cqg_routing::apply_trade_response(response) && response.is_action_result_unknown()
-        {
-            if let Some(strategies) = MonitorChannel::try_strategy_mgr() {
-                let strategy_id = (response.client_order_id() >> 32) as i32;
-                if !dispatch_trade_engine_response_to_strategy(&strategies, strategy_id, response) {
-                    dispatch_trade_engine_response_fallback_scan(&strategies, response);
-                }
-            }
-        }
+        super::cqg_routing::apply_trade_response(response);
         return;
     }
     if RebalanceUsdtService::handle_trade_engine_response(response) {

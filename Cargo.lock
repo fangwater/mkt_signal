@@ -2933,6 +2933,7 @@ dependencies = [
  "cme_roll_metadata",
  "cn_futures_core",
  "cn_futures_pbs",
+ "cn_futures_target",
  "cn_market_proto",
  "comfy-table",
  "cqg",

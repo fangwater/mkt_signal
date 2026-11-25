@@ -399,11 +399,25 @@ pub struct CqgMarketRule {
     pub quote_currency: String,
     pub amount_multiplier: f64,
     pub prices: PriceGrid,
+    pub price_band: Option<CqgPriceBand>,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct CqgPriceBand {
+    pub lower: i64,
+    pub upper: i64,
+    pub valid_until_us: i64,
 }
 
 impl CqgMarketRule {
     pub fn is_tradable(&self, now_us: i64) -> bool {
         self.status == CqgListingStatus::Trading && now_us < self.expires_at_us
+    }
+
+    pub fn active_price_band(&self, now_us: i64) -> Result<CqgPriceBand> {
+        self.price_band
+            .filter(|band| now_us < band.valid_until_us)
+            .context("CQG confirmed price band is missing or expired")
     }
 }
 
@@ -424,6 +438,15 @@ struct RawCqgMarketRule {
     tick_size: String,
     tick_value: String,
     tick_sizes_by_price: Vec<RawCqgTickBand>,
+    price_band: Option<RawCqgPriceBand>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawCqgPriceBand {
+    lower: String,
+    upper: String,
+    valid_until_us: i64,
 }
 
 #[derive(Deserialize)]
@@ -475,6 +498,23 @@ impl RawCqgMarketRule {
             prices.validates_amount_multiplier(amount_multiplier)?,
             "CQG amount multiplier disagrees with the tick money value"
         );
+        let price_band = self
+            .price_band
+            .map(|band| {
+                let scale = prices.scale();
+                let lower = scale.correct_to_scaled(ExactPrice::from_decimal(&band.lower)?)?;
+                let upper = scale.correct_to_scaled(ExactPrice::from_decimal(&band.upper)?)?;
+                ensure!(
+                    lower <= upper && band.valid_until_us > 0,
+                    "invalid CQG price band"
+                );
+                Ok::<_, anyhow::Error>(CqgPriceBand {
+                    lower,
+                    upper,
+                    valid_until_us: band.valid_until_us,
+                })
+            })
+            .transpose()?;
         Ok(CqgMarketRule {
             status: self.status,
             expires_at_us: self.expires_at_us,
@@ -483,6 +523,7 @@ impl RawCqgMarketRule {
             quote_currency: self.quote_currency,
             amount_multiplier,
             prices,
+            price_band,
         })
     }
 }
@@ -523,6 +564,7 @@ mod tests {
             "correct_price_scale": "0.25",
             "tick_size": "0.25",
             "tick_value": "12.5",
+            "price_band": {"lower": "-13.75", "upper": "15.25", "valid_until_us": 500},
             "tick_sizes_by_price": [
                 {"boundary_price": "0", "tick_size": "0.25", "tick_value": "12.5"},
                 {"boundary_price": "10", "tick_size": "0.5", "tick_value": "25"}
@@ -534,6 +576,8 @@ mod tests {
         inconsistent["amount_multiplier"] = serde_json::json!("51");
         let mut inactive = rule.clone();
         inactive["status"] = serde_json::json!("inactive");
+        let mut invalid_band = rule.clone();
+        invalid_band["price_band"]["lower"] = serde_json::json!("-13.76");
         let mut snapshot: ManagerMarketRulesSnapshot<serde_json::Value> =
             serde_json::from_value(serde_json::json!({
                 "venue": "cme-futures",
@@ -543,7 +587,8 @@ mod tests {
                     "EP-Z26": rule,
                     "EPH27": invalid,
                     "EPU27": inconsistent,
-                    "EPM27": inactive
+                    "EPM27": inactive,
+                    "EPV27": invalid_band
                 }
             }))
             .unwrap();
@@ -560,11 +605,15 @@ mod tests {
         assert!(!rules["EPM27"].is_tradable(999));
         assert!(!rules.contains_key("EPH27"));
         assert!(!rules.contains_key("EPU27"));
+        assert!(!rules.contains_key("EPV27"));
         assert!(!rules.contains_key("EPZ27"));
         assert_eq!(active.quote_currency, "USD");
         assert!(active.prices.validate_scaled(-1).is_ok());
         assert!(active.prices.validate_scaled(41).is_err());
         assert!(active.prices.validate_scaled(42).is_ok());
+        let band = active.active_price_band(499).unwrap();
+        assert_eq!((band.lower, band.upper), (-55, 61));
+        assert!(active.active_price_band(500).is_err());
 
         snapshot.symbols.remove("EP-Z26");
         let replacement = snapshot.cqg_rules(venue);

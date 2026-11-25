@@ -1,3 +1,6 @@
+pub(crate) mod cqg;
+pub use cqg::run as run_cqg_batch;
+
 use crate::pre_trade::log_throttle::log_order_rate_limit_summary;
 use crate::pre_trade::monitor_channel::MonitorChannel;
 use crate::pre_trade::open_order_rate_limiter::{OrderRateBucket, OrderRateLimiter};

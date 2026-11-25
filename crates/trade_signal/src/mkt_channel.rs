@@ -766,6 +766,11 @@ impl MktChannel {
         })
     }
 
+    pub fn cqg_quote_deadline_us(&self, symbol: &str, venue: TradingVenue) -> Option<i64> {
+        let at = self.cqg_market_state(symbol, venue)?.liveness_us?;
+        Self::with_inner(|inner| Some(at.saturating_add(inner.cqg_max_market_age_us)))
+    }
+
     /// 查询 Mark Price（只返回最新值）
     ///
     /// # 参数

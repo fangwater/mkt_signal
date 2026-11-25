@@ -371,7 +371,7 @@ thread_local! {
 /// MonitorChannel 单例访问器（零大小类型）
 pub struct MonitorChannel;
 
-use super::cqg_account::{CqgAccount, CqgAccountListener, OrderInput, Role as CqgSource};
+use super::cqg_account::{CqgAccount, CqgAccountListener, Role as CqgSource};
 pub use super::cqg_account::{CqgFunds, CqgOrdersReadiness, CqgPosition};
 
 /// 每条腿的基础管理器（类似 C++ variant）
@@ -436,7 +436,10 @@ impl MonitorStateListeners {
                 .max(cqg_count)
                 .saturating_sub(consumed_tokens)
                 .div_ceil(cqg_count - index);
-            let received = listener.drain(budget, dispatch_cqg_order_input);
+            let received = listener.drain(
+                budget,
+                crate::strategy::batch_exec_strategy::cqg::order_input,
+            );
             consumed_tokens += received;
             has_message |= received != 0;
         }
@@ -4561,6 +4564,9 @@ impl MonitorChannel {
     }
 
     pub(crate) fn dispatch_cqg_local_lifecycle(update: &order_common::OrderQueryOrderUpdate) {
+        if crate::strategy::batch_exec_strategy::cqg::local_terminal(update) {
+            return;
+        }
         if let Some(strategies) = Self::try_strategy_mgr() {
             dispatch_lifecycle_order_update_targets(&strategies, update);
         }
@@ -8104,57 +8110,6 @@ where
         );
     }
     matched
-}
-
-fn cqg_can_route_to_strategy(identity: &order_common::cqg_updates::Identity) -> bool {
-    identity.client_order_id > 0
-        && MonitorChannel::try_order_manager()
-            .and_then(|manager| manager.borrow().get(identity.client_order_id))
-            .is_none_or(|order| order.venue == identity.venue && order.symbol == identity.symbol)
-}
-
-fn dispatch_cqg_order_input(input: OrderInput) {
-    let monitor = MonitorChannel::instance();
-    let strategies = monitor.strategy_mgr();
-    match input {
-        OrderInput::Lifecycle(fact) => {
-            if !cqg_can_route_to_strategy(&fact.identity) {
-                PersistChannel::with(|channel| channel.publish_order_update_unmatched(&fact));
-                return;
-            }
-            if fact.status.is_finished() {
-                if fact.reconciling {
-                    if !monitor
-                        .orphan_strategy_mgr()
-                        .borrow_mut()
-                        .apply_order_update(&fact)
-                    {
-                        PersistChannel::with(|channel| {
-                            channel.publish_order_update_unmatched(&fact)
-                        });
-                    }
-                    return;
-                }
-                super::cqg_routing::on_order_terminal(fact.identity.client_order_id);
-            }
-            dispatch_lifecycle_order_update_generic(&strategies, &fact);
-        }
-        OrderInput::Fill(fact) => {
-            let matched = if cqg_can_route_to_strategy(&fact.identity) {
-                dispatch_trade_update_generic(&strategies, &fact)
-            } else {
-                monitor.bump_trade_update_seq();
-                false
-            };
-            PersistChannel::with(|channel| {
-                if !matched {
-                    channel.publish_trade_update_unmatched(&fact);
-                    channel.publish_cqg_observed_fill(&fact);
-                }
-            });
-        }
-        OrderInput::Recovery(recovery) => super::cqg_routing::apply_recovery(recovery),
-    }
 }
 
 fn dispatch_trade_update_generic<T>(

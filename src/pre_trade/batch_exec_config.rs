@@ -38,7 +38,99 @@ pub struct BatchExecRedisValue {
     pub updated_at_us: Option<i64>,
 }
 
+#[derive(Debug)]
+pub(crate) struct UnsupportedCqgAlgorithm;
+
+impl std::fmt::Display for UnsupportedCqgAlgorithm {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("CQG supports only Batch/taker")
+    }
+}
+
+impl std::error::Error for UnsupportedCqgAlgorithm {}
+
 impl BatchExecRedisValue {
+    /// Manager's public target identity is qualified by its actual listing.
+    /// The Redis value under that listing owns the native symbol portion.
+    pub fn cqg_scoped_target(
+        venue: TradingVenue,
+        market: &str,
+        contracts: i64,
+        is_known: impl FnOnce(&str) -> bool,
+    ) -> Result<(String, i64)> {
+        let key: cqg::contract::ContractKey = market.parse()?;
+        anyhow::ensure!(
+            key.venue() == venue,
+            "CQG target belongs to a different listing"
+        );
+        anyhow::ensure!(is_known(key.symbol()), "unknown CQG target contract");
+        anyhow::ensure!(
+            contracts.unsigned_abs() <= super::exec_position_ledger::CQG_MAX_CONTRACTS as u64,
+            "CQG target exceeds exact whole-contract range"
+        );
+        Ok((key.symbol().to_owned(), contracts))
+    }
+
+    pub(crate) fn cqg_redis_document(
+        mut input: serde_json::Value,
+    ) -> Result<(Self, serde_json::Map<String, serde_json::Value>)> {
+        let document = input
+            .as_object_mut()
+            .context("CQG BatchExec value must be an object")?;
+        let selects_non_batch = |row: &serde_json::Value| {
+            row.get("algorithm")
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|name| name != "batch")
+        };
+        if document
+            .get("algorithm")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|name| name != "batch")
+            || document
+                .get("symbol_overrides")
+                .and_then(serde_json::Value::as_object)
+                .is_some_and(|overrides| overrides.values().any(selects_non_batch))
+        {
+            return Err(UnsupportedCqgAlgorithm.into());
+        }
+        let targets = document
+            .remove("targets")
+            .context("missing CQG BatchExec targets")?;
+        let serde_json::Value::Object(targets) = targets else {
+            anyhow::bail!("CQG BatchExec targets must be an object");
+        };
+        let mut value = serde_json::to_value(BatchExecConfig::default())?;
+        value
+            .as_object_mut()
+            .context("invalid Batch defaults")?
+            .append(document);
+        value["targets"] = serde_json::json!({});
+        let payload: Self =
+            serde_json::from_value(value).context("invalid CQG BatchExec document")?;
+        anyhow::ensure!(
+            payload.symbol_overrides.is_empty(),
+            "configure CQG contract risk in cqg_batch.toml"
+        );
+        anyhow::ensure!(
+            payload.updated_at_us.is_none_or(|ts| ts > 0),
+            "invalid CQG target update time"
+        );
+        Ok((payload, targets))
+    }
+
+    pub(crate) fn cqg_redis_contracts(value: serde_json::Value) -> Result<i64> {
+        use super::exec_position_ledger::CQG_MAX_CONTRACTS;
+        let qty = if let Some(row) = value.as_object() {
+            let _: BatchExecTarget = serde_json::from_value(value.clone())?;
+            row.get("qty").and_then(serde_json::Value::as_i64)
+        } else {
+            value.as_i64()
+        }
+        .filter(|qty| qty.unsigned_abs() <= CQG_MAX_CONTRACTS as u64)
+        .context("CQG qty must be a signed JSON integer within the exact whole-contract range")?;
+        Ok(qty)
+    }
+
     fn into_runtime(mut self, venue: TradingVenue) -> Result<Self> {
         self.validate()?;
         let targets = self.normalized_targets()?;
@@ -154,9 +246,9 @@ pub struct BatchExecConfigReloader {
     new_target_settle_until_us: BTreeMap<String, i64>,
 }
 
-const STRATEGY_NAMES_KEY: &str = "batch_exec:strategy_names";
+pub(crate) const STRATEGY_NAMES_KEY: &str = "batch_exec:strategy_names";
 const REMOVED_STRATEGY_NAMES_KEY: &str = "batch_exec:removed_strategy_names";
-const POSITION_LEDGER_KEY: &str = "batch_exec_state:position_allocations";
+pub(crate) const POSITION_LEDGER_KEY: &str = "batch_exec_state:position_allocations";
 const LEVERAGE_INIT_KEY: &str = "batch_exec_state:leverage_initialized";
 const LEVERAGE_INIT_VERSION: u32 = 1;
 const POSITION_ALLOCATION_EPS: f64 = 1e-10;
@@ -746,7 +838,7 @@ impl BatchExecConfigReloader {
         })
     }
 
-    fn redis_key(strategy_name: &str) -> String {
+    pub(crate) fn redis_key(strategy_name: &str) -> String {
         format!("batch_exec:{strategy_name}")
     }
 

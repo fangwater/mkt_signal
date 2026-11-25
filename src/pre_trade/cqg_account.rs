@@ -1,6 +1,6 @@
 use std::{
     cell::RefCell,
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet, VecDeque},
     time::{Duration, Instant},
 };
 
@@ -25,7 +25,7 @@ use mkt_parsers::msg::{
 use order_common::{
     cqg_client_order_id_from_cl_order_id,
     cqg_updates::{decode_fact_payload, Identity, OrderFact, Recovery, TradeFact},
-    CqgOrderSource, OrderStatus, TradingVenue,
+    CqgOrderSource, OrderStatus, Side, TradingVenue,
 };
 use runtime_common::ipc_service_name::build_service_name;
 use runtime_common::time_util::get_timestamp_us;
@@ -69,6 +69,7 @@ struct PositionBook {
     live: Option<HashMap<String, (i64, i64)>>,
     missing_zero_at: Option<i64>,
     stale: bool,
+    generation: u64,
 }
 
 impl PositionBook {
@@ -106,6 +107,9 @@ pub(crate) struct KnownOrder {
     pub identity: Identity,
     pub status: OrderStatus,
     pub reconciling: bool,
+    pub side: Side,
+    pub potential_qty: u64,
+    pub event_us: i64,
 }
 
 #[derive(Default)]
@@ -115,9 +119,12 @@ struct OrderBook {
     sequence: u64,
     continuous: bool,
     known: HashMap<i64, KnownOrder>,
+    reserved: HashSet<i64>,
+    recent_terminal: VecDeque<i64>,
     trade_ids: RecentTradeFacts,
 }
 
+const RECENT_TERMINAL_LIMIT: usize = 4096;
 const DAY_US: i64 = 86_400_000_000;
 // CQG's default history covers 30 days. Keep 32 UTC days, including the
 // current day and margin around the clearing-day boundary.
@@ -159,6 +166,18 @@ impl RecentTradeFacts {
 }
 
 impl OrderBook {
+    fn remember_terminal(&mut self, id: i64) {
+        self.recent_terminal.retain(|old| *old != id);
+        self.recent_terminal.push_back(id);
+        if self.recent_terminal.len() > RECENT_TERMINAL_LIMIT {
+            if let Some(old) = self.recent_terminal.pop_front() {
+                if !self.reserved.contains(&old) {
+                    self.known.remove(&old);
+                }
+            }
+        }
+    }
+
     fn lost_ipc(&mut self) {
         self.continuous = false;
         self.readiness = CqgOrdersReadiness::Stale;
@@ -219,6 +238,16 @@ impl CqgAccount {
         });
     }
 
+    #[cfg(test)]
+    pub(crate) fn replay_test_order(
+        event: Event,
+        payload: &[u8],
+        now: i64,
+    ) -> Result<Option<OrderInput>> {
+        Self::with_mut(|account| account.order_payload(event, payload, now))
+            .context("CQG test account not installed")?
+    }
+
     pub(crate) fn with<R>(f: impl FnOnce(&Self) -> R) -> Option<R> {
         CQG_ACCOUNT.with(|state| state.borrow().as_ref().map(f))
     }
@@ -241,6 +270,44 @@ impl CqgAccount {
 
     pub(crate) fn known_order(&self, public_id: i64) -> Option<&KnownOrder> {
         self.orders.known.get(&public_id)
+    }
+
+    pub(crate) fn reserved_orders(&self) -> impl Iterator<Item = &KnownOrder> {
+        self.orders
+            .reserved
+            .iter()
+            .filter_map(|id| self.orders.known.get(id))
+    }
+
+    pub(crate) fn acknowledge_terminal_risk(&mut self, symbol: &str, baseline_us: i64) {
+        let covered: Vec<_> = self
+            .orders
+            .reserved
+            .iter()
+            .copied()
+            .filter(|id| {
+                self.orders.known.get(id).is_some_and(|order| {
+                    order.identity.symbol == symbol
+                        && order.status.is_finished()
+                        && order.event_us <= baseline_us
+                })
+            })
+            .collect();
+        for id in covered {
+            self.orders.reserved.remove(&id);
+            self.orders.remember_terminal(id);
+        }
+    }
+
+    pub(crate) fn position_generation(&self) -> u64 {
+        self.positions.generation
+    }
+
+    pub(crate) fn position_symbols(&self) -> impl Iterator<Item = &str> {
+        self.positions
+            .live
+            .iter()
+            .flat_map(|rows| rows.keys().map(String::as_str))
     }
 
     pub(crate) fn check_new_order_position(&self, symbol: &str, reduce_only: bool) -> Result<()> {
@@ -372,6 +439,7 @@ impl CqgAccount {
                         self.positions.live = Some(rows);
                         self.positions.missing_zero_at = missing_is_zero.then_some(at);
                         self.positions.stale = false;
+                        self.positions.generation = self.positions.generation.saturating_add(1);
                     }
                 }
                 CqgPositionUpdate::Delta {
@@ -486,12 +554,31 @@ impl CqgAccount {
                     "invalid CQG order price or quantity"
                 );
                 let public_id = fact.identity.public_order_id;
+                let potential_qty = if fact.reconciling {
+                    fact.qty.max(fact.remaining.unwrap_or_default())
+                } else if fact.status.is_finished() {
+                    0
+                } else {
+                    fact.remaining.unwrap_or(fact.qty)
+                };
+                ensure!(potential_qty <= 1 << 53, "invalid CQG remaining quantity");
+                if potential_qty != 0 || fact.reconciling {
+                    self.orders.reserved.insert(public_id);
+                } else {
+                    self.orders.reserved.remove(&public_id);
+                    if fact.status.is_finished() {
+                        self.orders.remember_terminal(public_id);
+                    }
+                }
                 self.orders.known.insert(
                     public_id,
                     KnownOrder {
                         identity: fact.identity.clone(),
                         status: fact.status,
                         reconciling: fact.reconciling,
+                        side: fact.side,
+                        potential_qty,
+                        event_us: fact.event_us,
                     },
                 );
                 OrderInput::Lifecycle(fact)
@@ -539,6 +626,8 @@ impl CqgAccount {
                         self.orders.readiness = CqgOrdersReadiness::Loading;
                         // The new ORDERS snapshot replaces the old session's activity.
                         self.orders.known.clear();
+                        self.orders.reserved.clear();
+                        self.orders.recent_terminal.clear();
                     }
                     Recovery::Ready {
                         account_id,

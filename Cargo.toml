@@ -362,6 +362,7 @@ cme_roll_metadata = { git = "ssh://git@github.com/fangwater/market_replay.git", 
 account_common = { path = "crates/account_common" }
 account_monitor_common = { path = "crates/account_monitor_common" }
 cqg = { path = "crates/cqg" }
+cn_futures_target = { path = "crates/cn_futures_target" }
 persist_common = { path = "crates/persist_common" }
 quote_plan = { path = "crates/quote_plan" }
 trade_signal = { path = "crates/trade_signal" }

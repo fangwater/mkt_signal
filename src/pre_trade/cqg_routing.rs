@@ -1,8 +1,5 @@
 use anyhow::{ensure, Context, Result};
-use cqg::{
-    contract::ContractKey,
-    price::{Direction, PriceScale},
-};
+use cqg::{contract::ContractKey, price::PriceScale};
 use order_common::{
     cqg_updates::Recovery,
     trade_error_code::{CQG_ACTION_NOT_SENT, CQG_CANCEL_NOT_EFFECTIVE},
@@ -21,7 +18,7 @@ use super::{
     cqg_account::CqgAccount, manager_market_rules::cqg_market_rule, monitor_channel::MonitorChannel,
 };
 
-#[derive(Clone, Copy)]
+#[derive(Debug, Clone, Copy)]
 pub(crate) enum CqgAction {
     Place,
     Cancel,
@@ -123,13 +120,23 @@ pub(crate) fn validate_trade_request(request: &PreparedTradeRequest) -> Result<(
             let quote = market
                 .get_quote(key.symbol(), venue)
                 .context("CQG execution quote is unavailable")?;
-            for price in [quote.bid, quote.ask, params.limit_price] {
-                let scaled = rule.prices.snap(price, Direction::Down)?;
-                ensure!(
-                    rule.prices.scale().project(scaled)? == price,
-                    "CQG price is off the Manager rule grid"
-                );
-            }
+            let bid = rule.prices.exact_tick(quote.bid)?;
+            let ask = rule.prices.exact_tick(quote.ask)?;
+            let limit = rule.prices.exact_tick(params.limit_price)?;
+            let band = rule.active_price_band(now)?;
+            ensure!(
+                (band.lower..=band.upper).contains(&limit),
+                "CQG limit is outside the confirmed price band"
+            );
+            ensure!(
+                bid <= ask
+                    && if params.side.is_buy() {
+                        limit >= ask
+                    } else {
+                        limit <= bid
+                    },
+                "CQG FAK limit is no longer marketable"
+            );
             (params.account_id, venue, key, None)
         }
         TradeRequestType::CqgCancelOrder => {
@@ -203,6 +210,15 @@ pub(crate) fn prepare_new_order(
                 && (1.0..=((1_u64 << 53) as f64)).contains(&order.quantity),
             "CQG FAK requires a finite limit price and exact whole contracts"
         );
+        if let Some(qty) = order.quantity_qv {
+            ensure!(
+                qty.tick_exp == 0
+                    && qty.tick_i64 > 0
+                    && qty.count > 0
+                    && qty.tick_i64.checked_mul(qty.count) == Some(order.quantity as i64),
+                "CQG order quantity disagrees with its whole-contract quantization"
+            );
+        }
         NewOrderParams {
             account_id: account.id,
             contract: ContractKey::new(order.venue, &order.symbol)?.to_string(),
@@ -422,7 +438,14 @@ pub(crate) fn apply_trade_response(response: &dyn TradeEngineResponse) -> bool {
         Ok(TradeRequestType::CqgCancelOrder) => CqgAction::Cancel,
         _ => return false,
     };
-    match action_result(response) {
+    let result = action_result(response);
+    crate::strategy::batch_exec_strategy::cqg::action_response(
+        &order,
+        action,
+        result == ActionResult::Rejected,
+        response,
+    );
+    match result {
         ActionResult::NotSent | ActionResult::Rejected => {
             if response.status() == 429 {
                 if let Some(at) = response.cqg_retry_at_us() {

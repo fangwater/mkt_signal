@@ -21,7 +21,6 @@ use cqg::{
     decimal::DecimalValue,
     limits::{Class, Limits},
     orders::{self, Action, Lifecycle, Orders},
-    price::Direction,
     proto::{
         metadata_2::{ExchangeMetadataRequest, SymbolResolutionRequest},
         order_2::{
@@ -1873,12 +1872,7 @@ impl<'a> Actor<'a> {
                     significand: params.qty as i64,
                     exponent: 0,
                 };
-                let direction = if params.side == Side::Buy {
-                    Direction::Up
-                } else {
-                    Direction::Down
-                };
-                let Ok(price) = rules.prices.snap(params.limit_price, direction) else {
+                let Ok(price) = rules.prices.exact_tick(params.limit_price) else {
                     return reject_trade(out, request, 422, None);
                 };
                 if rules.validate_order_qty(qty).is_err() {

@@ -22,6 +22,16 @@ impl ExactPrice {
 
     /// Read an exact decimal rule without accepting a lossy double projection.
     pub fn parse_roundtrip_decimal(value: &str) -> Result<f64> {
+        let exact = Self::from_decimal(value)?;
+        let projected = value.parse()?;
+        ensure!(
+            RoundTripDecimal::from_f64(projected)?.exact()? == exact,
+            "decimal rule cannot round-trip through CQG metadata representation"
+        );
+        Ok(projected)
+    }
+
+    pub fn from_decimal(value: &str) -> Result<Self> {
         let (whole, fraction) = value.split_once('.').unwrap_or((value, ""));
         let digits = whole.strip_prefix('-').unwrap_or(whole);
         ensure!(
@@ -32,17 +42,11 @@ impl ExactPrice {
         );
         let significand = format!("{whole}{fraction}").parse()?;
         let exponent = -i32::try_from(fraction.len())?;
-        let exact = RoundTripDecimal {
+        RoundTripDecimal {
             significand,
             exponent,
         }
-        .exact()?;
-        let projected = value.parse()?;
-        ensure!(
-            RoundTripDecimal::from_f64(projected)?.exact()? == exact,
-            "decimal rule cannot round-trip through CQG metadata representation"
-        );
-        Ok(projected)
+        .exact()
     }
 
     pub fn ratio(self) -> (i128, i128) {
@@ -382,6 +386,26 @@ impl PriceGrid {
 
     pub fn validate_scaled(&self, scaled: i64) -> Result<()> {
         self.tick_value_at(scaled).map(|_| ())
+    }
+
+    pub fn exact_tick(&self, price: f64) -> Result<i64> {
+        let scaled = self.snap(price, Direction::Down)?;
+        ensure!(
+            self.scale.project(scaled)? == price,
+            "CQG price is off grid"
+        );
+        Ok(scaled)
+    }
+
+    /// Find the most aggressive legal tick in a bounded, marketable interval.
+    pub fn marketable_tick(&self, lower: i64, upper: i64, direction: Direction) -> Result<i64> {
+        let bound = match direction {
+            Direction::Down => upper,
+            Direction::Up => lower,
+        };
+        Self::nearest(&self.bands, i128::from(bound), direction)
+            .filter(|price| (lower..=upper).contains(price))
+            .context("CQG price band and slippage leave no marketable tick")
     }
 
     pub fn tick_value_at(&self, scaled: i64) -> Result<ExactPrice> {

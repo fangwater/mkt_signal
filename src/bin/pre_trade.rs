@@ -699,8 +699,6 @@ async fn run_cqg_inputs(venue: TradingVenue, reload_ms: u64) -> Result<()> {
             TradeEngHub::initialize(["cqg"])?;
             QueryEngHub::initialize(["cqg"])?;
             PersistChannel::with(|_| ());
-            SignalChannel::initialize("exec_pre_trade_unused", None)?;
-
             let redis = RedisSettings {
                 prefix: Some(exec_redis_prefix(
                     infer_dir_prefix_from_cwd().as_deref(),
@@ -708,31 +706,12 @@ async fn run_cqg_inputs(venue: TradingVenue, reload_ms: u64) -> Result<()> {
                 )),
                 ..RedisSettings::default()
             };
-            let reload_interval = Duration::from_millis(reload_ms.max(100));
-            tokio::task::spawn_local(async move {
-                loop {
-                    match ManagerMarketRulesReloader::connect(redis.clone(), venue).await {
-                        Ok(mut rules) => {
-                            match rules.reload().await {
-                                Ok(true) => {}
-                                Ok(false) => {
-                                    warn!("CQG Manager market-rules snapshot is not available")
-                                }
-                                Err(error) => {
-                                    warn!("CQG Manager market-rules snapshot rejected: {error:#}")
-                                }
-                            }
-                            rules.spawn(reload_interval);
-                            break;
-                        }
-                        Err(error) => {
-                            warn!("CQG Manager market-rules connection failed: {error:#}")
-                        }
-                    }
-                    tokio::time::sleep(reload_interval).await;
-                }
-            });
-            PreTrade::new().without_legacy_resample().run().await
+            mkt_signal::strategy::batch_exec_strategy::run_cqg_batch(
+                venue,
+                redis,
+                Duration::from_millis(reload_ms.max(100)),
+            )
+            .await
         })
         .await
 }

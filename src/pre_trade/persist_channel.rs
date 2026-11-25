@@ -161,6 +161,31 @@ impl PersistChannel {
         }
     }
 
+    pub(crate) fn try_publish_cqg_trade(&self, update: &dyn TradeUpdate) -> Result<(), String> {
+        self.trade_update_record_pub
+            .as_ref()
+            .ok_or_else(|| "CQG trade update publisher is unavailable".to_string())?
+            .publish(serialize_trade_update(update).as_ref())
+            .map_err(|error| format!("{error:#}"))
+    }
+
+    pub(crate) fn try_publish_cqg_order(
+        &self,
+        update: &dyn OrderUpdate,
+        owned: bool,
+    ) -> Result<(), String> {
+        let publisher = if owned {
+            &self.order_update_record_pub
+        } else {
+            &self.order_update_unmatched_pub
+        };
+        publisher
+            .as_ref()
+            .ok_or_else(|| "CQG order update publisher is unavailable".to_string())?
+            .publish(serialize_order_update(update).as_ref())
+            .map_err(|error| format!("{error:#}"))
+    }
+
     /// 发布订单更新记录到持久化通道（支持所有交易所）
     ///
     /// # 参数
@@ -220,39 +245,6 @@ impl PersistChannel {
     }
 
     /// 发布统一订单记录（二进制格式）
-    pub(crate) fn publish_cqg_observed_fill(&self, trade: &order_common::cqg_updates::TradeFact) {
-        let mut record = UnifiedOrderRecord {
-            symbol: trade.identity.symbol.as_bytes().to_vec(),
-            symbol_len: 0,
-            create_ts: 0,
-            update_ts: trade.event_us,
-            signal_ts: 0,
-            submit_ts: 0,
-            local_ts: trade.received_us,
-            mkt_ts: 0,
-            client_order_id: trade.identity.client_order_id,
-            venue: trade.identity.venue.to_u8(),
-            ttype: 0,
-            side: trade.side.to_u8(),
-            price: trade.price,
-            price_offset: 0.0,
-            amount_init: 0.0,
-            amount_update: trade.delta as f64,
-            status: 0,
-            from_key_len: 0,
-            from_key: format!(
-                "observed:cqg:{}:{}",
-                trade.identity.public_order_id, trade.fact_id
-            )
-            .into_bytes(),
-            signal_bbo: None,
-            fill_liquidity: persist_common::FillLiquidity::from_is_maker(trade.maker),
-            extension: None,
-        };
-        record.refresh_lengths();
-        self.publish_uniform_order(&record);
-    }
-
     pub fn publish_uniform_order(&self, record: &UnifiedOrderRecord) {
         if let Err(err) = self.try_publish_uniform_order(record) {
             warn!(

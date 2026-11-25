@@ -113,7 +113,12 @@ Manager 仍是规则快照唯一发布者，按原有 `market_rules` key 每 60 
       "correct_price_scale": "0.25",
       "tick_size": "0.25",
       "tick_value": "12.5",
-      "tick_sizes_by_price": []
+      "tick_sizes_by_price": [],
+      "price_band": {
+        "lower": "6000",
+        "upper": "7200",
+        "valid_until_us": 1795603600000000
+      }
     }
   }
 }
@@ -122,6 +127,7 @@ Manager 仍是规则快照唯一发布者，按原有 `market_rules` key 每 60 
 - `symbols` 的键是 Manager 已据 CQG 合约目录核验的原生月合约 symbol，大小写和分隔符原样传输。`status` 接受 `trading`、`inactive`、`expired`，到达 `expires_at_us` 后停止报单。
 - `trade_size_increment`、`max_order_qty` 是正整数张。上限须是步长的整数倍，且不超过 2⁵³。`quote_currency` 是三位大写币种。每单位价格的每张金额用 `amount_multiplier` 表达。
 - `correct_price_scale`、`tick_size`、`tick_value`、`amount_multiplier` 使用可无损还原为 CQG double 表示的十进制字符串，支持负价和分数 tick。非空 `tick_sizes_by_price` 逐档提供 `boundary_price`、`tick_size`、`tick_value`，边界口径沿用 CQG。默认及各分段的 `tick_value / tick_size` 均须等于金额乘数。
+- `price_band` 来自 Manager 已确认的挂牌所价格上下限，按 CQG 原生价格尺度填写十进制字符串和 UTC 微秒有效期。上下界可处于 tick 之间，但须能无损投影到原生价格尺度。没有有效价格带时，规则仍可用于识别目标合约，该合约暂缓报单。
 - 校验外层身份后，消费者原子替换整张表。有效空表和缺行都会撤销相应旧规则。无法解析或校验的单行从新表移除，其他合约各自使用新规则。Redis 读取失败、外层不合法或时间倒退时保留最后成功应用的快照。规则有效性只约束报单，撤单沿用实时动作与活动链检查。
 
 ### 整数张与价格格点
@@ -273,11 +279,49 @@ CQG 新单的 `cl_order_id` 由账户与部署命名空间派生的前缀和 pre
 
 **现状。** crypto Manager 按策略和 venue Redis scope 发布 `batch_exec:<strategy>` 或 `chase_exec:<strategy>`，并维护 `*:strategy_names`。[`BatchExecRedisValue`](../src/pre_trade/batch_exec_config.rs) 与 [`ChaseExecRedisValue`](../src/pre_trade/chase_exec_config.rs) 的 `targets` 是 symbol 到绝对净量及可选 signal 的映射。`updated_at_us` 用于观察。Exec 由 `reload` 热加载。 [`exec_position_ledger.rs`](../src/pre_trade/exec_position_ledger.rs) 提供按策略和合约的归因持久状态、跨家族内部对冲；填量由策略的 `apply_trade_update` 和迟到/孤儿回报归还。国内 [`position_target.proto`](../crates/cn_futures_target/proto/position_target.proto) 则是 `PositionTargets.Push / ManagerPlans.Watch`，带 source、revision 和完整策略向量。国内 `ContractTarget.market` 的挂牌所和原生月份定义是 CQG 目标键参考。参考 [native_exec.md](native_exec.md)、[ctp_trade.md](ctp_trade.md)。
 
-**扩展。** CQG 走 crypto 的 Redis 入口。Manager API 和目标生产者使用 `交易所:原生月合约`，发布端进入对应 venue scope 后投影为现有 `targets` 的合约 symbol，`qty` 为绝对有符号张数。旧月仍持仓时显式写零，新增新月目标。同一配置行里的策略参数、目标和源时间一并替换，重启按已发布的最后目标重放。缺失、重复、乱序、清零和移除沿用现有格式的明示语义并验证。CQG 无需国内 gRPC target 服务，也无需借用国内交易日或 admission receipt。刷新失败时保留最后已知目标，收取新目标与柜台/行情就绪分开。
+**扩展。** CQG 走 crypto 的 Redis 入口。Manager API 和目标生产者使用 `交易所:原生月合约`，发布端进入对应 venue scope 后投影为现有 `targets` 的合约 symbol，`qty` 为绝对有符号张数。旧月仍持仓时显式写零，新增新月目标。同一配置行里的策略参数、目标和源时间一并替换，重启按已发布的最后目标重放。重复目标保持幂等，乱序文档按已知源时间验证，清零须显式写入。CQG 无需国内 gRPC target 服务，也无需借用国内交易日或 admission receipt。刷新失败时保留最后已知目标，收取新目标与柜台/行情就绪分开。
 
 现有 `target_tolerance_usdt`、批次金额水位和目标容差写死了 USDT。CQG 在同一策略配置契约增加显式计价币种及相应名义值参数。数量以张表达，使用资金币种运行的量化和预算要核对价格、乘数与换汇。已有 USDT 参数保持原语义。参考 [`BatchExecConfig`](../src/strategy/batch_exec_strategy.rs) 与 [`ChaseExecStrategy::effective_batch_usdt`](../src/strategy/chase_exec_strategy.rs)。
 
 继续使用现有 [`ExecPositionLedger`、`cross_family_unexecuted_targets`](../src/pre_trade/exec_position_ledger.rs) 与 [Batch/Chase reload](../src/pre_trade/batch_exec_config.rs) 的策略归因路径。CQG 把账户净仓减各策略净仓的差额保留为 `__unallocated__`。内部相反目标在可证的中间价按整张转移，双方各写一条 `ttype=2`。它们没有柜台成交 ID。自有成交在发生时归给实际拥有订单的策略，迟到成交归于原订单的事实所有者，再用最新目标重算。外部单和无法确认所有者的恢复成交保持未分配。Manager 不代替 Exec 分配。若清算、交割或确认失效调整了账户事实，保留可核实原因和原始 IDs，失效月不发反向补单。现有 [Batch](../src/strategy/batch_exec_strategy.rs) / [Chase](../src/strategy/chase_exec_strategy.rs) 的算法切换、净仓重分配和争用路径都要覆盖整数张。
+
+### 阶段 5b 的 Redis 目标与合约风控
+
+Manager 或目标生产者用 `交易所:原生月合约` 标识目标，例如 `CME:EPZ26`、`CME:EPH27`。发布前核对挂牌所和合约目录。Redis 进入挂牌所 scope 后，`targets` 只存原样的原生月合约名。下例是 CME Exec 从 12 月展到次年 3 月的两个 Redis JSON 值。
+
+```text
+<env>:cme-futures:batch_exec:strategy_names = ["alpha"]
+<env>:cme-futures:batch_exec:alpha = {"algorithm":"batch","updated_at_us":1795600000000000,"targets":{"EPZ26":{"qty":0},"EPH27":{"qty":-4}}}
+```
+
+- `qty` 是范围为 `[-2⁵³, 2⁵³]` 的有符号 JSON 整数。整数简写如 `"EPH27":-4` 也可用。兼容的 `signal` 字段不参与 CQG 模式选择。只接受 Batch/taker，启动读取到 Chase 索引或其他算法配置时明确报错。运行中拒绝不支持的配置并保留上一份有效目标。启动或重载时，格式无效的普通策略文档只影响该策略。
+- 策略目标按合约逐条应用。未知合约、错挂牌所和非法数量只丢弃该条，记录策略键和合约。合约拼写区分大小写。已有带时间戳的目标会拒绝时间倒退的策略文档。`updated_at_us` 缺省可用，时间戳没有到期语义。
+- 缺项、删除 Redis 键或 Manager 暂时离线均保留上次目标。换月须同时发布对旧月的显式整数 0 和新月目标。发布空对象不会清仓。
+- Exec 在内存按策略和合约以整数张归因，账户净仓与策略归因之间的差额记为 `__unallocated__`。现有 `batch_exec_state:position_allocations` 保存异步快照。恢复时用账户快照重核净张数，逐笔成交和未确认订单继续走 ORDERS 流及 5a 查询。仓资与订单流没有共同序号。Exec 记录已采用仓位观察的 UTC 微秒水位，水位内迟到成交只补充事实，净仓已包含该部分。静止旧仓位与事实投影不一致时进入合约对账。已无在途风险时，可用覆盖已知事实的已验证仓位直接对齐，差额记入 `__unallocated__`。未通过身份或数量校验的事实不更新投影、账本和成交记录。对账期间保留符合原生 CLOSE 规则的减仓。
+- 自有成交复用 `cn_futures_target::ledger::Ledger`，按策略名依次填满同向缺口，剩余整张归 `__unallocated__`。外部和首次恢复发现的成交归 `__unallocated__`。内部对冲也复用共享账本，`__unallocated__` 和已无目标的历史策略持仓均参与配对，在有效 mid 写两条 `ttype=2`，合计净仓不变。缺少有效 mid 或仓位未核对时只跳过内部对冲，继续评估合约报单。
+- 每个合约最多一个本地未结 FAK。已知的其他活单计入两侧最坏成交界。翻仓先发至多减到零的数量，再以已确认的净仓计算增仓。仓位源失效时，使用仍有事实依据的减仓方向和数量，并由 trade_engine 校验原生 CLOSE 权限。减仓和撤单无需资金观察。
+- 报单量取净差量、Manager 的 `max_order_qty`、Exec 每单张数上限及风险容量中的最小值，再向下对齐 `trade_size_increment`。买单从卖一上移最多 `max_slippage_ticks` 个最小 tick，再与有效价格带相交，从上界向下选可成交的合法格点。卖单从买一下移并从下界向上取档。负价同样按数轴方向处理，分段规则以实际格点为准。没有可成交格点时等待，trade_engine 会在原生规则上原样重验限价。
+- 柜台或场所拒单后，该合约的报单退避按 1、2、4 秒起倍增，最多 5 分钟。自有成交或净目标改变时清零。相同净目标、reloader 重读以及 Manager 单独断线均保留退避。429 沿用 5a 返回的最早重试微秒。同一净目标、价格和数量的 FAK 零成交结束后，等待报价代次或 BBO 变化，或等待该合约的 `retry_interval_ms`。
+
+Exec 在启动时读取可选的 `config/cqg_batch.toml`。共同默认值逐合约应用，`contracts` 仅覆盖指定合约的限制与资金参数。下面的保证金数值是格式示例。
+
+```toml
+[defaults]
+max_order_contracts = 1
+max_position_contracts = 10
+max_slippage_ticks = 0
+retry_interval_ms = 1000
+
+[contracts.EPZ26]
+max_order_contracts = 2
+
+[contracts.EPZ26.margin]
+currency = "USD"
+per_contract = 15000.0
+budget = 60000.0
+```
+
+`margin` 无默认值。增仓需要本合约配置的每张保证金与总预算，以及 5a 资金源发布的同币种 `purchasing_power`。三者使用规则中的 `quote_currency`，不作币种换算。持仓预算按合约的最坏净仓计张。购买力按账户共享，先预留所有合约在途单、未确认单和资金快照尚未确认的增仓，再逐笔预留本轮新增的增仓。购买力约束只用于增仓。`retry_interval_ms` 范围为 100–60000 毫秒，可按合约覆盖。现有 USDT 水位、金额容差和 maker 参数对 CQG 不生效。
 
 ### 算法及交易时段
 
@@ -390,7 +434,7 @@ CQG `RealTimeMarketData` 在订阅后给出首个快照，后续增量只携带�
 
 ### 阶段 5a 的路由边界
 
-`exec-pre-trade` 可从 `EXEC_VENUE` 或 `--venue` 配置四所中的一个。两个参数都提供时须一致。CQG 入口启用两个账户订阅、BBO/控制订阅、Manager 规则轮询、派单、查询和现有持久化发布，Batch/taker 目标和归因接入在阶段 5b。
+`exec-pre-trade` 可从 `EXEC_VENUE` 或 `--venue` 配置四所中的一个。两个参数都提供时须一致。CQG 入口启用两个账户订阅、BBO/控制订阅、Manager 规则轮询、派单、查询和现有持久化发布，Batch/taker 目标、归因和执行参数见阶段 5b。
 
 `order_reqs/cqg` 仅收 CQG 报单和撤单。按本地订单 ID 构造 `query_reqs/cqg` 恢复请求，查证使用原发送时间和已收到的证据；取消请求另保留活动链及取消创建时间。新单明确未发送时结束本地提交，撤单明确未生效时结束该次撤单尝试并保留原单。只有 429 且带有效尾字段才按合约和报单／撤单动作记录额度延期。查询退避绑定原订单。查询返回的 `not_received` 是 trade_engine 的覆盖结论，Exec 的孤儿单流程对 CQG 跳过通用多次 not-found 推断。动作应答和仓资增量均不生成成交。
 
@@ -400,7 +444,7 @@ CQG `RealTimeMarketData` 在订阅后给出首个快照，后续增量只携带�
 - 成交实时去重保留当前及前 31 个 UTC 日期的交易事务，覆盖 CQG 默认 30 天历史查询窗口。按原生事务时间裁剪，低于单调时间水位的事务属于归档历史，重播时不会计入实时增量。更正采用更正事务自己的时间。最多保留 100 万个键，窗口耗尽时通过订单事实流失效处理。仓资 epoch 绑定当前注册的发布器，每个发布器固定一个 epoch。切换时拒绝已注销的旧发布器缓冲帧。
 
 
-CQG 使用现有订单、成交及 uniform order 持久化 IPC。合约拼写、价格和有符号变动张数按原口径保留。外部和无法归属的成交使用 `observed:cqg:<public_order_id>:<fact_id>` 记在 uniform order，缺失的订单类型和状态在兼容字段写 0。成交去重覆盖同一 pre_trade 进程内的快照、增量和查询重播。跨进程重启的持久化身份和去重属于阶段 6。
+CQG 使用现有订单、成交及 uniform order 持久化 IPC。合约拼写、价格和有符号变动张数按原口径保留。阶段 5b 的外部及未分配成交以 `batch_exec:__unallocated__` 记入 uniform order，并与原始成交一同输出。成交去重覆盖同一 pre_trade 进程内的快照、增量和查询重播。已核对终态立即移出活动订单表。每合约保留最近 256 笔订单的最小身份和各单最近 256 笔归因供更正使用。原归因退出缓存后，冲正仍按成交事实入账，无法确认的归属记入 `__unallocated__`。已知终态的查询预算耗尽后转入合约仓位对账。跨进程重启的持久化身份和去重属于阶段 6。
 
 未确认动作仅驻留内存。重启时从柜台 ORDERS 快照恢复事实，未定论动作由 pre_trade 按原 ID 发查询重建。配置 `CQG_NOT_RECEIVED_GRACE_SECS` 表示已验收该账户的快照权限、营业日覆盖及传播期限。双空定论要求新会话在写入上界加传播期之后发送 ORDERS 订阅，收到完整快照后再取得从发送 UTC 日期前四天到柜台当前营业日的完整历史。已知受理、权限不足、超出历史覆盖或报告不完整时保留合约级对账并返回重试时间。历史本地等待定时器保留在处理请求的关联和额度，107 按退避使用原 ID 重试。双空后收到迟到证据会发布 `LateEvidence`。
 
