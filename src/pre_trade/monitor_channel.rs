@@ -371,9 +371,13 @@ thread_local! {
 /// MonitorChannel 单例访问器（零大小类型）
 pub struct MonitorChannel;
 
+use super::cqg_account::{CqgAccount, CqgAccountListener, OrderInput, Role as CqgSource};
+pub use super::cqg_account::{CqgFunds, CqgOrdersReadiness, CqgPosition};
+
 /// 每条腿的基础管理器（类似 C++ variant）
 #[derive(Clone)]
 enum LegMgr {
+    Cqg,
     /// 现货/保证金腿，sz=标的资产数量
     Margin {
         bal: Rc<RefCell<BasicBalanceManager>>,
@@ -406,6 +410,7 @@ impl LegMgr {
 
 struct MonitorStateListeners {
     account_listeners: Vec<BasicAccountListener>,
+    cqg_listeners: Vec<CqgAccountListener>,
     derivatives_listeners: Vec<DerivativesPriceListener>,
 }
 
@@ -424,6 +429,16 @@ impl MonitorStateListeners {
             consumed_tokens += listener_weight;
             raw_remaining = raw_remaining.saturating_sub(listener_raw_received);
             has_message |= listener_has_message;
+        }
+        let cqg_count = self.cqg_listeners.len();
+        for (index, listener) in self.cqg_listeners.iter_mut().enumerate() {
+            let budget = max_messages
+                .max(cqg_count)
+                .saturating_sub(consumed_tokens)
+                .div_ceil(cqg_count - index);
+            let received = listener.drain(budget, dispatch_cqg_order_input);
+            consumed_tokens += received;
+            has_message |= received != 0;
         }
         let listener_count = self.derivatives_listeners.len();
         for (index, listener) in self.derivatives_listeners.iter_mut().enumerate() {
@@ -3618,6 +3633,7 @@ impl MonitorChannel {
 
     fn leg_cache_key(leg: &LegMgr) -> usize {
         match leg {
+            LegMgr::Cqg => 0,
             LegMgr::Margin { bal, .. } => Rc::as_ptr(bal) as usize,
             LegMgr::Futures {
                 um, min_qty_table, ..
@@ -4532,8 +4548,49 @@ impl MonitorChannel {
         .flatten()
     }
 
+    pub fn cqg_position(&self, venue: TradingVenue, symbol: &str) -> CqgPosition {
+        CqgAccount::with(|account| (account.venue == venue).then(|| account.position(symbol)))
+            .flatten()
+            .unwrap_or(CqgPosition::Unknown)
+    }
+
+    pub fn cqg_funds(&self, venue: TradingVenue) -> CqgFunds {
+        CqgAccount::with(|account| (account.venue == venue).then(|| account.funds()))
+            .flatten()
+            .unwrap_or(CqgFunds::Unknown)
+    }
+
+    pub(crate) fn dispatch_cqg_local_lifecycle(update: &order_common::OrderQueryOrderUpdate) {
+        if let Some(strategies) = Self::try_strategy_mgr() {
+            dispatch_lifecycle_order_update_targets(&strategies, update);
+        }
+    }
+
+    pub fn cqg_orders_readiness(&self, venue: TradingVenue) -> CqgOrdersReadiness {
+        CqgAccount::with(|account| (account.venue == venue).then(|| account.orders_readiness()))
+            .flatten()
+            .unwrap_or_default()
+    }
+
+    /// Compare the verified account net with the caller's current total attribution.
+    /// The position stream supplies a baseline and never emits a ledger fill.
+    pub fn cqg_position_agrees(
+        &self,
+        venue: TradingVenue,
+        symbol: &str,
+        attributed_net: i64,
+    ) -> bool {
+        CqgAccount::with(|account| {
+            account.venue == venue && account.position_agrees(symbol, attributed_net)
+        })
+        .unwrap_or(false)
+    }
+
     pub fn mark_price_for_symbol(&self, symbol: &str) -> Option<f64> {
         Self::with_inner(|inner| {
+            if inner.open_venue.is_cqg() {
+                return PriceTable::cqg_mark(symbol, inner.open_venue).map(|(mid, _)| mid);
+            }
             let base_asset = extract_base_asset_key(symbol)?;
             let price_mapper = create_symbol_mapper(Self::mark_price_exchange_for_venues(
                 inner.open_venue,
@@ -5378,6 +5435,20 @@ impl MonitorChannel {
             );
         }
 
+        let cqg = open_venue.is_cqg() || hedge_venue.is_cqg();
+        let cqg_listeners = if cqg {
+            anyhow::ensure!(
+                open_venue == hedge_venue && !refresh_order_rules_from_venue,
+                "CQG pre_trade requires one Exec listing and Manager rules"
+            );
+            CqgAccount::initialize(open_venue)?;
+            vec![
+                CqgAccountListener::new(CqgSource::Orders)?,
+                CqgAccountListener::new(CqgSource::Account)?,
+            ]
+        } else {
+            Vec::new()
+        };
         let open_exchange = exchange_from_venue(open_venue);
         let hedge_exchange = exchange_from_venue(hedge_venue);
 
@@ -5394,13 +5465,18 @@ impl MonitorChannel {
                 hedge_exchange,
             ),
         ] {
+            if cqg {
+                break;
+            }
             usdt_mgrs
                 .entry(scope)
                 .or_insert_with(|| Rc::new(RefCell::new(UsdtBalanceManager::new(ex))));
         }
 
         // 初始化开仓腿基础管理器
-        let open_leg = if is_margin_venue(open_venue) {
+        let open_leg = if cqg {
+            LegMgr::Cqg
+        } else if is_margin_venue(open_venue) {
             LegMgr::Margin {
                 bal: Rc::new(RefCell::new(BasicBalanceManager::new(open_exchange))),
             }
@@ -5424,7 +5500,9 @@ impl MonitorChannel {
         };
 
         // 初始化对冲腿基础管理器
-        let hedge_leg = if is_margin_venue(hedge_venue) {
+        let hedge_leg = if cqg {
+            LegMgr::Cqg
+        } else if is_margin_venue(hedge_venue) {
             LegMgr::Margin {
                 bal: Rc::new(RefCell::new(BasicBalanceManager::new(hedge_exchange))),
             }
@@ -5453,7 +5531,7 @@ impl MonitorChannel {
         // 加载交易对 LOT_SIZE/PRICE_FILTER（按 venue 区分），用于数量/价格对齐
         let mut venue_min_qty_tables: HashMap<TradingVenue, Rc<VenueMinQtyTable>> = HashMap::new();
         for venue in [open_venue, hedge_venue] {
-            if venue_min_qty_tables.contains_key(&venue) {
+            if cqg || venue_min_qty_tables.contains_key(&venue) {
                 continue;
             }
             let mut table = VenueMinQtyTable::new(venue);
@@ -5467,8 +5545,10 @@ impl MonitorChannel {
 
         // 为涉及的交易所创建 basic 账户 listener（可能是一个或两个），由 pre_trade reactor 统一 drain。
         let mut exchanges: HashSet<Exchange> = HashSet::new();
-        exchanges.insert(open_exchange);
-        exchanges.insert(hedge_exchange);
+        if !cqg {
+            exchanges.insert(open_exchange);
+            exchanges.insert(hedge_exchange);
+        }
         let mut account_listeners = Vec::with_capacity(exchanges.len());
         for ex in exchanges {
             let service_name = build_service_name(&format!(
@@ -5495,13 +5575,17 @@ impl MonitorChannel {
         //
         // 约定：默认使用 Binance Futures 的衍生品指标；当 open/hedge 两腿属于同一交易所时，
         // 切换到对应 venue 的 mark/index price。所有交易所均直连 dat_pbs。
-        let service_name =
-            Self::derivatives_service_for_mark_price_source(open_venue, hedge_venue, arb_mode);
-        let derivatives_listeners = vec![DerivativesPriceListener::new(
-            price_table.clone(),
-            format!("{DEFAULT_NODE_PRE_TRADE_DERIVATIVES}_0"),
-            service_name.to_string(),
-        )?];
+        let derivatives_listeners = if cqg {
+            Vec::new()
+        } else {
+            let service_name =
+                Self::derivatives_service_for_mark_price_source(open_venue, hedge_venue, arb_mode);
+            vec![DerivativesPriceListener::new(
+                price_table.clone(),
+                format!("{DEFAULT_NODE_PRE_TRADE_DERIVATIVES}_0"),
+                service_name.to_string(),
+            )?]
+        };
 
         // 创建内部实例并保存到 thread-local
         let inner = MonitorChannelInner {
@@ -5541,6 +5625,7 @@ impl MonitorChannel {
         MONITOR_STATE_LISTENERS.with(|listeners| {
             *listeners.borrow_mut() = Some(MonitorStateListeners {
                 account_listeners,
+                cqg_listeners,
                 derivatives_listeners,
             });
         });
@@ -5633,7 +5718,7 @@ impl MonitorChannel {
         qty: f64,
     ) -> Option<f64> {
         Some(match venue {
-            venue if venue.is_cqg() => return None,
+            venue if venue.is_cqg() => qty,
             TradingVenue::BinanceFutures => qty,
             venue if venue.is_inverse_futures() => {
                 Self::qty_multiplier_for_venue_inner(inner, venue, symbol)
@@ -5664,9 +5749,7 @@ impl MonitorChannel {
         price: f64,
     ) -> Result<f64, String> {
         match venue {
-            venue if venue.is_cqg() => {
-                Err("CQG order quantity conversion is not implemented".to_string())
-            }
+            venue if venue.is_cqg() => Ok(qty),
             TradingVenue::BinanceFutures => Ok(qty),
             venue if venue.is_inverse_futures() => {
                 let mult =
@@ -5784,6 +5867,9 @@ impl MonitorChannel {
         qty: f64,
         price: f64,
     ) -> Result<f64, String> {
+        if venue.is_cqg() {
+            return Ok(qty);
+        }
         self.qty_multiplier_for_venue_at_price(venue, symbol, price)
             .map(|multiplier| qty * multiplier)
     }
@@ -5817,6 +5903,7 @@ impl MonitorChannel {
                 }
             };
             match leg {
+                LegMgr::Cqg => {}
                 LegMgr::Margin { bal, .. } => {
                     let mgr = bal.borrow();
                     for balance in mgr.balances_iter() {
@@ -7672,6 +7759,7 @@ impl MonitorChannel {
                 continue;
             }
             match leg {
+                LegMgr::Cqg => {}
                 LegMgr::Margin { bal, .. } => {
                     for balance in bal.borrow().balances_iter() {
                         if !is_exposure_exempt_asset(&balance.symbol) && balance.net() != 0.0 {
@@ -7776,6 +7864,7 @@ impl MonitorChannel {
         };
 
         match leg {
+            LegMgr::Cqg => 0.0,
             LegMgr::Margin { bal, .. } => {
                 let Some(base_asset) = extract_base_asset_key(symbol) else {
                     return 0.0;
@@ -8017,6 +8106,57 @@ where
     matched
 }
 
+fn cqg_can_route_to_strategy(identity: &order_common::cqg_updates::Identity) -> bool {
+    identity.client_order_id > 0
+        && MonitorChannel::try_order_manager()
+            .and_then(|manager| manager.borrow().get(identity.client_order_id))
+            .is_none_or(|order| order.venue == identity.venue && order.symbol == identity.symbol)
+}
+
+fn dispatch_cqg_order_input(input: OrderInput) {
+    let monitor = MonitorChannel::instance();
+    let strategies = monitor.strategy_mgr();
+    match input {
+        OrderInput::Lifecycle(fact) => {
+            if !cqg_can_route_to_strategy(&fact.identity) {
+                PersistChannel::with(|channel| channel.publish_order_update_unmatched(&fact));
+                return;
+            }
+            if fact.status.is_finished() {
+                if fact.reconciling {
+                    if !monitor
+                        .orphan_strategy_mgr()
+                        .borrow_mut()
+                        .apply_order_update(&fact)
+                    {
+                        PersistChannel::with(|channel| {
+                            channel.publish_order_update_unmatched(&fact)
+                        });
+                    }
+                    return;
+                }
+                super::cqg_routing::on_order_terminal(fact.identity.client_order_id);
+            }
+            dispatch_lifecycle_order_update_generic(&strategies, &fact);
+        }
+        OrderInput::Fill(fact) => {
+            let matched = if cqg_can_route_to_strategy(&fact.identity) {
+                dispatch_trade_update_generic(&strategies, &fact)
+            } else {
+                monitor.bump_trade_update_seq();
+                false
+            };
+            PersistChannel::with(|channel| {
+                if !matched {
+                    channel.publish_trade_update_unmatched(&fact);
+                    channel.publish_cqg_observed_fill(&fact);
+                }
+            });
+        }
+        OrderInput::Recovery(recovery) => super::cqg_routing::apply_recovery(recovery),
+    }
+}
+
 fn dispatch_trade_update_generic<T>(
     strategy_mgr: &Rc<RefCell<crate::strategy::StrategyManager>>,
     trade: &T,
@@ -8067,19 +8207,11 @@ fn dispatch_lifecycle_order_update_generic<T>(
 ) where
     T: OrderUpdate,
 {
-    let order_id = update.client_order_id();
-    let strategy_id = (order_id >> 32) as i32;
-    let matched = dispatch_lifecycle_order_update_to_strategy(strategy_mgr, strategy_id, update)
-        || dispatch_lifecycle_order_update_fallback_scan(strategy_mgr, update);
-
+    let (matched, adopted_by_orphan) =
+        dispatch_lifecycle_order_update_targets(strategy_mgr, update);
     if matched {
         return;
     }
-
-    let adopted_by_orphan = MonitorChannel::instance()
-        .orphan_strategy_mgr()
-        .borrow_mut()
-        .apply_order_update(update);
     if !adopted_by_orphan {
         PersistChannel::with(|channel| channel.publish_order_update_unmatched(update));
     }
@@ -8092,6 +8224,25 @@ fn dispatch_lifecycle_order_update_generic<T>(
         update.status(),
         adopted_by_orphan
     );
+}
+
+fn dispatch_lifecycle_order_update_targets<T>(
+    strategy_mgr: &Rc<RefCell<crate::strategy::StrategyManager>>,
+    update: &T,
+) -> (bool, bool)
+where
+    T: OrderUpdate,
+{
+    let order_id = update.client_order_id();
+    let strategy_id = (order_id >> 32) as i32;
+    let matched = dispatch_lifecycle_order_update_to_strategy(strategy_mgr, strategy_id, update)
+        || dispatch_lifecycle_order_update_fallback_scan(strategy_mgr, update);
+    let adopted_by_orphan = !matched
+        && MonitorChannel::instance()
+            .orphan_strategy_mgr()
+            .borrow_mut()
+            .apply_order_update(update);
+    (matched, adopted_by_orphan)
 }
 
 fn override_hyperliquid_order_intent_from_local(
@@ -9120,6 +9271,160 @@ pub(crate) mod tests {
         ));
         assert_eq!(update.order_type, original_order_type);
         assert_eq!(update.time_in_force, original_tif);
+    }
+
+    #[test]
+    fn cqg_orphan_waits_for_authoritative_absence_and_retains_working_cancel() {
+        use crate::pre_trade::cqg_routing::{
+            apply_query_response, apply_trade_response, check_retry, CqgAction,
+        };
+        use crate::strategy::manager::{OrphanSourceKind, OrphanStrategyRole};
+        use crate::strategy::orphan_order_common::{OrphanOrderOwner, OrphanOrderTracker};
+        use crate::strategy::uniform_order_helper::UniformPublishCtx;
+        use order_common::{
+            OrderExecutionStatus, OrderType, TradeEngineResponseMessage, TradeRequestType,
+        };
+        let venue = TradingVenue::CmeFutures;
+        CqgAccount::install_test_account();
+        let manager = Rc::new(RefCell::new(OrderManager::new(None)));
+        let inner = MonitorChannelInner {
+            open_venue: venue,
+            hedge_venue: venue,
+            arb_mode: ArbMode::CrossArb,
+            binance_account_mode: None,
+            hyperliquid_account_mode: None,
+            open_leg: LegMgr::Cqg,
+            hedge_leg: LegMgr::Cqg,
+            usdt_mgrs: HashMap::new(),
+            price_table: Rc::new(RefCell::new(PriceTable::new())),
+            venue_min_qty_tables: HashMap::new(),
+            strategy_mgr: Rc::new(RefCell::new(StrategyManager::new())),
+            orphan_strategy_mgr: Rc::new(RefCell::new(OrphanStrategyManager::new())),
+            order_manager: manager.clone(),
+            close_inventory: Rc::new(RefCell::new(CloseInventoryLedger::new())),
+            hedge_execution_blocks: RefCell::default(),
+            trade_update_seq: 0,
+            latest_account_risk: HashMap::new(),
+            latest_binance_std_um_wallet: None,
+            arb_startup_net_gate: ArbStartupNetGate::new(false),
+        };
+        MONITOR_CHANNEL.with(|monitor| *monitor.borrow_mut() = Some(inner));
+        let client_id = 42;
+        let mut tracker = OrphanOrderTracker::new(1, 1, 100);
+        manager.borrow_mut().create_order(
+            venue,
+            client_id,
+            OrderType::Limit,
+            "EPZ26".into(),
+            Side::Buy,
+            2.0,
+            10.0,
+            false,
+            1.0,
+        );
+        manager
+            .borrow_mut()
+            .set_submit_time_and_signal_meta(client_id, 123, true);
+        tracker.adopt_order_owner(
+            client_id,
+            OrphanOrderOwner {
+                source_strategy_id: 1,
+                source_kind: OrphanSourceKind::Open,
+                source_role: OrphanStrategyRole::Exec,
+                uniform_ctx: UniformPublishCtx {
+                    signal_ts: 0,
+                    from_key: vec![],
+                    signal_bbo: None,
+                    price_offset: 0.0,
+                },
+            },
+        );
+        for _ in 0..20 {
+            tracker.record_order_query_not_found("cqg_test", 1, client_id);
+        }
+        apply_query_response(
+            client_id,
+            br#"{"result":"not_received","account_id":9,"client_order_id":42,"complete":false}"#,
+        );
+        assert_eq!(
+            manager.borrow().get(client_id).unwrap().status,
+            OrderExecutionStatus::Commit
+        );
+        apply_query_response(
+            client_id,
+            br#"{"result":"not_received","account_id":9,"client_order_id":42,"complete":true}"#,
+        );
+        assert_eq!(
+            manager.borrow().get(client_id).unwrap().status,
+            OrderExecutionStatus::Rejected
+        );
+
+        manager.borrow_mut().update(client_id, |order| {
+            order.status = OrderExecutionStatus::Create;
+            order.set_exchange_order_id(101);
+        });
+        use order_common::trade_error_code::{CQG_ACTION_NOT_SENT, CQG_CANCEL_NOT_EFFECTIVE};
+        for (status, code) in [
+            (400, 0),
+            (403, 0),
+            (409, CQG_CANCEL_NOT_EFFECTIVE),
+            (422, 0),
+            (503, CQG_ACTION_NOT_SENT),
+            (429, 0),
+        ] {
+            CqgAccount::with_mut(|account| {
+                account
+                    .cancel_attempts
+                    .insert(client_id, ("active-chain".into(), 123));
+                account
+                    .cancel_attempts
+                    .insert(43, ("other-chain".into(), 124));
+            });
+            let cancel = TradeEngineResponseMessage::new(
+                status,
+                TradeRequestType::CqgCancelOrder as u32,
+                Exchange::Cqg as u32,
+                client_id,
+                code,
+            );
+            assert!(apply_trade_response(&cancel));
+            assert_eq!(
+                manager.borrow().get(client_id).unwrap().status,
+                OrderExecutionStatus::Create
+            );
+            CqgAccount::with(|account| {
+                assert!(!account.cancel_attempts.contains_key(&client_id));
+                assert!(account.cancel_attempts.contains_key(&43));
+            });
+            assert!(check_retry(venue, "EPZ26", CqgAction::Cancel, 0).is_ok());
+            assert!(check_retry(venue, "EPZ26", CqgAction::Place, 0).is_ok());
+        }
+        assert!(check_retry(venue, "EPM27", CqgAction::Cancel, 0).is_ok());
+        use order_common::trade_engine_response::CQG_TRADE_RESPONSE_RETRY_AT_OFFSET;
+        let retry_at = get_timestamp_us() + 1_000_000;
+        let mut wire = [0; 64];
+        wire[CQG_TRADE_RESPONSE_RETRY_AT_OFFSET..CQG_TRADE_RESPONSE_RETRY_AT_OFFSET + 8]
+            .copy_from_slice(&retry_at.to_le_bytes());
+        let quota = TradeEngineResponseMessage::new(
+            429,
+            TradeRequestType::CqgCancelOrder as u32,
+            Exchange::Cqg as u32,
+            client_id,
+            0,
+        )
+        .with_cqg_action_tail(&wire);
+        assert!(apply_trade_response(&quota));
+        assert!(check_retry(venue, "EPZ26", CqgAction::Cancel, retry_at - 1).is_err());
+        assert!(check_retry(venue, "EPZ26", CqgAction::Cancel, retry_at).is_ok());
+        assert!(check_retry(venue, "EPZ26", CqgAction::Place, retry_at - 1).is_ok());
+        apply_query_response(
+            client_id,
+            br#"{"result":"not_received","account_id":9,"client_order_id":42,"complete":true}"#,
+        );
+        assert_eq!(
+            manager.borrow().get(client_id).unwrap().status,
+            OrderExecutionStatus::Create
+        );
     }
 
     #[test]
@@ -10557,7 +10862,7 @@ pub(crate) mod tests {
                 .borrow()
                 .contract_multiplier("FILUSDT")
                 .unwrap(),
-            LegMgr::Margin { .. } => unreachable!(),
+            LegMgr::Cqg | LegMgr::Margin { .. } => unreachable!(),
         });
         assert_eq!(legacy_multiplier, 0.2);
 
@@ -10589,7 +10894,7 @@ pub(crate) mod tests {
                     0.2
                 );
             }
-            LegMgr::Margin { .. } => unreachable!(),
+            LegMgr::Cqg | LegMgr::Margin { .. } => unreachable!(),
         });
         assert!(
             (MonitorChannel::instance().get_position_qty("FILUSDT", TradingVenue::OkexFutures)

@@ -864,12 +864,16 @@ impl OrderManager {
             );
             1.0
         };
-        let symbol = normalize_symbol_for_internal(&symbol);
+        let symbol = if venue.is_cqg() {
+            symbol
+        } else {
+            normalize_symbol_for_internal(&symbol)
+        };
         let order = Order::new(
             venue,
             id,
             order_type,
-            symbol.clone(),
+            symbol,
             side,
             quantity,
             price,
@@ -899,7 +903,11 @@ impl OrderManager {
     where
         F: FnOnce(&mut Order) -> R,
     {
-        let symbol = normalize_symbol_for_internal(&symbol);
+        let symbol = if venue.is_cqg() {
+            symbol
+        } else {
+            normalize_symbol_for_internal(&symbol)
+        };
         self.create_order_with_mut_normalized_symbol(
             venue,
             id,

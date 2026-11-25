@@ -143,6 +143,15 @@ impl PriceTable {
         entry.update_time = timestamp;
     }
 
+    pub fn cqg_mark(symbol: &str, venue: order_common::TradingVenue) -> Option<(f64, i64)> {
+        if !venue.is_cqg() || !trade_signal::MktChannel::is_initialized() {
+            return None;
+        }
+        let market = trade_signal::MktChannel::instance();
+        let observed_us = market.cqg_market_state(symbol, venue)?.bbo_receive_us?;
+        Some((market.get_mark_price(symbol, venue)?, observed_us))
+    }
+
     pub fn mark_price(&self, symbol: &str) -> Option<f64> {
         let key = price_symbol_key(symbol);
         self.entries

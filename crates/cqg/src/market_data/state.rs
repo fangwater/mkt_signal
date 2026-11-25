@@ -14,10 +14,7 @@ use crate::{
     session::BaseTime,
 };
 use anyhow::{ensure, Result};
-use std::{
-    collections::{BTreeMap, VecDeque},
-    time::{Duration, Instant},
-};
+use std::collections::{BTreeMap, VecDeque};
 
 const RECENT_TRADES: usize = 4096;
 
@@ -31,7 +28,6 @@ pub enum Reason {
     Rejected = 5,
     Collapsed = 6,
     NoBaseline = 7,
-    Stale = 8,
     InvalidBbo = 9,
     RulesChanged = 10,
     UnknownScale = 11,
@@ -49,6 +45,7 @@ pub enum Reason {
 pub struct FeedStatus {
     pub generation: u64,
     pub rules_generation: u64,
+    pub price_scale: Option<PriceScale>,
     pub reason: Reason,
     pub subscription_level: Option<u32>,
     pub dom_type: Option<u32>,
@@ -64,7 +61,8 @@ pub struct FeedStatus {
     pub trade_gap_from_us: Option<i64>,
     pub trading: Option<Actions>,
     pub last_source_us: Option<i64>,
-    pub last_receive_us: Option<i64>,
+    /// Session-wide timestamp populated by the driver from a received WebAPI frame.
+    pub liveness_us: Option<i64>,
     pub bbo_receive_us: Option<i64>,
     pub dom_receive_us: Option<i64>,
 }
@@ -294,7 +292,6 @@ impl Entitlement {
 struct Observed {
     source_us: Option<i64>,
     receive_us: i64,
-    at: Instant,
 }
 
 #[derive(Clone, Copy)]
@@ -371,14 +368,12 @@ struct TradeFact {
 
 pub(super) struct Feed {
     rules: Option<Rules>,
-    scale: Option<PriceScale>,
     entitlement: Option<Entitlement>,
     status: FeedStatus,
     baseline: bool,
     dom_baseline: bool,
     quote_correction_pending: bool,
     want_refresh: bool,
-    last_frame: Option<Instant>,
     best_bid: Option<Top>,
     best_ask: Option<Top>,
     combined: Book,
@@ -394,11 +389,11 @@ impl Feed {
     pub(super) fn new() -> Self {
         Self {
             rules: None,
-            scale: None,
             entitlement: None,
             status: FeedStatus {
                 generation: 1,
                 rules_generation: 0,
+                price_scale: None,
                 reason: Reason::Queued,
                 subscription_level: None,
                 dom_type: None,
@@ -414,7 +409,7 @@ impl Feed {
                 trade_gap_from_us: None,
                 trading: None,
                 last_source_us: None,
-                last_receive_us: None,
+                liveness_us: None,
                 bbo_receive_us: None,
                 dom_receive_us: None,
             },
@@ -422,7 +417,6 @@ impl Feed {
             dom_baseline: false,
             quote_correction_pending: false,
             want_refresh: false,
-            last_frame: None,
             best_bid: None,
             best_ask: None,
             combined: Book::default(),
@@ -500,7 +494,7 @@ impl Feed {
         self.status.subscription_level = None;
         self.status.downgraded = false;
         self.status.dom_type = None;
-        self.scale = self.rules.and_then(|rules| rules.scale);
+        self.status.price_scale = self.rules.and_then(|rules| rules.scale);
         self.invalidate(reason);
     }
 
@@ -530,7 +524,7 @@ impl Feed {
             self.want_refresh = true;
         }
         self.rules = Some(rules);
-        self.scale = rules.scale;
+        self.status.price_scale = rules.scale;
         self.status.rules_generation += 1;
         true
     }
@@ -562,63 +556,26 @@ impl Feed {
         !self.baseline && self.status.reason != Reason::UnknownScale
     }
 
-    pub(super) fn expire(&mut self, now: Instant, stale_after: Duration) -> bool {
-        let expired = |seen: Observed| now.saturating_duration_since(seen.at) >= stale_after;
-        let was = self.status;
-        if self.best_bid.is_some_and(|top| expired(top.seen)) {
-            self.best_bid = None;
-        }
-        if self.best_ask.is_some_and(|top| expired(top.seen)) {
-            self.best_ask = None;
-        }
-        self.status.bbo_valid &= self.best_bid.is_some() && self.best_ask.is_some();
-        self.status.dom_valid &= self.combined.seen.is_some_and(|seen| !expired(seen));
-        self.status.implied_valid &= self.implied.seen.is_some_and(|seen| !expired(seen));
-        self.status.trades_ready &= self
-            .last_frame
-            .is_some_and(|at| now.saturating_duration_since(at) < stale_after);
-        if self.status != was {
-            self.status.reason = Reason::Stale;
-            self.status.bbo_continuous &= self.status.bbo_valid;
-            self.status.bbo_receive_us = self
-                .best_bid
-                .zip(self.best_ask)
-                .map(|(bid, ask)| bid.seen.receive_us.min(ask.seen.receive_us));
-            if was.dom_valid && !self.status.dom_valid {
-                // WebSocket continuity is intact. The next DOM projection can
-                // use the retained book but must start with a fresh IPC snapshot.
-                self.status.dom_continuous = false;
-            }
-        }
-        self.status != was
-    }
-
     pub(super) fn apply<'a>(
         &mut self,
         key: &'a ContractKey,
         data: &RealTimeMarketData,
         base: BaseTime,
-        now: Instant,
         now_us: i64,
-        stale_after: Duration,
     ) -> Update<'a> {
         let Some(entitlement) = self.entitlement else {
             return self.empty(key);
         };
-        self.last_frame = Some(now);
-        self.status.last_receive_us = Some(now_us);
         self.status.collapsing_level = data.collapsing_level();
         match self.apply_data(
             key,
             data,
             base,
             Observed {
-                at: now,
                 source_us: None,
                 receive_us: now_us,
             },
             entitlement,
-            stale_after,
         ) {
             Ok(update) => update,
             Err(error) => {
@@ -639,7 +596,6 @@ impl Feed {
         base: BaseTime,
         mut seen: Observed,
         entitlement: Entitlement,
-        stale_after: Duration,
     ) -> Result<Update<'a>> {
         let snapshot = data.is_snapshot();
         if snapshot {
@@ -651,14 +607,14 @@ impl Feed {
             self.status.last_source_us = None;
             if let Some(scale) = data.correct_price_scale {
                 let scale = PriceScale::new(scale).ok();
-                if self.scale != scale {
+                if self.status.price_scale != scale {
                     self.status.rules_generation += 1;
                 }
-                self.scale = scale;
+                self.status.price_scale = scale;
             }
         } else if data
             .correct_price_scale
-            .is_some_and(|scale| PriceScale::new(scale).ok() != self.scale)
+            .is_some_and(|scale| PriceScale::new(scale).ok() != self.status.price_scale)
         {
             self.invalidate(Reason::RulesChanged);
             self.want_refresh = true;
@@ -668,7 +624,11 @@ impl Feed {
             self.invalidate(Reason::UnknownScale);
             return Ok(self.empty(key));
         };
-        let Some(scale) = self.scale.filter(|scale| Some(*scale) == rules.scale) else {
+        let Some(scale) = self
+            .status
+            .price_scale
+            .filter(|scale| Some(*scale) == rules.scale)
+        else {
             self.invalidate(Reason::UnknownScale);
             return Ok(self.empty(key));
         };
@@ -847,19 +807,6 @@ impl Feed {
             self.quote_correction_pending = true;
             self.want_refresh = true;
         }
-        let source_fresh = |top: Top| {
-            top.seen.source_us.is_none_or(|at| {
-                i128::from(seen.receive_us).abs_diff(i128::from(at)) < stale_after.as_micros()
-            })
-        };
-        let nonpositive_bbo = [self.best_bid, self.best_ask]
-            .into_iter()
-            .flatten()
-            .any(|top| top.level.price <= 0.0);
-        let stale_bbo = [self.best_bid, self.best_ask]
-            .into_iter()
-            .flatten()
-            .any(|top| !source_fresh(top));
         let was = self.status;
         let pair = self.best_bid.zip(self.best_ask).and_then(|(bid, ask)| {
             (bid.level.price <= ask.level.price).then_some(QuotePair {
@@ -878,7 +825,7 @@ impl Feed {
             .map(|(bid, ask)| bid.seen.receive_us.min(ask.seen.receive_us));
         self.status.dom_receive_us = self.combined.seen.map(|seen| seen.receive_us);
         let replace_dom = snapshot || !self.status.dom_valid;
-        self.status.bbo_valid = pair.is_some() && !rules.delayed && !nonpositive_bbo && !stale_bbo;
+        self.status.bbo_valid = pair.is_some() && !rules.delayed;
         let crossed_dom = self.combined.crossed();
         self.status.dom_valid =
             (dirty_dom || was.dom_valid) && self.combined.valid() && !crossed_dom && !rules.delayed;
@@ -893,14 +840,12 @@ impl Feed {
             Reason::Collapsed
         } else if self.want_refresh && !self.dom_baseline {
             Reason::NoBaseline
-        } else if nonpositive_bbo || !self.combined.positive_prices() || unprojectable_trade {
+        } else if !self.combined.positive_prices() || unprojectable_trade {
             Reason::NonPositivePrice
         } else if crossed_dom {
             Reason::CrossedDom
         } else if self.combined.unknown != 0 || self.implied.unknown != 0 {
             Reason::UnknownQuantity
-        } else if stale_bbo {
-            Reason::Stale
         } else if entitlement.bbo() && !self.status.bbo_valid {
             Reason::InvalidBbo
         } else {
@@ -934,7 +879,7 @@ impl Feed {
         Ok(Update {
             key,
             status: self.status,
-            bbo: if dirty_bbo && self.status.bbo_valid {
+            bbo: if (dirty_bbo || !was.bbo_valid) && self.status.bbo_valid {
                 pair
             } else {
                 None
@@ -1168,21 +1113,9 @@ mod tests {
         BaseTime::parse("2026-01-01T00:00:00Z").unwrap()
     }
 
-    fn apply<'a>(
-        feed: &mut Feed,
-        key: &'a ContractKey,
-        data: &RealTimeMarketData,
-        now: Instant,
-    ) -> Update<'a> {
+    fn apply<'a>(feed: &mut Feed, key: &'a ContractKey, data: &RealTimeMarketData) -> Update<'a> {
         let base = base_time();
-        let update = feed.apply(
-            key,
-            data,
-            base,
-            now,
-            base.timestamp_us(100).unwrap(),
-            Duration::from_secs(1),
-        );
+        let update = feed.apply(key, data, base, base.timestamp_us(100).unwrap());
         feed.trades_published(update.trades.last().map(|trade| trade.source_us));
         update
     }
@@ -1239,8 +1172,7 @@ mod tests {
     fn mismatched_scale_blocks_until_metadata_and_snapshot_agree() {
         let key = "CME:ESZ26".parse().unwrap();
         let mut feed = feed();
-        let now = Instant::now();
-        let initial = apply(&mut feed, &key, &book(), now);
+        let initial = apply(&mut feed, &key, &book());
         assert_eq!(initial.bbo.unwrap().bid.price, 100.0);
         let changed = apply(
             &mut feed,
@@ -1249,13 +1181,12 @@ mod tests {
                 correct_price_scale: Some(0.5),
                 ..book()
             },
-            now,
         );
         assert_eq!(changed.status.reason, Reason::UnknownScale);
         assert!(changed.bbo.is_none() && changed.book.is_none());
         assert!(changed.status.rules_generation > initial.status.rules_generation);
         assert!(feed.metadata(rules(0.5)));
-        let recovered = apply(&mut feed, &key, &book(), now);
+        let recovered = apply(&mut feed, &key, &book());
         assert_eq!(recovered.bbo.unwrap().bid.price, 200.0);
         assert!(recovered.status.generation > initial.status.generation);
         assert!(PriceScale::new(0.01)
@@ -1268,7 +1199,6 @@ mod tests {
     fn independent_books_unknown_size_and_snapshot_reset() {
         let key = "CME:ESZ26".parse().unwrap();
         let mut feed = feed();
-        let now = Instant::now();
         let mut full = book();
         full.market_state = Some(MarketState {
             trading_state: Some(TradingState {
@@ -1283,7 +1213,7 @@ mod tests {
             scaled_high_price: Some(150),
             ..Default::default()
         });
-        let first = apply(&mut feed, &key, &full, now);
+        let first = apply(&mut feed, &key, &full);
         assert_eq!(first.bbo.unwrap().bid.price, 100.0);
         assert_eq!(
             first.book.unwrap().top25.bids[0],
@@ -1308,7 +1238,7 @@ mod tests {
             ],
             ..Default::default()
         };
-        let unknown = apply(&mut feed, &key, &update, now);
+        let unknown = apply(&mut feed, &key, &update);
         assert_eq!(unknown.status.reason, Reason::UnknownQuantity);
         assert!(unknown.status.bbo_valid && !unknown.status.dom_valid);
         assert!(unknown.book.is_none());
@@ -1324,7 +1254,6 @@ mod tests {
                 quotes: vec![quote(Type::Bid, 399, 7)],
                 ..Default::default()
             },
-            now,
         );
         assert!(refill.book.unwrap().snapshot);
         let replacement = apply(
@@ -1335,7 +1264,6 @@ mod tests {
                 quotes: vec![quote(Type::Ask, 440, 12)],
                 ..Default::default()
             },
-            now,
         );
         assert!(replacement.book.unwrap().top25.bids.is_empty());
         assert!(replacement.status.trading.is_none());
@@ -1347,8 +1275,7 @@ mod tests {
     fn matched_corrections_are_applied_and_ambiguous_duplicates_are_retained() {
         let key = "CME:ESZ26".parse().unwrap();
         let mut feed = feed();
-        let now = Instant::now();
-        apply(&mut feed, &key, &book(), now);
+        apply(&mut feed, &key, &book());
         let trade = Quote {
             quote_utc_time: Some(5),
             sales_condition: Some(SalesCondition::Take as u32),
@@ -1376,7 +1303,6 @@ mod tests {
                 corrections: vec![delete_ambiguous, inserted.clone()],
                 ..Default::default()
             },
-            now,
         );
         assert_eq!(insert.trades.len(), 2);
         assert!(insert.status.trade_gap);
@@ -1404,7 +1330,6 @@ mod tests {
                 ],
                 ..Default::default()
             },
-            now,
         );
         assert!(remove.trades.is_empty());
         assert_eq!(
@@ -1433,11 +1358,10 @@ mod tests {
     #[test]
     fn settlement_deletion_keeps_same_frame_trade_and_book() {
         let key = "CME:ESZ26".parse().unwrap();
-        let now = Instant::now();
         let mut feed = feed();
         let mut snapshot = book();
         snapshot.quotes.push(quote(Type::Settlement, 393, 0));
-        let initial = apply(&mut feed, &key, &snapshot, now);
+        let initial = apply(&mut feed, &key, &snapshot);
         assert_eq!(feed.settlement, Some((393, None)));
 
         let corrected = apply(
@@ -1451,7 +1375,6 @@ mod tests {
                 }],
                 ..Default::default()
             },
-            now,
         );
         assert_eq!(corrected.trades.len(), 1);
         assert_eq!(
@@ -1469,9 +1392,8 @@ mod tests {
     #[test]
     fn folded_quote_correction_keeps_trades_and_anchors_later_gap() {
         let key = "CME:ESZ26".parse().unwrap();
-        let now = Instant::now();
         let mut feed = feed();
-        apply(&mut feed, &key, &book(), now);
+        apply(&mut feed, &key, &book());
 
         let corrected = apply(
             &mut feed,
@@ -1484,7 +1406,6 @@ mod tests {
                 }],
                 ..Default::default()
             },
-            now,
         );
         let trade_time = base_time().timestamp_us(100).unwrap();
         assert_eq!(corrected.trades.len(), 1);
@@ -1504,7 +1425,6 @@ mod tests {
                 quotes: vec![quote(Type::Bestbid, 401, 4), quote(Type::Bestask, 404, 3)],
                 ..Default::default()
             },
-            now,
         );
         assert!(before_snapshot.bbo.is_none());
 
@@ -1517,9 +1437,8 @@ mod tests {
     #[test]
     fn empty_combined_snapshot_replaces_previous_price_levels() {
         let key = "CME:ESZ26".parse().unwrap();
-        let now = Instant::now();
         let mut feed = feed();
-        let initial = apply(&mut feed, &key, &book(), now);
+        let initial = apply(&mut feed, &key, &book());
         assert!(!initial.book.unwrap().top25.bids.is_empty());
 
         let empty = apply(
@@ -1529,7 +1448,6 @@ mod tests {
                 is_snapshot: Some(true),
                 ..Default::default()
             },
-            now,
         );
         assert!(empty.status.dom_valid && empty.status.dom_continuous);
         assert!(empty.status.dom_receive_us.is_some());
@@ -1543,9 +1461,8 @@ mod tests {
     #[test]
     fn locked_and_crossed_dom_wait_for_full_snapshot_on_uncross() {
         let key = "CME:ESZ26".parse().unwrap();
-        let now = Instant::now();
         let mut feed = feed();
-        apply(&mut feed, &key, &book(), now);
+        apply(&mut feed, &key, &book());
         for ask in [399, 398] {
             let update = apply(
                 &mut feed,
@@ -1554,7 +1471,6 @@ mod tests {
                     quotes: vec![quote(Type::Ask, ask, 5)],
                     ..Default::default()
                 },
-                now,
             );
             assert_eq!(update.status.reason, Reason::CrossedDom);
             assert!(!update.status.dom_valid && !update.status.dom_continuous);
@@ -1568,7 +1484,6 @@ mod tests {
                 quotes: vec![quote(Type::Ask, 398, 0), quote(Type::Ask, 399, 0)],
                 ..Default::default()
             },
-            now,
         );
         assert!(resumed.status.dom_valid);
         let book = resumed.book.unwrap();
@@ -1580,7 +1495,6 @@ mod tests {
     #[test]
     fn omitted_dom_type_defaults_to_combined_at_l2() {
         let key = "CME:ESZ26".parse().unwrap();
-        let now = Instant::now();
         for requested in [DomType::Combined, DomType::ImpliedAndCombined] {
             let mut feed = feed();
             let entitlement = Entitlement::from_status(
@@ -1596,7 +1510,7 @@ mod tests {
                 SubscriptionLevel::TradesBbaDom,
                 Some(requested),
             );
-            let received = apply(&mut feed, &key, &book(), now);
+            let received = apply(&mut feed, &key, &book());
             assert_eq!(received.status.dom_type, Some(DomType::Combined as u32));
             assert_eq!(
                 received.status.downgraded,
@@ -1608,27 +1522,36 @@ mod tests {
     }
 
     #[test]
-    fn stale_dom_recovers_with_a_snapshot_after_the_next_dom_change() {
+    fn cqg_quiet_book_keeps_both_sides_and_dom_continuity_at_sixty_seconds() {
         let key = "CME:ESZ26".parse().unwrap();
         let mut feed = feed();
-        let now = Instant::now();
-        apply(&mut feed, &key, &book(), now);
-        let later = now + Duration::from_secs(1);
-        assert!(feed.expire(later, Duration::from_secs(1)));
-        let trade_only = apply(&mut feed, &key, &RealTimeMarketData::default(), later);
-        assert!(trade_only.book.is_none() && !trade_only.status.dom_valid);
-        let renewed = apply(
-            &mut feed,
-            &key,
-            &RealTimeMarketData {
-                quotes: vec![quote(Type::Bid, 399, 7)],
-                ..Default::default()
-            },
-            later,
+        let base = base_time();
+        let now_us = base.timestamp_us(100).unwrap();
+        let mut initial = book();
+        initial.quotes[0].quote_utc_time = Some(100);
+        let snapshot = feed.apply(&key, &initial, base, now_us);
+        assert!(snapshot.status.bbo_valid && snapshot.status.dom_valid);
+        let later = now_us + 60_000_000;
+        let unchanged = feed.apply(&key, &RealTimeMarketData::default(), base, later);
+        assert!(unchanged.status.bbo_valid && unchanged.status.bbo_continuous);
+        assert!(unchanged.status.dom_valid && unchanged.status.dom_continuous);
+        assert!(unchanged.status.trades_ready && !unchanged.status.trade_gap);
+        assert_eq!(
+            unchanged.status.bbo_receive_us,
+            snapshot.status.bbo_receive_us
         );
-        assert!(renewed.status.dom_valid && !renewed.status.dom_continuous);
-        let book = renewed.book.unwrap();
-        assert!(book.snapshot);
-        assert_eq!(book.changes.asks.len(), 1);
+        assert_eq!(
+            unchanged.status.dom_receive_us,
+            snapshot.status.dom_receive_us
+        );
+        assert!(unchanged.bbo.is_none() && unchanged.book.is_none());
+
+        let delta = RealTimeMarketData {
+            quotes: vec![quote(Type::Bid, 399, 7)],
+            ..Default::default()
+        };
+        let updated = feed.apply(&key, &delta, base, later);
+        assert!(updated.status.bbo_valid && updated.status.dom_continuous);
+        assert!(!updated.book.unwrap().snapshot);
     }
 }

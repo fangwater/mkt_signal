@@ -100,7 +100,7 @@ pub fn build_uniform_order_record(
         from_key_len: 0,
         from_key,
         signal_bbo,
-        fill_liquidity: if amount_update > 0.0 {
+        fill_liquidity: if amount_update > 0.0 || (order.venue.is_cqg() && amount_update < 0.0) {
             fill_liquidity
         } else {
             FillLiquidity::Unknown
@@ -231,14 +231,21 @@ pub fn publish_uniform_trade_order(
         return;
     }
 
-    let amount_update = compute_uniform_amount_update(
-        order,
-        trade.cumulative_filled_quantity(),
-        prev_cumulative_filled_qty,
-        status,
-        strategy_label,
-        strategy_id,
-    );
+    let amount_update = if order.venue.is_cqg() {
+        let Some(delta) = trade.last_filled_quantity() else {
+            return;
+        };
+        delta
+    } else {
+        compute_uniform_amount_update(
+            order,
+            trade.cumulative_filled_quantity(),
+            prev_cumulative_filled_qty,
+            status,
+            strategy_label,
+            strategy_id,
+        )
+    };
 
     publish_uniform_order_event(
         order,

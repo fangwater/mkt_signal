@@ -328,23 +328,24 @@ impl TradingVenue {
     }
 
     pub fn supports_pre_trade_stack(&self) -> bool {
-        matches!(
-            self,
-            TradingVenue::BinanceMargin
-                | TradingVenue::BinanceFutures
-                | TradingVenue::BinanceCoinFutures
-                | TradingVenue::OkexMargin
-                | TradingVenue::OkexFutures
-                | TradingVenue::BybitMargin
-                | TradingVenue::BybitFutures
-                | TradingVenue::BitgetMargin
-                | TradingVenue::BitgetFutures
-                | TradingVenue::BitgetCoinFutures
-                | TradingVenue::GateMargin
-                | TradingVenue::GateFutures
-                | TradingVenue::HyperliquidMargin
-                | TradingVenue::HyperliquidFutures
-        )
+        self.is_cqg()
+            || matches!(
+                self,
+                TradingVenue::BinanceMargin
+                    | TradingVenue::BinanceFutures
+                    | TradingVenue::BinanceCoinFutures
+                    | TradingVenue::OkexMargin
+                    | TradingVenue::OkexFutures
+                    | TradingVenue::BybitMargin
+                    | TradingVenue::BybitFutures
+                    | TradingVenue::BitgetMargin
+                    | TradingVenue::BitgetFutures
+                    | TradingVenue::BitgetCoinFutures
+                    | TradingVenue::GateMargin
+                    | TradingVenue::GateFutures
+                    | TradingVenue::HyperliquidMargin
+                    | TradingVenue::HyperliquidFutures
+            )
     }
 }
 

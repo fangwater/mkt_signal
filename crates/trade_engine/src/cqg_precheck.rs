@@ -35,6 +35,7 @@ pub(crate) struct Contracts {
     pub subscribed: HashSet<u32>,
     pub allowed: HashMap<u32, bool>,
     pub eligible: HashSet<u32>,
+    pub native_close: HashSet<u32>,
 }
 
 impl Contracts {
@@ -43,6 +44,7 @@ impl Contracts {
         let deleted = metadata.deleted();
         if deleted {
             self.eligible.remove(&id);
+            self.native_close.remove(&id);
             if self.observed.contains_key(&id) {
                 return Ok(());
             }
@@ -84,6 +86,11 @@ impl Contracts {
             self.eligible.insert(id);
         } else {
             self.eligible.remove(&id);
+        }
+        if can_send && metadata.open_close_type == Some(OpenCloseType::Optional as u32) {
+            self.native_close.insert(id);
+        } else {
+            self.native_close.remove(&id);
         }
         Ok(())
     }

@@ -6,6 +6,26 @@ use crate::{
 };
 use serde::{Deserialize, Serialize};
 
+const FACT_HEADER_BYTES: usize = 16;
+const FACT_MAGIC_VERSION: [u8; 8] = *b"CQGF\x01\x00\x00\x00";
+
+pub fn encode_fact_payload(sequence: u64, body: &[u8]) -> Vec<u8> {
+    let mut payload = Vec::with_capacity(FACT_HEADER_BYTES + body.len());
+    payload.extend_from_slice(&FACT_MAGIC_VERSION);
+    payload.extend_from_slice(&sequence.to_le_bytes());
+    payload.extend_from_slice(body);
+    payload
+}
+
+pub fn decode_fact_payload(payload: &[u8]) -> Option<(u64, &[u8])> {
+    let (header, body) = payload.split_at_checked(FACT_HEADER_BYTES)?;
+    if header[..8] != FACT_MAGIC_VERSION {
+        return None;
+    }
+    let sequence = u64::from_le_bytes(header[8..].try_into().ok()?);
+    (sequence > 0).then_some((sequence, body))
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 pub struct OrderFact {
     pub identity: Identity,

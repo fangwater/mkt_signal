@@ -9,13 +9,13 @@ use crate::{
             MarketDataSubscription, MarketDataSubscriptionStatus,
         },
         metadata_2::{ContractMetadata, SymbolResolutionRequest},
-        user_session_2::RealTimeCollapsingLevel,
+        user_session_2::{Ping, RealTimeCollapsingLevel},
         web_api_2::{
             information_report::StatusCode as InfoStatus, ClientMsg, InformationReport,
             InformationRequest, ServerMsg,
         },
     },
-    session::{self, BaseTime, Heartbeat, LIMITS_ID},
+    session::{self, BaseTime, LIMITS_ID},
     transport::{RestartRequired, Transport, CONTROL_TIMEOUT},
 };
 use anyhow::{ensure, Context, Result};
@@ -40,7 +40,9 @@ pub struct SubscriptionSpec {
 pub struct FeedConfig {
     pub exchanges: ExchangeMap,
     pub subscriptions: Vec<SubscriptionSpec>,
-    pub stale_after: Duration,
+    pub control_publish_interval: Duration,
+    pub heartbeat_interval: Duration,
+    pub heartbeat_timeout: Duration,
 }
 
 impl FeedConfig {
@@ -50,8 +52,10 @@ impl FeedConfig {
             "no CQG market data contracts configured"
         );
         ensure!(
-            !self.stale_after.is_zero(),
-            "CQG freshness limit must be positive"
+            !self.control_publish_interval.is_zero()
+                && !self.heartbeat_interval.is_zero()
+                && self.heartbeat_timeout > self.heartbeat_interval,
+            "CQG control and heartbeat intervals must be positive and the heartbeat timeout must exceed its interval"
         );
         let mut keys = HashSet::new();
         for spec in &self.subscriptions {
@@ -574,17 +578,9 @@ impl<'a> Driver<'a> {
             };
             let contract = &mut self.contracts[index];
             if contract.phase == Phase::Active && contract.metadata.ready() {
-                if contract.feed.expire(now, self.config.stale_after) {
-                    emit(contract.update())?;
-                }
-                let update = contract.feed.apply(
-                    &contract.spec.key,
-                    data,
-                    self.base,
-                    now,
-                    now_us,
-                    self.config.stale_after,
-                );
+                let update = contract
+                    .feed
+                    .apply(&contract.spec.key, data, self.base, now_us);
                 let reason = update.status.reason;
                 let last_trade_us = update.trades.last().map(|trade| trade.source_us);
                 emit(update)?;
@@ -624,8 +620,16 @@ impl<'a> Driver<'a> {
                     _ => {}
                 }
             }
-            if contract.phase == Phase::Active && contract.feed.expire(now, self.config.stale_after)
-            {
+        }
+        Ok(())
+    }
+
+    fn publish_subscription_states(
+        &self,
+        emit: &mut impl FnMut(Update<'_>) -> Result<()>,
+    ) -> Result<()> {
+        for contract in &self.contracts {
+            if matches!(contract.phase, Phase::Active | Phase::Disconnected) {
                 emit(contract.update())?;
             }
         }
@@ -832,12 +836,10 @@ pub async fn run_connected(
     )?;
     let now = Instant::now();
     let mut driver = Driver::new(config, login.base_time, now);
-    let mut heartbeat = Heartbeat::new(&login, now);
     let result = drive(
         &mut driver,
         &mut socket,
         frame,
-        &mut heartbeat,
         &mut |update| emit(update).map_err(|error| PublishError(error).into()),
         shutdown,
     )
@@ -873,8 +875,8 @@ pub async fn run_connected(
                 if frame.logged_off.is_some() {
                     break;
                 }
-                if let Ok(Some(pong)) = heartbeat.on_frame(&frame, driver.base, get_timestamp_us())
-                {
+                if let Some(ping) = &frame.ping {
+                    let pong = session::pong(ping, driver.base, get_timestamp_us());
                     if driver.send(&mut socket, Class::Pong, &pong).await.is_err() {
                         break;
                     }
@@ -890,17 +892,26 @@ async fn drive(
     driver: &mut Driver<'_>,
     socket: &mut Transport,
     logon_frame: ServerMsg,
-    heartbeat: &mut Heartbeat,
     emit: &mut impl FnMut(Update<'_>) -> Result<()>,
     shutdown: impl Future<Output = ()>,
 ) -> Result<()> {
     let mut tick = tokio::time::interval(POLL);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     tokio::pin!(shutdown);
+    let mut last_frame_at = Instant::now();
+    let mut liveness_us = get_timestamp_us();
+    let mut next_probe = last_frame_at + driver.config.heartbeat_interval;
+    let mut next_control = last_frame_at + driver.config.control_publish_interval;
     for contract in &driver.contracts {
-        emit(contract.update())?;
+        let mut update = contract.update();
+        update.status.liveness_us = Some(liveness_us);
+        emit(update)?;
     }
-    if let Some(pong) = heartbeat.on_frame(&logon_frame, driver.base, get_timestamp_us())? {
+    if logon_frame.logged_off.is_some() {
+        return Err(RestartRequired("logged off by server").into());
+    }
+    if let Some(ping) = &logon_frame.ping {
+        let pong = session::pong(ping, driver.base, liveness_us);
         driver.send(socket, Class::Pong, &pong).await?;
     }
     driver
@@ -913,37 +924,60 @@ async fn drive(
             },
         )
         .await?;
-    let mut pending_ping = None;
     loop {
-        tokio::select! {
+        let frame = tokio::select! {
             biased;
             _ = &mut shutdown => return Ok(()),
-            _ = tick.tick() => {
-                let now = Instant::now();
-                driver.expire(now, emit)?;
-                if let Some(ping) = heartbeat.tick(driver.base, now, get_timestamp_us())? {
-                    pending_ping = Some(ping);
-                }
-                if driver.limits.retry_at(Class::Control, now).is_none() {
-                    if let Some(ping) = pending_ping.take() {
-                        driver.send(socket, Class::Control, &ping).await?;
-                    }
-                }
-                for _ in 0..MAX_SENDS_PER_TICK {
-                    let now = Instant::now();
-                    let Some((index, class)) = driver.next(now) else { break; };
-                    let request = driver.request(index, class, now, emit)?;
-                    driver.send(socket, class, &request).await?;
-                }
+            _ = tick.tick() => None,
+            frame = socket.receive() => Some(frame?),
+        };
+        let now = Instant::now();
+        if let Some(frame) = &frame {
+            if frame.logged_off.is_some() {
+                return Err(RestartRequired("logged off by server").into());
             }
-            frame = socket.receive() => {
-                let frame = frame?;
-                let now_us = get_timestamp_us();
-                if let Some(pong) = heartbeat.on_frame(&frame, driver.base, now_us)? {
-                    driver.send(socket, Class::Pong, &pong).await?;
-                }
-                driver.frame(frame, Instant::now(), now_us, emit)?;
+            last_frame_at = now;
+            liveness_us = get_timestamp_us();
+        } else if now.duration_since(last_frame_at) >= driver.config.heartbeat_timeout {
+            return Err(RestartRequired("market data heartbeat timed out").into());
+        }
+        let mut publish = |mut update: Update<'_>| {
+            update.status.liveness_us = Some(liveness_us);
+            emit(update)
+        };
+        if let Some(frame) = frame {
+            if let Some(ping) = &frame.ping {
+                let pong = session::pong(ping, driver.base, liveness_us);
+                driver.send(socket, Class::Pong, &pong).await?;
             }
+            driver.frame(frame, now, liveness_us, &mut publish)?;
+            continue;
+        }
+
+        driver.expire(now, &mut publish)?;
+        if now >= next_control {
+            next_control = now + driver.config.control_publish_interval;
+            driver.publish_subscription_states(&mut publish)?;
+        }
+        if now >= next_probe && driver.limits.retry_at(Class::Control, now).is_none() {
+            let now_us = get_timestamp_us();
+            let ping = ClientMsg {
+                ping: Some(Ping {
+                    token: Some(now_us.to_string()),
+                    ping_utc_time: driver.base.offset_ms(now_us),
+                }),
+                ..Default::default()
+            };
+            next_probe = now + driver.config.heartbeat_interval;
+            driver.send(socket, Class::Control, &ping).await?;
+        }
+        for _ in 0..MAX_SENDS_PER_TICK {
+            let now = Instant::now();
+            let Some((index, class)) = driver.next(now) else {
+                break;
+            };
+            let request = driver.request(index, class, now, &mut publish)?;
+            driver.send(socket, class, &request).await?;
         }
     }
 }
@@ -980,7 +1014,9 @@ mod tests {
                     dom: Some(DomType::Combined),
                 })
                 .collect(),
-            stale_after: Duration::from_secs(10),
+            control_publish_interval: Duration::from_millis(250),
+            heartbeat_interval: Duration::from_millis(500),
+            heartbeat_timeout: Duration::from_secs(10),
         }
     }
 

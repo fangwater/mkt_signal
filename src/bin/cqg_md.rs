@@ -22,7 +22,9 @@ struct Args {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Settings {
-    stale_after_ms: u64,
+    control_publish_interval_ms: Option<u64>,
+    heartbeat_interval_ms: Option<u64>,
+    heartbeat_timeout_ms: Option<u64>,
     exchanges: Vec<Listing>,
     contracts: Vec<Contract>,
 }
@@ -59,7 +61,6 @@ impl Settings {
                 exchange_id: listing.exchange_id,
                 abbreviation: listing.abbreviation,
             }))?;
-        ensure!(self.stale_after_ms > 0, "stale_after_ms must be positive");
         let subscriptions = self
             .contracts
             .into_iter()
@@ -89,7 +90,11 @@ impl Settings {
         Ok(FeedConfig {
             exchanges,
             subscriptions,
-            stale_after: Duration::from_millis(self.stale_after_ms),
+            control_publish_interval: Duration::from_millis(
+                self.control_publish_interval_ms.unwrap_or(250),
+            ),
+            heartbeat_interval: Duration::from_millis(self.heartbeat_interval_ms.unwrap_or(500)),
+            heartbeat_timeout: Duration::from_millis(self.heartbeat_timeout_ms.unwrap_or(10_000)),
         })
     }
 }

@@ -27,10 +27,7 @@ impl Config {
             namespace,
             logon,
         } = ConnectionConfig::from_env()?;
-        let account: i32 = required("CQG_ACCOUNT_ID")?
-            .parse()
-            .context("invalid CQG_ACCOUNT_ID")?;
-        ensure!(account > 0, "CQG_ACCOUNT_ID must be positive");
+        let account = account_id_from_env()?;
         let exchange_id = required("CQG_EXCHANGE_ID")?
             .parse()
             .context("invalid CQG_EXCHANGE_ID")?;
@@ -49,6 +46,15 @@ impl Config {
             exchanges,
         })
     }
+}
+
+pub fn account_id_from_env() -> Result<i32> {
+    let account: i32 = env::var("CQG_ACCOUNT_ID")
+        .context("missing CQG_ACCOUNT_ID")?
+        .parse()
+        .context("invalid CQG_ACCOUNT_ID")?;
+    ensure!(account > 0, "CQG_ACCOUNT_ID must be positive");
+    Ok(account)
 }
 
 pub struct ConnectionConfig {

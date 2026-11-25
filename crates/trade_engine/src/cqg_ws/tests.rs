@@ -350,11 +350,16 @@ fn fill(code: Tx, id: u64, cl: &str, trade_id: &str, n: i64) -> TransactionStatu
 }
 
 fn prepare_new(client: i64) -> TradeRequestMsg {
+    prepare_new_intent(client, false)
+}
+
+fn prepare_new_intent(client: i64, reduce_only: bool) -> TradeRequestMsg {
     let now = get_timestamp_us();
     let request = NewOrderParams {
         account_id: ACCOUNT,
         contract: CONTRACT.into(),
         side: Side::Buy,
+        reduce_only,
         qty: 4,
         limit_price: 100.0,
         valid_until_us: now + 10_000_000,
@@ -409,7 +414,7 @@ async fn cqg_fake_wss_sparse_fill_correction_has_distinct_fact_ids_and_bust_clea
         .place(prepare_new(8), &mut socket, &mut out)
         .await
         .unwrap();
-    assert_eq!(out.trades.last().unwrap().status, 429);
+    assert_eq!(out.trades.last().unwrap().status, 503);
 
     let mut existing = status(CHAIN, "old", 3, 1);
     existing.is_snapshot = Some(true);
@@ -469,7 +474,7 @@ async fn cqg_fake_wss_sparse_fill_correction_has_distinct_fact_ids_and_bust_clea
         .place(prepare_cancel(20, CHAIN), &mut socket, &mut out)
         .await
         .unwrap();
-    assert_eq!(out.trades.last().unwrap().status, 429);
+    assert_eq!(out.trades.last().unwrap().status, 409);
     let mut changed = status(CHAIN, "new", 3, 4);
     changed.transaction_statuses = vec![TransactionStatus {
         order_qty: Some(qty(3)),
@@ -528,7 +533,6 @@ async fn cqg_fake_wss_sparse_fill_correction_has_distinct_fact_ids_and_bust_clea
         "new"
     );
 
-    actor.cooldown.clear();
     actor.chain_retries.clear();
     actor
         .place(prepare_new(31), &mut socket, &mut out)
@@ -1056,7 +1060,7 @@ async fn recover(present: bool) {
             .place(prepare_new(93), &mut socket, &mut out)
             .await
             .unwrap();
-        assert_eq!(out.trades.last().unwrap().status, 429);
+        assert_eq!(out.trades.last().unwrap().status, 409);
     }
 }
 
@@ -1135,13 +1139,12 @@ fn order_frame(row: NativeStatus) -> ServerMsg {
 }
 
 #[tokio::test]
-async fn cqg_fake_wss_recovered_snapshot_facts_restore_owner_and_reset_cooldown() {
+async fn cqg_fake_wss_recovered_snapshot_facts_restore_owner() {
     let (config, mut socket, mut peer) = pair().await;
     let mut out = Recording::default();
     let previous = CqgOrderSource::new(&config.namespace, ACCOUNT);
     let cl = cqg_cl_order_id_from_client_order_id(&previous, 801).unwrap();
     let mut actor = bound_actor(&config, &mut socket, &mut peer, &mut out).await;
-    bump(&mut actor.cooldown, &CONTRACT.to_owned(), Instant::now());
     let mut recovered = scoped_working("snapshot-owner", &cl);
     recovered.is_snapshot = Some(true);
     recovered.fill_qty = Some(qty(2));
@@ -1163,7 +1166,6 @@ async fn cqg_fake_wss_recovered_snapshot_facts_restore_owner_and_reset_cooldown(
         let fact = &out.facts.iter().find(|(kind, _)| *kind == event).unwrap().1;
         assert_eq!(fact["identity"]["client_order_id"], 801);
     }
-    assert!(!actor.cooldown.contains_key(CONTRACT));
     let recovery = recovery_request(908, 801, get_timestamp_us() - 2_000_000, None);
     actor
         .explicit_query(&recovery, &mut socket, &mut out)
@@ -1251,7 +1253,7 @@ async fn cqg_fake_wss_sparse_working_status_enables_cancel() {
 }
 
 #[tokio::test]
-async fn cqg_fake_wss_cooldown_counts_only_live_rejects_and_clears_on_empty_fak() {
+async fn cqg_fake_wss_nonquota_rejection_does_not_delay_next_order_for_contract() {
     use cqg::proto::order_2::OrderRequestReject;
     let (config, mut socket, mut peer) = pair().await;
     let mut out = Recording::default();
@@ -1269,12 +1271,10 @@ async fn cqg_fake_wss_cooldown_counts_only_live_rejects_and_clears_on_empty_fak(
         completion(vec![old.clone()]),
     )
     .await;
-    assert!(actor.cooldown.is_empty());
     old.order_id = "history-reject".into();
     old.chain_order_id = old.order_id.clone();
     old.transaction_statuses = vec![tx(Tx::Rejected, 2, &old_cl)];
     actor.ingest(old, false, &mut out).unwrap();
-    assert!(actor.cooldown.is_empty());
 
     enable_new_order(&mut actor);
     actor
@@ -1297,13 +1297,7 @@ async fn cqg_fake_wss_cooldown_counts_only_live_rejects_and_clears_on_empty_fak(
     )
     .await;
     assert_eq!(out.trades.last().unwrap().status, 422);
-    assert_eq!(actor.cooldown[CONTRACT].attempt, 0);
-    actor
-        .place(prepare_new(512), &mut socket, &mut out)
-        .await
-        .unwrap();
-    assert_eq!(out.trades.last().unwrap().status, 429);
-    actor.cooldown.get_mut(CONTRACT).unwrap().at = Instant::now();
+    assert_eq!(out.trades.last().unwrap().retry_at_us, None);
     actor
         .place(prepare_new(512), &mut socket, &mut out)
         .await
@@ -1327,7 +1321,52 @@ async fn cqg_fake_wss_cooldown_counts_only_live_rejects_and_clears_on_empty_fak(
     )
     .await;
     assert_eq!(out.trades.last().unwrap().status, 200);
-    assert!(actor.cooldown.is_empty());
+}
+
+#[tokio::test]
+async fn cqg_fake_wss_reduce_only_requires_and_encodes_native_close() {
+    let (config, mut socket, mut peer) = pair().await;
+    let mut out = Recording::default();
+    let mut actor = bound_actor(&config, &mut socket, &mut peer, &mut out).await;
+    frame(
+        &mut actor,
+        &mut socket,
+        &mut peer,
+        &mut out,
+        completion(vec![]),
+    )
+    .await;
+    actor.contracts.bind(&metadata(), actor.exchanges).unwrap();
+    enable_new_order(&mut actor);
+    actor
+        .place(prepare_new_intent(701, true), &mut socket, &mut out)
+        .await
+        .unwrap();
+    let blocked = out.trades.last().unwrap();
+    assert_eq!(
+        (blocked.status, blocked.code, blocked.retry_at_us),
+        (422, CQG_ACTION_NOT_SENT, None)
+    );
+    assert!(actor.pending.is_empty());
+
+    let mut native = metadata();
+    native.open_close_type = Some(cqg::proto::metadata_2::OpenCloseType::Optional as u32);
+    actor.contracts.bind(&native, actor.exchanges).unwrap();
+    actor
+        .place(prepare_new_intent(702, true), &mut socket, &mut out)
+        .await
+        .unwrap();
+    let order = read(&mut peer)
+        .await
+        .order_requests
+        .remove(0)
+        .new_order
+        .unwrap()
+        .order;
+    assert_eq!(
+        order.open_close_instruction,
+        Some(order::OpenCloseInstruction::Close as u32)
+    );
 }
 
 #[tokio::test]
@@ -1367,7 +1406,7 @@ async fn cqg_fake_wss_entitlement_failure_retries_and_multipart_permission_is_me
         .place(prepare_new(641), &mut socket, &mut out)
         .await
         .unwrap();
-    assert_eq!(out.trades.last().unwrap().status, 429);
+    assert_eq!(out.trades.last().unwrap().status, 503);
     assert!(!actor.contracts.allowed.contains_key(&37));
     assert!(!actor.has_query(&purpose));
     actor.lookup_retries.get_mut(&purpose).unwrap().at = Instant::now();

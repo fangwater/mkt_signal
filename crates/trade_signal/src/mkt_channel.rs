@@ -33,7 +33,7 @@ use runtime_common::time_util::get_timestamp_us;
 const MARKET_DATA_PAYLOAD: usize = 128;
 const MARKET_DATA_MAX_SUBSCRIBERS: usize = 64;
 const MARKET_DATA_SUBSCRIBER_MAX_BUFFER: usize = 8192;
-const ASKBID_HISTORY_SIZE: usize = 100;
+pub(crate) const ASKBID_HISTORY_SIZE: usize = 100;
 const DERIVATIVES_HISTORY_SIZE: usize = 50;
 const DERIVATIVES_DRAIN_BUDGET: usize = 1024;
 const DECISION_QUOTE_AGE_KLL_CAPACITY: usize = 10_000;
@@ -106,7 +106,7 @@ fn derivatives_service_name(venue: TradingVenue) -> String {
     format!("dat_pbs/{}/derivatives", venue.market_data_pub_slug())
 }
 
-fn open_market_data_service(
+pub(crate) fn open_market_data_service(
     node: &Node<ipc::Service>,
     service_name: &str,
     history_size: usize,
@@ -476,6 +476,8 @@ pub struct MktChannel;
 
 /// MktChannel 内部实现，包含所有状态
 struct MktChannelInner {
+    cqg_markets: HashMap<TradingVenue, crate::cqg_market::Markets>,
+    cqg_max_market_age_us: i64,
     /// 盘口数据：TradingVenue -> HashMap<Symbol, Quote>
     quotes: Rc<RefCell<HashMap<TradingVenue, HashMap<String, Quote>>>>,
 
@@ -604,10 +606,26 @@ impl MktChannel {
             open_service, hedge_service, subscribe_derivatives, trigger_decisions
         );
 
+        let mut cqg_markets = HashMap::new();
+        let cqg_max_market_age_us = if open_venue.is_cqg() || hedge_venue.is_cqg() {
+            anyhow::ensure!(
+                !trigger_decisions && open_venue == hedge_venue,
+                "CQG requires a single, read-only listing venue in MktChannel"
+            );
+            let max_age_us = crate::cqg_market::max_age_us_from_env()?;
+            let markets = crate::cqg_market::Markets::default();
+            crate::cqg_market::subscribe(open_slug, &open_service, markets.clone())?;
+            cqg_markets.insert(open_venue, markets);
+            max_age_us
+        } else {
+            0
+        };
         // Publish the singleton before listeners start. IPC backlog can deliver a
         // market message immediately, and decision code reads MktChannel during
         // that callback.
         let inner = MktChannelInner {
+            cqg_markets,
+            cqg_max_market_age_us,
             quotes: quotes.clone(),
             funding_rates: funding_rates.clone(),
             mark_prices: mark_prices.clone(),
@@ -617,6 +635,10 @@ impl MktChannel {
         MKT_CHANNEL.with(|mc| {
             *mc.borrow_mut() = Some(inner);
         });
+
+        if open_venue.is_cqg() {
+            return Ok(());
+        }
 
         // 启动订阅任务。open/hedge 相同（例如 MM）时只订阅一次维护盘口；
         // open/hedge 不同时用单个 paired listener 同步 drain 两路后再判断价差。
@@ -702,6 +724,16 @@ impl MktChannel {
     /// - Some(Quote): 盘口数据
     /// - None: 未找到或数据无效
     pub fn get_quote(&self, symbol: &str, venue: TradingVenue) -> Option<Quote> {
+        if venue.is_cqg() {
+            return Self::with_inner(|inner| {
+                inner
+                    .cqg_markets
+                    .get(&venue)?
+                    .borrow()
+                    .get(symbol)?
+                    .quote(get_timestamp_us(), inner.cqg_max_market_age_us)
+            });
+        }
         let symbol_upper = normalize_symbol_key_cow(symbol);
 
         Self::with_inner(|inner| {
@@ -717,12 +749,33 @@ impl MktChannel {
         })
     }
 
+    pub fn cqg_market_state(
+        &self,
+        symbol: &str,
+        venue: TradingVenue,
+    ) -> Option<crate::CqgMarketState> {
+        MKT_CHANNEL.with(|channel| {
+            channel
+                .borrow()
+                .as_ref()?
+                .cqg_markets
+                .get(&venue)?
+                .borrow()
+                .get(symbol)?
+                .state()
+        })
+    }
+
     /// 查询 Mark Price（只返回最新值）
     ///
     /// # 参数
     /// - `symbol`: 交易对符号
     /// - `venue`: 交易场所
     pub fn get_mark_price(&self, symbol: &str, venue: TradingVenue) -> Option<f64> {
+        if venue.is_cqg() {
+            let quote = self.get_quote(symbol, venue)?;
+            return Some(quote.bid.midpoint(quote.ask));
+        }
         // premium 专用规范化（USD≡USDT，只看前缀），存取双方一致
         let symbol_key = derivative_price_symbol_key(symbol, venue);
 
@@ -1285,6 +1338,8 @@ mod tests {
 
                 MKT_CHANNEL.with(|cache| {
                     *cache.borrow_mut() = Some(MktChannelInner {
+                        cqg_markets: HashMap::new(),
+                        cqg_max_market_age_us: 0,
                         quotes: Default::default(),
                         funding_rates: Default::default(),
                         mark_prices: Default::default(),

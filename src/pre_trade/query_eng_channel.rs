@@ -403,6 +403,7 @@ struct QueryEngChannel {
     active_hyperliquid_snapshots: FastHashMap<(u32, i64), BasicAccountScope>,
     hyperliquid_snapshot_readiness: HyperliquidSnapshotReadiness,
     hyperliquid_account_hash: Option<[u8; 32]>,
+    cqg_queries: RefCell<FastHashMap<i64, (i64, i64)>>,
 }
 
 impl QueryEngChannel {
@@ -448,10 +449,21 @@ impl QueryEngChannel {
             active_hyperliquid_snapshots: fast_hash_map(),
             hyperliquid_snapshot_readiness: HyperliquidSnapshotReadiness::default(),
             hyperliquid_account_hash,
+            cqg_queries: RefCell::new(fast_hash_map()),
         })
     }
 
     fn publish_query_request(&self, bytes: &Bytes) -> Result<()> {
+        let cqg = self.exchange_enum == Exchange::Cqg;
+        let cqg_query = if cqg {
+            anyhow::ensure!(
+                bytes.len() <= QUERY_REQ_PAYLOAD,
+                "CQG query exceeds IPC payload"
+            );
+            super::cqg_routing::validate_query_request(bytes)?
+        } else {
+            None
+        };
         if bytes.is_empty() {
             return Ok(());
         }
@@ -470,7 +482,16 @@ impl QueryEngChannel {
 
         let sample = self.query_req_publisher.loan_uninit()?;
         let sample = sample.write_payload(buf);
-        sample.send()?;
+        let delivered = sample.send()?;
+        if cqg {
+            anyhow::ensure!(delivered != 0, "CQG query engine is not subscribed");
+            if let Some((query_id, order_id)) = cqg_query {
+                let now = get_timestamp_us();
+                let mut queries = self.cqg_queries.borrow_mut();
+                queries.retain(|_, (id, expiry)| *id != order_id && *expiry > now);
+                queries.insert(query_id, (order_id, now + 300_000_000));
+            }
+        }
         Ok(())
     }
 
@@ -544,6 +565,21 @@ impl QueryEngChannel {
                                 .rposition(|&b| b != 0)
                                 .map(|pos| pos + 1)
                                 .unwrap_or(0);
+                            if exchange_enum == Exchange::Cqg {
+                                if req_type == Some(QueryRequestType::CqgOrderStatus) {
+                                    let query =
+                                        self.cqg_queries.get_mut().get(&resp.client_query_id());
+                                    if let Some(&(order_id, expires)) = query {
+                                        if expires > get_timestamp_us() {
+                                            super::cqg_routing::apply_query_response(
+                                                order_id,
+                                                &body[..actual_len],
+                                            );
+                                        }
+                                    }
+                                }
+                                continue;
+                            }
                             if matches!(
                                 req_type,
                                 Some(

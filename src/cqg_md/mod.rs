@@ -16,10 +16,10 @@ use cqg::{
 use iceoryx2::{port::publisher::Publisher, prelude::*, service::ipc};
 use mkt_parsers::msg::{
     cqg_market_data_msg::{
-        self as control, CqgMarketDataMsg, CqgStreamSequences, CQG_MD_CONTROL_BYTES,
-        CQG_MD_SYMBOL_BYTES,
+        self as control, cqg_bbo_digest, CqgMarketDataMsg, CqgStreamSequences,
+        CQG_MD_CONTROL_BYTES, CQG_MD_SYMBOL_BYTES,
     },
-    mkt_msg::TradeMsg,
+    mkt_msg::{AskBidSpreadMsg, TradeMsg},
 };
 use std::collections::{HashMap, HashSet};
 use symbol_utils::TradingVenue;
@@ -42,6 +42,7 @@ struct Venue {
 struct Published {
     generation: Option<u64>,
     seq: CqgStreamSequences,
+    bbo_digest: [u8; 16],
 }
 
 /// Default roots are the existing public services. Tests inject names and a separate IPC root.
@@ -139,20 +140,24 @@ impl CqgPublisher {
         let status = update.status;
         let has_data = update.bbo.is_some() || update.book.is_some() || !update.trades.is_empty();
         if published.generation != Some(status.generation) {
+            published.bbo_digest = [0; 16];
             if has_data {
                 venue.publish_control(symbol, self.epoch, status, published, true)?;
             }
             published.generation = Some(status.generation);
         }
         if let Some(bbo) = update.bbo {
-            venue.bbo.publish_bbo(
-                symbol,
+            let bytes = AskBidSpreadMsg::create(
+                symbol.into(),
                 bbo.source_us.unwrap_or(0),
                 bbo.bid.price,
                 bbo.bid.amount,
                 bbo.ask.price,
                 bbo.ask.amount,
-            )?;
+            )
+            .to_bytes();
+            venue.bbo.publish(&bytes)?;
+            published.bbo_digest = cqg_bbo_digest(&bytes);
             published.seq.bbo += 1;
         }
         if let Some(book) = update.book {
@@ -308,10 +313,15 @@ impl Venue {
             rules_generation: status.rules_generation,
             seq,
             last_source_us: status.last_source_us,
-            last_receive_us: status.last_receive_us,
+            liveness_us: status.liveness_us,
             bbo_receive_us: status.bbo_receive_us,
             dom_receive_us: status.dom_receive_us,
             trade_gap_from_us: status.trade_gap_from_us,
+            bbo_digest: published.bbo_digest,
+            price_scale_bits: status
+                .price_scale
+                .map(|scale| scale.correct_price_scale().map(f64::to_bits))
+                .transpose()?,
         };
         self.control
             .loan_uninit()?

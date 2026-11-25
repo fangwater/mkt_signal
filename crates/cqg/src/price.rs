@@ -20,6 +20,31 @@ impl ExactPrice {
         })
     }
 
+    /// Read an exact decimal rule without accepting a lossy double projection.
+    pub fn parse_roundtrip_decimal(value: &str) -> Result<f64> {
+        let (whole, fraction) = value.split_once('.').unwrap_or((value, ""));
+        let digits = whole.strip_prefix('-').unwrap_or(whole);
+        ensure!(
+            !digits.is_empty()
+                && digits.bytes().all(|byte| byte.is_ascii_digit())
+                && fraction.bytes().all(|byte| byte.is_ascii_digit()),
+            "invalid decimal rule"
+        );
+        let significand = format!("{whole}{fraction}").parse()?;
+        let exponent = -i32::try_from(fraction.len())?;
+        let exact = RoundTripDecimal {
+            significand,
+            exponent,
+        }
+        .exact()?;
+        let projected = value.parse()?;
+        ensure!(
+            RoundTripDecimal::from_f64(projected)?.exact()? == exact,
+            "decimal rule cannot round-trip through CQG metadata representation"
+        );
+        Ok(projected)
+    }
+
     pub fn ratio(self) -> (i128, i128) {
         (self.numerator, self.denominator)
     }
@@ -81,6 +106,9 @@ impl RoundTripDecimal {
     }
 
     fn exact(self) -> Result<ExactPrice> {
+        if self.significand == 0 {
+            return ExactPrice::from_ratio(0, 1);
+        }
         if self.exponent >= 0 {
             let scale = 10_i128
                 .checked_pow(self.exponent as u32)
@@ -129,6 +157,10 @@ impl PriceScale {
         let decimal = RoundTripDecimal::from_f64(correct_price_scale)?;
         decimal.exact()?;
         Ok(Self(decimal))
+    }
+
+    pub fn correct_price_scale(self) -> Result<f64> {
+        self.scaled_to_f64(1)
     }
 
     pub fn scaled_to_correct(self, scaled_price: i64) -> Result<ExactPrice> {
@@ -328,6 +360,24 @@ impl PriceGrid {
 
     pub fn minimum_tick_value(&self) -> ExactPrice {
         self.minimum_tick_value
+    }
+
+    pub fn validates_amount_multiplier(&self, multiplier: f64) -> Result<bool> {
+        let expected = RoundTripDecimal::from_f64(multiplier)?.exact()?;
+        if self
+            .minimum_tick_value
+            .checked_div(self.minimum_tick_size)?
+            != expected
+        {
+            return Ok(false);
+        }
+        for band in &self.bands {
+            let tick = self.scale.scaled_to_correct(i64::try_from(band.step)?)?;
+            if band.value.checked_div(tick)? != expected {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     pub fn validate_scaled(&self, scaled: i64) -> Result<()> {

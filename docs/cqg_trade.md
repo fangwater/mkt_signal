@@ -32,7 +32,7 @@ CQG WebAPI 2.303 接入 crypto 执行栈，覆盖 CME、CBOT、NYMEX、COMEX 的
 
 `order_2.proto: OrderRequest`（第 1085 行附近）要求先做 `TradeSubscription`。`ModifyOrder.order_id/orig_cl_order_id`（第 1218/1228 行附近）和 `CancelOrder.order_id/orig_cl_order_id` 要用**同一连接**订单订阅里的最近已接受值。WSS 登录后，`trade_engine` 在该连接订阅 ORDERS，完成快照，再发报改撤。改单 ACK 切换活动订单 ID。换连接时重订，重新建立原始 cl ID、链 ID 与活动 ID 的映射。`OrderStatusRequest` 的查询结果可用作定论，实际发送改撤时仍取得该连接订阅的当前活动身份。account monitor 的仓位快照无需提供改撤 ID。参考 `trade_routing_2.proto: TradeSubscription.SUBSCRIPTION_SCOPE_ORDERS, TradeSnapshotCompletion`。
 
-现有 Gate 的 [`GateAccountEventParser / DirectAccountEventSink`](../src/bin/gate_account_monitor.rs) 由私有 user stream 提供订单和成交，经 `PmForwarder` 送进 [`MonitorChannel::dispatch_lifecycle_order_update_generic / dispatch_trade_update_generic`](../src/pre_trade/monitor_channel.rs)。CQG 改由 `trade_engine` 从原连接解码并发布规范化 `OrderUpdate/TradeUpdate` 与 recovery 标记。使用现有 `account_pubs/<source>_pm` 和 BasicAccountEvent 封套。订单源用 `cqg_orders`，仓资源用 `cqg`，都校验同一账户绑定。当前 MonitorChannel 每个 Exchange 只建一个账户监听，CQG 扩成两个角色来源。复用 [`PmForwarder::new_non_overflowing`](../crates/account_monitor_common/src/pm_forwarder.rs) 和 MonitorChannel 接收、策略路由。严禁两个连接把同一成交当作两份实时事实。`trade_resp` 只表达请求接收、确定拒绝、额度延期或结果未知。不能把动作响应再当一条成交。账户及订单快照、增量、历史查询按同一事实去重规则合并。IPC 丢失或代次切换撤销相应源的就绪，完整追平后恢复。
+现有 Gate 的 [`GateAccountEventParser / DirectAccountEventSink`](../src/bin/gate_account_monitor.rs) 由私有 user stream 提供订单和成交，经 `PmForwarder` 送进 [`MonitorChannel::dispatch_lifecycle_order_update_generic / dispatch_trade_update_generic`](../src/pre_trade/monitor_channel.rs)。CQG 改由 `trade_engine` 从原连接解码并发布规范化 `OrderUpdate/TradeUpdate` 与 recovery 标记。使用现有 `account_pubs/<source>_pm` 和 BasicAccountEvent 封套。订单源用 `cqg_orders`，仓资源用 `cqg`，都校验同一账户绑定。MonitorChannel 为 CQG 分别订阅这两个来源。两个服务都使用禁用安全覆盖的 [`PmForwarder::new_non_overflowing_bounded`](../crates/account_monitor_common/src/pm_forwarder.rs)，发送队列满时向发布方返回失败。严禁两个连接把同一成交当作两份实时事实。`trade_resp` 只表达请求接收、确定拒绝、额度延期或结果未知。不能把动作响应再当一条成交。账户及订单快照、增量、历史查询按同一事实去重规则合并。IPC 丢失或代次切换撤销相应源的就绪，完整追平后恢复。
 
 每个执行环境建议 **三条独立 Logon 的 WSS**，分别用于交易、仓资、实时行情。历史一般使用获配额度的第四条或离线专用登录。额度有限时，可让历史与行情共享数据侧连接，按实际预算调度；也可在 CQG/FCM 确认后，用 Join 分离三条连接。Join 属于同一服务端 session，共享 session 配额，token 支持范围、同 IP、注销影响和并发上限需要实测。若只能开更少连接，保持订单订阅与下单同连接，先评审仓资订阅同交易连接转发的备选。完整行情继续由行情进程发布。不能用多连或轮换登录规避账户和 IP 限额。依据 `api_limit_2.proto: ApiLimit.API_LIMIT_CONNECTION_RATE/API_LIMIT_CONCURRENT_SUBSESSIONS/API_LIMIT_CONNECTIONS_PER_IP`、`user_session_2.proto: Logon.session_settings, RestoreOrJoinSession`。
 
@@ -53,7 +53,7 @@ CQG WebAPI 2.303 接入 crypto 执行栈，覆盖 CME、CBOT、NYMEX、COMEX 的
 
 `trade_engine` 按 CQG 报告维护 session、账户、请求类的发送窗口及 processing / 订阅槽位。一个 `ClientMsg` 可以装多条请求，同时扣 envelope 与实际子请求额度。应用层 Pong 优先保活。订单动作中，撤单优先于新单、改单，并为对账查询保留实际预算。用单调时钟、窗口到期和可用槽位算出最早可发时间。临到发送重新验证目标代次、合约状态和报价，已过时意图结束为未发送。
 
-现有 [`OrderRateLimiter`](../src/pre_trade/open_order_rate_limiter.rs) 的 `check_limit/next_available_at_us` 和按策略退避可复用通知与调度形态。其固定 10 秒/60 秒窗口及共用开单上限不叠加在 CQG 上。 [`OkexQueryRateLimiter`](../crates/trade_engine/src/okex_query_rate_limiter.rs) 与 [`BitgetQueryRateLimiter`](../crates/trade_engine/src/bitget_query_rate_limiter.rs) 的 `should_block/record` 提供按请求占用窗口的模板，使用 CQG 的实际 period、scope 和额度。只在真正提交给 socket 时记发送。额度耗尽返回同一内部请求 ID、明确 `未发送` 和 `retry_at`，让被延后合约重新排程。若整个 session 配额暂满，所有需要该额度的动作分别延后，回报、查询的其他配额、目标和账本照常处理。服务端明确拒单走合约退避，默认 1 秒起倍增至 5 分钟。迟到的自有成交或实质净目标变化重置该合约的退避。发送边界无法确认时走第 6 节对账。依据 `api_limit_2.proto: ApiLimit.API_LIMIT_CLIENT_MESSAGES_RATE/API_LIMIT_ORDER_REQUESTS_RATE/API_LIMIT_ORDER_REQUESTS_ACCOUNT_RATE/API_LIMIT_ORDER_STATUS_REQUESTS_RATE`、`order_2.proto: OrderRequestReject`。退避语义参考 [`ctp/algo.rs` 的 `on_rejected`](../crates/cn_futures/src/ctp/algo.rs) 与提交 `c6b776af`。
+现有 [`OrderRateLimiter`](../src/pre_trade/open_order_rate_limiter.rs) 的 `check_limit/next_available_at_us` 和按策略退避可复用通知与调度形态。其固定 10 秒/60 秒窗口及共用开单上限不叠加在 CQG 上。 [`OkexQueryRateLimiter`](../crates/trade_engine/src/okex_query_rate_limiter.rs) 与 [`BitgetQueryRateLimiter`](../crates/trade_engine/src/bitget_query_rate_limiter.rs) 的 `should_block/record` 提供按请求占用窗口的模板，使用 CQG 的实际 period、scope 和额度。只在真正提交给 socket 时记发送。额度耗尽返回同一内部请求 ID、明确 `未发送` 和 `retry_at`，让被延后合约重新排程。若整个 session 配额暂满，所有需要该额度的动作分别延后，回报、查询的其他配额、目标和账本照常处理。明确拒单仅结束该请求。合约动作延期仅采用实际额度返回的 429 和 `retry_at`。发送边界无法确认时走第 6 节对账。依据 `api_limit_2.proto: ApiLimit.API_LIMIT_CLIENT_MESSAGES_RATE/API_LIMIT_ORDER_REQUESTS_RATE/API_LIMIT_ORDER_REQUESTS_ACCOUNT_RATE/API_LIMIT_ORDER_STATUS_REQUESTS_RATE`、`order_2.proto: OrderRequestReject`。退避语义参考 [`ctp/algo.rs` 的 `on_rejected`](../crates/cn_futures/src/ctp/algo.rs) 与提交 `c6b776af`。
 
 ## 4. TradingVenue、合约和定点规则
 
@@ -92,6 +92,37 @@ Manager 仍是规则快照唯一发布者，按原有 `market_rules` key 每 60 
 - 协议身份以 `交易所:规范交割合约` 中的具体合约为准。发送 `InformationRequest.symbol_resolution_request`，用 `InformationReport.id/status_code/is_report_complete` 收齐 `SymbolResolutionReport.contract_metadata/deleted`。校验 `ContractMetadata.contract_symbol`、`dialect_contract_symbol`、`exchange_id` 和已确认的交易所映射。用 `metadata_2.proto: ExchangeMetadataRequest/Report, ExchangeMetadata.exchange_id/abbreviation/name` 验证挂牌所。 `ContractMetadata.mic` 可能是多个市场共用的 segment，如 GLBX，不能单独决定 venue。trade_engine、account monitor、行情和 History 分别解析各自会话的 `contract_id`；重建时重新解析。IPC 与持久化只用稳定键。同一会话只维护一份字段订阅与转换缓存。CQG 订阅承担本会话必需的 ID 与价格尺度绑定，Manager 继续负责目标与证据。首批使用已挂牌合约。`instrument_definition_2.proto: InstrumentDefinitionRequest.instrument_definition` 用于定义用户合约，例如 flex option。订单或持仓中出现陌生 ID 时，先汇入同一 `ServerMsg` 中 `OrderStatus.contract_metadata` 与 `PositionStatus.contract_metadata`，必要时用 `ContractMetadataRequest.contract_id` 查询后重放受影响事实。依据 `webapi_2.proto: InformationRequest.symbol_resolution_request/contract_metadata_request`，`metadata_2.proto: SymbolResolutionRequest.symbol/resolution_dialect_id, SymbolResolutionReport, ContractMetadata.contract_id/contract_symbol/dialect_contract_symbol/deleted`，`order_2.proto: OrderStatus.contract_metadata`，`trade_routing_2.proto: PositionStatus.contract_metadata`。
 - 订阅使用中的 `ContractMetadata` 变更，按合约原子切换价格和数量规则。字段包括 `correct_price_scale`、`tick_size`、`tick_value`、`tick_sizes_by_price`、`trade_size_increment`、`currency`、`contract_size_in_units`、`contract_size_unit`、`quoted_in`。合约张数、交割单位和金额乘数是三个概念。名义估值需用经验证的报价和交割单位换算；对线性单腿期货可用相应档的 `tick_value / tick_size` 交叉核对每价格单位的货币价值。缺单位或不一致时显示未知估值，依赖该估值的动作按合约暂停。依据 `metadata_2.proto: ContractMetadata, TickSizeByPrice.tick_size/tick_value/boundary_price`。
 `SymbolResolutionRequest.symbol` 的根符号、`?0` 和近月别名可用于行情观察。实盘目标始终展开为可交易月合约，展期由目标生产者明确推送旧月零仓与新月目标。已有活单与归因按旧月保留。目录用 `ContractMetadata.first_notice_date/last_trading_date2/expiration_date/expiration_utc_timestamp/is_most_active` 和 `SymbolResolutionReport.deleted` 区分可交易期、交割风险和别名变化。交易时段按 `ContractMetadata.session_info_id` 查询 `SessionInformationRequest`、`SessionTimeRangeRequest` 和 `TradingDayTimeRangeRequest`，会话时间用于行情与风控，目标跨交易日继续有效。研究使用独立的主力选择与连续序列。`cme_roll_metadata` 按 [Cargo.toml](../Cargo.toml) 固定 rev，[cme_features_1min_hfq.rs](../src/bin/cme_features_1min_hfq.rs) 用 `read_daily` 和 `dominant.csv` 检查因果换月与覆盖；CQG 的 `TimeBarParameters.continuation_parameters`、`ContinuationParameters.continuation_type/equalize` 和 `TimeBar.continuation_segments` 是另一种数据口径。上线前验证 CQG 符号、原生月份和研究合约的映射，连续价只用于分析。参考 [instrument_snapshots.md](instrument_snapshots.md) 的元数据来源和时间覆盖处理。
+
+### 阶段 5a 的 Manager 规则缓存
+
+仍用 venue scope 内的 Redis 字符串键 `<env>:<venue>:market_rules`。JSON 外层字段与现有 Manager 缓存一致，CQG 使用 `venue` 的挂牌所 slug、`execution_backend: "native"`、缺省或 null 的 `portfolio_id`、单调递增的 `fetched_at_us` 和完整的 `symbols` 对象。示例使用一个 CME 合约，金额和格点字段为示意值。
+
+```json
+{
+  "venue": "cme-futures",
+  "execution_backend": "native",
+  "fetched_at_us": 1795600000000000,
+  "symbols": {
+    "EPZ26": {
+      "status": "trading",
+      "expires_at_us": 1797615000000000,
+      "trade_size_increment": 1,
+      "max_order_qty": 25,
+      "quote_currency": "USD",
+      "amount_multiplier": "50",
+      "correct_price_scale": "0.25",
+      "tick_size": "0.25",
+      "tick_value": "12.5",
+      "tick_sizes_by_price": []
+    }
+  }
+}
+```
+
+- `symbols` 的键是 Manager 已据 CQG 合约目录核验的原生月合约 symbol，大小写和分隔符原样传输。`status` 接受 `trading`、`inactive`、`expired`，到达 `expires_at_us` 后停止报单。
+- `trade_size_increment`、`max_order_qty` 是正整数张。上限须是步长的整数倍，且不超过 2⁵³。`quote_currency` 是三位大写币种。每单位价格的每张金额用 `amount_multiplier` 表达。
+- `correct_price_scale`、`tick_size`、`tick_value`、`amount_multiplier` 使用可无损还原为 CQG double 表示的十进制字符串，支持负价和分数 tick。非空 `tick_sizes_by_price` 逐档提供 `boundary_price`、`tick_size`、`tick_value`，边界口径沿用 CQG。默认及各分段的 `tick_value / tick_size` 均须等于金额乘数。
+- 校验外层身份后，消费者原子替换整张表。有效空表和缺行都会撤销相应旧规则。无法解析或校验的单行从新表移除，其他合约各自使用新规则。Redis 读取失败、外层不合法或时间倒退时保留最后成功应用的快照。规则有效性只约束报单，撤单沿用实时动作与活动链检查。
 
 ### 整数张与价格格点
 
@@ -133,7 +164,7 @@ Manager 仍是规则快照唯一发布者，按原有 `market_rules` key 每 60 
 
 `AccountSummaryParameters.requested_fields` 为 `[4,6,7,8,9,15,40]`，分别是 `currency`、`total_margin`、`position_margin`、`purchasing_power`、`ote`、`current_balance`、`cash_reserve`。原币种为 `summary.currency`，缺失币种时金额不可用于预算。金额按原字段号存入 `summary.fields`，每项 `state` 是 `value`、`cleared` 或 `failed`。缺失字段表示未知。增量省略字段时保留其当前状态，同一帧字段同时出现在两种清单时以 `failed_fields` 为准，之后仅收到 `cleared_fields` 即恢复为已清空。币种切换或清除时丢弃旧币种金额，仅采用本次字段。CQG proto 目前预期 USD，实际返回的非 USD 币种仍按原样发布。
 
-阶段 3 的资金统一使用 4022 原生事件。当前字段和现有 `BasicAccountRiskMsg` 的 USD 权益、初始/维持保证金、开仓额度及强平比率之间缺少已验证的等价定义。后续投影仅适用于定义和币种都已验收的字段。两个 CQG 源的 `MonitorChannel` 订阅、资金消费、净仓与成交对账、及增仓门控属于阶段 5。
+阶段 3 的资金统一使用 4022 原生事件。当前字段和现有 `BasicAccountRiskMsg` 的 USD 权益、初始/维持保证金、开仓额度及强平比率之间缺少已验证的等价定义。后续投影仅适用于定义和币种都已验收的字段。阶段 5a 的 `MonitorChannel` 保留原币种及字段状态，并提供 `Unknown`、`Stale`、`Verified` 三态净仓查询。持仓替换只提供账户基线及对账证据。与策略归因合计不一致时，阶段 5b 在对应合约拒绝扩大风险的动作。
 
 ## 6. trade_engine 请求、订单状态和查询
 
@@ -159,7 +190,7 @@ CQG 新单的 `cl_order_id` 由账户与部署命名空间派生的前缀和 pre
 | `OrderStatus.Status` | uniform lifecycle 与 Exec 行为 |
 | --- | --- |
 | `IN_TRANSIT` (1) | 首报 `New`，仍为在途预留，等待确认。 |
-| `REJECTED` (2) | 确认为原单拒绝时 `Expired`，释放未成预留，同合约退避。 |
+| `REJECTED` (2) | 确认为原单拒绝时 `Expired`，释放该单未成预留。 |
 | `WORKING` (3) | `fill_qty=0` 为 `New`，有已核实累计成交为 `PartiallyFilled`；缺明细仍查询。 |
 | `EXPIRED` (4) | `Expired`，保留已成交部分，结清后按剩余目标继续。 |
 | `IN_CANCEL` (5) | 保留此前 `New/PartiallyFilled`，撤单在途。 |
@@ -180,15 +211,15 @@ CQG 新单的 `cl_order_id` 由账户与部署命名空间派生的前缀和 pre
 | `TransactionStatus.Status` | uniform lifecycle 与 Exec 行为 |
 | --- | --- |
 | `IN_TRANSIT` (1) | 按链记 `New` 在途。 |
-| `REJECTED` (2) | 原单拒绝，按 `Expired` 与合约退避处理。 |
+| `REJECTED` (2) | 原单拒绝，按 `Expired` 处理。 |
 | `ACK_PLACE` (3) | 确认报单，`New` 或已知 `PartiallyFilled`。 |
 | `EXPIRED` (4) | `Expired`，核对已成交事实及剩余量。 |
 | `IN_CANCEL` (5) | 保留工作态并标记撤单在途。 |
 | `ACK_CANCEL` (6) | 撤单确认，`Canceled`，与同链成交合并。 |
-| `REJECT_CANCEL` (7) | 撤单动作被拒，保留原单状态和预留；查询活动链，按该合约退避。 |
+| `REJECT_CANCEL` (7) | 撤单动作被拒，保留原单状态和预留；按需查询该单活动链。 |
 | `IN_MODIFY` (8) | 保留工作态和保守余量，标记改单在途。 |
 | `ACK_MODIFY` (9) | 切换活动 ID 与已接受参数，按剩余事实保留工作态或应用同链终态。 |
-| `REJECT_MODIFY` (10) | 保留上一次已接受参数与状态；针对改单操作结束或查证，并按合约退避。 |
+| `REJECT_MODIFY` (10) | 保留上一次已接受参数与状态；针对该次改单操作结束或查证。 |
 | `FILL` (11) | 应用唯一 `Trade` 记录，按已成交和剩余投影 `PartiallyFilled/Filled`，保留同链真正终态。 |
 | `SUSPEND` (12) | 记录原生停放状态，保留潜在敞口。 |
 | `FILL_CORRECT` (13) | 用 `ref_trans_id` 冲回旧事实和归因，追加更正，重新核对数量、价格、费用和状态。 |
@@ -263,7 +294,7 @@ CQG 新单的 `cl_order_id` 由账户与部署命名空间派生的前缀和 pre
 
 **扩展。** CQG 用 `trading_session_2.proto: SessionTimeRange.open_utc_time/close_utc_time/trade_date, TradingDayTimeRange` 预知时段，用 `market_data_2.proto: TradingState.exchange_state/allow_place_order/allow_modify_order/allow_cancel_order/matching_enabled, MarketState.exchange_specifics` 确定当前允许动作。下单、改单、撤单分别判断。闭市和 halt 只冻结对应合约的受限动作。可撤时按策略意图撤单，即使报价过期；不可撤则保留风险与挂单。时间表用于唤醒和切换日历，实时动作以相应市场状态和已验证场所规则为准。恢复后要有有效新 BBO，重算差量和档位。常规窗口、maker timeout、日单到期与风险限制不清空目标。请求发送前由 trade_engine 再验可交易性和队列请求代次。 `Order.Duration.DURATION_DAY` 是柜台订单有效期，和目标生命周期无关。
 
-场所校验与策略风控覆盖价格带、tick、每合约最大单量、资金和保证金、部分成交后的未决余量。跨零拆分减仓和增仓的风险影响。相同净目标、后台 reload 或 Manager 暂时断开不会清除拒单退避。合约规则按场所事实加载。目标无租约、交易日绑定、本地全局限速、交易白名单、全局 halt 或附加准入等待。市场状态、单量或资金不足时保留目标，只延后相关合约；会话级故障才走重新登录和完整追平。参考 [`order_manager.rs`](../src/pre_trade/order_manager.rs)、[`account_open_block.rs`](../src/pre_trade/account_open_block.rs) 与第 3 节。
+场所校验与策略风控覆盖价格带、tick、每合约最大单量、资金和保证金、部分成交后的未决余量。跨零拆分减仓和增仓的风险影响。目标刷新和 Manager 断开不清除已收到的额度延期。合约规则按场所事实加载。目标无租约、交易日绑定、本地全局限速、交易白名单、全局 halt 或附加准入等待。市场状态、单量或资金不足时保留目标，只延后相关合约；会话级故障才走重新登录和完整追平。参考 [`order_manager.rs`](../src/pre_trade/order_manager.rs)、[`account_open_block.rs`](../src/pre_trade/account_open_block.rs) 与第 3 节。
 
 ## 8. 行情发布、历史与 CTA
 
@@ -271,7 +302,7 @@ CQG 新单的 `cl_order_id` 由账户与部署命名空间派生的前缀和 pre
 
 1. 用 `MarketDataSubscription.contract_id/request_id/level` 订阅。L1 选 `LEVEL_TRADES_BBA_VOLUMES=3`，L2 选 `LEVEL_TRADES_BBA_DOM=4`，默认 `DOM_TYPE_COMBINED`。L2 已含 L1，同一 CQG 会话中的同合约只保留一个有效级别。需要分开研究时可请求 `DOM_TYPE_IMPLIED_AND_COMBINED`，两本簿分开维护。逐订单 MBO 是 `LEVEL_TRADES_BBA_DETAILED_DOM=7`，另有 `DetailedDOM.is_last`、`DetailedDOMAtPrice.is_snapshot` 和 `DetailedDOMOrder.operation`，本次 L2 以全价位聚合为验收目标。用 `include_market_state` 取得市场状态，按逐笔消费需要启用 `include_trade_attributes`。以 `MarketDataSubscriptionStatus.status_code/level/actual_dom_subscription_type/market_state_included` 验证实得权限。级别降级、延迟数据或 EOD 只在适用观察口径显示。依据 `market_data_2.proto: MarketDataSubscription, MarketDataSubscriptionStatus, DetailedDOM, DetailedDOMAtPrice, DetailedDOMOrder`，`metadata_2.proto: ContractMetadata.market_data_delay/end_of_day_delay`。
 2. 各合约按 WSS message 顺序应用。首条及后续 `RealTimeMarketData.is_snapshot` 清除之前的 quotes、market values、DOM 和市场状态，完整应用这一批之后再对外发。行情价格用快照 `correct_price_scale`，缺失则沿用该会话已知尺度；新代次未取得有效尺度时维持未知。尺度和下单规则切换未核对时暂停该合约定价。`TYPE_BESTBID/BESTASK` 走独立 BBO 缓存，`TYPE_BID/ASK` 写 Combined DOM，`TYPE_IMPLIED_BID/ASK` 写 Implied DOM。用价位键、绝对新量更新，显式零删除，未知量保留未知，买降卖升；不从 BBO 更新深度，二者允许短期不一致。按 `Quote.quote_utc_time` 的列表内省略语义继承前值，首项缺时间则未知。同一时刻不同 tick 都保留。快照和 `Quote.INDICATOR_PAST` 的 last/settlement 可用于观察；只有实时增量成交计入新版行情窗口。`RealTimeMarketData.corrections` 按 insertion/deletion 和价量时刻应用更正，无法唯一对应时重新回补相应窗口。依据 `market_data_2.proto: RealTimeMarketData, Quote.Type, Quote.quote_utc_time/scaled_price/volume, Quote.Indicator, MarketValues, MarketState`。
-3. `RealTimeMarketData` 没有交易所连续序号。TCP 能按序提供已收到的消息，不能证明柜台没有合并或缺口。推荐行情会话以 `Logon.max_collapsing_level=NONE` 申请逐笔真实覆盖，收到 `RealTimeMarketData.collapsing_level` 仍按实际等级降级：DOM 被折叠时可以用新快照重建当前簿，逐笔 DOM 历史已不连续；BBA 或 trades 分别被折叠时撤销相关连续性，必要时历史补齐。断开、订阅级失效、无基线的增量、本地队列丢帧、行情过期、BBO 撤空或不合法、规则代次变化都要显式失效。消费者用进程 epoch、合约 feed generation、每 IPC 流本地单调序号与行情/接收时间检测断流；本地序号只证明 IPC 连续性。服务端标记 `DISCONNECTED` 时等 `SUCCESS` 与后续快照，避免重复请求；终止、删除和本地重订阅用新的合约行情代次。依据 `user_session_2.proto: Logon.max_collapsing_level, RealTimeCollapsingLevel`、`market_data_2.proto: MarketDataSubscriptionStatus.StatusCode, RealTimeMarketData.is_snapshot/collapsing_level`。代次和本地序号的边界可参考 [国内 `MarketDataMsg`](../crates/cn_futures_pbs/src/msg.rs)。发布使用下述 crypto 契约。
+3. `RealTimeMarketData` 没有交易所连续序号。TCP 能按序提供已收到的消息，不能证明柜台没有合并或缺口。推荐行情会话以 `Logon.max_collapsing_level=NONE` 申请逐笔真实覆盖，收到 `RealTimeMarketData.collapsing_level` 仍按实际等级降级：DOM 被折叠时可以用新快照重建当前簿，逐笔 DOM 历史已不连续；BBA 或 trades 分别被折叠时撤销相关连续性，必要时历史补齐。断开、订阅级失效、无基线的增量、本地队列丢帧、BBO 撤空或不合法、规则代次变化都要显式失效。消费者用进程 epoch、合约 feed generation、每 IPC 流本地单调序号与会话存活时间检测断流；本地序号只证明 IPC 连续性。服务端标记 `DISCONNECTED` 时等 `SUCCESS` 与后续快照，避免重复请求；终止、删除和本地重订阅用新的合约行情代次。依据 `user_session_2.proto: Logon.max_collapsing_level, RealTimeCollapsingLevel`、`market_data_2.proto: MarketDataSubscriptionStatus.StatusCode, RealTimeMarketData.is_snapshot/collapsing_level`。代次和本地序号的边界可参考 [国内 `MarketDataMsg`](../crates/cn_futures_pbs/src/msg.rs)。发布使用下述 crypto 契约。
 
 ### iceoryx2 发布与消费
 
@@ -283,33 +314,41 @@ CQG 新单的 `cl_order_id` 由账户与部署命名空间派生的前缀和 pre
 | `depth_pubs/<venue>/depth25` | 现有 [`DepthMsg::depth25`](../src/depth_pub/depth_msg.rs) 和 [`DepthMsgPublisher`](../src/depth_pub/publisher.rs)，固定 `[u8; 1024]`。保留全 L2 在行情适配和公共增量簿通道，25 档服务按相同规则投影，多余档位留给全簿。少于 25 档填充表示缺档。 |
 | `dat_pbs/<venue>/kline` | [`KlineMsg`](../crates/mkt_parsers/src/msg/mkt_msg.rs) 用于口径经验证的实时收盘 bar。CTA 完整历史与实时拼接由 History 入口返回。 |
 
-行情传输复用 [`IceOryxForwarder`](../src/mkt_pub/iceoryx_forwarder.rs) 的固定载荷和 `TPReset` 思路。CQG 需要扩充 `MktChannel::spawn_askbid_listener`、`process_askbid_payload`、`ExecVolumeChannel` 与 depth 消费端，明确处理恢复的基线、行情代次、按合约 reset、源断流和盘口时效。建议在现有行情服务上增加固定大小的控制消息类型，以原子状态标记市场允许动作、source sequence、规则代次与最近观察时间。公共 BBO/成交/depth 负载继续走现有类型。缺源时间的报价保留接收时刻与来源标志，使用已验证的接收时效控制，不伪造交易所时钟。控制消息不可用时，这份合约报价不可用于自动执行。原生纠正、unknown direction、零量、交易属性等无法透传的事实必须增加现行事件扩展或由历史/因子数据入口保真读取，不能冒充已有 `TradeMsg` 的有效方向。依据 `market_data_2.proto: Quote, TradeAttributes, RealTimeMarketData`。
+行情传输复用 [`IceOryxForwarder`](../src/mkt_pub/iceoryx_forwarder.rs) 的固定载荷和 `TPReset` 思路。CQG 需要扩充 `MktChannel::spawn_askbid_listener`、`process_askbid_payload`、`ExecVolumeChannel` 与 depth 消费端，明确处理恢复的基线、行情代次、按合约 reset、源断流和会话存活。建议在现有行情服务上增加固定大小的控制消息类型，以原子状态标记市场允许动作、source sequence、规则代次与会话存活时间。公共 BBO/成交/depth 负载继续走现有类型。缺源时间的报价保留本地接收时刻与来源标志。执行时效依据最近一次确认会话存活的时间。控制消息不可用时，这份合约报价不可用于自动执行。原生纠正、unknown direction、零量、交易属性等无法透传的事实必须增加现行事件扩展或由历史/因子数据入口保真读取，不能冒充已有 `TradeMsg` 的有效方向。依据 `market_data_2.proto: Quote, TradeAttributes, RealTimeMarketData`。
 
 ### 阶段 4a 的运行配置与 IPC
 
 `cqg_md --config config/cqg_md.toml` 独立登录。配置样例见 [cqg_md.example.toml](../config/cqg_md.example.toml)。每个 `[[exchanges]]` 使用 CQG 目录对应的 `exchange_id` 和 `abbreviation`，每个 `[[contracts]]` 给出具体月合约的稳定键、`level = "l1"` 或 `"l2"`。L2 可设 `implied = true`。配置顺序决定额度不足时的排队顺序。环境使用 `CQG_WSS_URL`、第 3 节的认证变量及共享连接配置要求的 `IPC_NAMESPACE`。行情服务名与公共发布器一致，沿用同一 iceoryx2 配置。行情不绑定交易账户。
 
-独立会话申请 `max_collapsing_level=NONE`，先订阅额度报告。未收到报告时使用协议默认值。默认最多 200 个挂起、活动、临时断开或退订待确认的行情订阅。超额合约保持排队，随服务端额度或空出的槽位推进，不建立额外连接。行情订阅发送速率也受已报告的额度约束。每个合约先校验解析出的挂牌所和规范月合约键，再订阅其元数据及行情。临时行情 `DISCONNECTED` 保留槽位并等待服务器 `SUCCESS` 和新快照。退订中的 `DISCONNECTED` 只有在匹配本次退订请求且有效级别为 `LEVEL_NONE` 时才确认释放。状态仍不确定时保留槽位，超时后仅重试该合约的退订。元数据返回 `DISCONNECTED` 时，仅暂停对应合约的行情，等待服务器 `SUBSCRIBED`。超过 10 秒后经额度调度用同一信息订阅 ID 重试，并在元数据恢复后等待行情新快照。无可用基线、元数据换代或 DOM 折叠后，先给新快照留出 1 秒，再按额度有序退订并重订。连续 `Malformed` 触发的重订按合约从 1 秒起倍增至 5 分钟，基线恢复并连续 5 分钟未再因坏行情失效后恢复初始间隔。失去 WSS 或合约解析超时返回 `restart_required`（75），本地发布故障返回 1，退出前尽力发布失效状态。驱动串行解码、合并和发布，内部没有会丢帧的行情队列。
+独立会话申请 `max_collapsing_level=NONE`，先订阅额度报告。未收到报告时使用协议默认值。默认最多 200 个挂起、活动、临时断开或退订待确认的行情订阅。超额合约保持排队，随服务端额度或空出的槽位推进，不建立额外连接。行情订阅发送速率也受已报告的额度约束。每个合约先校验解析出的挂牌所和规范月合约键，再订阅其元数据及行情。临时行情 `DISCONNECTED` 保留槽位并等待服务器 `SUCCESS` 和新快照。退订中的 `DISCONNECTED` 只有在匹配本次退订请求且有效级别为 `LEVEL_NONE` 时才确认释放。状态仍不确定时保留槽位，超时后仅重试该合约的退订。元数据返回 `DISCONNECTED` 时，仅暂停对应合约的行情，等待服务器 `SUBSCRIBED`。超过 10 秒后经额度调度用同一信息订阅 ID 重试，并在元数据恢复后等待行情新快照。无可用基线、元数据换代或 DOM 折叠后，先给新快照留出 1 秒，再按额度有序退订并重订。连续 `Malformed` 触发的重订按合约从 1 秒起倍增至 5 分钟，基线恢复并连续 5 分钟未再因坏行情失效后恢复初始间隔。失去 WSS、会话心跳超时或合约解析超时返回 `restart_required`（75），本地发布故障返回 1，退出前尽力发布失效状态。驱动串行解码、合并和发布，内部没有会丢帧的行情队列。
 
-发布 slug 分别是 `cme-futures`、`cbot-futures`、`nymex-futures`、`comex-futures`。负价和零价保留在 CQG 状态。需要正价的公共通道抑制受影响的输出，控制原因设为 `NonPositivePrice`，非正价成交记为成交覆盖缺口。版本 2.303 的整数数量字段名为 `Quote.scaled_volume`，按元数据的非单位 `volume_scale` 精确乘算。优先使用已是正确张数的 `Quote.volume`（Decimal）；单位尺度或未提供固定尺度时整数数量视作未知。未知 DOM 数量使该簿失效，覆盖恢复后用全簿重建。Combined DOM 才发布到 `incremental` 和 `depth25`，Implied DOM 在内存独立维护。L2 应答省略 `actual_dom_subscription_type` 时，按 proto2 未指定显式默认值的 `uint32` 读取为 0，即 `MarketDataSubscription.DomType.DOM_TYPE_COMBINED`。请求 Implied+Combined 时据此报告 Implied 降级。见 [market_data_2.proto](../crates/cqg/proto/WebAPI/market_data_2.proto) 的订阅 DOM 类型与状态字段。降级后仍可按实得级别发布可用的实时流，延迟或 EOD 数据只体现为控制状态。若快照尺度与已订阅的元数据不一致，暂停该合约投影，直到规则与新快照一致。
+发布 slug 分别是 `cme-futures`、`cbot-futures`、`nymex-futures`、`comex-futures`。CQG BBO 可以发布有效的负价和零价，消费者用控制状态和盘口价量判断。仍需正价的成交和 DOM 投影沿用 4a 的限制，非正价成交记为成交覆盖缺口。版本 2.303 的整数数量字段名为 `Quote.scaled_volume`，按元数据的非单位 `volume_scale` 精确乘算。优先使用已是正确张数的 `Quote.volume`（Decimal）；单位尺度或未提供固定尺度时整数数量视作未知。未知 DOM 数量使该簿失效，覆盖恢复后用全簿重建。Combined DOM 才发布到 `incremental` 和 `depth25`，Implied DOM 在内存独立维护。L2 应答省略 `actual_dom_subscription_type` 时，按 proto2 未指定显式默认值的 `uint32` 读取为 0，即 `MarketDataSubscription.DomType.DOM_TYPE_COMBINED`。请求 Implied+Combined 时据此报告 Implied 降级。见 [market_data_2.proto](../crates/cqg/proto/WebAPI/market_data_2.proto) 的订阅 DOM 类型与状态字段。降级后仍可按实得级别发布可用的实时流，延迟或 EOD 数据只体现为控制状态。若快照尺度与已订阅的元数据不一致，暂停该合约投影，直到规则与新快照一致。
 
-`stale_after_ms` 按 BBO 两侧各自最近接收时间、已知 BBO 源时间、DOM 最近变更和最近行情接收时间判定时效。报价源时间未知时旧负载时间字段写 0。连续 WSS 中单纯过期的 DOM 可在收到下一次 DOM 变更后用保留簿生成 IPC 全量快照；此时连续性位仍撤销。每组 `IncMsg` 使用同一个本地 `first_update_id = final_update_id`，快照所有片均置 `is_snapshot`，片号从 0 起，末片置 `is_last`。有效的空 Combined DOM 快照也发布空 `IncMsg` 和补零的 depth25，用于清除旧档。Combined DOM 双边均存在时要求买一低于卖一。锁盘或交叉时撤销 DOM 有效位，恢复后发布全簿快照。快照恢复、控制变更与消息乱序检测由第 5 阶段的消费者落实。
+CQG `RealTimeMarketData` 在订阅后给出首个快照，后续增量只携带新增或变化的行情。因此，只要会话存活、合约订阅有效且已取得所需基线，安静合约的 BBO、DOM 和成交流状态就继续有效。折叠、断线、本地丢失等实际缺口仍按各流撤销覆盖或连续性。已删除 `stale_after_ms`，原配置须移除此键。报价源时间未知时，公共负载的源时间字段写 0。[CQG RealTimeMarketData](../crates/cqg/proto/WebAPI/market_data_2.proto)
+
+`heartbeat_interval_ms` 默认 500，行情会话通过 Control 额度定期发 CQG 应用层 Ping，并回复服务端的 Ping。收到并解码任意 CQG 服务端消息（包括 Ping 或 Pong）时，以本地 UTC 微秒更新 `liveness_us`。连续 `heartbeat_timeout_ms`（默认 10000）没收到服务端消息时撤销所有合约并要求重启。`control_publish_interval_ms` 默认 250，每个仍占用有效订阅槽的活动或临时断开合约定期发布控制快照，复用最近确认的 `liveness_us`。默认 200 合约的定时负载约为每秒 800 条控制消息，行情或状态变化另行发布。调整间隔时，应让心跳间隔、控制发布间隔及链路延迟之和落在执行端的存活时限内。
+
+每组 `IncMsg` 使用同一个本地 `first_update_id = final_update_id`，快照所有片均置 `is_snapshot`，片号从 0 起，末片置 `is_last`。有效的空 Combined DOM 快照也发布空 `IncMsg` 和补零的 depth25，用于清除旧档。Combined DOM 双边均存在时要求买一低于卖一。锁盘或交叉时撤销 DOM 有效位，恢复后发布全簿快照。快照恢复、控制变更与消息乱序检测由第 5 阶段的消费者落实。
 
 成交 `TradeMsg.id` 是合约在进程 epoch 内的连续发布号。方向只使用 CQG 的 Hit、Take 或买卖 aggressor；方向、数量或源时间不全的成交形成覆盖缺口。`side` 后第一个 padding 字节为原生 `match_id` 存在标志（1 表示有非空 ID，0 表示无），字符串原值只保存在近期内存匹配状态。快照及 past 成交不进入实时成交流。更正按独立列表的时间继承和精确价量匹配，内存保留最近 4096 条成交事实供插入和唯一删除；无法唯一关联时保留候选。旧 `TradeMsg` 无冲正语义，插入或删除均通过控制面的成交覆盖缺口报告，执行历史回补留到 4b。结算价更正仅影响结算观察缓存，无法在已合并盘口中回溯的报价更正仅撤销报价基线，并保留同帧已确认成交。后续确需停订或丢弃行情时，成交缺口起点以最近成功发布的成交回退计入，缺少该时间时保留未知。
 
-四类行情负载没有字段可表达合约级动作许可、代次及失效。新增 `dat_pbs/<venue>/cqg_market_state`，载荷为 [`CqgMarketDataMsg`](../crates/mkt_parsers/src/msg/cqg_market_data_msg.rs) 定长 `[u8; 208]`。同一合约的控制样本包含完整状态，所有整数小端。未知可选 `u32` 为 `u32::MAX`，未知时间为 `i64::MIN`。时间为 UTC 微秒。
+四类行情负载没有字段可表达合约级动作许可、代次及失效。新增 `dat_pbs/<venue>/cqg_market_state`，载荷为 [`CqgMarketDataMsg`](../crates/mkt_parsers/src/msg/cqg_market_data_msg.rs) 定长 `[u8; 232]`。同一合约的控制样本包含完整状态，所有整数小端。未知可选 `u32` 为 `u32::MAX`，未知时间为 `i64::MIN`。时间为 UTC 微秒。
 
 | 字节偏移 | 类型 | 字段 |
 | --- | --- | --- |
-| 0–7 | `u16, u8, u8, u16, u8, u8` | 版本 1、原因、symbol 字节数、状态位、动作已知位、动作允许位 |
+| 0–7 | `u16, u8, u8, u16, u8, u8` | 版本 3、原因、symbol 字节数、状态位、动作已知位、动作允许位 |
 | 8–23 | `u32 × 4` | 实得级别、实际 DOM 类型、折叠级别、CQG exchange state |
 | 24–87 | `u64 × 8` | 进程 epoch、feed generation、规则 generation、control/BBO/trade/incremental/depth25 序号 |
-| 88–127 | `i64 × 5` | 最近已知源时间、最近行情接收、BBO 较早侧接收、Combined DOM 接收、最早已知成交缺口时间 |
+| 88–95 | `i64` | 最近已知行情源时间 |
+| 96–103 | `i64` | `liveness_us`，最近一次确认行情会话存活的本地时间 |
+| 104–127 | `i64 × 3` | BBO 较早侧接收时间（观察字段）、Combined DOM 接收、最早已知成交缺口时间 |
 | 128–207 | `[u8; 80]` | 挂牌所服务内的原生合约 symbol，UTF-8，余位补零 |
+| 208–223 | `[u8; 16]` | 当前 BBO 的准确 `AskBidSpreadMsg` 字节（无 IPC 零填充）SHA-256 前 16 字节，无样本时全零 |
+| 224–231 | `u64` | 当前行情 CQG `correct_price_scale` double 的位表示，未知时为 0 |
 
-状态位 0–8 依次为 BBO 有效、Combined DOM 有效、Implied DOM 有效、实时成交可投影、BBO 连续、Combined DOM 连续、成交覆盖有缺口、权限降级、延迟数据。动作位 0–3 依次为报单、撤单、改单、撮合；以已知位区分未知和明确禁止。原因 1–19 分别为排队、等快照、活动、订阅断开、拒绝或终止、折叠、无基线、过期、BBO 无效、规则变化、尺度未知或不匹配、延迟、消息无法投影、会话结束、本地丢失、非正价、DOM 数量未知、Combined DOM 锁盘或交叉、元数据订阅断开。
+状态位 0–8 依次为 BBO 有效、Combined DOM 有效、Implied DOM 有效、实时成交可投影、BBO 连续、Combined DOM 连续、成交覆盖有缺口、权限降级、延迟数据。动作位 0–3 依次为报单、撤单、改单、撮合；以已知位区分未知和明确禁止。原因 1–7 依次为排队、等快照、活动、订阅断开、拒绝或终止、折叠、无基线。8 保留。9–19 依次为 BBO 无效、规则变化、尺度未知或不匹配、延迟、消息无法投影、会话结束、本地丢失、非正价、DOM 数量未知、Combined DOM 锁盘或交叉、元数据订阅断开。
 
-进程 epoch 每次启动独立生成。feed generation 随完整状态换代，单流连续性由状态位表达。控制快照在换代后的行情前可发一条撤销有效位的屏障。控制发布随后提交同批行情的各流序号。公共 BBO 和 depth25 仍是原有字节布局，其序号是控制面的水位；`TradeMsg.id` 与 `IncMsg.final_update_id` 则随对应行情传送序号。跨 iceoryx2 服务不保证到达顺序，消费者须按 epoch、代次、状态、时效和水位处理，控制缺失时暂停使用。序号只描述本发布器可观察的连续性。
+进程 epoch 每次启动独立生成。feed generation 随完整状态换代，单流连续性由状态位表达。控制快照在换代后的行情前可发一条撤销有效位的屏障。控制发布随后提交同批行情的各流序号。公共 BBO 和 depth25 仍是原有字节布局，其序号是控制面的水位；`TradeMsg.id` 与 `IncMsg.final_update_id` 则随对应行情传送序号。跨 iceoryx2 服务不保证到达顺序。阶段 5a 用控制快照的摘要确认当前 BBO，结合 epoch、代次、有效位及 `liveness_us` 读取当前报价。控制失效、缺失或摘要不匹配时，报价不可用于自动执行。撤单独立遵从可用的 CANCEL 位，状态缺失时由 trade_engine 和 CQG 活动链决定。报单比较行情尺度与 Manager 尺度，并核对报价和限价是否在规则格点上。序号只描述本发布器可观察的连续性。
 
 ### 历史接口与实时接续
 
@@ -339,18 +378,33 @@ CQG 新单的 `cl_order_id` 由账户与部署命名空间派生的前缀和 pre
 | 2. trade_engine WSS、查询与订单回报 | `engine.rs`、`cqg_ws.rs`、`cqg_precheck.rs`、`cqg_query.rs`、现有 request/response 与账户事件入口 | fake WSS 验证首消息、订阅先于下单、同连接 ID、部分成交、改单拒绝/撤单拒绝及 18+32 状态。覆盖放行/延期、撤单优先、设定重复回报、断线后的只读对账和真实/伪造的完整双空。 |
 | 3. account monitor 与资金 | `cqg_account_monitor`、`account_monitor_common`、`BasicAccountEventMsg` 4022 | 独立登录、账户绑定、分批快照、零仓与未知、持仓按明细净额、按币种合并资金，以及断线和发布失败。 |
 | 4. 行情与历史 | `spread_pbs`、`mkt_pub`、`depth_pub`、`MktChannel`、`ExecVolumeChannel` 和 History | L1/L2 快照与增量、零量、订阅级别、断流、collapse、负价、恢复代次、历史截断和同时间 tick 接续。冲击 L2/历史时交易心跳和回报不受数据队列拖累。 |
-| 5. Exec 与 Manager 规则 | `manager_market_rules.rs`、目标和 ledger loader、Batch/taker（首批唯一算法）、`MonitorChannel` 的两路 CQG 消费、净仓对账、风险与量化 | 固定张数、双向冲正、停市跨日保留目标、换月显式零、单合约延后及继续、查询定论后恢复。验证持久化发布失败与会话重建分别走故障和 supervisor 路径。 |
+| 5a. Exec 输入侧 | `MonitorChannel` 的两路 CQG 消费、`MktChannel`、`PriceTable`、`manager_market_rules.rs`、派单／查询／持久化路由 | 独立来源代次、确认零仓、成交去重、行情失效时独立撤单、按合约替换规则和延期、已证实的查询定论。 |
+| 5b. Exec 执行 | `manager_market_rules.rs`、目标和 ledger loader、Batch/taker（首批唯一算法）、`MonitorChannel` 的两路 CQG 消费、净仓对账、风险与量化 | 固定张数、双向冲正、停市跨日保留目标、换月显式零、单合约延后及继续、查询定论后恢复。验证持久化发布失败与会话重建分别走故障和 supervisor 路径。 |
 | 6. 证据、Viz、导出及 CTA | `persist_channel`、`persist_common`、`persist_manager`、Exec Viz/Manager 读端和 CTA 历史接缝 | 两条证据通道、可选字段往返、相同键规则、单进程重启对账、币种与仓位显示、策略 NAV 及无历史目标发送。回归 crypto 现有二进制布局和 IPC 消费。 |
 
 ### 阶段 2 的接口和配置
 
 `trade_engine --exchange cqg` 绑定一个 `EXEC_VENUE` 和一个 `CQG_ACCOUNT_ID`。设置 `IPC_NAMESPACE`、`CQG_WSS_URL`、`CQG_EXCHANGE_ID` 与 `CQG_EXCHANGE_ABBREVIATION`，凭据使用第 3 节的环境变量。启动从 AccountsReport 和 ExchangeMetadataReport 核实配置，然后等同连接 ORDERS 完成。首批接受可成交限价 FAK、单链撤单、订单状态查询和历史订单查询。
 
-报单及撤单的 IPC 参数由 `trade_engine::cqg_ws::{NewOrderParams, CancelOrderParams}` 定义。新单调用方提供最新对手价生成的有效限价及 `valid_until_us`。429 表示动作未发送，专用响应尾字段 `TradeEngineResponse::cqg_retry_at_us` 返回最早重试的 UTC 微秒。查询使用 `StatusParams`、`UnconfirmedOrderParams` 或 `HistoryParams`，沿用原 `client_query_id`。pre_trade 可用 `UnconfirmedOrderParams::prepare_query` 构造现有查询封套。调用方提供原 `client_order_id`、提交证据和写入时刻上界。恢复撤单时还需原链 ID 和撤单请求创建微秒。输出事实通过 `account_pubs/cqg_orders_pm` 异步发布。每条成交事实用事务及冲正引用派生幂等键，保留 CQG 原生 trade ID。
+报单及撤单的 IPC 参数由 `trade_engine::cqg_ws::{NewOrderParams, CancelOrderParams}` 定义。新单调用方提供最新对手价生成的有效限价及 `valid_until_us`。429 表示动作未发送，专用响应尾字段 `TradeEngineResponse::cqg_retry_at_us` 返回最早重试的 UTC 微秒。查询使用 `StatusParams`、`UnconfirmedOrderParams` 或 `HistoryParams`，沿用原 `client_query_id`。pre_trade 可用 `UnconfirmedOrderParams::prepare_query` 构造现有查询封套。调用方提供原 `client_order_id`、提交证据和写入时刻上界。恢复撤单时还需原链 ID 和撤单请求创建微秒。输出事实通过 `account_pubs/cqg_orders_pm` 异步发布。该服务的 BasicAccountEvent body 在订单、成交与 recovery JSON 前统一使用 16 字节头。前 4 字节为 `CQGF`，接下来是小端 u16 版本 1、两字节保留零位、小端 u64 序号。旧布局或未知版本在更新序号前拒绝。序号从 1 起算，`Loading`、`Ready`、`Stale` 绑定交易会话身份。发布器离线或序号跳过时撤销订单源就绪，收到连续的 Loading 到 Ready 快照才恢复。晚接入且历史缓冲已不包含完整快照，仓资和订单源分别等待各自下一个完整快照。每条成交事实用事务及冲正引用派生幂等键，保留 CQG 原生 trade ID。持仓事件沿用 4022 body 和独立 epoch/sequence。
+
+### 阶段 5a 的路由边界
+
+`exec-pre-trade` 可从 `EXEC_VENUE` 或 `--venue` 配置四所中的一个。两个参数都提供时须一致。CQG 入口启用两个账户订阅、BBO/控制订阅、Manager 规则轮询、派单、查询和现有持久化发布，Batch/taker 目标和归因接入在阶段 5b。
+
+`order_reqs/cqg` 仅收 CQG 报单和撤单。按本地订单 ID 构造 `query_reqs/cqg` 恢复请求，查证使用原发送时间和已收到的证据；取消请求另保留活动链及取消创建时间。新单明确未发送时结束本地提交，撤单明确未生效时结束该次撤单尝试并保留原单。只有 429 且带有效尾字段才按合约和报单／撤单动作记录额度延期。查询退避绑定原订单。查询返回的 `not_received` 是 trade_engine 的覆盖结论，Exec 的孤儿单流程对 CQG 跳过通用多次 not-found 推断。动作应答和仓资增量均不生成成交。
+
+- `CQG_PRE_TRADE_MARKET_MAX_AGE_MS` 默认 1000 毫秒，可设 1–60000。执行报价要求控制样本的 `liveness_us` 在时限内，并验证对应 BBO 的代次、摘要和有效位。存活时间缺失、来自未来或超时均使报价不可用。`bbo_receive_us` 仅用于观察。撤单继续检查独立动作权限。控制解码失败累计告警，能从当前格式识别合约时仅撤销该合约 BBO 有效性。
+- 新单要求订单源 Ready。扩仓入口另要求该合约的已验证仓位。仓位未知或失效时，可以提交明确的 `reduce_only`，trade_engine 仅在已核验元数据支持时下发原生 `OPEN_CLOSE_INSTRUCTION_CLOSE`。对于不支持该指令的合约，该请求返回明确未发送。撤单不依赖两个来源的就绪条件。
+- 孤儿单终态与事实成交不一致时，自动补查最多 6 次或 120 秒。到限后保留本地订单和风险预留、停止该单自动查询、按合约告警并暂停该合约扩仓。值守应从柜台订单状态和成交历史核对公用订单 ID、累计数量与仓位，通过完整 ORDERS 快照或柜台事实补齐后再恢复。迟到的真实成交可补平差额；生命周期累计值只作为核对证据。
+- 成交实时去重保留当前及前 31 个 UTC 日期的交易事务，覆盖 CQG 默认 30 天历史查询窗口。按原生事务时间裁剪，低于单调时间水位的事务属于归档历史，重播时不会计入实时增量。更正采用更正事务自己的时间。最多保留 100 万个键，窗口耗尽时通过订单事实流失效处理。仓资 epoch 绑定当前注册的发布器，每个发布器固定一个 epoch。切换时拒绝已注销的旧发布器缓冲帧。
+
+
+CQG 使用现有订单、成交及 uniform order 持久化 IPC。合约拼写、价格和有符号变动张数按原口径保留。外部和无法归属的成交使用 `observed:cqg:<public_order_id>:<fact_id>` 记在 uniform order，缺失的订单类型和状态在兼容字段写 0。成交去重覆盖同一 pre_trade 进程内的快照、增量和查询重播。跨进程重启的持久化身份和去重属于阶段 6。
 
 未确认动作仅驻留内存。重启时从柜台 ORDERS 快照恢复事实，未定论动作由 pre_trade 按原 ID 发查询重建。配置 `CQG_NOT_RECEIVED_GRACE_SECS` 表示已验收该账户的快照权限、营业日覆盖及传播期限。双空定论要求新会话在写入上界加传播期之后发送 ORDERS 订阅，收到完整快照后再取得从发送 UTC 日期前四天到柜台当前营业日的完整历史。已知受理、权限不足、超出历史覆盖或报告不完整时保留合约级对账并返回重试时间。历史本地等待定时器保留在处理请求的关联和额度，107 按退避使用原 ID 重试。双空后收到迟到证据会发布 `LateEvidence`。
 
-只有本会话发出的请求收到直接柜台拒绝才计入连续拒绝退避。本方成交或新单成功受理会重置退避，FAK 零成交自然过期也算成功受理。净目标变化的重置由持有目标的 pre_trade 策略处理。未知撤单单独限制同链再次撤单，完整查询确认原单仍工作且无该撤单事务时可使用新请求身份再次撤单。
+柜台拒绝和明确未发送分别结束该次动作。FAK 零成交自然过期算成功受理。未知撤单单独限制同链再次撤单，完整查询确认原单仍工作且无该撤单事务时可使用新请求身份再次撤单。
 
 未来 Demo/Conformance 另行授权。清单包括 Logon、并发/Join、心跳、Logoff、合约目录和跨交易日，账户清算与资金，报改单撤及拒绝、取消与成交同时发生、双空定论、市场状态、L1/L2、时间与交易、K 线和实际配额。需要给报告标出 UTC 时刻和脱敏请求/回报。选用的功能通过后才进入生产验收。参考 [CQG Conformance Test and Test Plan](https://help.cqg.com/apihelp/Documents/webapiconformancetestandtestplan1.htm)。
 

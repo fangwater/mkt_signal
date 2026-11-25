@@ -73,6 +73,7 @@ pub struct NewOrderParams {
     pub account_id: i32,
     pub contract: String,
     pub side: Side,
+    pub reduce_only: bool,
     pub qty: u64,
     /// Executable limit derived from the caller's current opposite quote.
     pub limit_price: f64,
@@ -171,6 +172,7 @@ struct Ipc {
     trade_response: TradeResponseSink,
     query_response: QueryResponseSink,
     facts: PmForwarder,
+    fact_sequence: u64,
 }
 
 impl Ipc {
@@ -212,6 +214,7 @@ impl Ipc {
             trade_response: TradeResponseSink::new(trade_response),
             query_response: QueryResponseSink::new(query_response),
             facts: PmForwarder::new_non_overflowing_bounded("cqg_orders")?,
+            fact_sequence: 0,
         })
     }
 }
@@ -224,7 +227,13 @@ trait Output {
 
 impl Output for Ipc {
     fn fact(&mut self, kind: Event, bytes: Vec<u8>) -> Result<()> {
-        let message = BasicAccountEventMsg::create(kind, BasicAccountScope::Unknown, bytes.into());
+        self.fact_sequence = self
+            .fact_sequence
+            .checked_add(1)
+            .context("CQG order IPC sequence exhausted")?;
+        let payload = order_common::cqg_updates::encode_fact_payload(self.fact_sequence, &bytes);
+        let message =
+            BasicAccountEventMsg::create(kind, BasicAccountScope::Unknown, payload.into());
         ensure!(
             self.facts.send_raw(&message.to_bytes()),
             "CQG evidence publication failed"
@@ -298,7 +307,6 @@ struct Actor<'a> {
     subscriptions: HashMap<u32, Purpose>,
     delayed: VecDeque<(NativeStatus, bool)>,
     retry: HashMap<String, Retry>,
-    cooldown: HashMap<String, Retry>,
     chain_retries: HashMap<String, Retry>,
     lookup_retries: HashMap<Purpose, Retry>,
     metadata_unavailable: HashSet<u32>,
@@ -338,7 +346,6 @@ impl<'a> Actor<'a> {
             subscriptions: HashMap::new(),
             delayed: VecDeque::new(),
             retry: HashMap::new(),
-            cooldown: HashMap::new(),
             chain_retries: HashMap::new(),
             lookup_retries: HashMap::new(),
             metadata_unavailable: HashSet::new(),
@@ -552,16 +559,6 @@ impl<'a> Actor<'a> {
         );
     }
 
-    fn lookup_retry_at(&self, purpose: &Purpose, now: Instant) -> i64 {
-        self.lookup_retries
-            .get(purpose)
-            .filter(|retry| retry.at > now)
-            .map_or_else(
-                || to_utc(now, now + Duration::from_secs(1)),
-                |retry| to_utc(now, retry.at),
-            )
-    }
-
     fn fact_ids(&self, status: &NativeStatus) -> Vec<u32> {
         let mut ids = Vec::new();
         if let Some(id) = status
@@ -638,7 +635,6 @@ impl<'a> Actor<'a> {
         subscription: bool,
         out: &mut impl Output,
     ) -> Result<()> {
-        let live_rejection = subscription && !status.is_snapshot() && self.ready;
         let chain_id = status.chain_order_id.clone();
         let native_order_id = status.order_id.clone();
         let result = self
@@ -747,20 +743,9 @@ impl<'a> Actor<'a> {
                     .map(|(currency, fee)| (currency, if reversing { -fee } else { fee })),
             };
             out.fact(Event::TradeUpdateLite, serde_json::to_vec(&fact)?)?;
-            if client_id != 0 {
-                self.cooldown.remove(&rules.key.to_string());
-            }
         }
-        if let Some(order) = &chain.order {
-            if let Some(Some(rules)) = self.contracts.observed.get(&order.contract_id) {
-                if result.changed {
-                    if let Some(fact) =
-                        project_order(identity(&rules.key), order, chain, rules, received_us)?
-                    {
-                        out.fact(Event::OrderUpdate, serde_json::to_vec(&fact)?)?;
-                    }
-                }
-            }
+        if result.changed {
+            Self::publish_chain_order(&self.contracts, out, chain, identity, received_us)?;
         }
         let late = chain
             .client_ids()
@@ -805,7 +790,7 @@ impl<'a> Actor<'a> {
         }
         for (pending, resolved) in decisions {
             if let Some((status, code)) = resolved {
-                self.finish_action(out, &pending, status, code, live_rejection)?;
+                self.finish_action(out, &pending, status, code)?;
             }
         }
         for pending in late {
@@ -833,22 +818,33 @@ impl<'a> Actor<'a> {
         Ok(())
     }
 
+    fn publish_chain_order(
+        contracts: &Contracts,
+        out: &mut impl Output,
+        chain: &orders::Chain,
+        identity: impl FnOnce(&ContractKey) -> Identity,
+        received_us: i64,
+    ) -> Result<()> {
+        if let Some(order) = &chain.order {
+            if let Some(Some(rules)) = contracts.observed.get(&order.contract_id) {
+                if let Some(fact) =
+                    project_order(identity(&rules.key), order, chain, rules, received_us)?
+                {
+                    out.fact(Event::OrderUpdate, serde_json::to_vec(&fact)?)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn finish_action(
         &mut self,
         out: &mut impl Output,
         pending: &Pending,
         status: u16,
         code: i32,
-        live_rejection: bool,
     ) -> Result<()> {
         if matches!(pending.origin, Origin::Live { .. }) {
-            if status == 422 && live_rejection {
-                bump(&mut self.cooldown, &pending.symbol, Instant::now());
-            } else if status == 200 && !pending.cancel {
-                // A successful submission, including no-fill FAK expiry,
-                // breaks the sequence of consecutive venue rejections.
-                self.cooldown.remove(&pending.symbol);
-            }
             send_trade_result(out, pending, status, code, None);
         }
         if pending.client_query_id.is_some() {
@@ -897,7 +893,7 @@ impl<'a> Actor<'a> {
                 client_query_id,
                 200,
                 json!({"result": result, "account_id": self.account, "client_order_id": pending.client_id,
-                    "chain_order_id": pending.chain_id, "order_id": pending.order_id, "complete": true}),
+                    "chain_order_id": pending.chain_id, "order_id": pending.order_id, "cl_order_id": pending.cl_id, "complete": true}),
             );
         }
         Ok(())
@@ -1006,7 +1002,7 @@ impl<'a> Actor<'a> {
                 .and_then(|id| self.pending.get(id))
                 .cloned()
             {
-                self.finish_action(out, &pending, 422, reject.reject_code as i32, true)?;
+                self.finish_action(out, &pending, 422, reject.reject_code as i32)?;
             }
         }
         if let Some(notice) = logged_off {
@@ -1370,13 +1366,13 @@ impl<'a> Actor<'a> {
                     } else {
                         200
                     };
-                    self.finish_action(out, &resolved, status, 0, false)?;
+                    self.finish_action(out, &resolved, status, 0)?;
                 } else if pending.cancel
                     && complete
                     && cancel_chain
                         .is_some_and(|(_, chain)| chain.lifecycle.is_some_and(Lifecycle::terminal))
                 {
-                    self.finish_action(out, &pending, 200, 0, false)?;
+                    self.finish_action(out, &pending, 200, 0)?;
                 } else if pending.cancel
                     && complete
                     && !pending.seen
@@ -1388,7 +1384,7 @@ impl<'a> Actor<'a> {
                             && !chain.matches_client(&cl_id)
                     })
                 {
-                    self.finish_action(out, &pending, 409, CQG_CANCEL_NOT_EFFECTIVE, false)?;
+                    self.finish_action(out, &pending, 409, CQG_CANCEL_NOT_EFFECTIVE)?;
                 } else if query.class == Class::History
                     && !query.matched
                     && self.ready
@@ -1785,7 +1781,7 @@ impl<'a> Actor<'a> {
         let now = Instant::now();
         let now_us = get_timestamp_us();
         if !self.ready {
-            return reject_trade(out, request, 429, Some(now_us + 1_000_000));
+            return reject_trade(out, request, 503, None);
         }
         let class = if new { Class::New } else { Class::Cancel };
         if let Some(at) = self.delay(class, now) {
@@ -1813,10 +1809,7 @@ impl<'a> Actor<'a> {
                     .values()
                     .any(|p| !p.cancel && p.symbol == symbol)
             {
-                return reject_trade(out, request, 429, Some(now_us + 1_000_000));
-            }
-            if let Some(retry) = self.cooldown.get(&symbol).filter(|retry| retry.at > now) {
-                return reject_trade(out, request, 429, Some(to_utc(now, retry.at)));
+                return reject_trade(out, request, 409, None);
             }
         }
         let id = self.id()?;
@@ -1854,22 +1847,12 @@ impl<'a> Actor<'a> {
                 let Some((contract_id, rules)) = self.contracts.rules(&key) else {
                     let purpose = Purpose::Resolve(key);
                     self.load_metadata(socket, purpose.clone()).await?;
-                    return reject_trade(
-                        out,
-                        request,
-                        429,
-                        Some(self.lookup_retry_at(&purpose, now)),
-                    );
+                    return reject_trade(out, request, 503, None);
                 };
                 if !self.contracts.subscribed.contains(&contract_id) {
                     let purpose = Purpose::Metadata(contract_id);
                     self.load_metadata(socket, purpose.clone()).await?;
-                    return reject_trade(
-                        out,
-                        request,
-                        429,
-                        Some(self.lookup_retry_at(&purpose, now)),
-                    );
+                    return reject_trade(out, request, 503, None);
                 }
                 if !self.contracts.eligible.contains(&contract_id) {
                     return reject_trade(out, request, 422, None);
@@ -1878,15 +1861,13 @@ impl<'a> Actor<'a> {
                     None => {
                         let purpose = Purpose::Entitlement(contract_id);
                         self.load_metadata(socket, purpose.clone()).await?;
-                        return reject_trade(
-                            out,
-                            request,
-                            429,
-                            Some(self.lookup_retry_at(&purpose, now)),
-                        );
+                        return reject_trade(out, request, 503, None);
                     }
                     Some(false) => return reject_trade(out, request, 422, None),
                     Some(true) => {}
+                }
+                if params.reduce_only && !self.contracts.native_close.contains(&contract_id) {
+                    return reject_trade(out, request, 422, None);
                 }
                 let qty = DecimalValue {
                     significand: params.qty as i64,
@@ -1914,6 +1895,9 @@ impl<'a> Actor<'a> {
                         side: Some(params.side.to_u8() as u32),
                         scaled_limit_price: Some(price),
                         qty: Some(qty.to_proto()),
+                        open_close_instruction: params
+                            .reduce_only
+                            .then_some(order::OpenCloseInstruction::Close as u32),
                         ..Default::default()
                     },
                     ..Default::default()
@@ -1940,10 +1924,10 @@ impl<'a> Actor<'a> {
                         .values()
                         .any(|p| p.cancel && p.chain_id.as_ref() == Some(&params.chain_order_id))
                 {
-                    return reject_trade(out, request, 429, Some(now_us + 1_000_000));
+                    return reject_trade(out, request, 409, None);
                 }
                 let Some(active) = &chain.active else {
-                    return reject_trade(out, request, 429, Some(now_us + 1_000_000));
+                    return reject_trade(out, request, 409, None);
                 };
                 if chain
                     .order
@@ -1951,7 +1935,7 @@ impl<'a> Actor<'a> {
                     .is_none_or(|order| order.cl_order_id != active.cl_order_id)
                     || chain.raw_status == order_status::Status::Disconnected as u32
                 {
-                    return reject_trade(out, request, 429, Some(now_us + 1_000_000));
+                    return reject_trade(out, request, 409, None);
                 }
                 pending.order_id = Some(active.order_id.clone());
                 pending.chain_id = Some(params.chain_order_id);
@@ -2101,6 +2085,29 @@ impl<'a> Actor<'a> {
                 .or(pending.order_id);
             pending.chain_id = Some(chain_id.clone());
             if !pending.cancel && stable_key.is_some() {
+                if let Some(order_id) = pending.order_id.as_ref() {
+                    Self::publish_chain_order(
+                        &self.contracts,
+                        out,
+                        chain,
+                        |key| Identity {
+                            account_id: self.account,
+                            venue: key.venue(),
+                            symbol: key.symbol().into(),
+                            public_order_id: public_order_id(
+                                self.namespace,
+                                self.account,
+                                self.venue,
+                                chain_id,
+                            ),
+                            client_order_id: pending.client_id,
+                            chain_order_id: chain_id.clone(),
+                            order_id: order_id.clone(),
+                            original_cl_id: chain.original_cl_id.clone(),
+                        },
+                        now_us,
+                    )?;
+                }
                 let result = if chain.raw_status == order_status::Status::Rejected as u32 {
                     "rejected"
                 } else {
@@ -2525,7 +2532,7 @@ fn reject_trade(
         request.req_type,
         request.client_order_id,
         status,
-        0,
+        CQG_ACTION_NOT_SENT,
         retry_at,
     );
     Ok(())

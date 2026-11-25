@@ -1,13 +1,18 @@
+use std::time::{Duration, Instant};
+
+use crate::pre_trade::cqg_account::CqgAccount;
 use crate::pre_trade::monitor_channel::MonitorChannel;
 use crate::pre_trade::order_manager::PreTradeOrderRequestExt;
 use crate::pre_trade::{QueryEngHub, TradeEngHub};
 use crate::strategy::manager::{ExecOrphanTerminal, OrphanSourceKind, OrphanStrategyRole};
-use crate::strategy::order_query_builder::build_order_query_request;
+use crate::strategy::order_query_builder::{
+    build_cqg_orphan_fact_query, build_order_query_request,
+};
 use crate::strategy::uniform_order_helper::{
     publish_uniform_new_order, publish_uniform_terminal_order, publish_uniform_trade_order,
     publish_uniform_trade_order_from_order_update, UniformPublishCtx,
 };
-use log::{info, warn};
+use log::{error, info, warn};
 use order_common::OrderQueryOrderUpdate;
 use order_common::OrderUpdate;
 use order_common::TradeUpdate;
@@ -116,10 +121,57 @@ fn hyperliquid_not_found_terminal_barrier_us(
     create_time_us.checked_add(protected_us)
 }
 
+const CQG_TERMINAL_QUERY_LIMIT: u8 = 6;
+const CQG_TERMINAL_QUERY_WINDOW: Duration = Duration::from_secs(120);
+
+struct CqgTerminalReconciliation {
+    update: OrderQueryOrderUpdate,
+    deadline: Instant,
+    attempts: u8,
+    escalated: bool,
+    verified_terminal: bool,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum CqgTerminalAction {
+    Wait,
+    Query,
+    Escalate,
+}
+
+impl CqgTerminalReconciliation {
+    fn poll(&mut self, now: Instant, query_due: bool) -> CqgTerminalAction {
+        if self.escalated {
+            return CqgTerminalAction::Wait;
+        }
+        if now >= self.deadline || (query_due && self.attempts >= CQG_TERMINAL_QUERY_LIMIT) {
+            self.escalated = true;
+            return CqgTerminalAction::Escalate;
+        }
+        if query_due {
+            self.attempts += 1;
+            CqgTerminalAction::Query
+        } else {
+            CqgTerminalAction::Wait
+        }
+    }
+}
+
+fn cqg_factual_cumulative(previous: f64, delta: f64) -> Option<f64> {
+    const MAX_EXACT: f64 = (1_u64 << 53) as f64;
+    let exact = |qty: f64| qty.fract() == 0.0 && (-MAX_EXACT..=MAX_EXACT).contains(&qty);
+    if !exact(previous) || !exact(delta) {
+        return None;
+    }
+    let total = previous as i64 + delta as i64;
+    (total.unsigned_abs() <= 1 << 53).then_some(total as f64)
+}
+
 pub struct OrphanOrderTracker {
     order_ids: FastHashSet<i64>,
     order_owners: FastHashMap<i64, OrphanOrderOwner>,
     query_states: FastHashMap<i64, OrphanQueryState>,
+    cqg_terminals: FastHashMap<i64, CqgTerminalReconciliation>,
     initial_query_ticks: u32,
     query_base_ticks: u32,
     query_max_ticks: u32,
@@ -131,6 +183,7 @@ impl OrphanOrderTracker {
             order_ids: fast_hash_set(),
             order_owners: fast_hash_map(),
             query_states: fast_hash_map(),
+            cqg_terminals: fast_hash_map(),
             initial_query_ticks,
             query_base_ticks,
             query_max_ticks,
@@ -216,6 +269,7 @@ impl OrphanOrderTracker {
         if removed {
             self.order_owners.remove(&client_order_id);
             self.query_states.remove(&client_order_id);
+            self.clear_cqg_terminal(client_order_id);
             info!(
                 "{}: strategy_id={} forgot order_id client_order_id={} reason={}",
                 strategy_role, strategy_id, client_order_id, reason
@@ -289,6 +343,9 @@ impl OrphanOrderTracker {
         };
         let (status, cumulative_fill, exchange_order_id, symbol, venue, create_time_us, policy) =
             snapshot;
+        if venue.is_cqg() {
+            return;
+        }
         if status != OrderExecutionStatus::Commit
             || cumulative_fill > FILL_EPS
             || exchange_order_id.is_some_and(|id| id > 0)
@@ -361,10 +418,13 @@ impl OrphanOrderTracker {
     fn commit_query_due_now(&mut self, client_order_id: i64) -> Option<CommitQueryAction> {
         let policy = self.commit_query_policy_for_order(client_order_id);
         let query_max_ticks = self.query_max_ticks;
-        let keep_querying_when_unresolved = self
-            .order_owners
-            .get(&client_order_id)
-            .is_some_and(|owner| owner.source_role == OrphanStrategyRole::Exec);
+        let keep_querying_when_unresolved = MonitorChannel::try_order_manager()
+            .and_then(|orders| orders.borrow().get(client_order_id))
+            .is_some_and(|order| order.venue.is_cqg())
+            || self
+                .order_owners
+                .get(&client_order_id)
+                .is_some_and(|owner| owner.source_role == OrphanStrategyRole::Exec);
         let Some(query_state) = self.query_states.get_mut(&client_order_id) else {
             return None;
         };
@@ -440,7 +500,12 @@ impl OrphanOrderTracker {
             return false;
         };
         let request_query_id = client_order_id;
-        match build_order_query_request(&order, request_query_id, client_order_id) {
+        let request = if self.cqg_terminals.contains_key(&client_order_id) {
+            build_cqg_orphan_fact_query(&order)
+        } else {
+            build_order_query_request(&order, request_query_id, client_order_id)
+        };
+        match request {
             Ok((exchange, req_bytes)) => {
                 if let Err(err) = QueryEngHub::publish_query_request_for(
                     client_order_id,
@@ -475,6 +540,70 @@ impl OrphanOrderTracker {
         strategy_id: i32,
         update: &dyn OrderUpdate,
     ) -> bool {
+        self.apply_order_update_inner(strategy_role, strategy_id, update, true)
+    }
+
+    fn clear_cqg_terminal(&mut self, client_id: i64) {
+        if self.cqg_terminals.remove(&client_id).is_some() {
+            CqgAccount::set_orphan_discrepancy(client_id, None);
+        }
+    }
+
+    fn cqg_native_terminal_unverified(order_id: i64) -> bool {
+        CqgAccount::with(|account| {
+            account
+                .known_order(order_id)
+                .is_some_and(|order| order.reconciling)
+        })
+        .unwrap_or(false)
+    }
+
+    fn defer_cqg_terminal(
+        &mut self,
+        order: &Order,
+        update: &dyn OrderUpdate,
+        verified_terminal: bool,
+    ) {
+        let client_id = order.client_order_id;
+        let projected = OrderQueryOrderUpdate::new_with_price(
+            order,
+            update.order_id(),
+            update.event_time(),
+            update.status(),
+            update.execution_type(),
+            update.cumulative_filled_quantity(),
+            update.time_in_force(),
+            Some(update.price()),
+        );
+        if let Some(pending) = self.cqg_terminals.get_mut(&client_id) {
+            if pending.update.event_time() <= update.event_time() {
+                pending.update = projected;
+                pending.verified_terminal = verified_terminal;
+            }
+            return;
+        }
+        CqgAccount::set_orphan_discrepancy(client_id, Some(&order.symbol));
+        warn!("CQG orphan terminal awaits factual fills: contract={} client_order_id={client_id} order_id={} local_filled={} venue_filled={}",
+            order.symbol, update.order_id(), order.cumulative_filled_quantity, update.cumulative_filled_quantity());
+        self.cqg_terminals.insert(
+            client_id,
+            CqgTerminalReconciliation {
+                update: projected,
+                deadline: Instant::now() + CQG_TERMINAL_QUERY_WINDOW,
+                attempts: 0,
+                escalated: false,
+                verified_terminal,
+            },
+        );
+    }
+
+    fn apply_order_update_inner(
+        &mut self,
+        strategy_role: &str,
+        strategy_id: i32,
+        update: &dyn OrderUpdate,
+        record_native: bool,
+    ) -> bool {
         let client_order_id = update.client_order_id();
         if !self.contains(client_order_id) {
             return false;
@@ -482,14 +611,51 @@ impl OrphanOrderTracker {
         let Some(ctx) = self.uniform_ctx(client_order_id) else {
             return false;
         };
-        let prev_cumulative_filled_qty = MonitorChannel::try_order_manager()
-            .and_then(|order_mgr| {
-                order_mgr
-                    .borrow()
-                    .get(client_order_id)
-                    .map(|order| order.cumulative_filled_quantity)
-            })
-            .unwrap_or(0.0);
+        let local = MonitorChannel::try_order_manager()
+            .and_then(|manager| manager.borrow().get(client_order_id));
+        let prev_cumulative_filled_qty = local
+            .as_ref()
+            .map_or(0.0, |order| order.cumulative_filled_quantity);
+
+        if update.trading_venue().is_cqg() {
+            if record_native && update.order_id() > 0 {
+                crate::pre_trade::PersistChannel::with(|channel| {
+                    channel.publish_order_update(update)
+                });
+            }
+            if update.status().is_finished() {
+                if self
+                    .cqg_terminals
+                    .get(&client_order_id)
+                    .is_some_and(|pending| update.event_time() < pending.update.event_time())
+                {
+                    return true;
+                }
+                let verified_terminal = !Self::cqg_native_terminal_unverified(update.order_id());
+                if let Some(order) = &local {
+                    if update.cumulative_filled_quantity() != prev_cumulative_filled_qty
+                        || !verified_terminal
+                    {
+                        if update.order_id() > 0 {
+                            if let Some(manager) = MonitorChannel::try_order_manager() {
+                                manager.borrow_mut().update(client_order_id, |local| {
+                                    local.set_exchange_order_id(update.order_id())
+                                });
+                            }
+                        }
+                        self.defer_cqg_terminal(order, update, verified_terminal);
+                        return true;
+                    }
+                }
+                self.clear_cqg_terminal(client_order_id);
+                crate::pre_trade::cqg_routing::on_order_terminal(client_order_id);
+            } else if let Some(pending) = self.cqg_terminals.get(&client_order_id) {
+                if update.event_time() <= pending.update.event_time() {
+                    return true;
+                }
+                self.clear_cqg_terminal(client_order_id);
+            }
+        }
 
         if let Some(order_mgr) = MonitorChannel::try_order_manager() {
             let incoming_cum = update.cumulative_filled_quantity();
@@ -500,13 +666,14 @@ impl OrphanOrderTracker {
             let _ = order_mgr
                 .borrow_mut()
                 .apply_remote_update(client_order_id, |order| {
-                    if incoming_cum > order.cumulative_filled_quantity {
+                    if !order.venue.is_cqg() && incoming_cum > order.cumulative_filled_quantity {
                         order.cumulative_filled_quantity = incoming_cum;
                     }
                     if incoming_order_id > 0 {
                         order.set_exchange_order_id(incoming_order_id);
                     }
-                    if incoming_price > 0.0 {
+                    if incoming_price > 0.0 || (order.venue.is_cqg() && incoming_price.is_finite())
+                    {
                         order.price = incoming_price;
                     }
                     match status {
@@ -544,7 +711,8 @@ impl OrphanOrderTracker {
                     strategy_id,
                 );
             }
-            if !update.status().is_finished()
+            if !order.venue.is_cqg()
+                && !update.status().is_finished()
                 && matches!(
                     update.status(),
                     OrderStatus::PartiallyFilled | OrderStatus::Filled
@@ -595,7 +763,7 @@ impl OrphanOrderTracker {
                     strategy_role,
                     strategy_id,
                 );
-            } else if matches!(update.status(), OrderStatus::Filled) {
+            } else if !order.venue.is_cqg() && matches!(update.status(), OrderStatus::Filled) {
                 publish_uniform_trade_order_from_order_update(
                     update,
                     order,
@@ -651,13 +819,21 @@ impl OrphanOrderTracker {
             let _ = order_mgr
                 .borrow_mut()
                 .apply_remote_update(client_order_id, |order| {
-                    if cumulative_qty > order.cumulative_filled_quantity {
+                    if order.venue.is_cqg() {
+                        if let Some(total) = trade.last_filled_quantity().and_then(|delta| {
+                            cqg_factual_cumulative(order.cumulative_filled_quantity, delta)
+                        }) {
+                            order.cumulative_filled_quantity = total;
+                        } else {
+                            error!("CQG orphan cannot represent factual cumulative quantity: client_order_id={client_order_id}");
+                        }
+                    } else if cumulative_qty > order.cumulative_filled_quantity {
                         order.cumulative_filled_quantity = cumulative_qty;
                     }
                     if order_id > 0 {
                         order.set_exchange_order_id(order_id);
                     }
-                    if price > 0.0 {
+                    if price > 0.0 && !order.venue.is_cqg() {
                         order.price = price;
                     }
                     match terminal_status {
@@ -681,6 +857,50 @@ impl OrphanOrderTracker {
                         Some(OrderStatus::New) | None => {}
                     }
                 });
+        }
+
+        if trade.trading_venue().is_cqg() {
+            if let Some(order) = MonitorChannel::try_order_manager()
+                .and_then(|manager| manager.borrow().get(client_order_id))
+            {
+                let status = if order.quantity == order.cumulative_filled_quantity {
+                    OrderStatus::Filled
+                } else {
+                    OrderStatus::PartiallyFilled
+                };
+                publish_uniform_trade_order(
+                    trade,
+                    &order,
+                    prev_cumulative_filled_qty,
+                    status,
+                    &ctx,
+                    strategy_role,
+                    strategy_id,
+                );
+                crate::pre_trade::PersistChannel::with(|channel| {
+                    channel.publish_trade_update(trade)
+                });
+                if self
+                    .cqg_terminals
+                    .get(&client_order_id)
+                    .is_some_and(|pending| {
+                        pending.update.cumulative_filled_quantity()
+                            == order.cumulative_filled_quantity
+                            && pending.verified_terminal
+                    })
+                {
+                    if let Some(pending) = self.cqg_terminals.remove(&client_order_id) {
+                        CqgAccount::set_orphan_discrepancy(client_order_id, None);
+                        self.apply_order_update_inner(
+                            strategy_role,
+                            strategy_id,
+                            &pending.update,
+                            false,
+                        );
+                    }
+                }
+            }
+            return true;
         }
 
         let trade_publish_snapshot = trade.order_status().and_then(|status| {
@@ -1003,6 +1223,27 @@ impl OrphanOrderTracker {
 
         for client_order_id in tracked_order_ids {
             let order_opt = order_mgr.borrow().get(client_order_id);
+            if let Some(pending) = self.cqg_terminals.get(&client_order_id) {
+                if pending.escalated {
+                    continue;
+                }
+                let due = order_opt.is_some() && self.query_due_now(client_order_id);
+                let pending = self.cqg_terminals.get_mut(&client_order_id).unwrap();
+                match pending.poll(Instant::now(), due) {
+                    CqgTerminalAction::Query => {
+                        self.send_order_query(strategy_role, strategy_id, client_order_id);
+                    }
+                    CqgTerminalAction::Escalate => {
+                        error!("CQG orphan reconciliation required: venue={:?} contract={} client_order_id={client_order_id} order_id={} local_filled={:?} venue_filled={} attempts={}; inspect CQG order status and trade history, restore missing trade facts and verify account position before resuming expansion",
+                            pending.update.trading_venue(), pending.update.symbol(), pending.update.order_id(),
+                            order_opt.as_ref().map(|order| order.cumulative_filled_quantity),
+                            pending.update.cumulative_filled_quantity(), pending.attempts);
+                    }
+                    CqgTerminalAction::Wait => {}
+                }
+                continue;
+            }
+
             let Some(order) = order_opt else {
                 if self
                     .order_owners
@@ -1071,8 +1312,16 @@ impl OrphanOrderTracker {
                 continue;
             }
 
-            drop(order);
             if self.query_due_now(client_order_id) {
+                if order.venue.is_cqg() {
+                    if let Ok(cancel) = order.get_order_cancel_bytes() {
+                        if TradeEngHub::publish_order_request_for(client_order_id, "cqg", &cancel)
+                            .is_ok()
+                        {
+                            continue;
+                        }
+                    }
+                }
                 let query_count = self.query_count(client_order_id).unwrap_or_default();
                 let _ = self.send_order_query(strategy_role, strategy_id, client_order_id);
                 if query_count > ORPHAN_QUERY_LOG_THRESHOLD {
@@ -1344,6 +1593,65 @@ mod tests {
             None,
             false,
         )
+    }
+
+    #[test]
+    fn cqg_orphan_missing_fill_escalates_once_without_creating_a_fill() {
+        use super::{cqg_factual_cumulative, CqgTerminalAction, CQG_TERMINAL_QUERY_LIMIT};
+        use order_common::{
+            ExecutionType, Order, OrderQueryOrderUpdate, OrderStatus, OrderType, Side, TimeInForce,
+        };
+        use std::time::Instant;
+        let order = Order::new(
+            TradingVenue::CmeFutures,
+            42,
+            OrderType::Limit,
+            "EPZ26".into(),
+            Side::Buy,
+            4.0,
+            10.0,
+            false,
+            1.0,
+            None,
+            false,
+        );
+        let now = Instant::now();
+        let terminal = OrderQueryOrderUpdate::new(
+            &order,
+            100,
+            900,
+            OrderStatus::Filled,
+            ExecutionType::Trade,
+            4.0,
+            TimeInForce::IOC,
+        );
+        let mut tracker = OrphanOrderTracker::new(1, 1, 100);
+        tracker.defer_cqg_terminal(&order, &terminal, true);
+        let pending = tracker
+            .cqg_terminals
+            .get_mut(&order.client_order_id)
+            .unwrap();
+        for _ in 0..CQG_TERMINAL_QUERY_LIMIT {
+            assert_eq!(pending.poll(now, true), CqgTerminalAction::Query);
+        }
+        assert_eq!(pending.poll(now, true), CqgTerminalAction::Escalate);
+        for _ in 0..20 {
+            assert_eq!(pending.poll(now, true), CqgTerminalAction::Wait);
+        }
+        let factual = cqg_factual_cumulative(order.cumulative_filled_quantity, 1.0).unwrap();
+        assert_ne!(
+            factual,
+            order_common::OrderUpdate::cumulative_filled_quantity(&pending.update)
+        );
+        assert_eq!(cqg_factual_cumulative(factual, 3.0), Some(4.0));
+        assert_eq!(cqg_factual_cumulative(factual, -1.0), Some(0.0));
+
+        pending.attempts = 0;
+        pending.escalated = false;
+        assert_eq!(
+            pending.poll(pending.deadline, false),
+            CqgTerminalAction::Escalate
+        );
     }
 
     #[test]

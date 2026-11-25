@@ -21,7 +21,7 @@ use cqg::{
             RealTimeMarketData, TradeAttributes, TradingState,
         },
         metadata_2::{ContractMetadata, ContractMetadataReport, SymbolResolutionReport},
-        user_session_2::{LogonResult, Ping, RealTimeCollapsingLevel},
+        user_session_2::{LogonResult, Ping, Pong, RealTimeCollapsingLevel},
         web_api_2::{ClientMsg, InformationReport, ServerMsg},
     },
     session::{self, BaseTime, LIMITS_ID},
@@ -111,6 +111,29 @@ impl Peer {
     }
 
     async fn receive(&mut self) -> ClientMsg {
+        loop {
+            let msg = self.receive_message().await;
+            if let Some(ping) = msg.ping {
+                self.answer_ping(ping).await;
+            } else {
+                return msg;
+            }
+        }
+    }
+
+    async fn answer_ping(&mut self, ping: Ping) {
+        self.send(ServerMsg {
+            pong: Some(Pong {
+                token: ping.token,
+                ping_utc_time: ping.ping_utc_time,
+                pong_utc_time: ping.ping_utc_time,
+            }),
+            ..Default::default()
+        })
+        .await;
+    }
+
+    async fn receive_message(&mut self) -> ClientMsg {
         let Message::Binary(raw) = timeout(WAIT, self.socket.next())
             .await
             .unwrap()
@@ -257,11 +280,7 @@ fn info(report: InformationReport) -> ServerMsg {
     }
 }
 
-fn feed(
-    keys: impl IntoIterator<Item = ContractKey>,
-    level: SubLevel,
-    stale: Duration,
-) -> FeedConfig {
+fn feed(keys: impl IntoIterator<Item = ContractKey>, level: SubLevel) -> FeedConfig {
     FeedConfig {
         exchanges: ExchangeMap::new([
             ExchangeListing {
@@ -284,7 +303,9 @@ fn feed(
                 dom: (level == SubLevel::TradesBbaDom).then_some(DomType::ImpliedAndCombined),
             })
             .collect(),
-        stale_after: stale,
+        control_publish_interval: Duration::from_millis(250),
+        heartbeat_interval: Duration::from_secs(20),
+        heartbeat_timeout: Duration::from_secs(30),
     }
 }
 
@@ -418,7 +439,6 @@ async fn fake_wss_feed_publishes_legacy_bytes_and_recovers_per_contract() {
     let feed = feed(
         ["CME:ESZ26".parse().unwrap(), "NYMEX:CLZ26".parse().unwrap()],
         SubLevel::TradesBbaDom,
-        Duration::from_secs(2),
     );
     // The services and all iceoryx metadata are isolated even when this test runs concurrently.
     let dir = tempfile::Builder::new()
@@ -548,16 +568,18 @@ async fn fake_wss_feed_publishes_legacy_bytes_and_recovers_per_contract() {
         assert_eq!(initial.seq.trade, 0);
         assert_eq!(initial.seq.incremental, 1);
         assert_eq!(initial.seq.depth25, 1);
-        let negative = state_where(&nymex, |m| m.reason == Reason::NonPositivePrice as u8).await;
+        let negative = state_where(&nymex, |m| m.flags & control::BBO_VALID != 0).await;
         let negative = CqgMarketDataMsg::from_bytes(&negative).unwrap();
         assert_eq!(negative.subscription_level, Some(3));
         assert_eq!(negative.dom_type, None);
         assert_ne!(negative.flags & control::DOWNGRADED, 0);
         assert_eq!(
             negative.flags & (control::BBO_VALID | control::DOM_VALID),
-            0
+            control::BBO_VALID
         );
-        assert!(nymex_bbo.receive().unwrap().is_none());
+        let negative_bbo = sample(&nymex_bbo).await;
+        assert!(AskBidSpreadMsg::get_bid_price(&negative_bbo) < 0.0);
+        assert_eq!(AskBidSpreadMsg::get_ask_price(&negative_bbo), 0.0);
 
         let bbo_bytes = sample(&bbo).await;
         assert_eq!(AskBidSpreadMsg::get_symbol(&bbo_bytes), "ESZ26");
@@ -659,7 +681,10 @@ async fn fake_wss_feed_publishes_legacy_bytes_and_recovers_per_contract() {
             ..rt(ES, vec![])
         }))
         .await;
-        let corrected = state_where(&cme, |m| m.seq.control > changed.seq.control).await;
+        let corrected = state_where(&cme, |m| {
+            m.seq.control > changed.seq.control && m.liveness_us > changed.liveness_us
+        })
+        .await;
         assert_eq!(
             CqgMarketDataMsg::from_bytes(&corrected).unwrap().seq.trade,
             2
@@ -700,6 +725,13 @@ async fn fake_wss_feed_publishes_legacy_bytes_and_recovers_per_contract() {
         assert_eq!(disconnected.flags & control::DATA_FLAGS, 0);
         assert!(disconnected.generation > initial.generation);
         assert!(bbo.receive().unwrap().is_none());
+        let sibling = state_where(&nymex, |m| {
+            m.liveness_us >= disconnected.liveness_us && m.flags & control::BBO_VALID != 0
+        })
+        .await;
+        let sibling = CqgMarketDataMsg::from_bytes(&sibling).unwrap();
+        assert_eq!(sibling.generation, negative.generation);
+        assert_eq!(sibling.seq.bbo, negative.seq.bbo);
         assert!(timeout(Duration::from_millis(40), peer.socket.next())
             .await
             .is_err());
@@ -754,11 +786,6 @@ async fn fake_wss_feed_publishes_legacy_bytes_and_recovers_per_contract() {
         .await;
         assert!(CqgMarketDataMsg::from_bytes(&cleared).unwrap().generation > resumed.generation);
 
-        let stale = state_where(&cme, |m| m.reason == Reason::Stale as u8).await;
-        assert_eq!(
-            CqgMarketDataMsg::from_bytes(&stale).unwrap().flags & control::DATA_FLAGS,
-            0
-        );
         peer.close().await;
         let ended = state_where(&cme, |m| m.reason == Reason::SessionEnded as u8).await;
         assert_eq!(
@@ -772,6 +799,118 @@ async fn fake_wss_feed_publishes_legacy_bytes_and_recovers_per_contract() {
         cme, nymex, bbo, trade, depth, inc, nymex_bbo, node, publisher,
     ));
     dir.close().unwrap();
+}
+
+#[tokio::test]
+async fn cqg_fake_wss_periodic_control_uses_confirmed_frames_and_heartbeat_timeout_revokes_every_contract(
+) {
+    let (mut peer, transport) = Peer::start().await;
+    let mut feed = feed(
+        ["CME:ESZ26".parse().unwrap(), "NYMEX:CLZ26".parse().unwrap()],
+        SubLevel::TradesBbaVolumes,
+    );
+    feed.control_publish_interval = Duration::from_millis(25);
+    feed.heartbeat_interval = Duration::from_millis(150);
+    feed.heartbeat_timeout = Duration::from_millis(600);
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let logon = make_logon();
+    let session = run_connected(
+        &feed,
+        transport,
+        &logon,
+        |update| {
+            tx.send((update.key.venue(), update.status, update.bbo.is_some()))?;
+            Ok(())
+        },
+        future::pending(),
+    );
+    let scenario = async {
+        peer.login(None).await;
+        let subscriptions = peer
+            .subscribe(2, |symbol| match symbol {
+                "ESZ26" => (ES, 15),
+                "CLZ26" => (CL, 17),
+                _ => panic!("unexpected symbol {symbol}"),
+            })
+            .await;
+        peer.send(ServerMsg {
+            market_data_subscription_statuses: subscriptions
+                .iter()
+                .map(|sub| MarketDataSubscriptionStatus {
+                    status_code: StatusCode::Success as u32,
+                    contract_id: sub.contract_id,
+                    level: sub.level,
+                    request_id: sub.request_id,
+                    market_state_included: Some(true),
+                    ..Default::default()
+                })
+                .collect(),
+            real_time_market_data: [ES, CL]
+                .into_iter()
+                .map(|id| {
+                    let mut data = snapshot(
+                        id,
+                        vec![quote(Type::Bestbid, 400, 2), quote(Type::Bestask, 401, 3)],
+                    );
+                    data.market_state = Some(MarketState {
+                        trading_state: Some(TradingState {
+                            allow_place_order: Some(true),
+                            matching_enabled: Some(true),
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    });
+                    data
+                })
+                .collect(),
+            ..Default::default()
+        })
+        .await;
+
+        let mut initial = HashMap::new();
+        while initial.len() < 2 {
+            let (venue, status, has_bbo) = timeout(WAIT, rx.recv()).await.unwrap().unwrap();
+            if has_bbo {
+                assert!(status.bbo_valid && status.trades_ready);
+                assert_eq!(status.trading.unwrap().place, Some(true));
+                initial.insert(venue, status);
+            }
+        }
+        // Let the publisher send a periodic control while the WSS peer is silent.
+        let (_, quiet, has_bbo) = timeout(WAIT, rx.recv()).await.unwrap().unwrap();
+        assert!(!has_bbo && quiet.bbo_valid);
+        assert_eq!(quiet.liveness_us, initial[&CME].liveness_us);
+
+        let probe = peer.receive_message().await.ping.unwrap();
+        peer.answer_ping(probe).await;
+        let mut refreshed = HashSet::new();
+        while refreshed.len() < 2 {
+            let (venue, status, has_bbo) = timeout(WAIT, rx.recv()).await.unwrap().unwrap();
+            let prior = initial[&venue];
+            assert!(!has_bbo && status.bbo_valid && status.trades_ready);
+            assert_eq!(status.bbo_receive_us, prior.bbo_receive_us);
+            if status.liveness_us > prior.liveness_us {
+                refreshed.insert(venue);
+            }
+        }
+        // Keep the peer socket open and stop answering probes.
+        let mut ended = HashSet::new();
+        while ended.len() < 2 {
+            let (venue, status, _) = timeout(WAIT, rx.recv()).await.unwrap().unwrap();
+            if status.reason == Reason::SessionEnded {
+                assert_eq!(status.liveness_us, None);
+                assert!(!status.bbo_valid && !status.dom_valid && !status.trades_ready);
+                assert_eq!(status.trading, None);
+                ended.insert(venue);
+            }
+        }
+    };
+    let (result, ()) = tokio::join!(session, scenario);
+    let error = result.unwrap_err();
+    assert_eq!(
+        error.downcast_ref::<RestartRequired>().unwrap().0,
+        "market data heartbeat timed out"
+    );
 }
 
 fn assert_padded<const N: usize>(bytes: &[u8; N], expected: &[u8]) {
@@ -809,7 +948,7 @@ fn assert_inc(
 async fn fake_wss_caps_201_contracts_at_200_and_reuses_a_released_slot() {
     let (mut peer, transport) = Peer::start().await;
     let keys = (0..201).map(|i| format!("CME:F{i}Z26").parse().unwrap());
-    let feed = feed(keys, SubLevel::TradesBbaVolumes, Duration::from_secs(10));
+    let feed = feed(keys, SubLevel::TradesBbaVolumes);
     let logon = make_logon();
     let session = run_connected(&feed, transport, &logon, |_| Ok(()), future::pending());
     let catalog = |symbol: &str| {
@@ -854,7 +993,6 @@ async fn fake_wss_honors_reported_slots_and_local_loss_invalidation() {
     let feed = feed(
         ["CME:ESZ26".parse().unwrap(), "CME:NQZ26".parse().unwrap()],
         SubLevel::TradesBbaVolumes,
-        Duration::from_secs(10),
     );
     let logon = make_logon();
     let mut losses = HashSet::new();
@@ -907,11 +1045,7 @@ async fn fake_wss_honors_reported_slots_and_local_loss_invalidation() {
 #[tokio::test]
 async fn fake_wss_rebuilds_a_collapsed_dom_without_reusing_the_request_id() {
     let (mut peer, transport) = Peer::start().await;
-    let feed = feed(
-        ["CME:ESZ26".parse().unwrap()],
-        SubLevel::TradesBbaDom,
-        Duration::from_secs(10),
-    );
+    let feed = feed(["CME:ESZ26".parse().unwrap()], SubLevel::TradesBbaDom);
     let logon = make_logon();
     let mut updates = Vec::new();
     let session = run_connected(

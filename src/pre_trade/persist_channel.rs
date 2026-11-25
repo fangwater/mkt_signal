@@ -220,6 +220,39 @@ impl PersistChannel {
     }
 
     /// 发布统一订单记录（二进制格式）
+    pub(crate) fn publish_cqg_observed_fill(&self, trade: &order_common::cqg_updates::TradeFact) {
+        let mut record = UnifiedOrderRecord {
+            symbol: trade.identity.symbol.as_bytes().to_vec(),
+            symbol_len: 0,
+            create_ts: 0,
+            update_ts: trade.event_us,
+            signal_ts: 0,
+            submit_ts: 0,
+            local_ts: trade.received_us,
+            mkt_ts: 0,
+            client_order_id: trade.identity.client_order_id,
+            venue: trade.identity.venue.to_u8(),
+            ttype: 0,
+            side: trade.side.to_u8(),
+            price: trade.price,
+            price_offset: 0.0,
+            amount_init: 0.0,
+            amount_update: trade.delta as f64,
+            status: 0,
+            from_key_len: 0,
+            from_key: format!(
+                "observed:cqg:{}:{}",
+                trade.identity.public_order_id, trade.fact_id
+            )
+            .into_bytes(),
+            signal_bbo: None,
+            fill_liquidity: persist_common::FillLiquidity::from_is_maker(trade.maker),
+            extension: None,
+        };
+        record.refresh_lengths();
+        self.publish_uniform_order(&record);
+    }
+
     pub fn publish_uniform_order(&self, record: &UnifiedOrderRecord) {
         if let Err(err) = self.try_publish_uniform_order(record) {
             warn!(
@@ -307,6 +340,9 @@ fn create_hyperliquid_account_fact_ack_subscriber(
 // ==================== 序列化辅助函数 ====================
 
 pub(crate) fn normalize_symbol_for_venue(venue: TradingVenue, symbol: &str) -> String {
+    if venue.is_cqg() {
+        return symbol.to_owned();
+    }
     let upper = normalize_symbol_for_internal(symbol);
     match venue {
         TradingVenue::OkexMargin
@@ -322,7 +358,7 @@ pub(crate) fn resolve_futures_qty_multiplier(
     normalized_symbol: &str,
     price: f64,
 ) -> f64 {
-    if !venue.is_futures() {
+    if venue.is_cqg() || !venue.is_futures() {
         return 1.0;
     }
     if venue == TradingVenue::BinanceFutures {
@@ -526,6 +562,47 @@ mod wire_tests {
     use persist_common::{FillLiquidity, SignalBbo};
 
     // Exercise only the offline codec; never initialize Iceoryx publishers.
+    #[test]
+    fn cqg_trade_and_uniform_quantities_preserve_native_contracts_and_symbol() {
+        use order_common::cqg_updates::{Identity, TradeFact};
+        let venue = TradingVenue::NymexFutures;
+        let fact = TradeFact {
+            identity: Identity {
+                account_id: 9,
+                venue,
+                symbol: "CL-Z26".into(),
+                public_order_id: 10,
+                client_order_id: 0,
+                chain_order_id: "chain".into(),
+                order_id: "active".into(),
+                original_cl_id: None,
+            },
+            received_us: 103,
+            event_us: 101,
+            trade_us: 99,
+            trade_id: "native".into(),
+            fact_id: "fact".into(),
+            trans_id: 7,
+            reversal_trans_id: Some(6),
+            side: order_common::Side::Buy,
+            price: -0.25,
+            scaled_price: -25,
+            delta: -2,
+            filled: 3,
+            maker: None,
+            commission: None,
+        };
+        let wire = serialize_trade_update(&fact);
+        let decoded = persist_common::native_codec::decode_trade_update(&wire).unwrap();
+        assert_eq!(decoded.symbol, "CL-Z26");
+        assert_eq!(decoded.price, -0.25);
+        assert_eq!(decoded.cumulative_filled_quantity, 3.0);
+        assert_eq!(
+            normalize_symbol_and_qty(venue, "CL-Z26", -2.0, -0.25),
+            ("CL-Z26".into(), -2.0)
+        );
+    }
+
     #[test]
     fn uniform_wire_keeps_incremental_qty_and_appends_fill_role_after_signal_bbo() {
         let order = Order::new(

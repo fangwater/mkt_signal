@@ -2,10 +2,11 @@
 
 use anyhow::{ensure, Result};
 use bytes::{Buf, BufMut};
+use sha2::{Digest, Sha256};
 
 pub const CQG_MD_SYMBOL_BYTES: usize = 80;
-pub const CQG_MD_CONTROL_BYTES: usize = 128 + CQG_MD_SYMBOL_BYTES;
-const VERSION: u16 = 1;
+pub const CQG_MD_CONTROL_BYTES: usize = 128 + CQG_MD_SYMBOL_BYTES + 24;
+const VERSION: u16 = 3;
 
 pub const BBO_VALID: u16 = 1 << 0;
 pub const DOM_VALID: u16 = 1 << 1;
@@ -49,10 +50,13 @@ pub struct CqgMarketDataMsg<'a> {
     pub rules_generation: u64,
     pub seq: CqgStreamSequences,
     pub last_source_us: Option<i64>,
-    pub last_receive_us: Option<i64>,
+    /// Local receipt time of the latest decoded WebAPI frame for this session.
+    pub liveness_us: Option<i64>,
     pub bbo_receive_us: Option<i64>,
     pub dom_receive_us: Option<i64>,
     pub trade_gap_from_us: Option<i64>,
+    pub bbo_digest: [u8; 16],
+    pub price_scale_bits: Option<u64>,
 }
 
 impl<'a> CqgMarketDataMsg<'a> {
@@ -95,7 +99,7 @@ impl<'a> CqgMarketDataMsg<'a> {
         }
         for time in [
             self.last_source_us,
-            self.last_receive_us,
+            self.liveness_us,
             self.bbo_receive_us,
             self.dom_receive_us,
             self.trade_gap_from_us,
@@ -103,7 +107,22 @@ impl<'a> CqgMarketDataMsg<'a> {
             out.put_i64_le(time.unwrap_or(i64::MIN));
         }
         out.put_slice(self.symbol.as_bytes());
+        out.put_bytes(0, CQG_MD_SYMBOL_BYTES - self.symbol.len());
+        out.put_slice(&self.bbo_digest);
+        out.put_u64_le(self.price_scale_bits.unwrap_or(0));
         Ok(bytes)
+    }
+
+    /// Recover the symbol only when the sample identifies the current layout.
+    pub fn symbol_from_header(bytes: &'a [u8]) -> Option<&'a str> {
+        if bytes.get(..2)? != VERSION.to_le_bytes() {
+            return None;
+        }
+        let len = usize::from(*bytes.get(3)?);
+        if !(1..=CQG_MD_SYMBOL_BYTES).contains(&len) {
+            return None;
+        }
+        std::str::from_utf8(bytes.get(128..128 + len)?).ok()
     }
 
     pub fn from_bytes(mut bytes: &'a [u8]) -> Result<Self> {
@@ -145,7 +164,7 @@ impl<'a> CqgMarketDataMsg<'a> {
         };
         let optional_time = |value| (value != i64::MIN).then_some(value);
         let last_source_us = optional_time(bytes.get_i64_le());
-        let last_receive_us = optional_time(bytes.get_i64_le());
+        let liveness_us = optional_time(bytes.get_i64_le());
         let bbo_receive_us = optional_time(bytes.get_i64_le());
         let dom_receive_us = optional_time(bytes.get_i64_le());
         let trade_gap_from_us = optional_time(bytes.get_i64_le());
@@ -164,17 +183,42 @@ impl<'a> CqgMarketDataMsg<'a> {
             rules_generation,
             seq,
             last_source_us,
-            last_receive_us,
+            liveness_us,
             bbo_receive_us,
             dom_receive_us,
             trade_gap_from_us,
+            bbo_digest: bytes[CQG_MD_SYMBOL_BYTES..CQG_MD_SYMBOL_BYTES + 16].try_into()?,
+            price_scale_bits: std::num::NonZeroU64::new(u64::from_le_bytes(
+                bytes[CQG_MD_SYMBOL_BYTES + 16..].try_into()?,
+            ))
+            .map(std::num::NonZeroU64::get),
         })
     }
+}
+
+/// Identify the exact AskBidSpreadMsg bytes committed by the control stream.
+pub fn cqg_bbo_digest(payload: &[u8]) -> [u8; 16] {
+    let digest = Sha256::digest(payload);
+    let mut tag = [0; 16];
+    tag.copy_from_slice(&digest[..16]);
+    tag
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cqg_control_rejects_prior_liveness_semantics() {
+        let mut old = [0; CQG_MD_CONTROL_BYTES];
+        old[2..4].copy_from_slice(&[3, 5]);
+        old[128..133].copy_from_slice(b"CLZ26");
+        for version in [1, 2] {
+            old[0] = version;
+            assert!(CqgMarketDataMsg::from_bytes(&old).is_err());
+            assert_eq!(CqgMarketDataMsg::symbol_from_header(&old), None);
+        }
+    }
 
     #[test]
     fn control_round_trip_preserves_unknown_and_explicit_denials() {
@@ -199,17 +243,19 @@ mod tests {
                 depth25: 16,
             },
             last_source_us: Some(0),
-            last_receive_us: Some(1_800_000_000_000_000),
+            liveness_us: Some(1_800_000_000_000_000),
             bbo_receive_us: Some(42),
             dom_receive_us: None,
             trade_gap_from_us: Some(-25),
+            bbo_digest: [7; 16],
+            price_scale_bits: Some(0.01_f64.to_bits()),
         };
         let mut bytes = msg.to_bytes().unwrap();
-        assert_eq!(&bytes[..8], &[1, 0, 8, 5, 65, 0, 3, 2]);
+        assert_eq!(&bytes[..8], &[3, 0, 8, 5, 65, 0, 3, 2]);
         assert_eq!(&bytes[128..133], b"CLZ26");
         assert_eq!(CqgMarketDataMsg::from_bytes(&bytes).unwrap(), msg);
-        assert!(CqgMarketDataMsg::from_bytes(&bytes[..207]).is_err());
-        bytes[0] = 2;
+        assert!(CqgMarketDataMsg::from_bytes(&bytes[..CQG_MD_CONTROL_BYTES - 1]).is_err());
+        bytes[0] = 1;
         assert!(CqgMarketDataMsg::from_bytes(&bytes).is_err());
     }
 }

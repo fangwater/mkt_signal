@@ -1,7 +1,13 @@
+use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::Duration;
 
-use anyhow::{bail, Context, Result};
+use anyhow::{bail, ensure, Context, Result};
+use cqg::{
+    contract::ContractKey,
+    price::{ExactPrice, PriceGrid, PriceScale},
+    proto::metadata_2::TickSizeByPrice,
+};
 use log::{info, warn};
 use order_common::TradingVenue;
 use runtime_common::exchange::Exchange;
@@ -30,12 +36,12 @@ struct ManagerMarketRule {
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct ManagerMarketRulesSnapshot {
+struct ManagerMarketRulesSnapshot<T = ManagerMarketRule> {
     venue: String,
     execution_backend: String,
     portfolio_id: Option<String>,
     fetched_at_us: i64,
-    symbols: BTreeMap<String, ManagerMarketRule>,
+    symbols: BTreeMap<String, T>,
 }
 
 pub struct ManagerMarketRulesReloader {
@@ -48,16 +54,18 @@ pub struct ManagerMarketRulesReloader {
 
 impl ManagerMarketRulesReloader {
     pub async fn connect(redis: RedisSettings, venue: TradingVenue) -> Result<Self> {
-        if !matches!(
-            venue,
-            TradingVenue::BinanceFutures
-                | TradingVenue::BinanceCoinFutures
-                | TradingVenue::OkexFutures
-                | TradingVenue::BinanceMargin
-                | TradingVenue::OkexMargin
-                | TradingVenue::BybitFutures
-                | TradingVenue::BitgetFutures
-        ) {
+        if !venue.is_cqg()
+            && !matches!(
+                venue,
+                TradingVenue::BinanceFutures
+                    | TradingVenue::BinanceCoinFutures
+                    | TradingVenue::OkexFutures
+                    | TradingVenue::BinanceMargin
+                    | TradingVenue::OkexMargin
+                    | TradingVenue::BybitFutures
+                    | TradingVenue::BitgetFutures
+            )
+        {
             bail!("Manager market-rules cache does not support venue {venue:?}");
         }
         let exchange =
@@ -91,6 +99,15 @@ impl ManagerMarketRulesReloader {
     /// Validate the Manager-owned cache before any startup cancellation or leverage writes.
     pub async fn verify_startup(redis: RedisSettings, venue: TradingVenue) -> Result<()> {
         let mut reloader = Self::connect(redis, venue).await?;
+        if venue.is_cqg() {
+            let snapshot = reloader
+                .client
+                .get_json::<ManagerMarketRulesSnapshot<serde_json::Value>>(MARKET_RULES_KEY)
+                .await?
+                .context("Manager market-rules cache is required before Exec startup")?;
+            snapshot.validate_provenance(venue, reloader.backend, None)?;
+            return snapshot.validate_startup_time(runtime_common::time_util::get_timestamp_us());
+        }
         let snapshot = reloader
             .client
             .get_json::<ManagerMarketRulesSnapshot>(MARKET_RULES_KEY)
@@ -103,6 +120,9 @@ impl ManagerMarketRulesReloader {
     }
 
     pub async fn reload(&mut self) -> Result<bool> {
+        if self.venue.is_cqg() {
+            return self.reload_cqg().await;
+        }
         let Some(snapshot) = self
             .client
             .get_json::<ManagerMarketRulesSnapshot>(MARKET_RULES_KEY)
@@ -143,6 +163,38 @@ impl ManagerMarketRulesReloader {
         Ok(true)
     }
 
+    async fn reload_cqg(&mut self) -> Result<bool> {
+        let Some(snapshot) = self
+            .client
+            .get_json::<ManagerMarketRulesSnapshot<serde_json::Value>>(MARKET_RULES_KEY)
+            .await
+            .with_context(|| format!("load Redis key {MARKET_RULES_KEY}"))?
+        else {
+            return Ok(false);
+        };
+        snapshot.validate_provenance(self.venue, self.backend, None)?;
+        ensure!(
+            snapshot.fetched_at_us > 0,
+            "invalid CQG rule snapshot timestamp"
+        );
+        if snapshot.fetched_at_us == self.last_fetched_at_us {
+            return Ok(false);
+        }
+        ensure!(
+            snapshot.fetched_at_us > self.last_fetched_at_us,
+            "CQG rule snapshot timestamp moved backwards"
+        );
+        let rules = snapshot.cqg_rules(self.venue);
+        let count = rules.len();
+        CQG_MARKET_RULES.with(|tables| tables.borrow_mut().insert(self.venue, rules));
+        self.last_fetched_at_us = snapshot.fetched_at_us;
+        info!(
+            "CQG market-rules snapshot applied: venue={:?} fetched_at_us={} symbols={count}",
+            self.venue, snapshot.fetched_at_us
+        );
+        Ok(true)
+    }
+
     pub fn spawn(mut self, interval: Duration) {
         tokio::task::spawn_local(async move {
             let mut timer = tokio::time::interval(interval);
@@ -159,7 +211,7 @@ impl ManagerMarketRulesReloader {
     }
 }
 
-impl ManagerMarketRulesSnapshot {
+impl<T> ManagerMarketRulesSnapshot<T> {
     fn validate_startup_time(&self, now_us: i64) -> Result<()> {
         let age = now_us.saturating_sub(self.fetched_at_us);
         anyhow::ensure!(
@@ -203,6 +255,9 @@ impl ManagerMarketRulesSnapshot {
         }
         Ok(())
     }
+}
+
+impl ManagerMarketRulesSnapshot {
     fn into_tables(
         &self,
         expected_venue: TradingVenue,
@@ -322,9 +377,200 @@ fn positive_decimal(symbol: &str, field: &str, value: &str) -> Result<f64> {
     Ok(parsed)
 }
 
+thread_local! {
+    static CQG_MARKET_RULES: RefCell<HashMap<TradingVenue, HashMap<String, CqgMarketRule>>> =
+        RefCell::default();
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CqgListingStatus {
+    Trading,
+    Inactive,
+    Expired,
+}
+
+#[derive(Debug, Clone)]
+pub struct CqgMarketRule {
+    pub status: CqgListingStatus,
+    pub expires_at_us: i64,
+    pub trade_size_increment: u64,
+    pub max_order_qty: u64,
+    pub quote_currency: String,
+    pub amount_multiplier: f64,
+    pub prices: PriceGrid,
+}
+
+impl CqgMarketRule {
+    pub fn is_tradable(&self, now_us: i64) -> bool {
+        self.status == CqgListingStatus::Trading && now_us < self.expires_at_us
+    }
+}
+
+pub fn cqg_market_rule(venue: TradingVenue, symbol: &str) -> Option<CqgMarketRule> {
+    CQG_MARKET_RULES.with(|tables| tables.borrow().get(&venue)?.get(symbol).cloned())
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawCqgMarketRule {
+    status: CqgListingStatus,
+    expires_at_us: i64,
+    trade_size_increment: u64,
+    max_order_qty: u64,
+    quote_currency: String,
+    amount_multiplier: String,
+    correct_price_scale: String,
+    tick_size: String,
+    tick_value: String,
+    tick_sizes_by_price: Vec<RawCqgTickBand>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawCqgTickBand {
+    boundary_price: String,
+    tick_size: String,
+    tick_value: String,
+}
+
+impl RawCqgMarketRule {
+    fn validate(self) -> Result<CqgMarketRule> {
+        let decimal = ExactPrice::parse_roundtrip_decimal;
+        let amount_multiplier = decimal(&self.amount_multiplier)?;
+        ensure!(
+            self.expires_at_us > 0
+                && amount_multiplier > 0.0
+                && self.trade_size_increment > 0
+                && self.max_order_qty <= 1 << 53
+                && self.max_order_qty >= self.trade_size_increment
+                && self.max_order_qty.is_multiple_of(self.trade_size_increment),
+            "invalid CQG expiry, amount multiplier or order quantity bounds"
+        );
+        ensure!(
+            self.quote_currency.len() == 3
+                && self.quote_currency.bytes().all(|b| b.is_ascii_uppercase()),
+            "invalid CQG quote currency"
+        );
+        let tick_size = decimal(&self.tick_size)?;
+        let tick_value = decimal(&self.tick_value)?;
+        ensure!(tick_value > 0.0, "invalid CQG tick value");
+        let mut variable = Vec::with_capacity(self.tick_sizes_by_price.len());
+        for band in &self.tick_sizes_by_price {
+            let tick_value = decimal(&band.tick_value)?;
+            ensure!(tick_value > 0.0, "invalid CQG tick band value");
+            variable.push(TickSizeByPrice {
+                boundary_price: decimal(&band.boundary_price)?,
+                tick_size: decimal(&band.tick_size)?,
+                tick_value,
+            });
+        }
+        let prices = PriceGrid::new(
+            PriceScale::new(decimal(&self.correct_price_scale)?)?,
+            tick_size,
+            tick_value,
+            &variable,
+        )?;
+        ensure!(
+            prices.validates_amount_multiplier(amount_multiplier)?,
+            "CQG amount multiplier disagrees with the tick money value"
+        );
+        Ok(CqgMarketRule {
+            status: self.status,
+            expires_at_us: self.expires_at_us,
+            trade_size_increment: self.trade_size_increment,
+            max_order_qty: self.max_order_qty,
+            quote_currency: self.quote_currency,
+            amount_multiplier,
+            prices,
+        })
+    }
+}
+
+impl ManagerMarketRulesSnapshot<serde_json::Value> {
+    fn cqg_rules(&self, venue: TradingVenue) -> HashMap<String, CqgMarketRule> {
+        self.symbols.iter().filter_map(|(symbol, row)| {
+            let rule = (|| -> Result<CqgMarketRule> {
+                ContractKey::new(venue, symbol)?;
+                let raw: RawCqgMarketRule = serde_json::from_value(row.clone())?;
+                raw.validate()
+            })();
+            match rule {
+                Ok(rule) => Some((symbol.clone(), rule)),
+                Err(error) => {
+                    warn!("CQG Manager rule unavailable: venue={venue:?} symbol={symbol} error={error:#}");
+                    None
+                }
+            }
+        }).collect()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cqg_manager_rule_snapshot_isolates_missing_and_invalid_symbols() {
+        let venue = TradingVenue::CmeFutures;
+        let rule = serde_json::json!({
+            "status": "trading",
+            "expires_at_us": 1000,
+            "quote_currency": "USD",
+            "trade_size_increment": 2,
+            "max_order_qty": 10,
+            "amount_multiplier": "50",
+            "correct_price_scale": "0.25",
+            "tick_size": "0.25",
+            "tick_value": "12.5",
+            "tick_sizes_by_price": [
+                {"boundary_price": "0", "tick_size": "0.25", "tick_value": "12.5"},
+                {"boundary_price": "10", "tick_size": "0.5", "tick_value": "25"}
+            ]
+        });
+        let mut invalid = rule.clone();
+        invalid["trade_size_increment"] = serde_json::json!(1.5);
+        let mut inconsistent = rule.clone();
+        inconsistent["amount_multiplier"] = serde_json::json!("51");
+        let mut inactive = rule.clone();
+        inactive["status"] = serde_json::json!("inactive");
+        let mut snapshot: ManagerMarketRulesSnapshot<serde_json::Value> =
+            serde_json::from_value(serde_json::json!({
+                "venue": "cme-futures",
+                "execution_backend": "native",
+                "fetched_at_us": 100,
+                "symbols": {
+                    "EP-Z26": rule,
+                    "EPH27": invalid,
+                    "EPU27": inconsistent,
+                    "EPM27": inactive
+                }
+            }))
+            .unwrap();
+        assert!(snapshot
+            .validate_provenance(venue, ExecBackend::Native, None)
+            .is_ok());
+        assert!(snapshot
+            .validate_provenance(TradingVenue::ComexFutures, ExecBackend::Native, None)
+            .is_err());
+        let rules = snapshot.cqg_rules(venue);
+        let active = &rules["EP-Z26"];
+        assert!(active.is_tradable(999));
+        assert!(!active.is_tradable(1000));
+        assert!(!rules["EPM27"].is_tradable(999));
+        assert!(!rules.contains_key("EPH27"));
+        assert!(!rules.contains_key("EPU27"));
+        assert!(!rules.contains_key("EPZ27"));
+        assert_eq!(active.quote_currency, "USD");
+        assert!(active.prices.validate_scaled(-1).is_ok());
+        assert!(active.prices.validate_scaled(41).is_err());
+        assert!(active.prices.validate_scaled(42).is_ok());
+
+        snapshot.symbols.remove("EP-Z26");
+        let replacement = snapshot.cqg_rules(venue);
+        assert!(!replacement.contains_key("EP-Z26"));
+        assert!(replacement.contains_key("EPM27"));
+    }
 
     #[test]
     fn uta_cache_has_native_statuses_and_usdt_base_units() {

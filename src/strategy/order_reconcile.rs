@@ -99,6 +99,35 @@ mod tests {
     use order_common::{TradeEngineResponseMessage, TradeRequestType, TradingVenue};
 
     #[test]
+    fn cqg_watchdogs_query_unknown_actions_only() {
+        use order_common::trade_error_code::{
+            ACTION_RESULT_UNKNOWN, CQG_ACTION_NOT_SENT, CQG_CANCEL_NOT_EFFECTIVE,
+        };
+        let cancel = |code, status| {
+            TradeEngineResponseMessage::new(
+                status,
+                TradeRequestType::CqgCancelOrder as u32,
+                symbol_utils::Exchange::Cqg as u32,
+                7,
+                code,
+            )
+        };
+        let reason = PendingOrderQueryReason::CancelWatchdog;
+        assert_eq!(
+            ambiguous_action_query_reason(&cancel(ACTION_RESULT_UNKNOWN, 504), reason),
+            Some(reason)
+        );
+        assert_eq!(
+            ambiguous_action_query_reason(&cancel(CQG_ACTION_NOT_SENT, 503), reason),
+            None
+        );
+        assert_eq!(
+            ambiguous_action_query_reason(&cancel(CQG_CANCEL_NOT_EFFECTIVE, 409), reason),
+            None
+        );
+    }
+
+    #[test]
     fn monotonic_cumulative_fill_keeps_local_value_on_rollback() {
         assert!((monotonic_cumulative_fill(4.2, 0.0) - 4.2).abs() < 1e-12);
     }

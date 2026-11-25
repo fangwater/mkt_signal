@@ -17,6 +17,15 @@ pub fn build_order_query_request(
     lookup_client_order_id: i64,
 ) -> Result<(String, bytes::Bytes), String> {
     let exchange = order.venue.trade_engine_exchange().to_string();
+    if order.venue.is_cqg() {
+        let params =
+            crate::pre_trade::cqg_routing::order_query_params(order, lookup_client_order_id)
+                .map_err(|error| format!("{error:#}"))?;
+        let request = params
+            .prepare_query(get_timestamp_us(), request_query_id)
+            .map_err(|error| format!("{error:#}"))?;
+        return Ok((exchange, request));
+    }
     let exchange_order_id = order.exchange_order_id.filter(|&id| id > 0);
 
     let req_type = match order.venue {
@@ -151,6 +160,27 @@ pub fn build_order_query_request(
 
     let req = GenericQueryRequest::create(req_type, get_timestamp_us(), request_query_id, params);
     Ok((exchange, req.to_bytes()))
+}
+
+pub(crate) fn build_cqg_orphan_fact_query(order: &Order) -> Result<(String, bytes::Bytes), String> {
+    let params = crate::pre_trade::cqg_routing::order_query_params(order, order.client_order_id)
+        .map_err(|error| format!("{error:#}"))?;
+    let Some(order_id) = params.order_id else {
+        return build_order_query_request(order, order.client_order_id, order.client_order_id);
+    };
+    let status = trade_engine::cqg_ws::StatusParams {
+        account_id: params.account_id,
+        contract: params.contract,
+        order_id,
+    };
+    let body = serde_json::to_vec(&status).map_err(|error| error.to_string())?;
+    let request = GenericQueryRequest::create(
+        QueryRequestType::CqgOrderStatus,
+        get_timestamp_us(),
+        order.client_order_id,
+        body.into(),
+    );
+    Ok(("cqg".into(), request.to_bytes()))
 }
 
 fn hyperliquid_order_status_query_bytes(
