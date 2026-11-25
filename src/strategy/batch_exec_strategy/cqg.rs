@@ -1,5 +1,6 @@
 //! CQG Batch/taker runs one execution lane per native contract. Demand and
 //! attribution remain strategy-scoped while all orders use the account net.
+mod observation;
 mod risk;
 mod targets;
 
@@ -21,6 +22,7 @@ use persist_common::record_extension::{CqgExtension, RecordExtension};
 use persist_common::{FillLiquidity, UnifiedOrderRecord, UNIFORM_ORDER_TYPE_INTERNAL_CROSS};
 use runtime_common::{redis_client::RedisSettings, time_util::get_timestamp_us};
 use trade_signal::MktChannel;
+use viz_common::cqg_exec::PURCHASING_POWER;
 
 use crate::{
     pre_trade::{
@@ -46,8 +48,6 @@ const CLOSED_ORDER_LIMIT: usize = 256;
 const ORDER_ATTRIBUTION_LIMIT: usize = 256;
 const BASELINE_FILL_LIMIT: usize = 1024;
 const LOG_INTERVAL_US: i64 = 60 * SECOND;
-// AccountSummaryStatus.purchasing_power.
-const PURCHASING_POWER: u32 = 8;
 
 thread_local! {
     static EXEC: RefCell<Option<Exec>> = const { RefCell::new(None) };
@@ -204,9 +204,16 @@ struct Contract {
     funds_at: i64,
     spent_contracts: u64,
     last_fill_received_us: i64,
-    last_message: Option<(String, i64, u64)>,
+    last_message: Option<DecisionLog>,
     ledger_fault: bool,
     reconcile_after_us: i64,
+}
+
+struct DecisionLog {
+    reason: String,
+    code: &'static str,
+    logged_us: i64,
+    suppressed: u64,
 }
 
 struct LocalOrder {
@@ -318,20 +325,26 @@ impl Contract {
     }
 
     fn log(&mut self, symbol: &str, now: i64, reason: &str, context: impl std::fmt::Display) {
-        let suppressed = if let Some((last, at, suppressed)) = &mut self.last_message {
-            if last == reason && now.saturating_sub(*at) < LOG_INTERVAL_US {
-                *suppressed = suppressed.saturating_add(1);
+        let suppressed = if let Some(last) = &mut self.last_message {
+            if last.reason == reason && now.saturating_sub(last.logged_us) < LOG_INTERVAL_US {
+                last.suppressed = last.suppressed.saturating_add(1);
                 return;
             }
-            *suppressed
+            last.suppressed
         } else {
             0
         };
         let target = self.target();
         let position = self.position.net;
         let delta = position.map(|position| target - i128::from(position));
-        info!("CQG Batch decision symbol={symbol} target={target} position={position:?} delta={delta:?} reason={reason} {context} suppressed={suppressed}");
-        self.last_message = Some((reason.to_owned(), now, 0));
+        let code = decision_reason_code(reason);
+        info!("CQG Batch decision symbol={symbol} target={target} position={position:?} delta={delta:?} reason_code={code} reason={reason} {context} suppressed={suppressed}");
+        self.last_message = Some(DecisionLog {
+            reason: reason.to_owned(),
+            code,
+            logged_us: now,
+            suppressed: 0,
+        });
     }
 
     fn observe_position(
@@ -379,6 +392,48 @@ impl Contract {
             warn!("CQG position reconciliation symbol={symbol} mismatch={} expected={:?} observed={observation:?}", self.position.mismatch, self.position.net);
         }
         false
+    }
+}
+
+// The decision messages predate Viz and are also used for log suppression.
+// Normalize the two messages that carry changing deadlines to stable codes.
+fn decision_reason_code(reason: &str) -> &'static str {
+    match reason {
+        "place FAK" => "place_fak",
+        "FAK IPC dispatch deferred" | "local dispatch deferred" => "dispatch_deferred",
+        "ORDERS stream is not Ready" => "orders_not_ready",
+        "no verified position baseline" => "position_baseline_missing",
+        "local FAK still reserves outstanding quantity" => "local_order_pending",
+        "target reached" => "target_reached",
+        "target covered by factual position and outstanding risk" => "target_covered",
+        "Manager contract rules unavailable" => "contract_rules_missing",
+        "contract inactive or expired" => "contract_inactive",
+        "market control unavailable" => "market_control_missing",
+        "unchanged quote after FAK with no fill" => "no_fill_backoff",
+        "wait for the reducing leg to settle before crossing zero" => "reducing_leg_pending",
+        "verified position unavailable for expansion" => "position_not_verified",
+        "unconfirmed order facts block expansion" => "order_facts_unconfirmed",
+        "worst-case existing position exceeds position cap" => "position_cap",
+        "margin per contract or budget unavailable" => "margin_config_missing",
+        "margin and quote currencies disagree" => "margin_currency_mismatch",
+        "purchasing power in quote currency unavailable" => "purchasing_power_unavailable",
+        "size, position or margin cap leaves less than one order increment" => {
+            "below_order_increment"
+        }
+        "market denies PLACE or matching" => "market_denies_place",
+        "execution quote stale or unavailable" | "execution quote expired" => "quote_unavailable",
+        "quote scale unavailable" | "quote and Manager price scales disagree" => {
+            "quote_scale_mismatch"
+        }
+        "CQG confirmed price band is missing or expired"
+        | "CQG price band and slippage leave no marketable tick" => "price_band_unavailable",
+        message if message.starts_with("venue rejection backoff until ") => {
+            "venue_rejection_backoff"
+        }
+        message if message.starts_with("CQG ") && message.contains(" deferred until ") => {
+            "venue_rate_backoff"
+        }
+        _ => "decision_error",
     }
 }
 
@@ -455,6 +510,7 @@ impl Exec {
 pub async fn run(venue: TradingVenue, redis: RedisSettings, interval: Duration) -> Result<()> {
     let config = Config::load(venue)?;
     EXEC.with(|owner| *owner.borrow_mut() = Some(Exec::new(venue, config)));
+    let observation_task = observation::start();
     let task = tokio::task::spawn_local(targets::reload_manager(venue, redis, interval));
     let mut task = task;
     let mut clock = tokio::time::interval(Duration::from_millis(10));
@@ -472,6 +528,9 @@ pub async fn run(venue: TradingVenue, redis: RedisSettings, interval: Duration) 
         }
     };
     task.abort();
+    if let Some(observation_task) = observation_task {
+        observation_task.abort();
+    }
     EXEC.with(|owner| *owner.borrow_mut() = None);
     result
 }

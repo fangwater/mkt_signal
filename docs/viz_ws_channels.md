@@ -168,3 +168,41 @@ pre-trade 的 `servers.namespaces`。同时必须配置 `venue`，且一个 Exec
 U 本位和币本位分别使用独立页面，币本位数量按结算币展示，`*_usdt` 金额字段在
 币本位中表示 USD 等值。统一账户的权益与风险包含共享抵押资产，仓位名义价值
 仅包含该实例所属市场。
+
+### 6. CQG Exec 观察 `exec_cqg_observation`
+
+CQG Exec 的四个 venue 使用专用页面与 IPC 服务
+`<namespace>/viz_pubs/exec_cqg_observation`。状态、风险和诊断随同一帧进入 `/ws`
+与 `/snapshot`。示例配置中的账户 ID 必须匹配发布进程的 `CQG_ACCOUNT_ID`；
+WebSocket 不包含该 ID。
+
+```toml
+[[servers]]
+
+[servers.pre_trade]
+enabled = false
+
+[servers.exec_pre_trade]
+enabled = true
+namespace = "example_cqg_exec"
+venue = "cme-futures" # 或 cbot-futures、nymex-futures、comex-futures
+cqg_account_id = 42
+```
+
+| WS 路径 | 字段与语义 |
+| --- | --- |
+| 顶层 | `type`、`namespace`、`venue`、采集 `ts_ms`、`stale_after_ms`、`source_state`、`entry`。等待源为 `waiting_for_source` 且 `entry=null`，有效帧为 `live`，失效为 `stale`。 |
+| `entry` | `observed_us`、`publisher_epoch`、`sequence`、`state`、`risk`。epoch、序号及流代次以十进制字符串表示。 |
+| `entry.state` | `quantity_unit=contracts`（张）、`orders_stream` / `positions_stream`（`state`、`generation`）、`contracts_truncated`、`contracts[]`。两条流独立取 `unknown`、`loading`、`ready`、`stale`。 |
+| `contracts[]` | 原生交割月 `symbol`、`quote_currency`、汇总 `target_contracts`（十进制字符串；没有目标或超过 256 个策略目标时为空）、`position`、`strategies[]`、`unallocated_contracts`。策略行包含名称、可空目标和整数账本净仓。 |
+| `position` | `state` 为 `verified`、`unknown` 或 `stale`。仅 `verified` 有整数 `net_contracts` 与 `observed_us`。其中 `net_contracts=0` 是确认零仓。 |
+| 合约诊断 | `orders[]` 保留 `client_id` / `public_id`（可空十进制字符串）、方向、状态、潜在数量 `potential_contracts`、`unconfirmed`。另有 `decision_code` / `decision_reason` / `decision_us`、`place_backoff_ms` / `cancel_backoff_ms`、`reconciliation`、订单与策略截断标记。 |
+| `market` | 缺控制帧时为 `null`。已知动作及允许动作各为一组位图（`1=PLACE`、`2=CANCEL`、`4=MODIFY`、`8=MATCHING`）。另有行情 epoch / 代次 / 规则代次、`liveness_age_ms` / `liveness_deadline_us`、`bbo_usable`。动作位表达柜台控制状态，BBO 布尔值以采集时刻为准，表达至少一个方向能用该盘口形成限价；客户端用 `liveness_deadline_us` 判断回放后的时效。 |
+| `entry.risk` | `funds_state`（`unknown`、`stale`、`absent`、`observed`）、`funds_observed_us`、`funds_currency`、`funds_fields`（最多 64 个原生字段）、`funds_fields_truncated`。当前字段 6、7、8、9、15、40 以原币计价，字段 4 可报告币种被清除或失败。字段内容为 `{state,value}`，`state` 取 `value`、`cleared`、`failed`，后两者的 `value=null`。缺字段表示未知。 |
+| USD 风险 | `usd_purchasing_power` 和 `usd_notionals` 只使用已证实为 USD 的数值。现有 `*_notional_usdt` 名称在此表示 USD，同一帧给出多、空、净、总四项。覆盖不足则为空。没有当前权益时 `equity_usdt`、`leverage` 为空。 |
+
+Viz 只接收绑定账户、挂牌所、当前注册的发布端，拒绝倒退的观测时间、epoch 或同 epoch 序号。
+发布者离开或采集超过 5 秒会推送失效帧，保留最近合约行与账本用于诊断，同时将仓位与资金
+标为失效并清空 USD 风险值。重连立即回放最新完整帧，慢客户端丢过中间帧时重新回放最新帧。
+单帧发送超过 2 秒的连接会断开。CQG 页面实时显示链路与采集时间，资金保留自己的
+采集时间。自定义 WebSocket 路径可通过页面查询参数 `?ws=/custom-ws` 指定。

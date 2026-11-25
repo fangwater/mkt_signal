@@ -113,6 +113,9 @@ pub fn spawn_exec_pre_trade_resample_listeners_with_cfg(
     );
 
     let venue = runtime_common::exec_market::parse_venue(&exec.venue)?;
+    if venue.is_cqg() {
+        return crate::cqg_exec::spawn(hub, namespace, venue, exec.cqg_account_id()?);
+    }
     spawn_exec_state_listener(hub.clone(), namespace, venue)?;
     spawn_exec_risk_listener(hub.clone(), namespace, venue)?;
     if venue == order_common::TradingVenue::BinanceCoinFutures {

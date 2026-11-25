@@ -99,6 +99,10 @@ impl Config {
         }
     }
 
+    pub(super) fn configured_symbols(&self) -> impl Iterator<Item = &str> {
+        self.contracts.keys().map(String::as_str)
+    }
+
     pub(super) fn margin(&self, symbol: &str) -> Option<&Margin> {
         self.contracts.get(symbol)?.margin.as_ref()
     }
@@ -296,7 +300,7 @@ fn funded_contracts(amount: f64, per_contract: f64) -> i128 {
     i128::from(count - i64::from(count as f64 * per_contract > amount && count > 0))
 }
 
-fn marketable_limit(
+pub(super) fn marketable_limit(
     rule: &CqgMarketRule,
     quote: Quote,
     side: Side,

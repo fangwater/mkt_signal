@@ -116,6 +116,7 @@ pub(crate) struct KnownOrder {
 struct OrderBook {
     readiness: CqgOrdersReadiness,
     session: Option<String>,
+    generation: u64,
     sequence: u64,
     continuous: bool,
     known: HashMap<i64, KnownOrder>,
@@ -264,8 +265,44 @@ impl CqgAccount {
         self.funds.clone()
     }
 
+    pub(crate) fn funds_observation(&self) -> &CqgFunds {
+        &self.funds
+    }
+
     pub(crate) fn orders_readiness(&self) -> CqgOrdersReadiness {
         self.orders.readiness
+    }
+
+    pub(crate) fn observation_streams(
+        &self,
+    ) -> (viz_common::cqg_exec::Stream, viz_common::cqg_exec::Stream) {
+        use viz_common::cqg_exec::{Stream, StreamState};
+        let orders = Stream {
+            state: match self.orders.readiness {
+                CqgOrdersReadiness::Unknown => StreamState::Unknown,
+                CqgOrdersReadiness::Loading => StreamState::Loading,
+                CqgOrdersReadiness::Ready => StreamState::Ready,
+                CqgOrdersReadiness::Stale => StreamState::Stale,
+            },
+            generation: self.orders.generation,
+        };
+        let positions = Stream {
+            state: if self.positions.snapshot.is_some() {
+                StreamState::Loading
+            } else if self.positions.live.is_some() {
+                StreamState::Ready
+            } else if self.positions.stale {
+                StreamState::Stale
+            } else {
+                StreamState::Unknown
+            },
+            generation: self.positions.generation,
+        };
+        (orders, positions)
+    }
+
+    pub(crate) fn missing_position_is_zero(&self) -> bool {
+        self.positions.missing_zero_at.is_some()
     }
 
     pub(crate) fn known_order(&self, public_id: i64) -> Option<&KnownOrder> {
@@ -621,6 +658,7 @@ impl CqgAccount {
                             *account_id == self.id && !session.is_empty(),
                             "invalid CQG Loading marker"
                         );
+                        self.orders.generation = self.orders.generation.saturating_add(1);
                         self.orders.session = Some(session.clone());
                         self.orders.continuous = true;
                         self.orders.readiness = CqgOrdersReadiness::Loading;

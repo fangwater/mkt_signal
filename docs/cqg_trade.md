@@ -410,7 +410,52 @@ CQG `RealTimeMarketData` 在订阅后给出首个快照，后续增量只携带�
 
 证据经现有 [`persist_channel.rs`](../src/pre_trade/persist_channel.rs) 写出。`try_publish_uniform_order` 可报告错误，`publish_trade_update` 当前只告警或跳过。CQG 复用同一个 serializer 与 publisher，在调用处使用可返回错误的发布入口。首次错误锁定该执行环境的证据故障，退出 pre_trade，保留已发挂单事实由恢复路径对账。日志覆盖目标、动作前决定、撤改单状态、原生拒绝、延后、未确认定论与重启。沿用 crypto [exec_logging.md](exec_logging.md) 的进程日志和关联字段。persist_manager 的订单/成交日志从已有订阅解码打印，Exec 的决策和 WSS 控制消息在各自 trader 日志中按内部请求 ID 串联。凭据与 token 不出进程，操作日志没有额外 RocksDB 列族。
 
-**观察与导出。** 现有 [`ExecResampleChannel`](../src/pre_trade/exec_resample_channel.rs) 与 [`ExecStrategyStateResampleEntry / ExecAccountRiskResampleEntry`](../crates/viz_common/src/resample.rs) 是 Exec 状态与风险入口。补 `ExecVenue`、解析校验、净仓张数、报价币种、资金币种和单位。 [`viz_server::subscribers`](../crates/viz_server/src/subscribers.rs) 当前按配置 venue 过滤， [`server::exec_dashboard_html`](../crates/viz_server/src/server.rs) 选择币对布局。CQG 页面沿用状态服务，显示交割月、可交易动作、未知/过期、可用资金和不同币种。已验证的 USD 值进入现有 USD 风险展示。 [`parquet.rs`](../crates/persist_manager/src/parquet.rs)、[`read_server.rs`](../crates/persist_manager/src/read_server.rs) 和 [`exporter.rs`](../crates/persist_manager/src/exporter.rs) 识别四个挂牌所，保留稳定合约、原生 ID 与修订，汇总按账户和 venue 分开。Manager 从现有证据接口读取归因，按张数、合约计价和已验证换汇计算 NAV。
+**观察与导出。** [`ExecStrategyStateResampleEntry / ExecAccountRiskResampleEntry`](../crates/viz_common/src/resample.rs)
+保留既有基础记录，CQG 使用 `CQG\0` 魔数后的可选 bincode 扩展承载整数执行状态与同币种风险。
+[`parquet.rs`](../crates/persist_manager/src/parquet.rs)、[`read_server.rs`](../crates/persist_manager/src/read_server.rs)
+和 [`exporter.rs`](../crates/persist_manager/src/exporter.rs) 识别四个挂牌所，保留稳定合约、原生 ID 与修订。
+导出和后续 Manager 归因均按账户和挂牌所隔离。
+
+### 阶段 6b 的执行观察
+
+`exec-pre-trade` 在 CQG 运行路径中每秒采集一次。状态、风险和诊断合成一个完整帧，
+通过 `<IPC_NAMESPACE>/viz_pubs/exec_cqg_observation` 发布。Iceoryx2 使用长度由样本提供的
+`[u8]`、单发布者、2 MiB 样本上限、历史 1 条、订阅缓冲 2 条和安全覆盖。帧是小端固定整数
+bincode 元组 `(source, state_bytes, risk_bytes)`。每个记录的扩展只在 CQG 帧内出现，已有
+crypto 状态、风险的记录布局与发布服务沿用原契约。IPC 服务和发布者在启动时由业务线程创建。
+每秒的 `spawn_local` 定时任务在同一线程直接采集、编码、借用样本并发送。安全覆盖与
+`DiscardSample` 使发送无需等待订阅者；失败只累计并告警。
+
+快照包含当前账户已见持仓、订单、执行合约和本地 Batch 配置中的合约，最多 256 个合约。每合约最多附 24 条策略和
+24 条订单，`__unallocated__` 单列。超限时用 `*_truncated` 标明。
+采集、编码到发送使用 2 ms 软预算，约为 10 ms 执行轮询周期的五分之一。一次发布超过
+预算时，下一次把上限降为本次合约数的一半（向上取整，最少 1），优先保留柜台仓位与
+在途订单。耗时降至 0.5 ms 以内时逐步翻倍恢复，最多 256 个合约。每次只编码一次；
+超预算帧完成后才调整上限。降采样时标记截断，覆盖不全时省略 USD 汇总。
+
+离线 `cargo test --release -p viz_common cqg_exec_encode_timing -- --nocapture --test-threads=1`
+在 AMD EPYC 7642 上对每种合成帧编码 40 次。64 个合约（每个 4 策略、2 订单，57,267 B）
+中位数 61 µs、P95 72 µs。256 个合约（每个 24 策略、24 订单，1,730,355 B）
+中位数 894 µs、P95 971 µs，单次最高 3,638 µs。计时包含记录校验与编码，
+采集和 IPC 复制的开销由运行时软预算一并计入。
+订单合并本地尚未终结的意图和账户流尚有预留风险的事实，保留内部及公开订单 ID；
+本地无确认、需补成交事实和柜台终态仍待仓位覆盖都可以标为 `unconfirmed`。
+净仓只来自 CQG 持仓观察，`verified` + `0` 包括完整快照明确允许按零解释的缺行。
+`unknown` 与 `stale` 的数量均为空。订单代次在 Loading 时推进，持仓代次在完整持仓
+快照提交时推进。重启由观察发布 epoch 区分。
+
+`decision_code`、`decision_reason` 和 `decision_us` 取最近一条 5b Batch 决策日志。
+代码与日志 `reason_code` 相同。动态退避截止时间仍在原日志文字里，页面显示下单与撤单
+剩余毫秒。它们包括当前合约的本地退避、空成交等待和同类 CQG 限流，空成交等待仍受原计划
+与盘口是否变化的约束。对账状态读取同一账本基线、在途事实和持仓核对标记。
+市场动作取 CQG 控制 IPC 的已知位和允许位，链路年龄取最近 WebAPI 帧的本机接收时间。
+盘口可用性检查有效 BBO、新鲜度、价格刻度、挂牌规则与允许动作，并使用执行路径的限价算法验证至少一个方向可出价。
+
+资金按物理账户报告，使用原始 `AccountSummaryStatus` 字段号、原币种和原观察时间。
+价值、清除、计算失败及从未收到分别呈现。可用资金进入 USD 视图要求币种明确为
+`USD` 且字段 8 为有限 `value`。多空名义金额按该挂牌所的已验证净张数、同币种合约乘数和
+经过校验的 BBO 中间价绝对值估算。需要完整仓位覆盖及每笔非零持仓在 USD 下可估值。
+原生资金摘要没有当期权益，权益和杠杆均为空。 [字段与 Viz 配置](viz_ws_channels.md#6-cqg-exec-观察-exec_cqg_observation)
 
 ### 阶段 6a 的字节布局与导出
 

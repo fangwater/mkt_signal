@@ -27,10 +27,13 @@ const CONFIG_PROXY_TIMEOUT: Duration = Duration::from_secs(3);
 const CONFIG_PROXY_BODY_LIMIT: usize = 1_000_000;
 const EXEC_DASHBOARD_HTML: &str = include_str!("../../../docs/exec_pre_trade_dashboard.html");
 const COIN_EXEC_DASHBOARD_HTML: &str = include_str!("../../../web/exec_coin/index.html");
+const CQG_EXEC_DASHBOARD_HTML: &str = include_str!("../../../web/exec_cqg/index.html");
 
 fn exec_dashboard_html(venue: &str) -> Result<&'static str> {
     let venue = runtime_common::exec_market::parse_venue(venue)?;
-    Ok(if venue == order_common::TradingVenue::BinanceCoinFutures {
+    Ok(if venue.is_cqg() {
+        CQG_EXEC_DASHBOARD_HTML
+    } else if venue == order_common::TradingVenue::BinanceCoinFutures {
         COIN_EXEC_DASHBOARD_HTML
     } else {
         EXEC_DASHBOARD_HTML
@@ -109,6 +112,30 @@ impl WsHub {
         self.cache_message(msg);
     }
 
+    pub(crate) fn broadcast_cqg(&self, value: serde_json::Value) {
+        let raw = value.to_string();
+        if let Ok(mut cache) = self.latest.lock() {
+            cache.by_type.insert(
+                viz_common::cqg_exec::CHANNEL.to_owned(),
+                CachedMessage {
+                    raw: raw.clone(),
+                    value,
+                },
+            );
+            cache.ts_ms = get_timestamp_us() / 1000;
+            let _ = self.tx.send(raw);
+        }
+    }
+
+    pub(crate) fn replay_cqg(&self, rx: &mut broadcast::Receiver<String>) -> Option<String> {
+        let cache = self.latest.lock().ok()?;
+        let frame = cache.by_type.get(viz_common::cqg_exec::CHANNEL)?;
+        // A CQG broadcast uses the same lock. Subscribe past all messages
+        // already represented by the snapshot before releasing it.
+        *rx = rx.resubscribe();
+        Some(frame.raw.clone())
+    }
+
     fn snapshot(&self) -> Snapshot {
         let cache = self.latest.lock().ok();
         if let Some(cache) = cache {
@@ -128,7 +155,7 @@ impl WsHub {
         }
     }
 
-    fn latest_messages(&self) -> Vec<String> {
+    pub(crate) fn latest_messages(&self) -> Vec<String> {
         self.latest
             .lock()
             .ok()
@@ -371,7 +398,10 @@ async fn ws_handler(socket: WebSocket, hub: WsHub) {
     let mut rx = hub.tx.subscribe();
     let (mut sender, mut receiver) = socket.split();
 
-    for msg in hub.latest_messages() {
+    let initial = hub
+        .replay_cqg(&mut rx)
+        .map_or_else(|| hub.latest_messages(), |cqg| vec![cqg]);
+    for msg in initial {
         let send_result =
             tokio::time::timeout(WS_SEND_TIMEOUT, sender.send(Message::Text(msg))).await;
         match send_result {
@@ -405,7 +435,18 @@ async fn ws_handler(socket: WebSocket, hub: WsHub) {
                             Ok(Err(_)) | Err(_) => break,
                         }
                     }
-                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(broadcast::error::RecvError::Lagged(_)) => {
+                        if let Some(msg) = hub.replay_cqg(&mut rx) {
+                            let sent = tokio::time::timeout(
+                                WS_SEND_TIMEOUT,
+                                sender.send(Message::Text(msg)),
+                            ).await;
+                            if !matches!(sent, Ok(Ok(()))) {
+                                break;
+                            }
+                        }
+                        continue;
+                    }
                     Err(broadcast::error::RecvError::Closed) => break,
                 }
             }
@@ -437,6 +478,20 @@ mod tests {
         assert!(coin.contains("品种 / 结算币"));
         assert!(!coin.contains("账户权益 USDT"));
         assert!(exec_dashboard_html("binance-margin").is_err());
+    }
+
+    #[test]
+    fn cqg_exec_frontend_is_selected_for_each_listing_venue() {
+        for slug in [
+            "cme-futures",
+            "cbot-futures",
+            "nymex-futures",
+            "comex-futures",
+        ] {
+            assert!(exec_dashboard_html(slug)
+                .unwrap()
+                .contains("CQG Exec 执行监控"));
+        }
     }
 
     #[test]

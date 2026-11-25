@@ -254,6 +254,7 @@ impl ExecResampleChannel {
                 net_notional_usdt,
                 gross_notional_usdt,
                 leverage,
+                cqg: None,
             };
             if Self::publish_encoded(entry.to_bytes()?, publisher, EXEC_RISK_CHANNEL)? {
                 published += 1;

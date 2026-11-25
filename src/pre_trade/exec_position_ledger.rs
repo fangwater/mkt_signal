@@ -279,6 +279,10 @@ impl CqgContractLedger {
         self.0.values().map(|&qty| i128::from(qty)).sum()
     }
 
+    pub(crate) fn positions(&self) -> &BTreeMap<String, i64> {
+        &self.0
+    }
+
     pub(crate) fn reconcile(&mut self, net: i64) -> Result<()> {
         let delta = i64::try_from(i128::from(net) - self.net())?;
         self.apply(&[(CQG_UNALLOCATED.to_owned(), delta)])
