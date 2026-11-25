@@ -85,7 +85,11 @@ pub fn provider_for_venue(venue: TradingVenue) -> Box<dyn DelistScheduleProvider
         | TradingVenue::AsterMargin
         | TradingVenue::HyperliquidMargin
         | TradingVenue::HyperliquidFutures
-        | order_common::domestic_venues!() => Box::new(UnsupportedDelistProvider { venue }),
+        | order_common::domestic_venues!()
+        | TradingVenue::CmeFutures
+        | TradingVenue::CbotFutures
+        | TradingVenue::NymexFutures
+        | TradingVenue::ComexFutures => Box::new(UnsupportedDelistProvider { venue }),
     }
 }
 

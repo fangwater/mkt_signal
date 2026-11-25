@@ -206,7 +206,7 @@ impl MmOpenDecision {
         );
 
         let plan = match build_mm_open_quote_plan(
-            state.open_venue.into(),
+            quote_plan::Venue::try_from(state.open_venue).map_err(anyhow::Error::msg)?,
             symbol,
             open_quote,
             state.resolve_order_amount_u(symbol),

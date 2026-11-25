@@ -276,8 +276,8 @@ pub enum FactorMode {
 }
 
 /// 根据命令行 exchange 映射现货/期货交易场所
-pub fn venue_pair_for_exchange(exchange: Exchange) -> (TradingVenue, TradingVenue) {
-    match exchange {
+pub fn venue_pair_for_exchange(exchange: Exchange) -> anyhow::Result<(TradingVenue, TradingVenue)> {
+    Ok(match exchange {
         Exchange::Binance => (TradingVenue::BinanceMargin, TradingVenue::BinanceFutures),
         Exchange::Okex => (TradingVenue::OkexMargin, TradingVenue::OkexFutures),
         Exchange::Bybit => (TradingVenue::BybitMargin, TradingVenue::BybitFutures),
@@ -287,8 +287,9 @@ pub fn venue_pair_for_exchange(exchange: Exchange) -> (TradingVenue, TradingVenu
             TradingVenue::HyperliquidMargin,
             TradingVenue::HyperliquidFutures,
         ),
+        Exchange::Cqg => anyhow::bail!("CQG has no crypto spot/perpetual pair"),
         Exchange::Aster => (TradingVenue::AsterMargin, TradingVenue::AsterFutures),
-    }
+    })
 }
 
 // ========== 数据结构定义 ==========
@@ -800,5 +801,16 @@ mod tests {
         assert!((normalized[0] - 0.1).abs() < 1e-12);
         assert!((normalized[1] - 0.25).abs() < 1e-12);
         assert!((normalized[2] - 0.3).abs() < 1e-12);
+    }
+}
+
+#[cfg(test)]
+mod cqg_tests {
+    use super::*;
+
+    #[test]
+    fn cqg_has_no_crypto_pair_or_rate_fetcher() {
+        assert!(venue_pair_for_exchange(Exchange::Cqg).is_err());
+        assert!(crate::RateFetcher::init(Exchange::Cqg).is_err());
     }
 }

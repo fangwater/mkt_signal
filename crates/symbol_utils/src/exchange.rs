@@ -12,6 +12,7 @@ pub enum Exchange {
     Gate = 5,
     Hyperliquid = 6,
     Aster = 7,
+    Cqg = 8,
 }
 
 impl Exchange {
@@ -24,6 +25,7 @@ impl Exchange {
             Exchange::Gate => "gate",
             Exchange::Hyperliquid => "hyperliquid",
             Exchange::Aster => "aster",
+            Exchange::Cqg => "cqg",
         }
     }
 
@@ -38,6 +40,7 @@ impl Exchange {
             "gate" => Some(Exchange::Gate),
             "hyperliquid" => Some(Exchange::Hyperliquid),
             "aster" => Some(Exchange::Aster),
+            "cqg" => Some(Exchange::Cqg),
             _ => None,
         }
     }
@@ -52,6 +55,7 @@ impl Exchange {
             5 => Some(Exchange::Gate),
             6 => Some(Exchange::Hyperliquid),
             7 => Some(Exchange::Aster),
+            8 => Some(Exchange::Cqg),
             _ => None,
         }
     }
@@ -65,5 +69,25 @@ impl Exchange {
 impl Display for Exchange {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{}", self.as_str())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cqg_exchange_round_trips() {
+        assert_eq!(Exchange::Cqg.as_str(), "cqg");
+        assert_eq!(Exchange::from_str("cqg"), Some(Exchange::Cqg));
+        assert_eq!(
+            Exchange::from_u8(Exchange::Cqg.to_u8()),
+            Some(Exchange::Cqg)
+        );
+        assert_eq!(serde_json::to_string(&Exchange::Cqg).unwrap(), "\"cqg\"");
+        assert_eq!(
+            serde_json::from_str::<Exchange>("\"cqg\"").unwrap(),
+            Exchange::Cqg
+        );
     }
 }

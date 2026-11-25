@@ -1233,7 +1233,7 @@ impl ArbHedgeStrategy {
         let price_symbol = if self.hedge_venue.is_inverse_futures() {
             normalize_symbol_for_venue(&self.symbol, self.hedge_venue)
         } else {
-            mark_price_lookup_symbol(&self.symbol, mark_price_exchange)
+            mark_price_lookup_symbol(&self.symbol, mark_price_exchange)?
         };
         monitor
             .try_price_table()?

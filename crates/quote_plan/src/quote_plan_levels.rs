@@ -5,6 +5,7 @@ use crate::common::{
     Venue,
 };
 use crate::order_align::{align_order_for_venue, min_qty_symbol_key};
+use order_common::TradingVenue;
 
 #[derive(Debug, Clone, Copy)]
 pub struct QuotePlanLevelSpec {
@@ -38,7 +39,7 @@ pub fn build_quote_plan_levels<T, V>(
 ) -> Result<(f64, f64, Vec<QuotePlanLevel>), String>
 where
     T: MinQtyLookup + ?Sized,
-    V: Into<Venue> + Copy,
+    V: Into<TradingVenue> + Copy,
 {
     build_quote_plan_levels_inner(venue, symbol, order_amount_u, None, specs, table)
 }
@@ -52,7 +53,7 @@ pub fn build_quote_plan_levels_for_base_qty<T, V>(
 ) -> Result<(f64, f64, Vec<QuotePlanLevel>), String>
 where
     T: MinQtyLookup + ?Sized,
-    V: Into<Venue> + Copy,
+    V: Into<TradingVenue> + Copy,
 {
     build_quote_plan_levels_inner(venue, symbol, 0.0, Some(target_base_qty), specs, table)
 }
@@ -67,9 +68,9 @@ fn build_quote_plan_levels_inner<T, V>(
 ) -> Result<(f64, f64, Vec<QuotePlanLevel>), String>
 where
     T: MinQtyLookup + ?Sized,
-    V: Into<Venue> + Copy,
+    V: Into<TradingVenue> + Copy,
 {
-    let venue_qp = venue.into();
+    let venue_qp = Venue::try_from(venue.into())?;
     if symbol.trim().is_empty() {
         return Err("symbol is empty".to_string());
     }

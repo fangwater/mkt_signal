@@ -24,7 +24,7 @@ pub struct BasicExposureEntry {
 #[derive(Debug)]
 pub struct BasicExposureManager {
     exchange: Exchange,
-    symbol_mapper: Box<dyn SymbolMapper>,
+    symbol_mapper: Option<Box<dyn SymbolMapper>>,
     exposures: Vec<BasicExposureEntry>,
     total_equity: f64,
     total_exposure: f64,
@@ -42,7 +42,10 @@ impl BasicExposureManager {
         balance_mgrs: &[&BasicBalanceManager],
         um_mgrs: &[(&BasicUmManager, &MinQtyTable)],
     ) -> Vec<BasicExposureEntry> {
-        let symbol_mapper = crate::pre_trade::symbol_mapper::create_symbol_mapper(exchange);
+        let Some(symbol_mapper) = crate::pre_trade::symbol_mapper::create_symbol_mapper(exchange)
+        else {
+            return Vec::new();
+        };
 
         let mut entries: HashMap<String, BasicExposureEntry> =
             HashMap::with_capacity(balance_mgrs.iter().map(|mgr| mgr.len()).sum());
@@ -72,7 +75,9 @@ impl BasicExposureManager {
                 let Some(base_asset) = symbol_mapper.inst_id_to_base_asset(symbol) else {
                     continue;
                 };
-                let ct_mult = min_qty.contract_multiplier(symbol);
+                let Some(ct_mult) = min_qty.contract_multiplier(symbol) else {
+                    continue;
+                };
                 let entry = entries
                     .entry(base_asset.clone())
                     .or_insert_with_key(|asset| BasicExposureEntry {
@@ -183,13 +188,16 @@ impl BasicExposureManager {
 
     /// 基于标记价格重新估值，更新总权益等 USDT 计价字段
     pub fn revalue_with_price_lookup(&mut self, mut mark_price: impl FnMut(&str) -> Option<f64>) {
+        let Some(symbol_mapper) = self.symbol_mapper.as_ref() else {
+            return;
+        };
         let mut total_spot_value = 0.0;
         let mut total_borrowed_value = 0.0;
         let mut total_interest_value = 0.0;
 
         for entry in &self.exposures {
             let asset = entry.asset.to_uppercase();
-            let symbol = self.symbol_mapper.asset_to_price_symbol(&asset);
+            let symbol = symbol_mapper.asset_to_price_symbol(&asset);
 
             let mark = if asset == "USDT" {
                 1.0

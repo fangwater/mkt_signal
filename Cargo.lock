@@ -975,6 +975,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "cqg"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "chrono",
+ "prost 0.14.6",
+ "prost-build 0.14.6",
+ "prost-types 0.14.6",
+ "protoc-bin-vendored",
+ "symbol_utils",
+]
+
+[[package]]
 name = "crc32fast"
 version = "1.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5678,6 +5691,7 @@ version = "0.1.0"
 dependencies = [
  "clap",
  "serde",
+ "serde_json",
 ]
 
 [[package]]

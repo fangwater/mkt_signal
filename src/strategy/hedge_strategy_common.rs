@@ -17,10 +17,13 @@ pub(crate) fn signed_qty_from_side(side: Side, qty: f64) -> f64 {
     }
 }
 
-pub(crate) fn mark_price_lookup_symbol(symbol: &str, exchange: Exchange) -> String {
-    extract_base_asset(symbol)
-        .map(|base_asset| create_symbol_mapper(exchange).asset_to_price_symbol(&base_asset))
-        .unwrap_or_else(|| symbol.to_uppercase())
+pub(crate) fn mark_price_lookup_symbol(symbol: &str, exchange: Exchange) -> Option<String> {
+    let mapper = create_symbol_mapper(exchange)?;
+    Some(
+        extract_base_asset(symbol)
+            .map(|base_asset| mapper.asset_to_price_symbol(&base_asset))
+            .unwrap_or_else(|| symbol.to_uppercase()),
+    )
 }
 
 pub(crate) fn parse_return_qtl_from_from_key(from_key: &[u8]) -> Option<f64> {

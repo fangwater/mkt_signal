@@ -201,12 +201,18 @@ fn arb_open_is_account_throttle_reducing(
     }
 
     let monitor = MonitorChannel::instance();
-    let open_order_base_qty = monitor
+    let Some(open_order_base_qty) = monitor
         .qty_to_base(opening_venue, opening_symbol, qty)
-        .abs();
-    let hedge_order_base_qty = monitor
+        .map(f64::abs)
+    else {
+        return false;
+    };
+    let Some(hedge_order_base_qty) = monitor
         .qty_to_base(hedging_venue, hedging_symbol, qty)
-        .abs();
+        .map(f64::abs)
+    else {
+        return false;
+    };
     if !(open_order_base_qty.is_finite()
         && open_order_base_qty > 0.0
         && hedge_order_base_qty.is_finite()
@@ -263,9 +269,12 @@ fn arb_open_is_binance_std_um_margin_reducing(
     }
 
     let monitor = MonitorChannel::instance();
-    let hedge_order_base_qty = monitor
+    let Some(hedge_order_base_qty) = monitor
         .qty_to_base(hedging_venue, hedging_symbol, qty)
-        .abs();
+        .map(f64::abs)
+    else {
+        return false;
+    };
     if !(hedge_order_base_qty.is_finite() && hedge_order_base_qty > 0.0) {
         return false;
     }

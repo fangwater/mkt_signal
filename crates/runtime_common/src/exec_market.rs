@@ -5,6 +5,7 @@ use order_common::TradingVenue;
 
 pub fn runtime_venues(venue: TradingVenue, backend: ExecBackend) -> Vec<TradingVenue> {
     match (venue, backend) {
+        (venue, _) if venue.is_cqg() => Vec::new(),
         (TradingVenue::BinanceFutures, ExecBackend::Ltp) => {
             vec![venue, TradingVenue::BinanceMargin]
         }
@@ -19,6 +20,9 @@ pub fn runtime_venues(venue: TradingVenue, backend: ExecBackend) -> Vec<TradingV
 /// Bare asset targets trade the USDT cash pair. Runtime and exchange symbols
 /// retain their quote; venue remains part of every ledger and order identity.
 pub fn runtime_symbol(venue: TradingVenue, symbol: &str) -> String {
+    if venue.is_cqg() {
+        return symbol.to_owned();
+    }
     let symbol = crate::symbol_util::normalize_symbol_for_internal(symbol);
     if venue.is_spot() && !symbol.ends_with("USDT") {
         format!("{symbol}USDT")
@@ -28,6 +32,9 @@ pub fn runtime_symbol(venue: TradingVenue, symbol: &str) -> String {
 }
 
 pub fn target_symbol(venue: TradingVenue, symbol: &str) -> String {
+    if venue.is_cqg() {
+        return symbol.to_owned();
+    }
     let symbol = crate::symbol_util::normalize_symbol_for_internal(symbol);
     if venue.is_spot() {
         symbol.strip_suffix("USDT").unwrap_or(&symbol).to_string()
@@ -71,6 +78,7 @@ pub fn configured_venue() -> Result<Option<TradingVenue>> {
 }
 
 pub fn validate_symbol(venue: TradingVenue, symbol: &str) -> Result<()> {
+    ensure!(!venue.is_cqg(), "CQG Exec is not implemented");
     let normalized = crate::symbol_util::normalize_symbol_for_internal(symbol);
     let valid = match venue {
         TradingVenue::BinanceFutures | TradingVenue::OkexFutures => {

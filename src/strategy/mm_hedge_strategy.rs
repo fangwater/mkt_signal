@@ -348,7 +348,7 @@ impl MarketMakerHedgeStrategy {
 
     fn mark_price(&self) -> Option<f64> {
         let monitor = MonitorChannel::instance();
-        let price_symbol = mark_price_lookup_symbol(&self.symbol, monitor.mark_price_exchange());
+        let price_symbol = mark_price_lookup_symbol(&self.symbol, monitor.mark_price_exchange())?;
         monitor.price_table().borrow().mark_price(&price_symbol)
     }
 
@@ -1938,11 +1938,11 @@ mod tests {
     #[test]
     fn mark_price_lookup_symbol_uses_gate_contract_style() {
         assert_eq!(
-            mark_price_lookup_symbol("SOLUSDT", Exchange::Gate),
+            mark_price_lookup_symbol("SOLUSDT", Exchange::Gate).unwrap(),
             "SOL_USDT"
         );
         assert_eq!(
-            mark_price_lookup_symbol("SOL_USDT", Exchange::Gate),
+            mark_price_lookup_symbol("SOL_USDT", Exchange::Gate).unwrap(),
             "SOL_USDT"
         );
     }
@@ -1950,11 +1950,11 @@ mod tests {
     #[test]
     fn mark_price_lookup_symbol_keeps_internal_style_for_binance_like_exchanges() {
         assert_eq!(
-            mark_price_lookup_symbol("SOLUSDT", Exchange::Binance),
+            mark_price_lookup_symbol("SOLUSDT", Exchange::Binance).unwrap(),
             "SOLUSDT"
         );
         assert_eq!(
-            mark_price_lookup_symbol("SOL_USDT", Exchange::Binance),
+            mark_price_lookup_symbol("SOL_USDT", Exchange::Binance).unwrap(),
             "SOLUSDT"
         );
     }

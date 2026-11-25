@@ -62,7 +62,7 @@ impl ExecBackend {
             } else {
                 if !matches!(
                     key.as_str(),
-                    "binance" | "okex" | "bybit" | "bitget" | "gate" | "hyperliquid"
+                    "binance" | "okex" | "bybit" | "bitget" | "gate" | "hyperliquid" | "cqg"
                 ) {
                     bail!("unknown exchange in execution backend map");
                 }
@@ -72,6 +72,9 @@ impl ExecBackend {
             }
         }
         let backend = specific.or(wildcard).unwrap_or(default);
+        if exchange == Exchange::Cqg && backend == Self::Native {
+            bail!("native CQG execution is not implemented yet");
+        }
         if !backend.supports_exchange(exchange) {
             bail!(
                 "execution backend {} does not support {}",
@@ -91,7 +94,10 @@ impl ExecBackend {
     }
 
     pub fn supports_exchange(self, exchange: Exchange) -> bool {
-        self == Self::Native || matches!(exchange, Exchange::Binance | Exchange::Okex)
+        match self {
+            Self::Native => exchange != Exchange::Cqg,
+            Self::Ltp => matches!(exchange, Exchange::Binance | Exchange::Okex),
+        }
     }
 }
 
@@ -123,6 +129,22 @@ pub fn account_stream_slug(exchange: Exchange) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn cqg_backend_fails_before_a_route_is_selected() {
+        assert!(!ExecBackend::Native.supports_exchange(Exchange::Cqg));
+        assert!(!ExecBackend::Ltp.supports_exchange(Exchange::Cqg));
+        let native = ExecBackend::resolve(Exchange::Cqg, "ltp", "cqg=native").unwrap_err();
+        assert_eq!(
+            native.to_string(),
+            "native CQG execution is not implemented yet"
+        );
+        let ltp = ExecBackend::resolve(Exchange::Cqg, "native", "*=ltp").unwrap_err();
+        assert_eq!(
+            ltp.to_string(),
+            "execution backend ltp does not support cqg"
+        );
+    }
+
     #[test]
     fn backend_configuration_fails_closed() {
         assert!(ExecBackend::resolve(Exchange::Binance, "typo", "").is_err());

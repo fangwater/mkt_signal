@@ -680,7 +680,7 @@ async fn main() -> Result<()> {
                             )
                         })?;
                         let (open_venue, hedge_venue) =
-                            trade_signal::common::venue_pair_for_exchange(inferred);
+                            trade_signal::common::venue_pair_for_exchange(inferred)?;
                         (open_venue, hedge_venue, inferred)
                     };
                 if let Some(cli_ex) = args.exchange {
@@ -775,7 +775,7 @@ async fn main() -> Result<()> {
                         .to_string()
                 })?;
                 let (open_venue, hedge_venue) =
-                    trade_signal::common::venue_pair_for_exchange(exchange);
+                    trade_signal::common::venue_pair_for_exchange(exchange)?;
                 (
                     DecisionBranch::Arb,
                     Some(ArbMode::FundingArb),

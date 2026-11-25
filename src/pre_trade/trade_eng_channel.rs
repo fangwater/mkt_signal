@@ -355,7 +355,7 @@ impl TradeEngHub {
     ) -> Result<()> {
         Self::publish_prepared_order_request_for_inner(
             client_order_id,
-            TradeEngExchangeSlot::from_venue(venue),
+            TradeEngExchangeSlot::from_venue(venue)?,
             request,
         )
     }
@@ -548,8 +548,8 @@ enum TradeEngExchangeSlot {
 }
 
 impl TradeEngExchangeSlot {
-    fn from_venue(venue: TradingVenue) -> Self {
-        match venue {
+    fn from_venue(venue: TradingVenue) -> Result<Self> {
+        Ok(match venue {
             TradingVenue::BinanceMargin
             | TradingVenue::BinanceFutures
             | TradingVenue::BinanceCoinFutures => Self::Binance,
@@ -561,10 +561,16 @@ impl TradeEngExchangeSlot {
             TradingVenue::GateMargin | TradingVenue::GateFutures => Self::Gate,
             TradingVenue::HyperliquidMargin | TradingVenue::HyperliquidFutures => Self::Hyperliquid,
             TradingVenue::AsterMargin | TradingVenue::AsterFutures => Self::Aster,
+            TradingVenue::CmeFutures
+            | TradingVenue::CbotFutures
+            | TradingVenue::NymexFutures
+            | TradingVenue::ComexFutures => {
+                anyhow::bail!("CQG order dispatch is not implemented");
+            }
             order_common::domestic_venues!() => {
                 unreachable!("domestic futures orders go through the native Exec, not trade_engine")
             }
-        }
+        })
     }
 
     fn parse(exchange: &str) -> Result<Self> {

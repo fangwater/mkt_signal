@@ -1,5 +1,5 @@
 /// 测试 VenueMinQtyTable，展示主流币的合约信息（重点：合约乘数）
-use anyhow::{bail, Result};
+use anyhow::{bail, Context, Result};
 use clap::Parser;
 use order_common::TradingVenue;
 use serde::Deserialize;
@@ -153,7 +153,9 @@ async fn main() -> Result<()> {
         let step_size = table.step_size(&symbol_key).unwrap_or(0.0);
         let price_tick = table.price_tick(&symbol_key).unwrap_or(0.0);
         let min_notional = table.min_notional(&symbol_key).unwrap_or(0.0);
-        let contract_size = table.contract_multiplier(&symbol_key);
+        let contract_size = table
+            .contract_multiplier(&symbol_key)
+            .context("unsupported contract multiplier")?;
 
         println!("min_qty      = {:.12}", min_qty);
         println!("step_size    = {:.12}", step_size);
@@ -193,7 +195,7 @@ async fn main() -> Result<()> {
         if is_futures_venue(venue) {
             if min_notional > 0.0 {
                 let notional = if venue.is_inverse_futures() {
-                    args.qty * table.contract_multiplier(&symbol_key)
+                    args.qty * contract_size
                 } else {
                     args.qty * args.price
                 };
@@ -327,7 +329,9 @@ async fn main() -> Result<()> {
         let min_qty = table.min_qty(&symbol).unwrap_or(0.0);
         let step_size = table.step_size(&symbol).unwrap_or(0.0);
         let price_tick = table.price_tick(&symbol).unwrap_or(0.0);
-        let contract_size = table.contract_multiplier(&symbol);
+        let contract_size = table
+            .contract_multiplier(&symbol)
+            .context("unsupported contract multiplier")?;
 
         // 只打印存在的合约
         if min_qty > 0.0 {

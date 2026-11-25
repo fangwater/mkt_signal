@@ -52,7 +52,7 @@ impl VenueInfoProvider for ExchangeVenueProvider {
                     Ok((entries, HashMap::new()))
                 }
             }
-            Exchange::Aster => Err(anyhow!(
+            Exchange::Aster | Exchange::Cqg => Err(anyhow!(
                 "exchange {} not supported yet for venue {:?}",
                 self.exchange,
                 self.venue
@@ -90,7 +90,7 @@ impl VenueInfoProvider for ExchangeVenueProvider {
     }
 }
 
-fn provider_for_venue(venue: TradingVenue) -> ExchangeVenueProvider {
+fn provider_for_venue(venue: TradingVenue) -> Result<ExchangeVenueProvider> {
     let (exchange, market_type) = match venue {
         TradingVenue::BinanceMargin => (Exchange::Binance, MarketType::Margin),
         TradingVenue::BinanceFutures => (Exchange::Binance, MarketType::Futures),
@@ -108,11 +108,17 @@ fn provider_for_venue(venue: TradingVenue) -> ExchangeVenueProvider {
         TradingVenue::HyperliquidFutures => (Exchange::Hyperliquid, MarketType::Futures),
         TradingVenue::AsterMargin => (Exchange::Aster, MarketType::Margin),
         TradingVenue::AsterFutures => (Exchange::Aster, MarketType::Futures),
+        TradingVenue::CmeFutures
+        | TradingVenue::CbotFutures
+        | TradingVenue::NymexFutures
+        | TradingVenue::ComexFutures => {
+            anyhow::bail!("CQG has no crypto REST rules provider");
+        }
         order_common::domestic_venues!() => {
             unreachable!("domestic futures rules come from the native counter, not crypto filters")
         }
     };
-    ExchangeVenueProvider::new(venue, exchange, market_type)
+    Ok(ExchangeVenueProvider::new(venue, exchange, market_type))
 }
 
 /// 以固定 TradingVenue 为维度的 min_qty/price_tick 查询表
@@ -144,7 +150,7 @@ impl VenueMinQtyTable {
 
     /// 刷新当前 venue 的交易对过滤器
     pub async fn refresh(&mut self) -> Result<()> {
-        let provider = provider_for_venue(self.venue);
+        let provider = provider_for_venue(self.venue)?;
         let (entries, multipliers) = provider.fetch(&self.client).await?;
         info!(
             "刷新交易对过滤器: venue={:?} count={} multipliers={}",
@@ -176,6 +182,9 @@ impl VenueMinQtyTable {
     }
 
     fn get_entry(&self, symbol: &str) -> Option<&MinQtyEntry> {
+        if self.venue.is_cqg() {
+            return None;
+        }
         let key = min_qty_symbol_key(self.venue, symbol);
         self.filters.get(&key)
     }
@@ -187,7 +196,7 @@ impl VenueMinQtyTable {
     /// Returns true only when the latest complete snapshot marks the symbol tradable.
     pub fn is_tradable_symbol(&self, symbol: &str) -> bool {
         let key = min_qty_symbol_key(self.venue, symbol);
-        self.tradable_symbols.contains(&key)
+        !self.venue.is_cqg() && self.tradable_symbols.contains(&key)
     }
 
     pub fn min_qty(&self, symbol: &str) -> Option<f64> {
@@ -213,13 +222,15 @@ impl VenueMinQtyTable {
     }
 
     /// 返回合约面值（已将 ctVal × ctMult 合并为一个数），查不到则回退为 1
-    pub fn contract_multiplier(&self, symbol: &str) -> f64 {
-        let key = min_qty_symbol_key(self.venue, symbol);
-        self.contract_multipliers.get(&key).copied().unwrap_or(1.0)
+    pub fn contract_multiplier(&self, symbol: &str) -> Option<f64> {
+        (!self.venue.is_cqg()).then(|| self.contract_multiplier_opt(symbol).unwrap_or(1.0))
     }
 
     /// 返回合约面值（ctVal × ctMult / quanto_multiplier）；若不存在则返回 None
     pub fn contract_multiplier_opt(&self, symbol: &str) -> Option<f64> {
+        if self.venue.is_cqg() {
+            return None;
+        }
         let key = min_qty_symbol_key(self.venue, symbol);
         self.contract_multipliers.get(&key).copied()
     }
@@ -259,5 +270,24 @@ impl VenueMinQtyTable {
     pub fn set_contract_multiplier_for_test(&mut self, symbol: &str, multiplier: f64) {
         self.contract_multipliers
             .insert(symbol.to_uppercase(), multiplier);
+    }
+}
+
+#[cfg(test)]
+mod cqg_tests {
+    use super::*;
+
+    #[test]
+    fn cqg_rejects_crypto_rules_and_contract_multipliers() {
+        for code in 80..=83 {
+            let venue = TradingVenue::from_u8(code).unwrap();
+            assert!(provider_for_venue(venue).is_err());
+            let table = VenueMinQtyTable::new(venue);
+            assert!(!table.snapshot_loaded());
+            assert_eq!(table.contract_multiplier("EPZ26"), None);
+        }
+
+        let table = crate::min_qty_table::MinQtyTable::new(Exchange::Cqg);
+        assert_eq!(table.contract_multiplier("EPZ26"), None);
     }
 }

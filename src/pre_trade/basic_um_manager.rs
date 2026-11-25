@@ -277,9 +277,15 @@ impl NetPosition for BasicUmManager {
             .unwrap_or(0.0);
 
         // 获取合约乘数
-        let ct_mult = min_qty_table
-            .map(|t| t.contract_multiplier(symbol))
-            .unwrap_or(1.0);
+        let ct_mult = match min_qty_table {
+            Some(table) => {
+                let Some(multiplier) = table.contract_multiplier(symbol) else {
+                    return f64::NAN;
+                };
+                multiplier
+            }
+            None => 1.0,
+        };
 
         // 返回标的资产数量 = 净张数 × 合约乘数
         let contracts = min_qty_table

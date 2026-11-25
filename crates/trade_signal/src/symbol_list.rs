@@ -708,6 +708,7 @@ impl SymbolList {
                     TradingVenue::HyperliquidFutures,
                 ]
             }
+            Exchange::Cqg => Vec::new(),
             Exchange::Aster => {
                 vec![TradingVenue::AsterMargin, TradingVenue::AsterFutures]
             }

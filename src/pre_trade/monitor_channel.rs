@@ -30,7 +30,7 @@ use crate::pre_trade::rebalance_usdt::RebalanceUsdtService;
 use crate::pre_trade::response_reconcile::{
     clear_deferred_hyperliquid_terminal, take_ready_deferred_hyperliquid_terminal,
 };
-use crate::pre_trade::symbol_mapper::create_symbol_mapper;
+use crate::pre_trade::symbol_mapper::{create_symbol_mapper, GateSymbolMapper, SymbolMapper};
 use crate::pre_trade::symbol_util::{extract_base_asset, is_exposure_exempt_asset};
 use crate::pre_trade::usdt_balance_manager::{UsdtBalanceManager, UsdtBalanceSnapshot};
 use crate::pre_trade::PersistChannel;
@@ -143,6 +143,10 @@ fn exchange_from_venue(venue: TradingVenue) -> Exchange {
         | TradingVenue::BitgetCoinFutures => Exchange::Bitget,
         TradingVenue::BybitMargin | TradingVenue::BybitFutures => Exchange::Bybit,
         TradingVenue::HyperliquidMargin | TradingVenue::HyperliquidFutures => Exchange::Hyperliquid,
+        TradingVenue::CmeFutures
+        | TradingVenue::CbotFutures
+        | TradingVenue::NymexFutures
+        | TradingVenue::ComexFutures => Exchange::Cqg,
         _ => panic!("unsupported venue for pre_trade: {:?}", venue),
     }
 }
@@ -198,6 +202,9 @@ fn scope_matches_venue(
     binance_account_mode: Option<BinanceAccountMode>,
     hyperliquid_account_mode: Option<HyperliquidAccountMode>,
 ) -> bool {
+    if venue.is_cqg() || source_exchange == Exchange::Cqg {
+        return false;
+    }
     if incoming_scope == BasicAccountScope::Unknown {
         return exchange_from_venue(venue) == source_exchange;
     }
@@ -3362,7 +3369,7 @@ fn gate_missing_mark_symbols(
     open_venue: TradingVenue,
     rules: Option<&VenueMinQtyTable>,
 ) -> Vec<String> {
-    let mapper = create_symbol_mapper(Exchange::Gate);
+    let mapper = GateSymbolMapper;
     let mut symbols = exposures
         .iter()
         .filter_map(|(asset, &(open, hedge))| {
@@ -3987,10 +3994,12 @@ impl MonitorChannel {
             return 0;
         }
 
-        let price_mapper = create_symbol_mapper(Self::mark_price_exchange_for_venues(
+        let Some(price_mapper) = create_symbol_mapper(Self::mark_price_exchange_for_venues(
             inner.open_venue,
             inner.hedge_venue,
-        ));
+        )) else {
+            return 0;
+        };
         let price_table = inner.price_table.borrow();
         let mut checked = 0usize;
         let mut rows: Vec<(String, f64, f64, f64)> = state
@@ -4527,7 +4536,7 @@ impl MonitorChannel {
             let price_mapper = create_symbol_mapper(Self::mark_price_exchange_for_venues(
                 inner.open_venue,
                 inner.hedge_venue,
-            ));
+            ))?;
             let price_table = inner.price_table.borrow();
             let mark_price =
                 Self::mark_price_for_asset(&*price_mapper, &price_table, base_asset.as_ref());
@@ -4811,7 +4820,9 @@ impl MonitorChannel {
         if self.open_venue() == self.hedge_venue() {
             return;
         }
-        let mapper = create_symbol_mapper(exchange_from_venue(self.open_venue()));
+        let Some(mapper) = create_symbol_mapper(exchange_from_venue(self.open_venue())) else {
+            return;
+        };
         let symbol =
             normalize_symbol_for_internal(&mapper.balance_asset_to_um_symbol(&asset_upper));
         self.handle_arb_position_risk_after_update(&symbol, e_ts);
@@ -4989,7 +5000,8 @@ impl MonitorChannel {
         let price_mapper = create_symbol_mapper(Self::mark_price_exchange_for_venues(
             inner.open_venue,
             inner.hedge_venue,
-        ));
+        ))
+        .ok_or("unsupported mark-price exchange")?;
         let mut current_long_usdt = 0.0;
         let mut current_short_usdt = 0.0;
         let mut current_asset_usdt = 0.0;
@@ -5357,27 +5369,11 @@ impl MonitorChannel {
         hyperliquid_account_mode: Option<HyperliquidAccountMode>,
         refresh_order_rules_from_venue: bool,
     ) -> Result<()> {
-        // 仅支持当前已接入 pre_trade 的交易所
-        for v in [open_venue, hedge_venue] {
-            if !matches!(
-                v,
-                TradingVenue::BinanceMargin
-                    | TradingVenue::BinanceFutures
-                    | TradingVenue::BinanceCoinFutures
-                    | TradingVenue::OkexMargin
-                    | TradingVenue::OkexFutures
-                    | TradingVenue::BybitMargin
-                    | TradingVenue::BybitFutures
-                    | TradingVenue::BitgetMargin
-                    | TradingVenue::BitgetFutures
-                    | TradingVenue::BitgetCoinFutures
-                    | TradingVenue::GateMargin
-                    | TradingVenue::GateFutures
-                    | TradingVenue::HyperliquidMargin
-                    | TradingVenue::HyperliquidFutures
-            ) {
-                panic!("pre_trade does not support venue {:?}", v);
-            }
+        for venue in [open_venue, hedge_venue] {
+            anyhow::ensure!(
+                venue.supports_pre_trade_stack(),
+                "pre_trade does not support venue {venue:?}"
+            );
         }
 
         let open_exchange = exchange_from_venue(open_venue);
@@ -5633,8 +5629,9 @@ impl MonitorChannel {
         venue: TradingVenue,
         symbol: &str,
         qty: f64,
-    ) -> f64 {
-        match venue {
+    ) -> Option<f64> {
+        Some(match venue {
+            venue if venue.is_cqg() => return None,
             TradingVenue::BinanceFutures => qty,
             venue if venue.is_inverse_futures() => {
                 Self::qty_multiplier_for_venue_inner(inner, venue, symbol)
@@ -5646,12 +5643,12 @@ impl MonitorChannel {
                 let mult = inner
                     .venue_min_qty_tables
                     .get(&venue)
-                    .map(|t| t.contract_multiplier(&symbol_key))
+                    .and_then(|t| t.contract_multiplier(&symbol_key))
                     .unwrap_or(1.0);
                 qty * mult
             }
             _ => qty,
-        }
+        })
     }
 
     /// 将订单数量（按 venue 语义）转换为 base qty（标的数量）
@@ -5665,6 +5662,9 @@ impl MonitorChannel {
         price: f64,
     ) -> Result<f64, String> {
         match venue {
+            venue if venue.is_cqg() => {
+                Err("CQG order quantity conversion is not implemented".to_string())
+            }
             TradingVenue::BinanceFutures => Ok(qty),
             venue if venue.is_inverse_futures() => {
                 let mult =
@@ -5685,6 +5685,9 @@ impl MonitorChannel {
         symbol: &str,
     ) -> Result<f64, String> {
         match venue {
+            venue if venue.is_cqg() => {
+                Err("CQG contract multipliers are not available".to_string())
+            }
             TradingVenue::BinanceFutures => Ok(1.0),
             venue if venue.is_inverse_futures() => {
                 let symbol_key = min_qty_symbol_key(venue, symbol);
@@ -5768,7 +5771,7 @@ impl MonitorChannel {
     ///
     /// - Binance futures: qty 按 contracts(mult=1) 处理，等价于 base qty
     /// - OKX/Gate futures: qty 是 contracts，需要乘以合约面值（contract multiplier）
-    pub fn qty_to_base(&self, venue: TradingVenue, symbol: &str, qty: f64) -> f64 {
+    pub fn qty_to_base(&self, venue: TradingVenue, symbol: &str, qty: f64) -> Option<f64> {
         Self::with_inner(|inner| Self::order_qty_to_base(inner, venue, symbol, qty))
     }
 
@@ -5823,7 +5826,9 @@ impl MonitorChannel {
                     um,
                     min_qty_table,
                 } => {
-                    let symbol_mapper = create_symbol_mapper(*exchange);
+                    let Some(symbol_mapper) = create_symbol_mapper(*exchange) else {
+                        return;
+                    };
                     let um_mgr = um.borrow();
                     let min_qty = min_qty_table.borrow();
                     for (symbol, net_contracts) in um_mgr.net_contracts_iter() {
@@ -5846,7 +5851,10 @@ impl MonitorChannel {
                             };
                             net_contracts as f64 * face_value / mark_price
                         } else {
-                            net_contracts as f64 * min_qty.contract_multiplier(symbol)
+                            let Some(multiplier) = min_qty.contract_multiplier(symbol) else {
+                                continue;
+                            };
+                            net_contracts as f64 * multiplier
                         };
                         add_exposure(base_asset, base_qty);
                     }
@@ -6058,10 +6066,12 @@ impl MonitorChannel {
             return;
         }
 
-        let price_mapper = create_symbol_mapper(Self::mark_price_exchange_for_venues(
+        let Some(price_mapper) = create_symbol_mapper(Self::mark_price_exchange_for_venues(
             inner.open_venue,
             inner.hedge_venue,
-        ));
+        )) else {
+            return;
+        };
         let active_assets = Self::active_strategy_base_assets(inner);
         let mut retained_exposure_assets = HashSet::with_capacity(exposures.len());
 
@@ -6122,10 +6132,19 @@ impl MonitorChannel {
         um_unrealized_equity_by_scope: &HashMap<BasicAccountScope, f64>,
         account_risk_equity_override: Option<(BasicAccountScope, f64)>,
     ) -> BasicStatePriceUpdate {
-        let price_mapper = create_symbol_mapper(Self::mark_price_exchange_for_venues(
+        let Some(price_mapper) = create_symbol_mapper(Self::mark_price_exchange_for_venues(
             inner.open_venue,
             inner.hedge_venue,
-        ));
+        )) else {
+            return BasicStatePriceUpdate {
+                exposure_usdt_by_asset: HashMap::new(),
+                mark_usdt_by_asset: HashMap::new(),
+                position_usdt_by_asset: HashMap::new(),
+                total_equity_usdt: f64::NAN,
+                abs_total_exposure_usdt: f64::NAN,
+                total_position_usdt: f64::NAN,
+            };
+        };
 
         let mut scope_equity_usdt: HashMap<BasicAccountScope, f64> = HashMap::new();
         for (scope, balances) in margin_balances_by_scope {
@@ -6528,6 +6547,12 @@ impl MonitorChannel {
                 ),
                 TradingVenue::AsterMargin | TradingVenue::AsterFutures => {
                     Err("尚未实现 Aster 的订单对齐".to_string())
+                }
+                TradingVenue::CmeFutures
+                | TradingVenue::CbotFutures
+                | TradingVenue::NymexFutures
+                | TradingVenue::ComexFutures => {
+                    Err("CQG order alignment is not implemented".to_string())
                 }
                 order_common::domestic_venues!() => Err(format!(
                     "symbol={} {:?} is a domestic futures venue outside crypto pre_trade",
@@ -7401,7 +7426,8 @@ impl MonitorChannel {
         let price_mapper = create_symbol_mapper(Self::mark_price_exchange_for_venues(
             inner.open_venue,
             inner.hedge_venue,
-        ));
+        ))
+        .ok_or("unsupported mark-price exchange")?;
         let mark_symbol = price_mapper.asset_to_price_symbol(base_asset.as_ref());
         let price_from_table = if base_asset.as_ref() == "USDT" {
             Some(1.0)
@@ -7696,7 +7722,8 @@ impl MonitorChannel {
         let price_mapper = create_symbol_mapper(Self::mark_price_exchange_for_venues(
             inner.open_venue,
             inner.hedge_venue,
-        ));
+        ))
+        .ok_or("unsupported mark-price exchange")?;
         for ((position_venue, position_symbol), position) in &mut positions {
             let symbol_key = min_qty_symbol_key(*position_venue, position_symbol);
             let mark = price_table
@@ -10129,12 +10156,12 @@ pub(crate) mod tests {
 
     #[test]
     fn gate_mark_price_lookup_maps_internal_symbol_to_contract_symbol() {
-        let mapper = create_symbol_mapper(Exchange::Gate);
+        let mapper = GateSymbolMapper;
         let mut price_table = PriceTable::new();
         price_table.update_mark_price("PIPPIN_USDT", 0.01856, 0);
 
         assert_eq!(
-            MonitorChannel::mark_price_for_asset(&*mapper, &price_table, "PIPPIN"),
+            MonitorChannel::mark_price_for_asset(&mapper, &price_table, "PIPPIN"),
             0.01856
         );
     }
@@ -10490,8 +10517,9 @@ pub(crate) mod tests {
         });
         MonitorChannel::refresh_basic_state_cache();
 
-        let base_qty =
-            MonitorChannel::instance().qty_to_base(TradingVenue::OkexFutures, "FIL-USDT-SWAP", 1.0);
+        let base_qty = MonitorChannel::instance()
+            .qty_to_base(TradingVenue::OkexFutures, "FIL-USDT-SWAP", 1.0)
+            .unwrap();
         assert!((base_qty - 0.1).abs() < 1e-12);
         let overhedge_factor = 1.0 / base_qty;
         assert!((overhedge_factor - 10.0).abs() < 1e-12);
@@ -10523,9 +10551,10 @@ pub(crate) mod tests {
         assert_eq!(venue_table.price_tick("FILUSDT"), Some(0.001));
         assert_eq!(venue_table.contract_multiplier_opt("FILUSDT"), Some(0.2));
         let legacy_multiplier = MonitorChannel::with_inner(|inner| match &inner.open_leg {
-            LegMgr::Futures { min_qty_table, .. } => {
-                min_qty_table.borrow().contract_multiplier("FILUSDT")
-            }
+            LegMgr::Futures { min_qty_table, .. } => min_qty_table
+                .borrow()
+                .contract_multiplier("FILUSDT")
+                .unwrap(),
             LegMgr::Margin { .. } => unreachable!(),
         });
         assert_eq!(legacy_multiplier, 0.2);
@@ -10550,7 +10579,13 @@ pub(crate) mod tests {
                     'N',
                     -62.0,
                 ));
-                assert_eq!(min_qty_table.borrow().contract_multiplier("FILUSDT"), 0.2);
+                assert_eq!(
+                    min_qty_table
+                        .borrow()
+                        .contract_multiplier("FILUSDT")
+                        .unwrap(),
+                    0.2
+                );
             }
             LegMgr::Margin { .. } => unreachable!(),
         });

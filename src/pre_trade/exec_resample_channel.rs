@@ -216,7 +216,8 @@ impl ExecResampleChannel {
         if let Some(publisher) = self.risk_pub.as_ref() {
             let (exposures, equity_usdt, _, _, _) = mon.basic_state_snapshot();
             let price_snapshot = mon.price_table().borrow().snapshot();
-            let price_mapper = create_symbol_mapper(mon.mark_price_exchange());
+            let price_mapper = create_symbol_mapper(mon.mark_price_exchange())
+                .ok_or_else(|| anyhow::anyhow!("unsupported Exec mark-price exchange"))?;
             let mut long_notional_usdt = 0.0;
             let mut short_notional_usdt = 0.0;
             for (asset, (open_qty, hedge_qty)) in exposures {
