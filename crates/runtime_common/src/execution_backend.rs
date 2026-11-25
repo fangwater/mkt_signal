@@ -72,9 +72,6 @@ impl ExecBackend {
             }
         }
         let backend = specific.or(wildcard).unwrap_or(default);
-        if exchange == Exchange::Cqg && backend == Self::Native {
-            bail!("native CQG execution is not implemented yet");
-        }
         if !backend.supports_exchange(exchange) {
             bail!(
                 "execution backend {} does not support {}",
@@ -95,7 +92,7 @@ impl ExecBackend {
 
     pub fn supports_exchange(self, exchange: Exchange) -> bool {
         match self {
-            Self::Native => exchange != Exchange::Cqg,
+            Self::Native => true,
             Self::Ltp => matches!(exchange, Exchange::Binance | Exchange::Okex),
         }
     }
@@ -130,13 +127,12 @@ pub fn account_stream_slug(exchange: Exchange) -> Result<String> {
 mod tests {
     use super::*;
     #[test]
-    fn cqg_backend_fails_before_a_route_is_selected() {
-        assert!(!ExecBackend::Native.supports_exchange(Exchange::Cqg));
+    fn cqg_uses_native_backend() {
+        assert!(ExecBackend::Native.supports_exchange(Exchange::Cqg));
         assert!(!ExecBackend::Ltp.supports_exchange(Exchange::Cqg));
-        let native = ExecBackend::resolve(Exchange::Cqg, "ltp", "cqg=native").unwrap_err();
         assert_eq!(
-            native.to_string(),
-            "native CQG execution is not implemented yet"
+            ExecBackend::resolve(Exchange::Cqg, "ltp", "cqg=native").unwrap(),
+            ExecBackend::Native
         );
         let ltp = ExecBackend::resolve(Exchange::Cqg, "native", "*=ltp").unwrap_err();
         assert_eq!(

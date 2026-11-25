@@ -29,6 +29,13 @@ fn main() -> Result<(), Box<dyn Error>> {
         .file_descriptor_set_path(out.join("webapi_descriptor.bin"))
         .include_file("packages.rs")
         .disable_comments([".account_authorization_2.AccountPasswordChangeRoutineClient"])
-        .compile_protos(&[root.join("WebAPI/webapi_2.proto")], &[root, google])?;
+        .compile_protos(
+            &[
+                root.join("WebAPI/webapi_2.proto"),
+                root.join("WebAPI/order_statuses_2.proto"),
+                root.join("WebAPI/order_side_2.proto"),
+            ],
+            &[root, google],
+        )?;
     Ok(())
 }

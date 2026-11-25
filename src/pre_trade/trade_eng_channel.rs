@@ -954,7 +954,8 @@ impl TradeEngChannel {
                         order_update_time,
                         executed_qty,
                         response_price,
-                    );
+                    )
+                    .with_cqg_action_tail(payload);
 
                     responses.push(response);
                 }

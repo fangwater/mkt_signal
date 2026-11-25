@@ -980,11 +980,14 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "chrono",
+ "futures-util",
  "prost 0.14.6",
  "prost-build 0.14.6",
  "prost-types 0.14.6",
  "protoc-bin-vendored",
  "symbol_utils",
+ "tokio",
+ "tokio-tungstenite 0.30.0",
 ]
 
 [[package]]
@@ -3315,6 +3318,7 @@ dependencies = [
  "log",
  "mkt_parsers",
  "serde",
+ "sha2",
  "symbol_utils",
 ]
 
@@ -6427,6 +6431,7 @@ dependencies = [
  "bigdecimal",
  "bytes",
  "chrono",
+ "cqg",
  "futures",
  "futures-util",
  "hex",
@@ -6442,6 +6447,8 @@ dependencies = [
  "openssl",
  "order_common",
  "persist_common",
+ "prost 0.14.6",
+ "prost-types 0.14.6",
  "reqwest",
  "rmp-serde",
  "rolling_common",
@@ -6455,7 +6462,9 @@ dependencies = [
  "symbol_utils",
  "tokio",
  "tokio-native-tls",
+ "tokio-rustls",
  "tokio-tungstenite 0.20.1",
+ "tokio-tungstenite 0.30.0",
  "tokio-util",
  "url",
  "uuid",

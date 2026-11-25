@@ -51,7 +51,7 @@ fn log_credential_preview(label: &str, value: &str) {
 #[derive(Parser, Debug)]
 #[command(name = "trade_engine", about = "Unified trade execution engine")]
 struct Args {
-    /// Target exchange (binance, okex, bybit, bitget, gate, hyperliquid)
+    /// Target exchange (binance, okex, bybit, bitget, gate, hyperliquid, cqg)
     #[arg(long, value_enum)]
     exchange: TradeEngineTarget,
 
@@ -68,6 +68,7 @@ enum TradeEngineTarget {
     Bitget,
     Gate,
     Hyperliquid,
+    Cqg,
 }
 
 impl TradeEngineTarget {
@@ -79,6 +80,7 @@ impl TradeEngineTarget {
             TradeEngineTarget::Bitget => "bitget",
             TradeEngineTarget::Gate => "gate",
             TradeEngineTarget::Hyperliquid => "hyperliquid",
+            TradeEngineTarget::Cqg => "cqg",
         }
     }
 }
@@ -335,7 +337,7 @@ async fn check_binance_fee_burn(
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<()> {
     // Formatting stays on the caller; stderr writes run on the async-log thread.
-    let _log = async_log::init_default("debug")?;
+    let log_guard = async_log::init_default("debug")?;
 
     let args = Args::parse();
     maybe_pin_current_thread(args.core, "TRADE_ENGINE_CORE")?;
@@ -355,6 +357,25 @@ async fn main() -> Result<()> {
     } else {
         None
     };
+
+    if exchange == Exchange::Cqg {
+        let engine = TradeEngine::new(vec![], vec![], None, WsRouteConfig::default());
+        let shutdown = CancellationToken::new();
+        setup_signal_handlers(&shutdown);
+        let result = tokio::task::LocalSet::new()
+            .run_until(engine.run_with_shutdown(exchange, shutdown))
+            .await;
+        if let Some(error) = result
+            .as_ref()
+            .err()
+            .filter(|error| trade_engine::cqg_ws::restart_required(error))
+        {
+            error!("{error}");
+            drop(log_guard);
+            std::process::exit(75);
+        }
+        return result;
+    }
 
     let local_ip_cfg = load_trade_engine_local_ip_config().await?;
     let local_ips = local_ip_cfg.local_ips;

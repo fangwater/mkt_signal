@@ -1269,6 +1269,7 @@ impl QueryEngChannel {
                                         | QueryRequestType::GateFuturesOrderQuery
                                         | QueryRequestType::HyperliquidMarginQuery
                                         | QueryRequestType::HyperliquidUMQuery
+                                        | QueryRequestType::CqgOrderStatus
                                 ) {
                                     let client_order_id = resp.client_query_id();
                                     let strategy_id = (client_order_id >> 32) as i32;

@@ -5,7 +5,6 @@ use order_common::TradingVenue;
 
 pub fn runtime_venues(venue: TradingVenue, backend: ExecBackend) -> Vec<TradingVenue> {
     match (venue, backend) {
-        (venue, _) if venue.is_cqg() => Vec::new(),
         (TradingVenue::BinanceFutures, ExecBackend::Ltp) => {
             vec![venue, TradingVenue::BinanceMargin]
         }
@@ -50,6 +49,10 @@ pub fn parse_venue(value: &str) -> Result<TradingVenue> {
         "okex-futures" => Ok(TradingVenue::OkexFutures),
         "bybit-futures" => Ok(TradingVenue::BybitFutures),
         "bitget-futures" => Ok(TradingVenue::BitgetFutures),
+        "cme-futures" => Ok(TradingVenue::CmeFutures),
+        "cbot-futures" => Ok(TradingVenue::CbotFutures),
+        "nymex-futures" => Ok(TradingVenue::NymexFutures),
+        "comex-futures" => Ok(TradingVenue::ComexFutures),
         _ => bail!("unsupported Exec market: {value}"),
     }
 }
@@ -78,7 +81,15 @@ pub fn configured_venue() -> Result<Option<TradingVenue>> {
 }
 
 pub fn validate_symbol(venue: TradingVenue, symbol: &str) -> Result<()> {
-    ensure!(!venue.is_cqg(), "CQG Exec is not implemented");
+    if venue.is_cqg() {
+        ensure!(
+            !symbol.is_empty()
+                && !symbol.contains('?')
+                && !symbol.chars().any(|c| c.is_control() || c.is_whitespace()),
+            "invalid CQG contract symbol {symbol}"
+        );
+        return Ok(());
+    }
     let normalized = crate::symbol_util::normalize_symbol_for_internal(symbol);
     let valid = match venue {
         TradingVenue::BinanceFutures | TradingVenue::OkexFutures => {
@@ -102,6 +113,23 @@ pub fn validate_symbol(venue: TradingVenue, symbol: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cqg_owns_exactly_its_configured_listing_venue() {
+        for slug in [
+            "cme-futures",
+            "cbot-futures",
+            "nymex-futures",
+            "comex-futures",
+        ] {
+            let venue = parse_venue(slug).unwrap();
+            assert!(venue.is_cqg());
+            assert_eq!(runtime_venues(venue, ExecBackend::Native), [venue]);
+            assert_eq!(runtime_symbol(venue, "EPZ26"), "EPZ26");
+            assert!(validate_symbol(venue, "EPZ26").is_ok());
+            assert!(validate_symbol(venue, "EP?0").is_err());
+        }
+    }
 
     #[test]
     fn rapidx_adds_cash_without_adding_coin_futures() {

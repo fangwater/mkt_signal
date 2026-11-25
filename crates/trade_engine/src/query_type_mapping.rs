@@ -130,6 +130,9 @@ impl QueryTypeMapping {
             QueryRequestType::BitgetCoinPositionsSnapshot => "/api/v3/position/current-position",
             QueryRequestType::BitgetUsdtAvailableSnapshot => "/api/v3/account/assets",
             QueryRequestType::BitgetUsdtMaxTransferable => "/api/v3/account/max-transferable",
+            QueryRequestType::CqgOrderStatus | QueryRequestType::CqgHistoricalOrders => {
+                unreachable!("CQG queries run via websocket; REST mapping not used")
+            }
             QueryRequestType::HyperliquidMarginQuery
             | QueryRequestType::HyperliquidUMQuery
             | QueryRequestType::HyperliquidClearinghouseSnapshot
@@ -185,6 +188,9 @@ impl QueryTypeMapping {
             QueryRequestType::GateUnifiedOrderQuery | QueryRequestType::GateFuturesOrderQuery => {
                 unreachable!("Gate order queries run via websocket; REST mapping not used")
             }
+            QueryRequestType::CqgOrderStatus | QueryRequestType::CqgHistoricalOrders => {
+                unreachable!("CQG queries run via websocket; REST mapping not used")
+            }
             QueryRequestType::HyperliquidMarginQuery
             | QueryRequestType::HyperliquidUMQuery
             | QueryRequestType::HyperliquidClearinghouseSnapshot
@@ -238,6 +244,9 @@ impl QueryTypeMapping {
             | QueryRequestType::BitgetCoinPositionsSnapshot => 1,
             QueryRequestType::GateUnifiedOrderQuery | QueryRequestType::GateFuturesOrderQuery => {
                 unreachable!("Gate order queries run via websocket; REST mapping not used")
+            }
+            QueryRequestType::CqgOrderStatus | QueryRequestType::CqgHistoricalOrders => {
+                unreachable!("CQG queries run via websocket; REST mapping not used")
             }
             QueryRequestType::HyperliquidMarginQuery
             | QueryRequestType::HyperliquidUMQuery

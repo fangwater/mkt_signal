@@ -1,10 +1,14 @@
-//! Offline CQG WebAPI protocol and contract rules.
+//! CQG WebAPI protocol, session state and transport.
 
 pub mod codec;
 pub mod contract;
 pub mod decimal;
+pub mod limits;
+pub mod order_session;
+pub mod orders;
 pub mod price;
 pub mod session;
+pub mod transport;
 
 // prost carries CQG's original list indentation into generated rustdoc.
 #[allow(clippy::doc_lazy_continuation, clippy::doc_overindented_list_items)]

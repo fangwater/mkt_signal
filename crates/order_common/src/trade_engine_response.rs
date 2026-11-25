@@ -11,6 +11,10 @@ pub const HYPERLIQUID_TRADE_RESPONSE_ACCOUNT_HASH_LEN: usize = 32;
 pub const HYPERLIQUID_TRADE_RESPONSE_ACCOUNT_HASH_END: usize =
     HYPERLIQUID_TRADE_RESPONSE_ACCOUNT_HASH_OFFSET + HYPERLIQUID_TRADE_RESPONSE_ACCOUNT_HASH_LEN;
 
+/// CQG's deferral timestamp occupies reserved padding after the lifecycle tail.
+pub const CQG_TRADE_RESPONSE_RETRY_AT_OFFSET: usize = 55;
+pub const CQG_TRADE_RESPONSE_RETRY_AT_END: usize = CQG_TRADE_RESPONSE_RETRY_AT_OFFSET + 8;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TradeRequestKind {
     Open,
@@ -79,7 +83,8 @@ pub trait TradeEngineResponse {
                 | TradeRequestType::BitgetNewSpotOrder
                 | TradeRequestType::BitgetNewCoinFuturesOrder
                 | TradeRequestType::HyperliquidNewMarginOrder
-                | TradeRequestType::HyperliquidNewUMOrder,
+                | TradeRequestType::HyperliquidNewUMOrder
+                | TradeRequestType::CqgNewOrder,
             ) => TradeRequestKind::Open,
             Ok(
                 TradeRequestType::BinanceCancelUMOrder
@@ -99,7 +104,8 @@ pub trait TradeEngineResponse {
                 | TradeRequestType::BitgetCancelSpotOrder
                 | TradeRequestType::BitgetCancelCoinFuturesOrder
                 | TradeRequestType::HyperliquidCancelMarginOrder
-                | TradeRequestType::HyperliquidCancelUMOrder,
+                | TradeRequestType::HyperliquidCancelUMOrder
+                | TradeRequestType::CqgCancelOrder,
             ) => TradeRequestKind::Cancel,
             Ok(
                 TradeRequestType::BinanceModifyUMOrder
@@ -112,6 +118,11 @@ pub trait TradeEngineResponse {
             ) => TradeRequestKind::Modify,
             _ => TradeRequestKind::Other,
         }
+    }
+
+    /// Earliest UTC microsecond timestamp for a CQG action that was never sent.
+    fn cqg_retry_at_us(&self) -> Option<i64> {
+        None
     }
 
     fn is_open_request(&self) -> bool {
@@ -984,6 +995,7 @@ pub struct TradeEngineResponseMessage {
     order_update_time: i64,
     executed_qty: f64,
     response_price: f64,
+    cqg_retry_at_us: Option<i64>,
 }
 
 impl TradeEngineResponseMessage {
@@ -1005,6 +1017,7 @@ impl TradeEngineResponseMessage {
             order_update_time: 0,
             executed_qty: 0.0,
             response_price: 0.0,
+            cqg_retry_at_us: None,
         }
     }
 
@@ -1031,7 +1044,19 @@ impl TradeEngineResponseMessage {
             order_update_time,
             executed_qty,
             response_price,
+            cqg_retry_at_us: None,
         }
+    }
+
+    pub fn with_cqg_action_tail(mut self, payload: &[u8]) -> Self {
+        if self.exchange == Exchange::Cqg as u32 && self.status == 429 {
+            self.cqg_retry_at_us = payload
+                .get(CQG_TRADE_RESPONSE_RETRY_AT_OFFSET..CQG_TRADE_RESPONSE_RETRY_AT_END)
+                .and_then(|bytes| bytes.try_into().ok())
+                .map(i64::from_le_bytes)
+                .filter(|&us| us > 0);
+        }
+        self
     }
 
     pub fn order_id_raw(&self) -> i64 {
@@ -1092,12 +1117,12 @@ impl TradeEngineResponse for TradeEngineResponseMessage {
         }
     }
 
+    fn cqg_retry_at_us(&self) -> Option<i64> {
+        self.cqg_retry_at_us
+    }
+
     fn order_update_time(&self) -> Option<i64> {
-        if self.order_update_time > 0 {
-            Some(self.order_update_time)
-        } else {
-            None
-        }
+        (self.order_update_time > 0).then_some(self.order_update_time)
     }
 
     fn executed_qty(&self) -> Option<f64> {
@@ -1114,5 +1139,38 @@ impl TradeEngineResponse for TradeEngineResponseMessage {
         } else {
             None
         }
+    }
+}
+
+#[cfg(test)]
+mod cqg_wire_tests {
+    use super::*;
+
+    #[test]
+    fn cqg_retry_at_uses_independent_wire_field() {
+        let mut payload = [0_u8; 64];
+        payload[CQG_TRADE_RESPONSE_RETRY_AT_OFFSET..CQG_TRADE_RESPONSE_RETRY_AT_END]
+            .copy_from_slice(&456_i64.to_le_bytes());
+        let response = |exchange: Exchange| {
+            TradeEngineResponseMessage::new_with_tail(
+                429,
+                TradeRequestType::CqgNewOrder as u32,
+                exchange as u32,
+                8,
+                0,
+                0,
+                0,
+                123,
+                0.0,
+                0.0,
+            )
+            .with_cqg_action_tail(&payload)
+        };
+        let cqg = response(Exchange::Cqg);
+        assert_eq!(cqg.cqg_retry_at_us(), Some(456));
+        assert_eq!(cqg.order_update_time(), Some(123));
+        let existing = response(Exchange::Binance);
+        assert_eq!(existing.cqg_retry_at_us(), None);
+        assert_eq!(existing.order_update_time(), Some(123));
     }
 }

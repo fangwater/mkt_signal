@@ -2983,6 +2983,7 @@ impl BasicAccountListener {
                 MONITOR_FAST_POLL_LOW_WEIGHT
             }
             BasicAccountEventType::HyperliquidFactReplayControl
+            | BasicAccountEventType::CqgOrderRecovery
             | BasicAccountEventType::RapidXFinancial
             | BasicAccountEventType::Error => MONITOR_FAST_POLL_LOW_WEIGHT,
         };

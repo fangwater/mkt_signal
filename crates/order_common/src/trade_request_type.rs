@@ -57,7 +57,9 @@ pub enum TradeRequestType {
     HyperliquidNewMarginOrder = 5501,           // Hyperliquid 现货下单请求
     HyperliquidNewUMOrder = 5502,               // Hyperliquid 永续下单请求
     HyperliquidCancelMarginOrder = 5503,        // Hyperliquid 现货按 cloid 撤单请求
-    HyperliquidCancelUMOrder = 5504,            // Hyperliquid 永续按 cloid 撤单请求
+    CqgNewOrder = 5601,
+    CqgCancelOrder = 5602,
+    HyperliquidCancelUMOrder = 5504, // Hyperliquid 永续按 cloid 撤单请求
 }
 
 impl TryFrom<u32> for TradeRequestType {
@@ -118,6 +120,8 @@ impl TryFrom<u32> for TradeRequestType {
             5502 => Ok(TradeRequestType::HyperliquidNewUMOrder),
             5503 => Ok(TradeRequestType::HyperliquidCancelMarginOrder),
             5504 => Ok(TradeRequestType::HyperliquidCancelUMOrder),
+            5601 => Ok(Self::CqgNewOrder),
+            5602 => Ok(Self::CqgCancelOrder),
             _ => Err(()),
         }
     }
@@ -147,6 +151,7 @@ impl TradeRequestType {
                 | TradeRequestType::BitgetNewCoinFuturesOrder
                 | TradeRequestType::HyperliquidNewMarginOrder
                 | TradeRequestType::HyperliquidNewUMOrder
+                | TradeRequestType::CqgNewOrder
         )
     }
 }
@@ -175,9 +180,113 @@ pub fn hyperliquid_client_order_id_from_cloid(cloid: &str) -> Option<i64> {
     (value > 0).then_some(value)
 }
 
+/// Account-scoped deployment identity for stable CQG client order IDs.
+pub struct CqgOrderSource(String);
+
+impl CqgOrderSource {
+    pub fn new(namespace: &str, account_id: i32) -> Self {
+        use sha2::{Digest, Sha256};
+        let digest = Sha256::new()
+            .chain_update(b"mkt_signal/cqg/client-order")
+            .chain_update(account_id.to_be_bytes())
+            .chain_update(namespace)
+            .finalize();
+        Self(
+            digest[..10]
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect(),
+        )
+    }
+}
+
+pub fn cqg_cl_order_id_from_client_order_id(source: &CqgOrderSource, id: i64) -> Option<String> {
+    (id > 0).then(|| format!("Q-{}-N-{id:016x}", source.0))
+}
+
+pub fn cqg_client_order_id_from_cl_order_id(source: &CqgOrderSource, cl_id: &str) -> Option<i64> {
+    let raw = cl_id
+        .strip_prefix("Q-")?
+        .strip_prefix(&source.0)?
+        .strip_prefix("-N-")?;
+    if raw.len() != 16
+        || !raw
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+    {
+        return None;
+    }
+    let id = i64::from_str_radix(raw, 16).ok()?;
+    (id > 0).then_some(id)
+}
+
+/// The chain ID is stable across external modifications. Each new cancel
+/// request gets its own producer timestamp, and retrying that request keeps its ID.
+pub fn cqg_cancel_cl_order_id(
+    source: &CqgOrderSource,
+    chain_id: &str,
+    client_id: i64,
+    created_us: i64,
+) -> Option<String> {
+    use sha2::{Digest, Sha256};
+    if client_id <= 0 || created_us <= 0 || chain_id.is_empty() {
+        return None;
+    }
+    let digest = Sha256::new()
+        .chain_update(created_us.to_be_bytes())
+        .chain_update(chain_id)
+        .finalize();
+    let suffix: String = digest[..10]
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    Some(format!("Q-{}-C-{client_id:016x}-{suffix}", source.0))
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{hyperliquid_client_order_id_from_cloid, hyperliquid_cloid_from_client_order_id};
+    use super::*;
+
+    #[test]
+    fn cqg_client_ids_survive_restart_and_cancel_attempts_are_distinct() {
+        let source = CqgOrderSource::new("exec-test", 6);
+        let after_restart = CqgOrderSource::new("exec-test", 6);
+        let id = cqg_cl_order_id_from_client_order_id(&source, i64::MAX).unwrap();
+        assert_eq!(
+            cqg_cl_order_id_from_client_order_id(&after_restart, i64::MAX).as_deref(),
+            Some(id.as_str())
+        );
+        assert_eq!(
+            cqg_client_order_id_from_cl_order_id(&after_restart, &id),
+            Some(i64::MAX)
+        );
+        assert_eq!(
+            cqg_client_order_id_from_cl_order_id(&CqgOrderSource::new("exec-test", 7), &id),
+            None
+        );
+        assert_eq!(
+            cqg_client_order_id_from_cl_order_id(&CqgOrderSource::new("other", 6), &id),
+            None
+        );
+        let cancel = cqg_cancel_cl_order_id(&source, "chain", i64::MAX, 11).unwrap();
+        assert_eq!(
+            cqg_cancel_cl_order_id(&after_restart, "chain", i64::MAX, 11).unwrap(),
+            cancel
+        );
+        assert_ne!(
+            cqg_cancel_cl_order_id(&source, "chain", i64::MAX, 12).unwrap(),
+            cancel
+        );
+        assert_ne!(
+            cqg_cancel_cl_order_id(&source, "different", i64::MAX, 11).unwrap(),
+            cancel
+        );
+        assert_eq!(
+            cqg_client_order_id_from_cl_order_id(&after_restart, &cancel),
+            None
+        );
+        assert!(id.len() <= 64 && cancel.len() <= 64);
+    }
 
     #[test]
     fn hyperliquid_cloid_roundtrips_only_internal_namespace() {

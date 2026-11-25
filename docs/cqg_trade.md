@@ -131,7 +131,7 @@ Manager 仍是规则快照唯一发布者，按原有 `market_rules` key 每 60 
 | 撤单 | `order_2.proto: OrderRequest.cancel_order, CancelOrder.order_id/account_id/orig_cl_order_id/cl_order_id/when_utc_timestamp`。每个操作单独关联。以链上的 `ACK_CANCEL`、`CANCELLED` 或其他可证的终态处理剩余预留；取消拒绝保留原订单事实，必要时查询。 |
 | 批量撤单 | `order_2.proto: OrderRequest.cancel_all_orders, CancelAllOrders.when_utc_timestamp/cl_order_id/account_order_filters, AccountOrderFilter.account_id/mine/suspended/side/contract_id/current_day_only`。只为经批准的运维入口设计，必须显式约束账户、`mine=true` 和合约，启用前验证 `mine` 的 trader 范围是否还包含其他客户端订单。`OrderRequestAck.request_id` 只确认开始处理，逐条订单仍以订单流定论。启动、展期、退出不自动发批撤。 |
 
-由 pre_trade 在写出请求前生成 `cl_order_id`。建议格式 `Q-<部署源16hex>-<启动随机数20hex>-<内部单号16hex>-<动作序号7hex>`，含分隔符共 64 ASCII 字节。部署源与账户绑定，随机数取自 OS。新单动作序号为零，后续改撤单递增。同一条跨进程请求携带完全相同的 cl ID，独立的新动作才用新 ID。计数不回绕。保留 `client_order_id:i64` 的高位策略路由。当前 Batch/Chase 的 `next_order_id` 各自维护进程序号，因此重启恢复必须同时核对部署源与启动随机数。旧代次订单通过准确链和原 cl ID 匹配，不能因内部单号相同而归到新策略。未知结果不能靠重发 cl ID 获得幂等。依据 `order_2.proto: Order.cl_order_id, ModifyOrder.cl_order_id, CancelOrder.cl_order_id`。参考 [Batch `next_order_id`](../src/strategy/batch_exec_strategy.rs) 与 [Chase `next_order_id`](../src/strategy/chase_exec_strategy.rs)。
+CQG 新单的 `cl_order_id` 由账户与部署命名空间派生的前缀和 pre_trade 的正 `client_order_id:i64` 确定。订单流可反解属于本部署的 ID 并恢复高位策略路由。撤单 ID 使用同一前缀，结合原订单链、撤单请求的 client ID 及其原始创建微秒派生。重复提交同一个请求时 ID 保持稳定，独立撤单重试使用新的请求身份。所有 ID 均不超过 64 字节。CQG 的 pre_trade 生产者需要在同一账户和部署命名空间内对新单 ID 保持跨进程唯一。未知结果通过查询恢复。依据 `order_2.proto: Order.cl_order_id, CancelOrder.cl_order_id`。
 
 单连接 `request_id` 只关联 `OrderRequestReject` 或适用的 `OrderRequestAck`。内部 `client_order_id` 和原生字符串独立保存。持有最近及历史 `order_id`、原始 cl ID、请求 cl ID。 `Order.cl_order_id` 可能是已接受撤单的 cl ID。通过 `TransactionStatus.cl_order_id/orig_cl_order_id` 回查原链。依据 `order_2.proto: OrderStatus.order_id/chain_order_id/exec_order_id/account_id, TransactionStatus.cl_order_id/orig_cl_order_id/trans_id, OrderRequestReject.request_id, OrderRequestAck.request_id`。
 
@@ -150,7 +150,7 @@ Manager 仍是规则快照唯一发布者，按原有 `market_rules` key 每 60 
 | `IN_CANCEL` (5) | 保留此前 `New/PartiallyFilled`，撤单在途。 |
 | `IN_MODIFY` (6) | 保留此前 `New/PartiallyFilled`，原工作单及保守预留仍有效。 |
 | `CANCELLED` (7) | `Canceled`，含 FAK 部分成交后的余量撤销，收到全部应有成交后释放。 |
-| `FILLED` (8) | `Filled`，核对 `fill_qty/fill_cnt` 与逐笔事实，差额仍预留并查询。 |
+| `FILLED` (8) | `Filled`，核对有效 `fill_qty` 与逐笔事实，差额仍预留并查询。 |
 | `SUSPENDED` (9) | 原生停放，保持最后已知状态和潜在敞口，观察或查询。 |
 | `DISCONNECTED` (10) | 保持最后已知状态，标记该订单不确定，等待订单事实或异步查证。 |
 | `ACTIVEAT` (11) | 原生等待激活，保留潜在敞口并查询。 |
@@ -197,7 +197,7 @@ Manager 仍是规则快照唯一发布者，按原有 `market_rules` key 每 60 
 | `ACCESS_REMOVED` (31) | 标记该账户订单可见性丢失，保留已存证据，相关合约对账。 |
 | `ACCESS_RESTORED` (32) | 重新获取订单历史，按身份去重并校验账户净仓后继续。 |
 
-`OrderStatus.fill_qty, fill_cnt, remaining_qty` 是对账量，`remaining_qty` 可能因 bust 不等于委托量减累计。迟到的 `FILL` 即使随终态一同送达，也要先记成交；事件不能让已知终态因旧回报倒退，柜台明确的更正或重开户除外。订单范围内未实现的交叉、托管、合成及分配事件若带账户事实，按可校验的实际单腿事实入证据；不能拆清时暂停关联市场做对账。使用 `TradeSubscription.include_algo_strategy_child_orders` 的场景须处理父子填报重复，首版默认不订该额外数据。依据 `order_2.proto: OrderStatus.fill_qty/fill_cnt/remaining_qty/transaction_statuses, TransactionStatus.trades/strategy_leg_fills/ref_trans_id, Trade`，`trade_routing_2.proto: TradeSubscription.include_algo_strategy_child_orders/include_cross_orders`。
+`OrderStatus.fill_qty` 和 `remaining_qty` 用于有效成交数量与剩余量对账，`remaining_qty` 可能因 bust 不等于委托量减累计。`fill_cnt` 记录成交事件数，可包含已冲正或更正的事件。迟到的 `FILL` 即使随终态一同送达，也要先记成交；事件不能让已知终态因旧回报倒退，柜台明确的更正或重开户除外。订单范围内未实现的交叉、托管、合成及分配事件若带账户事实，按可校验的实际单腿事实入证据；不能拆清时暂停关联市场做对账。使用 `TradeSubscription.include_algo_strategy_child_orders` 的场景须处理父子填报重复，首版默认不订该额外数据。依据 `order_2.proto: OrderStatus.fill_qty/fill_cnt/remaining_qty/transaction_statuses, TransactionStatus.trades/strategy_leg_fills/ref_trans_id, Trade`，`trade_routing_2.proto: TradeSubscription.include_algo_strategy_child_orders/include_cross_orders`。
 
 ### 成交事实与身份投影
 
@@ -290,7 +290,7 @@ Manager 仍是规则快照唯一发布者，按原有 `market_rules` key 每 60 
 
 ## 10. 实施里程碑与离线验收
 
-本阶段只交付设计。以下各 PR 以静态检查、构造 proto 和本地 fake WSS 验收，不依赖 CQG 账号。每步都能单独评审。测试场景中的“受理”“成交”和“报告截断”由本地 fake WSS 产生。
+以下阶段以静态检查、构造 proto 和本地 fake WSS 验收。每步都能单独评审。测试场景中的“受理”“成交”和“报告截断”由本地 fake WSS 产生。
 
 | 阶段 | 代码落点 | 验收 |
 | --- | --- | --- |
@@ -300,6 +300,16 @@ Manager 仍是规则快照唯一发布者，按原有 `market_rules` key 每 60 
 | 4. 行情与历史 | `spread_pbs`、`mkt_pub`、`depth_pub`、`MktChannel`、`ExecVolumeChannel` 和 History | L1/L2 快照与增量、零量、订阅级别、断流、collapse、负价、恢复代次、历史截断和同时间 tick 接续。冲击 L2/历史时交易心跳和回报不受数据队列拖累。 |
 | 5. Exec 与 Manager 规则 | `manager_market_rules.rs`、目标和 ledger loader、Batch/taker（首批唯一算法）、风险与量化 | 固定张数、双向冲正、停市跨日保留目标、换月显式零、单合约延后及继续、查询定论后恢复。验证持久化发布失败与会话重建分别走故障和 supervisor 路径。 |
 | 6. 证据、Viz、导出及 CTA | `persist_channel`、`persist_common`、`persist_manager`、Exec Viz/Manager 读端和 CTA 历史接缝 | 两条证据通道、可选字段往返、相同键规则、单进程重启对账、币种与仓位显示、策略 NAV 及无历史目标发送。回归 crypto 现有二进制布局和 IPC 消费。 |
+
+### 阶段 2 的接口和配置
+
+`trade_engine --exchange cqg` 绑定一个 `EXEC_VENUE` 和一个 `CQG_ACCOUNT_ID`。设置 `IPC_NAMESPACE`、`CQG_WSS_URL`、`CQG_EXCHANGE_ID` 与 `CQG_EXCHANGE_ABBREVIATION`，凭据使用第 3 节的环境变量。启动从 AccountsReport 和 ExchangeMetadataReport 核实配置，然后等同连接 ORDERS 完成。首批接受可成交限价 FAK、单链撤单、订单状态查询和历史订单查询。
+
+报单及撤单的 IPC 参数由 `trade_engine::cqg_ws::{NewOrderParams, CancelOrderParams}` 定义。新单调用方提供最新对手价生成的有效限价及 `valid_until_us`。429 表示动作未发送，专用响应尾字段 `TradeEngineResponse::cqg_retry_at_us` 返回最早重试的 UTC 微秒。查询使用 `StatusParams`、`UnconfirmedOrderParams` 或 `HistoryParams`，沿用原 `client_query_id`。pre_trade 可用 `UnconfirmedOrderParams::prepare_query` 构造现有查询封套。调用方提供原 `client_order_id`、提交证据和写入时刻上界。恢复撤单时还需原链 ID 和撤单请求创建微秒。输出事实通过 `account_pubs/cqg_orders_pm` 异步发布。每条成交事实用事务及冲正引用派生幂等键，保留 CQG 原生 trade ID。
+
+未确认动作仅驻留内存。重启时从柜台 ORDERS 快照恢复事实，未定论动作由 pre_trade 按原 ID 发查询重建。配置 `CQG_NOT_RECEIVED_GRACE_SECS` 表示已验收该账户的快照权限、营业日覆盖及传播期限。双空定论要求新会话在写入上界加传播期之后发送 ORDERS 订阅，收到完整快照后再取得从发送 UTC 日期前四天到柜台当前营业日的完整历史。已知受理、权限不足、超出历史覆盖或报告不完整时保留合约级对账并返回重试时间。历史本地等待定时器保留在处理请求的关联和额度，107 按退避使用原 ID 重试。双空后收到迟到证据会发布 `LateEvidence`。
+
+只有本会话发出的请求收到直接柜台拒绝才计入连续拒绝退避。本方成交或新单成功受理会重置退避，FAK 零成交自然过期也算成功受理。净目标变化的重置由持有目标的 pre_trade 策略处理。未知撤单单独限制同链再次撤单，完整查询确认原单仍工作且无该撤单事务时可使用新请求身份再次撤单。
 
 未来 Demo/Conformance 另行授权。清单包括 Logon、并发/Join、心跳、Logoff、合约目录和跨交易日，账户清算与资金，报改单撤及拒绝、取消与成交同时发生、双空定论、市场状态、L1/L2、时间与交易、K 线和实际配额。需要给报告标出 UTC 时刻和脱敏请求/回报。选用的功能通过后才进入生产验收。参考 [CQG Conformance Test and Test Plan](https://help.cqg.com/apihelp/Documents/webapiconformancetestandtestplan1.htm)。
 
