@@ -1,10 +1,14 @@
-//! Clock-driven control state for one independently logged-on ORDERS connection.
+//! Clock-driven control state shared by independently logged-on trade subscriptions.
 
 use crate::{
     proto::{
         api_limit_2::ApiLimitRequest,
-        trade_routing_2::{trade_subscription, TradeSubscription},
-        trading_account_2::{account, AccountsRequest},
+        trade_routing_2::{
+            trade_subscription::{PublicationType, SubscriptionScope},
+            trade_subscription_status::StatusCode,
+            AccountSummaryParameters, TradeSubscription,
+        },
+        trading_account_2::{account, Account, AccountsRequest},
         user_session_2::Ping,
         web_api_2::{ClientMsg, InformationRequest, ServerMsg},
     },
@@ -16,28 +20,91 @@ use std::time::{Duration, Instant};
 
 pub const ACCOUNTS_ID: u32 = 1;
 pub const LIMITS_ID: u32 = 2;
-pub const ORDERS_ID: u32 = 3;
-const SCOPE: u32 = trade_subscription::SubscriptionScope::Orders as u32;
+pub const SUBSCRIPTION_ID: u32 = 3;
+pub const ORDERS: u32 = SubscriptionScope::Orders as u32;
+pub const POSITIONS: u32 = SubscriptionScope::Positions as u32;
+pub const ACCOUNT_SUMMARY: u32 = SubscriptionScope::AccountSummary as u32;
 
-pub struct OrderSession {
+/// AccountSummaryStatus field numbers in WebAPI 2.303.
+pub mod summary_field {
+    pub const CURRENCY: u32 = 4;
+    pub const TOTAL_MARGIN: u32 = 6;
+    pub const POSITION_MARGIN: u32 = 7;
+    pub const PURCHASING_POWER: u32 = 8;
+    pub const OTE: u32 = 9;
+    pub const CURRENT_BALANCE: u32 = 15;
+    pub const CASH_RESERVE: u32 = 40;
+
+    pub const REQUESTED: [u32; 7] = [
+        CURRENCY,
+        TOTAL_MARGIN,
+        POSITION_MARGIN,
+        PURCHASING_POWER,
+        OTE,
+        CURRENT_BALANCE,
+        CASH_RESERVE,
+    ];
+}
+
+#[derive(Clone, Copy)]
+pub enum Subscription {
+    Orders { read_only: bool },
+    AccountMonitor,
+}
+
+impl Subscription {
+    fn scopes(self) -> &'static [u32] {
+        match self {
+            Self::Orders { .. } => &[ORDERS],
+            Self::AccountMonitor => &[POSITIONS, ACCOUNT_SUMMARY],
+        }
+    }
+
+    fn request(self, account_id: i32) -> Result<ClientMsg> {
+        let mut request = TradeSubscription {
+            id: SUBSCRIPTION_ID,
+            subscribe: true,
+            account_ids: vec![u32::try_from(account_id)?],
+            publication_type: Some(PublicationType::Accounts as u32),
+            subscription_scopes: self.scopes().to_vec(),
+            ..Default::default()
+        };
+        match self {
+            Self::Orders { .. } => request.include_cross_orders = Some(true),
+            Self::AccountMonitor => {
+                request.confirmed_positions_only = Some(false);
+                request.account_summary_parameters = Some(AccountSummaryParameters {
+                    requested_fields: summary_field::REQUESTED.to_vec(),
+                    ..Default::default()
+                });
+            }
+        }
+        Ok(ClientMsg {
+            trade_subscriptions: vec![request],
+            ..Default::default()
+        })
+    }
+}
+
+pub struct TradeSession {
     pub login: LogonSession,
     account_id: i32,
-    read_only: bool,
-    accounts_seen: bool,
+    subscription: Subscription,
+    bound_account: Option<Account>,
     subscription_written: bool,
     subscribed: bool,
-    complete: bool,
+    completed_scopes: Vec<u32>,
     deadline: Option<Instant>,
     next_ping: Instant,
     ping_interval: Duration,
     ping: Option<(String, i64, Instant)>,
 }
 
-impl OrderSession {
+impl TradeSession {
     pub fn from_logon(
         frame: &ServerMsg,
         account_id: i32,
-        read_only: bool,
+        subscription: Subscription,
         now: Instant,
     ) -> Result<Self> {
         let result = frame
@@ -54,11 +121,11 @@ impl OrderSession {
         Ok(Self {
             login,
             account_id,
-            read_only,
-            accounts_seen: false,
+            subscription,
+            bound_account: None,
             subscription_written: false,
             subscribed: false,
-            complete: false,
+            completed_scopes: Vec::new(),
             deadline: Some(now + CONTROL_TIMEOUT),
             next_ping: now + ping_interval,
             ping_interval,
@@ -83,10 +150,22 @@ impl OrderSession {
     }
 
     pub fn ready(&self) -> bool {
-        self.subscribed && self.complete
+        self.subscribed && self.completed_scopes.len() == self.subscription.scopes().len()
     }
 
-    pub fn accepts_orders(&self) -> bool {
+    pub fn scope_complete(&self, scope: u32) -> bool {
+        self.completed_scopes.contains(&scope)
+    }
+
+    pub fn scope_ready(&self, scope: u32) -> bool {
+        self.subscribed && self.scope_complete(scope)
+    }
+
+    pub fn account(&self) -> Option<&Account> {
+        self.bound_account.as_ref()
+    }
+
+    pub fn accepts_updates(&self) -> bool {
         self.subscription_written
     }
 
@@ -135,14 +214,16 @@ impl OrderSession {
                 .flat_map(|s| &s.accounts)
                 .filter(|account| account.account_id == self.account_id)
             {
-                ensure!(!self.accounts_seen, "ambiguous CQG account");
+                ensure!(self.bound_account.is_none(), "ambiguous CQG account");
                 ensure!(!account.is_unauthorized(), "CQG account is unauthorized");
                 ensure!(
-                    self.read_only || !account.is_view_only(),
+                    !matches!(self.subscription, Subscription::Orders { read_only: false })
+                        || !account.is_view_only(),
                     "CQG account is view-only"
                 );
                 ensure!(
-                    self.read_only || !account.pre_trade_mid_market_mark_required(),
+                    !matches!(self.subscription, Subscription::Orders { read_only: false })
+                        || !account.pre_trade_mid_market_mark_required(),
                     "CQG account requires a pre-trade mid-market mark"
                 );
                 ensure!(
@@ -151,56 +232,52 @@ impl OrderSession {
                     ),
                     "CQG account requires a separate authorization"
                 );
-                self.accounts_seen = true;
+                self.bound_account = Some(account.clone());
             }
             if report.is_report_complete() {
-                ensure!(self.accounts_seen, "configured CQG account is absent");
+                ensure!(
+                    self.bound_account.is_some(),
+                    "configured CQG account is absent"
+                );
                 self.deadline = Some(now + CONTROL_TIMEOUT);
-                out.push(ClientMsg {
-                    trade_subscriptions: vec![TradeSubscription {
-                        id: ORDERS_ID,
-                        subscription_scopes: vec![SCOPE],
-                        publication_type: Some(
-                            trade_subscription::PublicationType::Accounts as u32,
-                        ),
-                        account_ids: vec![u32::try_from(self.account_id)?],
-                        subscribe: true,
-                        include_cross_orders: Some(true),
-                        ..Default::default()
-                    }],
-                    ..Default::default()
-                });
+                out.push(self.subscription.request(self.account_id)?);
             }
         }
         for status in frame
             .trade_subscription_statuses
             .iter()
-            .filter(|s| s.id == ORDERS_ID)
+            .filter(|s| s.id == SUBSCRIPTION_ID)
         {
             if !self.subscription_written {
                 continue;
             }
-            match status.status_code {
-                0 => self.subscribed = self.accounts_seen,
-                1 => {
+            match StatusCode::try_from(status.status_code as i32) {
+                Ok(StatusCode::Success) => self.subscribed = self.bound_account.is_some(),
+                Ok(StatusCode::Disconnected) => {
                     self.subscribed = false;
                     self.deadline.get_or_insert(now + CONTROL_TIMEOUT);
                 }
-                _ => anyhow::bail!("CQG ORDERS subscription failed ({})", status.status_code),
+                _ => anyhow::bail!("CQG trade subscription failed ({})", status.status_code),
             }
         }
         Ok(out)
     }
 
-    /// Call after ingesting every order in the frame, including metadata-dependent orders.
+    /// Apply completion after ingesting every status in this frame.
     pub fn finish_frame(&mut self, frame: &ServerMsg) {
-        if self.subscription_written
-            && frame.trade_snapshot_completions.iter().any(|completion| {
-                completion.subscription_id == ORDERS_ID
-                    && completion.subscription_scopes.contains(&SCOPE)
-            })
-        {
-            self.complete = true;
+        if self.subscription_written {
+            for scope in frame
+                .trade_snapshot_completions
+                .iter()
+                .filter(|completion| completion.subscription_id == SUBSCRIPTION_ID)
+                .flat_map(|completion| &completion.subscription_scopes)
+            {
+                if self.subscription.scopes().contains(scope)
+                    && !self.completed_scopes.contains(scope)
+                {
+                    self.completed_scopes.push(*scope);
+                }
+            }
         }
         if self.ready() {
             self.deadline = None;
@@ -214,7 +291,7 @@ impl OrderSession {
     ) -> Result<Option<ClientMsg>, RestartRequired> {
         if self.deadline.is_some_and(|deadline| now >= deadline) {
             return Err(RestartRequired(
-                "account binding or ORDERS control timed out",
+                "account binding or trade subscription control timed out",
             ));
         }
         if let Some((_, _, deadline)) = &self.ping {
@@ -261,12 +338,14 @@ mod tests {
             }),
             ..Default::default()
         };
-        let mut session = OrderSession::from_logon(&logon, 1, false, start).unwrap();
-        session.accounts_seen = true;
+        let mut session =
+            TradeSession::from_logon(&logon, 1, Subscription::Orders { read_only: false }, start)
+                .unwrap();
+        session.bound_account = Some(Account::default());
         session.subscription_written();
         let status = |status_code| ServerMsg {
             trade_subscription_statuses: vec![TradeSubscriptionStatus {
-                id: ORDERS_ID,
+                id: SUBSCRIPTION_ID,
                 status_code,
                 ..Default::default()
             }],
@@ -274,8 +353,8 @@ mod tests {
         };
         let mut initial = status(0);
         initial.trade_snapshot_completions = vec![TradeSnapshotCompletion {
-            subscription_id: ORDERS_ID,
-            subscription_scopes: vec![SCOPE],
+            subscription_id: SUBSCRIPTION_ID,
+            subscription_scopes: vec![ORDERS],
         }];
         session.control(&initial, start, 0).unwrap();
         session.finish_frame(&initial);
@@ -311,7 +390,9 @@ mod tests {
             }),
             ..Default::default()
         };
-        let mut session = OrderSession::from_logon(&logon, 1, false, start).unwrap();
+        let mut session =
+            TradeSession::from_logon(&logon, 1, Subscription::Orders { read_only: false }, start)
+                .unwrap();
         assert!(session.tick(start + CONTROL_TIMEOUT, 0).is_err());
 
         session.deadline = None;

@@ -1,7 +1,7 @@
 //! Single-writer CQG execution, with order facts and action responses on separate IPC sources.
 
 use crate::{
-    cqg_precheck::{self, Config, Contracts},
+    cqg_precheck::{self, Contracts},
     cqg_query::{self, Evidence, Origin, Pending, DAY_US, HISTORY_DAYS_BEFORE_SEND},
     engine::{recv_query_req_from_ipc, recv_trade_req_from_ipc},
     query_request::{GenericQueryRequest, QueryRequestMsg, QueryRequestType},
@@ -14,16 +14,16 @@ use crate::{
     trade_response_handle::CqgTradeOutcome,
 };
 use account_monitor_common::pm_forwarder::PmForwarder;
-use anyhow::{bail, ensure, Context, Result};
+use anyhow::{ensure, Context, Result};
 use cqg::{
-    contract::ContractKey,
+    config::Config,
+    contract::{metadata_request, ContractKey},
     decimal::DecimalValue,
     limits::{Class, Limits},
-    order_session::{OrderSession, LIMITS_ID, ORDERS_ID},
     orders::{self, Action, Lifecycle, Orders},
     price::Direction,
     proto::{
-        metadata_2::{ContractMetadataRequest, ExchangeMetadataRequest, SymbolResolutionRequest},
+        metadata_2::{ExchangeMetadataRequest, SymbolResolutionRequest},
         order_2::{
             order, CancelOrder, NewOrder, Order, OrderEntitlementRequest, OrderRequest,
             OrderStatus as NativeStatus,
@@ -32,6 +32,7 @@ use cqg::{
         web_api_2::{ClientMsg, InformationReport, InformationRequest, ServerMsg},
     },
     session,
+    trade_session::{Subscription, TradeSession, LIMITS_ID, SUBSCRIPTION_ID},
     transport::{RestartRequired, Transport, CONTROL_TIMEOUT},
 };
 use iceoryx2::{port::subscriber::Subscriber, prelude::*};
@@ -282,7 +283,7 @@ struct Actor<'a> {
     listing_deadline: Option<Instant>,
     account: i32,
     venue: TradingVenue,
-    session: OrderSession,
+    session: TradeSession,
     contracts: Contracts,
     orders: Orders,
     limits: Limits,
@@ -313,7 +314,7 @@ struct Actor<'a> {
 }
 
 impl<'a> Actor<'a> {
-    fn new(config: &'a Config, session: OrderSession, read_only: bool) -> Self {
+    fn new(config: &'a Config, session: TradeSession, read_only: bool) -> Self {
         Self {
             exchanges: &config.exchanges,
             namespace: &config.namespace,
@@ -411,7 +412,7 @@ impl<'a> Actor<'a> {
         self.limits.written(Class::Control, now); // Logon was already written.
         for (class, request) in [Class::Account, Class::Information]
             .into_iter()
-            .zip(OrderSession::startup_requests())
+            .zip(TradeSession::startup_requests())
         {
             self.control_queue.push_back((
                 class,
@@ -447,7 +448,7 @@ impl<'a> Actor<'a> {
                 break;
             }
             if let Some((class, message, _)) = self.control_queue.pop_front() {
-                let snapshot_start = (class == Class::OrdersSubscription).then(get_timestamp_us);
+                let snapshot_start = (class == Class::TradeSubscription).then(get_timestamp_us);
                 self.send(socket, class, &message).await?;
                 if let Some(start) = snapshot_start {
                     self.session.subscription_written();
@@ -506,14 +507,7 @@ impl<'a> Actor<'a> {
             return Ok(());
         }
         let (request, class) = match &purpose {
-            Purpose::Metadata(id) => (
-                InformationRequest {
-                    subscribe: Some(true),
-                    contract_metadata_request: Some(ContractMetadataRequest { contract_id: *id }),
-                    ..Default::default()
-                },
-                Class::Contract,
-            ),
+            Purpose::Metadata(id) => (metadata_request(*id, true), Class::Contract),
             Purpose::Resolve(key) => (
                 InformationRequest {
                     subscribe: Some(true),
@@ -962,7 +956,7 @@ impl<'a> Actor<'a> {
                     .push_front((Class::Pong, control, now + CONTROL_TIMEOUT));
             } else {
                 self.control_queue.push_back((
-                    Class::OrdersSubscription,
+                    Class::TradeSubscription,
                     control,
                     now + CONTROL_TIMEOUT,
                 ));
@@ -978,9 +972,10 @@ impl<'a> Actor<'a> {
                 self.send(socket, class, &pong).await?;
             }
         }
-        if self.session.accepts_orders() {
+        if self.session.accepts_updates() {
             // Metadata can appear on any order in the message, including a later row.
-            let scoped = |status: &&NativeStatus| status.subscription_ids.contains(&ORDERS_ID);
+            let scoped =
+                |status: &&NativeStatus| status.subscription_ids.contains(&SUBSCRIPTION_ID);
             for status in frame.order_statuses.iter().filter(scoped) {
                 if status.account_id != self.account {
                     return Err(
@@ -994,7 +989,7 @@ impl<'a> Actor<'a> {
             for status in frame
                 .order_statuses
                 .drain(..)
-                .filter(|status| status.subscription_ids.contains(&ORDERS_ID))
+                .filter(|status| status.subscription_ids.contains(&SUBSCRIPTION_ID))
             {
                 self.ingest(status, true, out)?;
             }
@@ -2557,15 +2552,14 @@ async fn login(
     socket: &mut Transport,
     config: &Config,
     read_only: bool,
-) -> Result<(OrderSession, ServerMsg)> {
-    socket.send(&config.logon).await?;
-    let frame = tokio::time::timeout(CONTROL_TIMEOUT, socket.receive())
-        .await
-        .map_err(|_| RestartRequired("LogonResult timed out"))??;
-    if frame.logon_routine_server.is_some() {
-        bail!("CQG login requires additional authentication");
-    }
-    let session = OrderSession::from_logon(&frame, config.account, read_only, Instant::now())?;
+) -> Result<(TradeSession, ServerMsg)> {
+    let frame = socket.logon(&config.logon).await?;
+    let session = TradeSession::from_logon(
+        &frame,
+        config.account,
+        Subscription::Orders { read_only },
+        Instant::now(),
+    )?;
     log::info!("CQG authenticated session: {:?}", session.login);
     Ok((session, frame))
 }
@@ -2581,12 +2575,13 @@ pub(crate) async fn run(
     shutdown: CancellationToken,
 ) -> Result<()> {
     let config = Config::from_env(venue)?;
+    let absence_grace = cqg_precheck::absence_grace_from_env()?;
     let mut ipc = Ipc::open()?;
     let mut socket = Transport::connect(&config.url).await?;
     let (session, first) = login(&mut socket, &config, read_only).await?;
     let mut actor = Actor::new(&config, session, read_only);
     let result = run_loop(
-        &config,
+        absence_grace,
         &mut actor,
         &mut socket,
         &mut ipc,
@@ -2614,7 +2609,7 @@ fn priority_batch(mut placements: Vec<TradeRequestMsg>) -> Vec<TradeRequestMsg> 
 }
 
 async fn run_loop(
-    config: &Config,
+    absence_grace: Option<Duration>,
     actor: &mut Actor<'_>,
     socket: &mut Transport,
     ipc: &mut Ipc,
@@ -2623,9 +2618,7 @@ async fn run_loop(
     shutdown: CancellationToken,
 ) -> Result<()> {
     actor.recovery(ipc, None)?;
-    actor
-        .frame(first, socket, ipc, config.absence_grace)
-        .await?;
+    actor.frame(first, socket, ipc, absence_grace).await?;
     actor.startup(socket).await?;
     let mut interval = tokio::time::interval(Duration::from_millis(1));
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -2650,7 +2643,7 @@ async fn run_loop(
                 };
             }
             incoming = socket.receive() => {
-                actor.frame(incoming?, socket, ipc, config.absence_grace).await?;
+                actor.frame(incoming?, socket, ipc, absence_grace).await?;
             }
             _ = async {
                 if fast_poll { tokio::task::yield_now().await; } else { interval.tick().await; }

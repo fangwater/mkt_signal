@@ -841,6 +841,7 @@ impl AccountEventDeduper {
             | BasicAccountEventType::HyperliquidNativeEvent
             | BasicAccountEventType::ExternalFuturesFill
             | BasicAccountEventType::CqgOrderRecovery
+            | BasicAccountEventType::CqgAccount
             | BasicAccountEventType::RapidXFinancial => return true,
             BasicAccountEventType::Error => return true,
         };

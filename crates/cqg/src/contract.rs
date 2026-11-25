@@ -3,8 +3,9 @@
 use crate::decimal::DecimalValue;
 use crate::price::{PriceGrid, PriceScale};
 use crate::proto::{
-    metadata_2::{ContractMetadata, ExchangeMetadata},
+    metadata_2::{ContractMetadata, ContractMetadataRequest, ExchangeMetadata},
     shared_1::Text,
+    web_api_2::InformationRequest,
 };
 use anyhow::{bail, ensure, Context, Result};
 use std::{collections::HashMap, fmt, str::FromStr};
@@ -37,12 +38,53 @@ impl ContractKey {
         Ok(Self { venue, symbol })
     }
 
+    /// Resolve identity independently of order-rule availability, including expired contracts.
+    pub fn from_metadata(metadata: &ContractMetadata, exchanges: &ExchangeMap) -> Result<Self> {
+        ensure!(
+            is_listed_future(metadata),
+            "CQG instrument is not a listed single-leg future"
+        );
+        let maturity = metadata
+            .maturity_month_year
+            .as_deref()
+            .context("missing CQG maturity month")?;
+        ensure!(
+            matches!(maturity.as_bytes(), [b'F' | b'G' | b'H' | b'J' | b'K' | b'M' | b'N' | b'Q' | b'U' | b'V' | b'X' | b'Z', year @ ..]
+                if year.len() == 2 && year.iter().all(u8::is_ascii_digit)),
+            "invalid CQG maturity month"
+        );
+        let venue = exchanges.venue_for_id(
+            metadata
+                .exchange_id
+                .context("missing contract exchange ID")?,
+        )?;
+        let symbol = metadata
+            .contract_symbol
+            .as_deref()
+            .context("missing native CQG contract symbol")?;
+        Self::new(venue, symbol)
+    }
+
     pub fn venue(&self) -> TradingVenue {
         self.venue
     }
 
     pub fn symbol(&self) -> &str {
         &self.symbol
+    }
+}
+
+pub fn is_listed_future(metadata: &ContractMetadata) -> bool {
+    metadata.cfi_code.starts_with('F')
+        && metadata.strategy_definition.is_none()
+        && !metadata.is_user_defined_instrument()
+}
+
+pub fn metadata_request(contract_id: u32, subscribe: bool) -> InformationRequest {
+    InformationRequest {
+        subscribe: Some(subscribe),
+        contract_metadata_request: Some(ContractMetadataRequest { contract_id }),
+        ..Default::default()
     }
 }
 
@@ -169,34 +211,10 @@ pub struct ContractRules {
 impl ContractRules {
     pub fn from_metadata(metadata: &ContractMetadata, exchanges: &ExchangeMap) -> Result<Self> {
         ensure!(!metadata.deleted(), "CQG contract was deleted");
-        ensure!(
-            metadata.cfi_code.starts_with('F')
-                && metadata.strategy_definition.is_none()
-                && !metadata.is_user_defined_instrument(),
-            "CQG instrument is not a listed single-leg future"
-        );
-        let maturity = metadata
-            .maturity_month_year
-            .as_deref()
-            .context("missing CQG maturity month")?;
-        ensure!(
-            matches!(maturity.as_bytes(), [b'F' | b'G' | b'H' | b'J' | b'K' | b'M' | b'N' | b'Q' | b'U' | b'V' | b'X' | b'Z', year @ ..]
-                if year.len() == 2 && year.iter().all(u8::is_ascii_digit)),
-            "invalid CQG maturity month"
-        );
-        let venue = exchanges.venue_for_id(
-            metadata
-                .exchange_id
-                .context("missing contract exchange ID")?,
-        )?;
-        let symbol = metadata
-            .contract_symbol
-            .as_deref()
-            .context("missing native CQG contract symbol")?;
-        let key = ContractKey::new(venue, symbol)?;
+        let key = ContractKey::from_metadata(metadata, exchanges)?;
         // The dialect spelling is a separate identity. It cannot replace the native key.
         if !metadata.dialect_contract_symbol.is_empty() {
-            ContractKey::new(venue, &metadata.dialect_contract_symbol)
+            ContractKey::new(key.venue(), &metadata.dialect_contract_symbol)
                 .context("invalid CQG dialect contract symbol")?;
         }
         ensure!(

@@ -106,7 +106,6 @@ async fn pair() -> (Config, Transport, Peer) {
             venue: TradingVenue::CmeFutures,
         }])
         .unwrap(),
-        absence_grace: Some(Duration::from_secs(1)),
     };
     let (client, server) = tokio::join!(
         Transport::connect_with_tls(&config.url, Some(Connector::Rustls(Arc::new(client)))),
@@ -156,7 +155,7 @@ async fn exchange_login(
     socket: &mut Transport,
     peer: &mut Peer,
     response: ServerMsg,
-) -> Result<(OrderSession, ServerMsg)> {
+) -> Result<(TradeSession, ServerMsg)> {
     let (login_result, ()) = tokio::join!(login(socket, config, false), async {
         let first = read(peer).await;
         let auth = first.logon.unwrap();
@@ -187,7 +186,7 @@ fn account_frame() -> ServerMsg {
                 ..Default::default()
             },
             InformationReport {
-                id: cqg::order_session::ACCOUNTS_ID,
+                id: cqg::trade_session::ACCOUNTS_ID,
                 accounts_report: Some(AccountsReport {
                     brokerages: vec![Brokerage {
                         sales_series: vec![SalesSeries {
@@ -256,11 +255,11 @@ async fn bind_account(
 fn completion(orders: Vec<NativeStatus>) -> ServerMsg {
     ServerMsg {
         trade_subscription_statuses: vec![TradeSubscriptionStatus {
-            id: ORDERS_ID,
+            id: SUBSCRIPTION_ID,
             ..Default::default()
         }],
         trade_snapshot_completions: vec![TradeSnapshotCompletion {
-            subscription_id: ORDERS_ID,
+            subscription_id: SUBSCRIPTION_ID,
             subscription_scopes: vec![1],
         }],
         order_statuses: orders,
@@ -311,7 +310,7 @@ fn attrs(cl: &str, duration: u32) -> Order {
 
 fn status(chain: &str, order_id: &str, native: u32, moment: i64) -> NativeStatus {
     NativeStatus {
-        subscription_ids: vec![ORDERS_ID],
+        subscription_ids: vec![SUBSCRIPTION_ID],
         chain_order_id: chain.into(),
         order_id: order_id.into(),
         account_id: ACCOUNT,

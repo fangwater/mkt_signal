@@ -57,6 +57,18 @@ impl Transport {
         Ok(Self(socket))
     }
 
+    pub async fn logon(&mut self, logon: &ClientMsg) -> anyhow::Result<ServerMsg> {
+        self.send(logon).await?;
+        let frame = timeout(CONTROL_TIMEOUT, self.receive())
+            .await
+            .map_err(|_| RestartRequired("LogonResult timed out"))??;
+        anyhow::ensure!(
+            frame.logon_routine_server.is_none(),
+            "CQG login requires additional authentication"
+        );
+        Ok(frame)
+    }
+
     pub async fn send(&mut self, message: &ClientMsg) -> Result<(), RestartRequired> {
         let wire = message.encode_to_vec();
         if wire.len() > MAX_FRAME {

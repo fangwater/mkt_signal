@@ -9,6 +9,7 @@ anyhow.workspace = true
 async-trait = "0.1"
 base64 = "0.21"
 bytes = { version = "1.0", features = ["serde"] }
+cqg = { path = "../cqg" }
 chrono = { version = "0.4", features = ["serde"] }
 futures-util = "0.3"
 hex = "0.4"
@@ -22,7 +23,13 @@ runtime_common = { path = "../runtime_common" }
 serde = { version = "1.0", features = ["derive"] }
 serde_json.workspace = true
 sha2 = "0.10"
+symbol_utils = { path = "../symbol_utils" }
 tokio = { version = "1.0", features = ["macros", "rt", "sync", "time"] }
 tokio-tungstenite = { version = "0.20", features = ["native-tls"] }
 url = "2.4"
 uuid = { version = "1.17.0", features = ["v4"] }
+
+[dev-dependencies]
+prost = "0.14"
+tokio-rustls = "0.26"
+tokio-tungstenite-v030 = { package = "tokio-tungstenite", version = "0.30", features = ["rustls-tls-native-roots"] }

@@ -107,18 +107,33 @@ Manager 仍是规则快照唯一发布者，按原有 `market_rules` key 每 60 
 
 ## 5. account monitor、账户快照与资金
 
-**现状。** 私有流源通过 [`account_monitor_common::PmForwarder`](../crates/account_monitor_common/src/pm_forwarder.rs) 发布 `BasicAccountEventMsg`。当前仓库中 portfolio margin 的实际入口在 [`src/bin/*_account_monitor.rs`（示例）](../src/bin/okex_account_monitor.rs)、[`account_common::pm_ipc`](../crates/account_common/src/pm_ipc.rs) 和 [`MonitorChannel`](../src/pre_trade/monitor_channel.rs)。仓位走 `BasicPositionMsg`。 `BasicAccountRiskMsg` 只表达 USD 口径，并有特定 margin ratio 定义。`MonitorChannel::account_scope_for_venue/apply_account_risk/account_risk_snapshot` 把风险按账户 scope 分发。无效金额可用 NaN 或缺省表示。
+`cqg_account_monitor` 为配置的 CQG 账户独立 Logon，仓资消息经 `PmForwarder` 发布到 `account_pubs/cqg_pm`（含 IPC namespace）。订单与成交事实继续由交易连接发布到 `account_pubs/cqg_orders_pm`。两个连接没有共同序号，仓资消息不能作为订单或成交事实重复记账。 [监控入口](../src/bin/cqg_account_monitor.rs) · [PmForwarder](../crates/account_monitor_common/src/pm_forwarder.rs)
 
-**扩展。** 新增 CQG account monitor 入口和作用域映射，使用一份带完整/增量/失效标记的净仓与币种资金观察。整数张通过现有 position wire 的 f64 无损投影，完成标记后按账户及 venue 原子替换，遗漏合约按协议与快照范围分辨零仓。账户摘要与序号核对，断线保留最后已知观察并标为过期。使用有界的 BasicAccountEvent 类型扩展或同一账户事件的 CQG 字段携带按币种的报告、购买力、资金/保证金及其观察时刻。现有 `BasicAccountRiskMsg` 仅接收已验证可换算、定义等价的 USD 值。无需给非等价字段赋值。参考 [`basic_account_msg.rs`](../crates/mkt_parsers/src/msg/basic_account_msg.rs)、[`monitor_channel.rs`](../src/pre_trade/monitor_channel.rs)。
+### 会话与快照
 
-1. `InformationRequest.accounts_request` 获取 `AccountsReport.brokerages[].sales_series[].accounts[]`。按配置绑定环境、brokerage 和 `Account.account_id`，核对 `is_view_only/is_unauthorized/account_connection_status/cleared_by_statements` 及专用/分组/managed/care 等账户能力。只订阅绑定账户。依据 `webapi_2.proto: InformationRequest.accounts_request, InformationReport.accounts_report`，`trading_account_2.proto: AccountsReport, Brokerage, SalesSeries, Account`。
-2. `TradeSubscription.id, subscribe=true, publication_type=PUBLICATION_TYPE_ACCOUNTS, account_ids, subscription_scopes` 仓资连接订阅 `POSITIONS`、`ACCOUNT_SUMMARY`。ORDERS 由交易连接单独订阅。先校验所选账户 ID 可从 `Account.account_id` 的 sint32 无损转为订阅的 uint32。`ACCOUNT_SUMMARY` 填写 `AccountSummaryParameters.requested_fields`，包括需要的币种、`total_margin`、`position_margin`、`purchasing_power` 等字段号。只有 FCM 明确要求且验收才使用已弃用的 `COLLATERAL/CollateralStatus`。`POSITIONS` 和 `ACCOUNT_SUMMARY` 会对未配置 statement clearing 的账号返回订阅成功却不给相应数据。首批选择确实支持匹配净仓的账号，保留 `confirmed_positions_only=false`，账户能力和回包验证后才将空快照视为零仓。若必须支持其他账户，单独验收相应的 exchange position/balance scope 及一致性。资金增量合并处理 `AccountSummaryStatus.cleared_fields/failed_fields/deleted`，保留未知及币种。依据 `trade_routing_2.proto: TradeSubscription, AccountSummaryParameters, AccountSummaryStatus, CollateralStatus`，`trading_account_2.proto: Account.cleared_by_statements/supports_exchange_positions_subscription/supports_exchange_balances_subscription`。
-3. 对每个订阅与 scope 分别收集已成功的快照，缓冲早到的增量，先吃完同一 `ServerMsg` 的元数据和所有状态再应用 `TradeSnapshotCompletion.subscription_id/subscription_scopes`。快照允许零行，多个 scope 可分批完成。恢复期保留最后已知观察但标过期。合并订单链（`OrderStatus.order` 可能缺省），净仓按 `PositionStatus.open_positions` 对 `OpenPosition.id` 更新，`qty=0` 删除，`is_short` 决定符号。已配对的 `purchase_and_sales_groups` 不再加进净仓。冷启动及新会话恢复用完整订单快照，`skip_orders_snapshot=false`。只有经过验证的增量追平才能用包含边界时刻的 `last_order_update_utc_timestamp` 优化，且必须去重。订阅级 `DISCONNECTED` 后按协议等 `SUCCESS` 和必要更新，`TradeSnapshotCompletion` 每 scope 只发一次，不能假设服务器重发 completion。若无法证明旧基线已追平，可在恢复成功后显式取得完整对账切面，超时按会话级故障处理。依据 `trade_routing_2.proto: TradeSubscription.skip_orders_snapshot/last_order_update_utc_timestamp, TradeSubscriptionStatus, TradeSnapshotCompletion, PositionStatus, OpenPosition`，`order_2.proto: OrderStatus.is_snapshot/order`。
-4. 订单流与仓位流分属两个连接。 `OpenPosition`、`MatchedTrade` 没有 `Trade.trade_id`，协议没有可横跨两条流的共同序号。pre_trade 保留每合约已验证的净仓基线，订单成交用于策略归因及在途净仓校验，资金和持仓更新不能再次计入账本。同合约先到仓位、迟到成交、外部委托与净仓相等都要验证可归并的切面。证据不一致时只暂停相关合约会扩大风险的动作，保留潜在剩余和预算。重新取得订单和持仓完整快照核对，其他合约继续。依据 `order_2.proto: Trade.trade_id/qty/side, TransactionStatus.trans_id`，`trade_routing_2.proto: PositionStatus, OpenPosition, MatchedTrade, TradeSnapshotCompletion`。参考 [`MonitorChannel::mark_exec_position_snapshot_ready/exec_position_snapshot_ready_for_venue`](../src/pre_trade/monitor_channel.rs) 与 [`query_request::snapshot_begin_body/is_snapshot_complete_body`](../crates/trade_engine/src/query_request.rs) 的来源就绪规则；扩展到 CQG 的同账户、分合约切面。
+- 与 trade_engine 共用 CQG 配置、WSS、账户绑定、应用层心跳和发送额度。使用 `IPC_NAMESPACE`、`EXEC_VENUE`、`CQG_WSS_URL`、`CQG_ACCOUNT_ID`、`CQG_EXCHANGE_ID`、`CQG_EXCHANGE_ABBREVIATION` 和第 3 节的认证变量。可用 `--core` 或 `ACCOUNT_MONITOR_CORE` 绑定 CPU。 [CQG 配置](../crates/cqg/src/config.rs)
+- 从 `AccountsReport` 的 brokerage / sales series 层级中唯一匹配正数 `account_id`。允许 view-only。缺失、重复、未授权或须另行登录的账户绑定失败。账户级订阅 3 只包含 `POSITIONS=2` 和 `ACCOUNT_SUMMARY=4`，显式使用 `confirmed_positions_only=false`。仓位范围为配置挂牌所的单腿挂牌期货，挂牌所 ID 和缩写由 `ExchangeMetadataReport` 核实。资金范围为整个绑定账户。
+- 各 scope 在订阅成功且收到各自的 `TradeSnapshotCompletion` 后才发布完整状态。同一帧先处理元数据和数据行，再处理完成标记。完成前到达的实时更新在对应 scope 的快照行之后按到达顺序应用。命中其他订阅的消息不进入账本，命中本订阅却属于其他账户则视为流故障。
+- `PositionStatus.open_positions` 在每个合约下按 `OpenPosition.id` 合并，`qty=0` 删除，`is_short` 决定符号。更新省略 `qty` 时沿用该明细已知数量。首次可见明细的数量仍未知时，仓位无法提交。已配对的 `purchase_and_sales_groups` 不计入净仓。陌生 `contract_id` 先查本连接的内联元数据，再发送有额度和时限的 `ContractMetadataRequest`。存在尚未识别的合约时，仓位 scope 保持失效或等待初始快照，资金 scope 可以独立发布。
+- 新连接从柜台快照重建，状态只在内存中。订阅级 `DISCONNECTED` 撤销两个 scope 的有效性并保留合并基线，等待服务端自动恢复。与阶段 2 的 B6 一致，处理 `SUCCESS` 同帧的更新后，以保留的 completion 发布替换快照，后续恢复更新继续按增量合并。服务端只对每个 scope 发一次 completion。传输中断、心跳或恢复超时会发布失效并以 `restart_required`（75）退出。IPC 发布失败会终止发布，尝试发出两个失效标记，以故障码 1 退出。
 
-资金使用 `AccountSummaryStatus.currency/current_balance/purchasing_power/total_margin/position_margin/cash_reserve/ote` 的实际含义。proto 注释说该 Summary 目前仅预期 USD。多币种权益若由获准的 `CollateralStatus.currency` 或 `ExchangeBalanceStatus.balances` 提供，按原币种存储和显示。只有已验证的资金/汇率定义与时效才可计入统一预算。 `purchasing_power` 不是现金或净值，组合账户的值也可能不同步。未提供适用字段时保留未知。依据 `trade_routing_2.proto: AccountSummaryStatus, CollateralStatus, ExchangeBalanceStatus, ExchangeCurrencyBalance`。
+### IPC 契约
 
-[`account_open_block.rs`](../src/pre_trade/account_open_block.rs) 与 [`exec_leverage_guard::check_projection`](../src/pre_trade/exec_leverage_guard.rs) 提供未决预留、价格和可用额度不足时的拒绝/减仓判断模板。接入 CQG 的 FCM 预算检查，使用原币种、在途资金、最坏可能仓位和实际保证金规则。缺资金、汇率或初始保证金时只阻断依赖该数据的增仓动作。可确认减风险的操作继续。 `ContractMetadata.initial_margin/maintenance_margin` 为参考值。不能替代实时账户或组合保证金，也不触发加密交易所的 leverage set、借贷、补 USDT 等流程。参考 [`binance_std_um_margin_guard.rs`](../src/pre_trade/binance_std_um_margin_guard.rs) 的投影流程和 [`exec_leverage.md`](exec_leverage.md)。
+`CqgAccountMsg` 使用现有 12 字节 `BasicAccountEventMsg` 头，事件号 `4022`，外层账户 scope 为 `Unknown=0`，payload 为 UTF-8 JSON。每条含 `account_id`、发布器 `epoch`、两 scope 共用且由 1 递增的 `sequence`、本机观察 UTC 微秒 `observed_us`，以及 `scope` 和 `update.kind`。合并行中的旧字段沿用原值，本机观察时间对应整条消息。 [消息编解码](../crates/mkt_parsers/src/msg/cqg_account_msg.rs)
+
+| `scope` | `update.kind` | 消费语义 |
+| --- | --- | --- |
+| `positions` | `snapshot_begin`、`snapshot_row`、`snapshot_complete` | Begin 携带 `venue`（如 `CmeFutures`）。在同一账户、epoch、连续序号上缓冲各行，到 complete 后原子替换该挂牌所的仓位。行的 `contract` 为稳定 `ContractKey`（如 `CME:EPZ26`），`net_contracts` 为有符号 JSON 整数，按 i64 解码。 |
+| `positions` | `delta` | 按合约键替换为新的净张数。显式零为该合约已确认平仓。 |
+| `account_summary` | `snapshot`、`delta` | `summary` 是该账户最新的完整合并结果。空快照是 `summary: null`。`delta` 携带更新后的整行，消费者整体替换。 |
+| `account_summary` | `deleted` | 删除当前资金行并撤销资金可用性。之后收到的新行重新累积。 |
+| 两个 scope | `invalidated` | 对应 scope 的旧值只可作为最后已知观察，未完成的快照作废。 |
+
+`snapshot_complete.missing_is_zero=true` 表示缺行的范围内合约确认零仓。此标志要求账户启用 `cleared_by_statements`，且账户无 omnibus、分组、managed、care 或外部账户路由能力。其他账户缺行表示未知，包括成功但柜台没有返回持仓行的空快照。显式零仓行仍可使用。消费者须在新 epoch、共享序号跳号或发布器离线后撤销旧就绪，分别等收到有效的替换快照。IPC 序号仅证明本地发布序列，柜台两个业务流仍按各自事实与切面核对。晚接入时若 history 缺快照起点，该 scope 仍未知。
+
+`AccountSummaryParameters.requested_fields` 为 `[4,6,7,8,9,15,40]`，分别是 `currency`、`total_margin`、`position_margin`、`purchasing_power`、`ote`、`current_balance`、`cash_reserve`。原币种为 `summary.currency`，缺失币种时金额不可用于预算。金额按原字段号存入 `summary.fields`，每项 `state` 是 `value`、`cleared` 或 `failed`。缺失字段表示未知。增量省略字段时保留其当前状态，同一帧字段同时出现在两种清单时以 `failed_fields` 为准，之后仅收到 `cleared_fields` 即恢复为已清空。币种切换或清除时丢弃旧币种金额，仅采用本次字段。CQG proto 目前预期 USD，实际返回的非 USD 币种仍按原样发布。
+
+阶段 3 的资金统一使用 4022 原生事件。当前字段和现有 `BasicAccountRiskMsg` 的 USD 权益、初始/维持保证金、开仓额度及强平比率之间缺少已验证的等价定义。后续投影仅适用于定义和币种都已验收的字段。两个 CQG 源的 `MonitorChannel` 订阅、资金消费、净仓与成交对账、及增仓门控属于阶段 5。
 
 ## 6. trade_engine 请求、订单状态和查询
 
@@ -296,9 +311,9 @@ CQG 新单的 `cl_order_id` 由账户与部署命名空间派生的前缀和 pre
 | --- | --- | --- |
 | 1. Proto、venue 与稳定键 | `crates/cqg` 的 `build.rs/session/metadata/decimal`，`symbol_utils`、`runtime_common` 与第 4 节路由表 | 2.303 codec 往返，含双包 fixtures、optional/required、未知状态、分数 tick、负价、溢出、整数张、跨会话 ID 变化。针对新增 enum 的静态构建检查覆盖所有显式分支。 |
 | 2. trade_engine WSS、查询与订单回报 | `engine.rs`、`cqg_ws.rs`、`cqg_precheck.rs`、`cqg_query.rs`、现有 request/response 与账户事件入口 | fake WSS 验证首消息、订阅先于下单、同连接 ID、部分成交、改单拒绝/撤单拒绝及 18+32 状态。覆盖放行/延期、撤单优先、设定重复回报、断线后的只读对账和真实/伪造的完整双空。 |
-| 3. account monitor 与资金 | 新 account monitor 入口、`account_monitor_common`、`BasicAccountEventMsg`、`MonitorChannel` 风险映射 | 账户/会话隔离，scope 成功与真正有数据，分段快照、空与未知、两条流乱序、币种、清除字段、净仓对账、只减风险动作。 |
+| 3. account monitor 与资金 | `cqg_account_monitor`、`account_monitor_common`、`BasicAccountEventMsg` 4022 | 独立登录、账户绑定、分批快照、零仓与未知、持仓按明细净额、按币种合并资金，以及断线和发布失败。 |
 | 4. 行情与历史 | `spread_pbs`、`mkt_pub`、`depth_pub`、`MktChannel`、`ExecVolumeChannel` 和 History | L1/L2 快照与增量、零量、订阅级别、断流、collapse、负价、恢复代次、历史截断和同时间 tick 接续。冲击 L2/历史时交易心跳和回报不受数据队列拖累。 |
-| 5. Exec 与 Manager 规则 | `manager_market_rules.rs`、目标和 ledger loader、Batch/taker（首批唯一算法）、风险与量化 | 固定张数、双向冲正、停市跨日保留目标、换月显式零、单合约延后及继续、查询定论后恢复。验证持久化发布失败与会话重建分别走故障和 supervisor 路径。 |
+| 5. Exec 与 Manager 规则 | `manager_market_rules.rs`、目标和 ledger loader、Batch/taker（首批唯一算法）、`MonitorChannel` 的两路 CQG 消费、净仓对账、风险与量化 | 固定张数、双向冲正、停市跨日保留目标、换月显式零、单合约延后及继续、查询定论后恢复。验证持久化发布失败与会话重建分别走故障和 supervisor 路径。 |
 | 6. 证据、Viz、导出及 CTA | `persist_channel`、`persist_common`、`persist_manager`、Exec Viz/Manager 读端和 CTA 历史接缝 | 两条证据通道、可选字段往返、相同键规则、单进程重启对账、币种与仓位显示、策略 NAV 及无历史目标发送。回归 crypto 现有二进制布局和 IPC 消费。 |
 
 ### 阶段 2 的接口和配置

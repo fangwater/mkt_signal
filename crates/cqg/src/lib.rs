@@ -1,13 +1,14 @@
 //! CQG WebAPI protocol, session state and transport.
 
 pub mod codec;
+pub mod config;
 pub mod contract;
 pub mod decimal;
 pub mod limits;
-pub mod order_session;
 pub mod orders;
 pub mod price;
 pub mod session;
+pub mod trade_session;
 pub mod transport;
 
 // prost carries CQG's original list indentation into generated rustdoc.

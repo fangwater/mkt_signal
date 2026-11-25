@@ -2,6 +2,7 @@ pub mod binance_spot_ws_api_user_stream;
 pub mod binance_user_stream;
 pub mod bitget_user_stream;
 pub mod bybit_user_stream;
+pub mod cqg_account;
 pub mod gate_rest;
 pub mod gate_user_stream;
 pub mod hyperliquid_account;

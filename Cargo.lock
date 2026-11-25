@@ -26,6 +26,7 @@ dependencies = [
  "base64 0.21.7",
  "bytes",
  "chrono",
+ "cqg",
  "futures-util",
  "hex",
  "hmac",
@@ -33,13 +34,17 @@ dependencies = [
  "log",
  "mkt_parsers",
  "order_common",
+ "prost 0.14.6",
  "reqwest",
  "runtime_common",
  "serde",
  "serde_json",
  "sha2",
+ "symbol_utils",
  "tokio",
+ "tokio-rustls",
  "tokio-tungstenite 0.20.1",
+ "tokio-tungstenite 0.30.0",
  "url",
  "uuid",
 ]
@@ -988,6 +993,7 @@ dependencies = [
  "symbol_utils",
  "tokio",
  "tokio-tungstenite 0.30.0",
+ "url",
 ]
 
 [[package]]
@@ -2928,6 +2934,7 @@ dependencies = [
  "cn_futures_pbs",
  "cn_market_proto",
  "comfy-table",
+ "cqg",
  "crc32fast",
  "crossbeam-channel",
  "csv",

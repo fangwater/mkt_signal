@@ -13,7 +13,7 @@ pub enum Class {
     Pong,
     Control,
     Account,
-    OrdersSubscription,
+    TradeSubscription,
     Information,
     New,
     Cancel,
@@ -28,7 +28,7 @@ impl Class {
     fn rates(self) -> &'static [Kind] {
         use Kind::*;
         match self {
-            Self::Pong | Self::Control | Self::OrdersSubscription => &[ClientMessagesRate],
+            Self::Pong | Self::Control | Self::TradeSubscription => &[ClientMessagesRate],
             Self::Account => &[
                 ClientMessagesRate,
                 InformationRequestsRate,
@@ -66,7 +66,7 @@ impl Class {
     pub fn priority(self) -> u8 {
         match self {
             Self::Pong => 0,
-            Self::Control | Self::Account | Self::OrdersSubscription | Self::Information => 1,
+            Self::Control | Self::Account | Self::TradeSubscription | Self::Information => 1,
             Self::Cancel => 2,
             Self::Status | Self::History => 3,
             _ => 4,
@@ -180,7 +180,7 @@ impl Limits {
     }
 
     pub fn slot_available(&self, class: Class, in_processing: usize) -> bool {
-        if class == Class::OrdersSubscription {
+        if class == Class::TradeSubscription {
             return [Kind::TradeSubscriptions, Kind::TradeSubscriptionsAccounts]
                 .into_iter()
                 .all(|kind| self.slots[&kind].is_none_or(|limit| limit > 0));

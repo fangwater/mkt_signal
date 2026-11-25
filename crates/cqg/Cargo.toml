@@ -13,6 +13,8 @@ symbol_utils = { path = "../symbol_utils" }
 tokio = { version = "1", features = ["net", "time"] }
 tokio-tungstenite = { version = "0.30", features = ["rustls-tls-native-roots"] }
 
+url = "2.4"
+
 [build-dependencies]
 prost-build = "0.14"
 protoc-bin-vendored = "3"

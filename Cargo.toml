@@ -98,6 +98,10 @@ name = "okex_account_monitor"
 path = "src/bin/okex_account_monitor.rs"
 
 [[bin]]
+name = "cqg_account_monitor"
+path = "src/bin/cqg_account_monitor.rs"
+
+[[bin]]
 name = "gate_account_monitor"
 path = "src/bin/gate_account_monitor.rs"
 
@@ -353,6 +357,7 @@ path = "src/bin/remote_ip_diag.rs"
 cme_roll_metadata = { git = "ssh://git@github.com/fangwater/market_replay.git", rev = "0891b11aa0c4bdf4eb18521b5d1244533f408699" }
 account_common = { path = "crates/account_common" }
 account_monitor_common = { path = "crates/account_monitor_common" }
+cqg = { path = "crates/cqg" }
 persist_common = { path = "crates/persist_common" }
 quote_plan = { path = "crates/quote_plan" }
 trade_signal = { path = "crates/trade_signal" }
