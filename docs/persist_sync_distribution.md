@@ -129,3 +129,20 @@ It also writes the nginx stream mapping:
 ```
 
 Restart only that env's `persist_manager` after updating `env.sh`.
+
+
+## CQG native trades
+
+Native CQG `trade_updates` streaming defaults to off. Upgrade the center
+collector first. Set `cqg_trade_updates = true` on the corresponding
+`[[sources]]` entry for `run-all`, or pass `--cqg-trade-updates` to the
+single-source `run` command. The collector creates that source's trade
+column family when it opens the center database. A standalone `verify` can reopen that existing column family.
+The existing repair table selection still applies.
+
+After the upgraded collector has opened the column family, set
+`PERSIST_SYNC_CQG_TRADE_UPDATES=1` on the source that already has a configured
+`PERSIST_SYNC_SOURCE_ID`. The source then queues native CQG trade rows on the
+shared ordered outbox. An older center rejects batches carrying
+`trade_updates`, including any other rows in those batches. Keep the center
+opt-in enabled until outstanding CQG outbox rows have been delivered.

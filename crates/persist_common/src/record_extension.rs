@@ -4,12 +4,16 @@
 //!
 //! Layout (little endian): `u32 EXTENSION_MAGIC`, `u8 flags`, then present
 //! fields in flag order: position effect `u8`; trading day, trade id and client
-//! order text as `u16 len + UTF-8`; last filled quantity and commission `f64`.
+//! order text as `u16 len + UTF-8`; last filled quantity and commission `f64`;
+//! CQG as a length-prefixed section. Sections can coexist in flag order.
 //! The magic is larger than any uniform provenance length, so a uniform decoder
 //! can tell the two tails apart.
 use anyhow::{bail, ensure, Context, Result};
 use bytes::BufMut;
 use order_common::{PositionEffect, TradeUpdate};
+
+mod cqg;
+pub use cqg::{CqgExtension, CqgRevision};
 
 pub const EXTENSION_MAGIC: u32 = 0xFFFF_FFFE;
 
@@ -19,7 +23,8 @@ const TRADE_ID: u8 = 1 << 2;
 const LAST_FILLED: u8 = 1 << 3;
 const COMMISSION: u8 = 1 << 4;
 const CLIENT_ORDER_TEXT: u8 = 1 << 5;
-const KNOWN: u8 = (1 << 6) - 1;
+const CQG: u8 = 1 << 6;
+const KNOWN: u8 = (1 << 7) - 1;
 
 /// Borrowed view for writers; never allocates.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
@@ -30,6 +35,7 @@ pub struct ExtensionRef<'a> {
     pub last_filled_quantity: Option<f64>,
     pub commission: Option<f64>,
     pub client_order_text: Option<&'a str>,
+    pub cqg: Option<&'a CqgExtension>,
 }
 
 /// Decoded, owned form.
@@ -41,6 +47,7 @@ pub struct RecordExtension {
     pub last_filled_quantity: Option<f64>,
     pub commission: Option<f64>,
     pub client_order_text: Option<String>,
+    pub cqg: Option<Box<CqgExtension>>,
 }
 
 impl<'a> ExtensionRef<'a> {
@@ -52,6 +59,7 @@ impl<'a> ExtensionRef<'a> {
             last_filled_quantity: trade.last_filled_quantity(),
             commission: trade.commission(),
             client_order_text: trade.client_order_text(),
+            cqg: None,
         }
     }
 
@@ -69,7 +77,8 @@ impl<'a> ExtensionRef<'a> {
             | flag(self.trade_id.is_some(), TRADE_ID)
             | flag(self.last_filled_quantity.is_some(), LAST_FILLED)
             | flag(self.commission.is_some(), COMMISSION)
-            | flag(self.client_order_text.is_some(), CLIENT_ORDER_TEXT);
+            | flag(self.client_order_text.is_some(), CLIENT_ORDER_TEXT)
+            | flag(self.cqg.is_some(), CQG);
         buf.put_u32_le(EXTENSION_MAGIC);
         buf.put_u8(flags);
         if let Some(effect) = self.position_effect {
@@ -87,10 +96,20 @@ impl<'a> ExtensionRef<'a> {
         if let Some(text) = self.client_order_text {
             put_text(buf, text);
         }
+        if let Some(cqg) = self.cqg {
+            cqg.write(buf);
+        }
     }
 }
 
 impl RecordExtension {
+    pub fn with_cqg(cqg: CqgExtension) -> Self {
+        Self {
+            cqg: Some(Box::new(cqg)),
+            ..Self::default()
+        }
+    }
+
     pub fn as_ref(&self) -> ExtensionRef<'_> {
         ExtensionRef {
             position_effect: self.position_effect,
@@ -99,6 +118,7 @@ impl RecordExtension {
             last_filled_quantity: self.last_filled_quantity,
             commission: self.commission,
             client_order_text: self.client_order_text.as_deref(),
+            cqg: self.cqg.as_deref(),
         }
     }
 
@@ -138,6 +158,9 @@ impl RecordExtension {
         }
         if flags & CLIENT_ORDER_TEXT != 0 {
             value.client_order_text = Some(text(input)?);
+        }
+        if flags & CQG != 0 {
+            value.cqg = Some(Box::new(CqgExtension::read(input)?));
         }
         Ok(Some(value))
     }
@@ -194,8 +217,14 @@ mod tests {
             last_filled_quantity: Some(2.0),
             commission: Some(3.25),
             client_order_text: Some("ctp:1:2/17".into()),
+            cqg: None,
         };
         full.as_ref().write(&mut buf);
+        assert_eq!(
+            buf,
+            b"\xfe\xff\xff\xff\x3f\x03\x08\0\x32\x30\x32\x36\x31\x31\x32\x30\
+              \x08\0  123456\0\0\0\0\0\0\0\x40\0\0\0\0\0\0\x0a\x40\x0a\0ctp:1:2/17"
+        );
         buf.extend_from_slice(b"rest");
         let mut input = buf.as_slice();
         assert_eq!(RecordExtension::read(&mut input).unwrap(), Some(full));

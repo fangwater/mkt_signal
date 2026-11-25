@@ -1150,7 +1150,7 @@ mod tests {
             reversal_trans_id: None,
             side: Side::Buy,
             price: 0.0,
-            scaled_price: 0,
+            native: Default::default(),
             delta: 3,
             filled: 3,
             maker: None,
@@ -1190,8 +1190,11 @@ mod tests {
             }
         ));
         recovery(&mut account, 6, loading("orders-b"));
+        trade.native.exec_order_id = Some("追加的柜台证据".into());
+        trade.commission = Some(("USD".into(), 0.75));
+        let enriched = serde_json::to_vec(&trade).unwrap();
         assert!(account
-            .order_message(Event::TradeUpdateLite, 7, &wire, 2_000)
+            .order_message(Event::TradeUpdateLite, 7, &enriched, 2_000)
             .unwrap()
             .is_none());
         recovery(&mut account, 8, ready("orders-a"));
@@ -1203,6 +1206,7 @@ mod tests {
         trade.filled = 0;
         trade.trans_id = 14;
         trade.reversal_trans_id = Some(12);
+        trade.commission = None;
         trade.fact_id = trade_fact_id(
             &trade.identity,
             &trade.trade_id,

@@ -406,11 +406,41 @@ CQG `RealTimeMarketData` 在订阅后给出首个快照，后续增量只携带�
 
 **扩展。** CQG 只向 crypto 的 `uniform_orders` 和 `trade_updates` 写业务事实。成交原始事实入 `trade_updates`，订单生命周期和成交按策略归因入 `uniform_orders`。外部、首次恢复和孤儿成交仍写既有事实路径，归因用 `__unallocated__` 及可选来源字段。现有其他场所的 unmatched 路由继续服务它们。单条可独立发布，key、BBO 富化、WAL 和同步机制沿用现有实现。发布不等待 ack。启动从交易、仓资快照与现有 Redis 账本、未决证据重建状态。IPC 历史重放属于共同待办。
 
-扩展采用 [`record_extension.rs`](../crates/persist_common/src/record_extension.rs) 的可选魔数块 `0xFFFF_FFFE`，参考 CN 扩展。CQG 补 `account_id`、原始/当次 cl ID、精确 `order_id/chain_order_id/exec_order_id`、`Trade.trade_id/leg_execution_id/trade_match_id`、`trans_id/ref_trans_id`、原生状态码、修订、原生价格/Decimal 与手续费币种。 `TransactionStatus.fill_commission` 是成交事务费用，`OrderStatus.fill_commission` 是累计核对项。未知费用留空。由 `Trade.is_aggressive` 或可关联的 `TransactionStatus.is_aggressive` 推导流动性三态。 `trade_date` 和 `statement_date` 只作事实。净仓型合约省略 `Order.open_close_instruction`，扩展的 `position_effect` 缺省。检查 `ContractMetadata.position_tracking/open_close_type` 后才可自动交易。现有 [`iceoryx.rs`](../crates/persist_manager/src/iceoryx.rs) 的 `trade_update_used_len` 目前在基本字段后结束；必须读可选扩展长度再去填充。Uniform serializer/trim、BBO append、导出及同步读端也要验证扩展字节保留。依据 `order_2.proto: OrderStatus, TransactionStatus, Trade, Commission, Order.open_close_instruction` 和 `metadata_2.proto: ContractMetadata.position_tracking/open_close_type`。
+扩展采用 [`record_extension.rs`](../crates/persist_common/src/record_extension.rs) 的可选魔数块 `0xFFFF_FFFE`，参考 CN 扩展。CQG 补 `account_id`、原始/当次 cl ID、精确 `order_id/chain_order_id/exec_order_id`、`Trade.trade_id/leg_execution_id/trade_match_id`、`trans_id/ref_trans_id`、原生状态码、修订、原生价格/Decimal 与手续费币种。 `TransactionStatus.fill_commission` 是成交事务费用，`OrderStatus.fill_commission` 是累计核对项。未知费用留空。由 `Trade.is_aggressive` 或可关联的 `TransactionStatus.is_aggressive` 推导流动性三态。 `trade_date` 和 `statement_date` 只作事实。净仓型合约省略 `Order.open_close_instruction`，扩展的 `position_effect` 缺省。检查 `ContractMetadata.position_tracking/open_close_type` 后才可自动交易。Iceoryx 消费端读取并验证扩展后去掉零填充，损坏样本拒绝入库并计数。Uniform 的 BBO 富化保留信号盘口、流动性和之后的扩展字节。依据 `order_2.proto: OrderStatus, TransactionStatus, Trade, Commission, Order.open_close_instruction` 和 `metadata_2.proto: ContractMetadata.position_tracking/open_close_type`。
 
 证据经现有 [`persist_channel.rs`](../src/pre_trade/persist_channel.rs) 写出。`try_publish_uniform_order` 可报告错误，`publish_trade_update` 当前只告警或跳过。CQG 复用同一个 serializer 与 publisher，在调用处使用可返回错误的发布入口。首次错误锁定该执行环境的证据故障，退出 pre_trade，保留已发挂单事实由恢复路径对账。日志覆盖目标、动作前决定、撤改单状态、原生拒绝、延后、未确认定论与重启。沿用 crypto [exec_logging.md](exec_logging.md) 的进程日志和关联字段。persist_manager 的订单/成交日志从已有订阅解码打印，Exec 的决策和 WSS 控制消息在各自 trader 日志中按内部请求 ID 串联。凭据与 token 不出进程，操作日志没有额外 RocksDB 列族。
 
 **观察与导出。** 现有 [`ExecResampleChannel`](../src/pre_trade/exec_resample_channel.rs) 与 [`ExecStrategyStateResampleEntry / ExecAccountRiskResampleEntry`](../crates/viz_common/src/resample.rs) 是 Exec 状态与风险入口。补 `ExecVenue`、解析校验、净仓张数、报价币种、资金币种和单位。 [`viz_server::subscribers`](../crates/viz_server/src/subscribers.rs) 当前按配置 venue 过滤， [`server::exec_dashboard_html`](../crates/viz_server/src/server.rs) 选择币对布局。CQG 页面沿用状态服务，显示交割月、可交易动作、未知/过期、可用资金和不同币种。已验证的 USD 值进入现有 USD 风险展示。 [`parquet.rs`](../crates/persist_manager/src/parquet.rs)、[`read_server.rs`](../crates/persist_manager/src/read_server.rs) 和 [`exporter.rs`](../crates/persist_manager/src/exporter.rs) 识别四个挂牌所，保留稳定合约、原生 ID 与修订，汇总按账户和 venue 分开。Manager 从现有证据接口读取归因，按张数、合约计价和已验证换汇计算 NAV。
+
+### 阶段 6a 的字节布局与导出
+
+扩展从基础记录末尾开始。Uniform 的基础记录包含信号盘口和流动性，RocksDB 中额外的 BBO 文本插入两者之前。所有多字节数值使用小端序。CQG 发布者只设置外层 bit 6。编解码按位序支持与 CN 字段共存，CN 的 bit 0–5 和编码沿用原格式。未知外层 bit 7 继续报错。IPC 固定容量仍为 4,096 字节，超限记录返回发布失败。字符串的编解码没有截断。 [国内扩展格式](cn_order_persistence.md#国内扩展段)
+
+| 位置 | 字段 | 类型与长度 |
+| --- | --- | --- |
+| 外层 | 魔数，flags | `u32 0xFFFF_FFFE`，`u8` |
+| 外层 bit 6 | CQG body 长度，body，校验 | `u64` 字节数，指定长度的 body，`u32` CRC32/IEEE（覆盖 body） |
+| CQG body 固定头 | presence，account_id，liquidity | `u64` 位图，`i32`，`u8`（0 Unknown、1 Maker、2 Taker） |
+| body bit 0–7 | original_cl_order_id、cl_order_id、order_id、chain_order_id、exec_order_id、trade_id、leg_execution_id、trade_match_id | 各为 `u64` 字节数 + UTF-8，允许存在但为空 |
+| body bit 8–9 | trans_id、ref_trans_id | 各为 `u64` |
+| body bit 10–12 | order_status、transaction_status、reject_code | 各为 `u32` |
+| body bit 13–15 | scaled_price、price_scale_significand、price_scale_exponent | `i64`、`i64`、`i32`，乘积尺度为 significand × 10^exponent |
+| body bit 16–17 | qty_significand、qty_exponent | `i64`、`i32`，来自 CQG Decimal |
+| body bit 18 | revision | `u8`（1 原始、2 冲正、3 替代），生命周期字段缺省 |
+| body bit 19–20 | fee_amount、fee_currency | `f64`、UTF-8 字符串，存在且可逐笔归因时写入 |
+| body bit 21–22 | fact_id、ref_fact_id | UTF-8 字符串，使用 5b 的成交事实键 |
+| body bit 23–25 | trade_date、statement_date、position_effect | `i64`、`i64`、`u32` |
+| body bit 26 | original_order_cl_id | UTF-8 字符串，订单链首次 cl ID。bit 0 对应事务所报的 `orig_cl_order_id` |
+| body bit 27–28 | cumulative_fee_amount、cumulative_fee_currency | `f64`、UTF-8 字符串，订单累计手续费核对项 |
+| body bit 29 | ref_trade_id | UTF-8 字符串，可确定单笔引用时写入 |
+| body bit 30–31 | transaction_fee_amount、transaction_fee_currency | `f64`、UTF-8 字符串，同一事务可携带多笔成交 |
+| body bit 32–63 | 未来字段 | 按位序追加；旧读者保留未知位及 body 剩余字节 |
+
+冲正和替代都保留 `ref_trans_id`。能确定单笔原成交时附上 `ref_trade_id` 和 `ref_fact_id`，多成交事务中无法单笔匹配时使用事务引用。冲正的原生数量保留原成交的 Decimal，uniform 的 `amount_update` 表示归因后的有符号增量。事务费用和订单累计费用用于核对，一笔事务关联多行时按账户、订单链及事务去重，策略拆分的 uniform 行按 `fact_id` 关联到同一原生成交。未知流动性保留为 0。本地对敲和未发送终结行携带账户作用域，原生字段缺省。
+
+Parquet 和 Persist Read 默认沿用原列名、顺序和类型。使用 `order_export --include-cqg` 时，uniform 的可空 `cqg_*` 列追加在末尾，并在标准窗口快照生成后单独导出 CQG `trade_updates.parquet`。此附加文件失败时记录告警，标准快照仍可用。定时 `order_export_server` 保持原文件集合。按列位置合并文件时，启用 CQG 的文件需要先按列名对齐。Persist Read 可用 `columns` 显式选择 CQG 列，`/v1/schema?include_cqg_columns=true` 可列出这些字段，`allowed_tables` 可显式加入 `trade_updates`。`cqg_extension_hex` 保留完整扩展及未知字段。持久化成交读端读取旧零填充行，遇到损坏的 CQG 扩展时告警并计数，基础字段仍可读，CQG 列为空。
+
+CQG 原生成交同步默认关闭。先升级 center，并为对应 `[[sources]]` 设 `cqg_trade_updates = true`。确认 center 已打开该源的成交列族后，再在 source 设置 `PERSIST_SYNC_CQG_TRADE_UPDATES=1`，沿用原同步 source ID 和 outbox。单源 collector 使用 `--cqg-trade-updates` 打开该列族。原同步列族、窗口修复及 Parquet 回灌范围保持现状。 [同步配置说明](persist_sync_distribution.md#cqg-native-trades)
 
 ## 10. 实施里程碑与离线验收
 

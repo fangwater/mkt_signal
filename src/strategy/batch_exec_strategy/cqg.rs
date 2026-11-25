@@ -17,6 +17,7 @@ use order_common::{
     ExecutionType, Order, OrderQuantizedValue, OrderStatus, OrderType, OrderUpdate, Side,
     TradingVenue,
 };
+use persist_common::record_extension::{CqgExtension, RecordExtension};
 use persist_common::{FillLiquidity, UnifiedOrderRecord, UNIFORM_ORDER_TYPE_INTERNAL_CROSS};
 use runtime_common::{redis_client::RedisSettings, time_util::get_timestamp_us};
 use trade_signal::MktChannel;
@@ -1101,8 +1102,22 @@ fn record(
 }
 
 fn publish_record(mut record: UnifiedOrderRecord) -> std::result::Result<(), String> {
+    if record.extension.is_none() {
+        record.extension = Some(local_order_extension(None)?);
+    }
     record.refresh_lengths();
     PersistChannel::with(|channel| channel.try_publish_uniform_order(&record))
+}
+
+fn local_order_extension(
+    cl_order_id: Option<&str>,
+) -> std::result::Result<RecordExtension, String> {
+    let account_id = CqgAccount::with(|account| account.id)
+        .ok_or_else(|| "CQG account unavailable for local order evidence".to_string())?;
+    let mut extension = CqgExtension::default();
+    extension.account_id = account_id;
+    extension.cl_order_id = cl_order_id.map(str::to_owned);
+    Ok(RecordExtension::with_cqg(extension))
 }
 
 pub(crate) fn order_input(input: crate::pre_trade::cqg_account::OrderInput) {
@@ -1140,9 +1155,25 @@ pub(crate) fn local_terminal(update: &dyn OrderUpdate) -> bool {
             .order_manager()
             .borrow_mut()
             .remove(id);
-        exec.retain_evidence(PersistChannel::with(|channel| {
-            channel.try_publish_cqg_order(update, true)
-        }));
+        exec.retain_evidence(
+            local_order_extension(update.client_order_id_str()).and_then(|extension| {
+                let mut row = record(
+                    update.trading_venue(),
+                    update.symbol(),
+                    id,
+                    update.event_time(),
+                    get_timestamp_us(),
+                    update.side(),
+                    update.price(),
+                );
+                row.ttype = update.order_type().to_u8();
+                row.amount_init = update.quantity();
+                row.status = update.status().to_u8();
+                row.from_key = b"cqg_local_terminal".to_vec();
+                row.extension = Some(extension);
+                publish_record(row)
+            }),
+        );
         true
     })
     .unwrap_or(false)
@@ -1247,7 +1278,6 @@ impl Exec {
         let state = self.contracts.entry(symbol.clone()).or_default();
         let now = get_timestamp_us();
         let closed = state.closed.get(&id);
-        let owned = state.orders.contains_key(&id) || closed.is_some();
         let identity_matches = state
             .orders
             .get(&id)
@@ -1323,8 +1353,6 @@ impl Exec {
                 warn!("CQG archived terminal changed symbol={symbol} client_id={id} confirmed={} venue={}", fills.filled, fact.filled);
             }
         }
-        let evidence = PersistChannel::with(|channel| channel.try_publish_cqg_order(fact, owned));
-        self.retain_evidence(evidence);
         let mut row = record(
             self.venue,
             symbol,
@@ -1335,8 +1363,10 @@ impl Exec {
             fact.price,
         );
         row.amount_init = fact.qty as f64;
+        row.ttype = fact.order_type.to_u8();
         row.status = fact.status.to_u8();
         row.from_key = format!("cqg_order:{}", fact.identity.public_order_id).into_bytes();
+        row.extension = Some(RecordExtension::with_cqg(CqgExtension::from_order(fact)));
         self.retain_evidence(publish_record(row));
     }
 
@@ -1362,8 +1392,9 @@ impl Exec {
             .get_mut(symbol)
             .expect("contract present")
             .sync_order(fact.identity.client_order_id);
+        let extension = CqgExtension::from_trade(&fact);
         self.retain_evidence(PersistChannel::with(|channel| {
-            channel.try_publish_cqg_trade(&fact)
+            channel.try_publish_cqg_trade(&fact, &extension)
         }));
         for (strategy, signed) in allocation {
             let mut row = record(
@@ -1379,6 +1410,7 @@ impl Exec {
             row.from_key = strategy_key(&strategy);
             row.fill_liquidity = FillLiquidity::from_is_maker(fact.maker);
             row.status = OrderStatus::PartiallyFilled.to_u8();
+            row.extension = Some(RecordExtension::with_cqg(extension.clone()));
             self.retain_evidence(publish_record(row));
             info!("CQG fill attributed symbol={symbol} strategy={strategy} signed_contracts={signed} price={} client_id={} fact_id={}",
                 fact.price, fact.identity.client_order_id, fact.fact_id);

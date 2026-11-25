@@ -9,7 +9,7 @@ use log::{debug, warn};
 use crate::iceoryx::{create_record_subscriber, trim_trade_update_payload};
 use crate::polling::{PollStats, MAX_DRAIN_PER_CHANNEL};
 use crate::storage::RocksDbStore;
-use crate::sync::persist_with_outbox;
+use crate::sync::{persist_matched_trade_update, persist_with_outbox};
 use persist_common::{TRADE_UPDATE_RECORD_CHANNEL, TRADE_UPDATE_UNMATCHED_RECORD_CHANNEL};
 
 pub(crate) const CF_TRADE_UPDATE: &str = "trade_updates";
@@ -22,16 +22,16 @@ pub fn required_column_families() -> &'static [&'static str] {
 pub struct TradeUpdatePersistor {
     subscriber: Subscriber<ipc::Service, [u8; crate::runtime_common::SIGNAL_PAYLOAD], ()>,
     store: Arc<RocksDbStore>,
-    sync_enabled: bool,
+    sync_cqg_trades: bool,
 }
 
 impl TradeUpdatePersistor {
-    pub fn new(store: Arc<RocksDbStore>, sync_enabled: bool) -> Result<Self> {
+    pub fn new(store: Arc<RocksDbStore>, sync_cqg_trades: bool) -> Result<Self> {
         let subscriber = create_record_subscriber(TRADE_UPDATE_RECORD_CHANNEL)?;
         Ok(Self {
             subscriber,
             store,
-            sync_enabled,
+            sync_cqg_trades,
         })
     }
 
@@ -41,30 +41,29 @@ impl TradeUpdatePersistor {
             match self.subscriber.receive() {
                 Ok(Some(sample)) => {
                     stats.record_received();
-                    let payload = trim_trade_update_payload(sample.payload());
-                    if !payload.is_empty() {
-                        // 从消息头部读取接收时间戳（前8字节）
-                        if payload.len() < 8 {
-                            warn!("trade update payload too short: {} bytes", payload.len());
+                    let (payload, cqg) = match trim_trade_update_payload(sample.payload()) {
+                        Ok(payload) => payload,
+                        Err(err) => {
+                            warn!("trade update payload rejected: {err:#}");
+                            stats.record_invalid_payload();
                             continue;
                         }
-                        let mut cursor = &payload[..];
-                        let ts = cursor.get_i64_le() as u64;
-                        let key = format!("{:020}", ts);
-                        debug!(
-                            "persist trade update: key={} payload_len={}",
-                            key,
-                            payload.len()
-                        );
-                        let _ = persist_with_outbox(
-                            &self.store,
-                            CF_TRADE_UPDATE,
-                            key.as_bytes(),
-                            payload.as_ref(),
-                            ts as i64,
-                            self.sync_enabled,
-                        );
-                    }
+                    };
+                    let mut cursor = &payload[..];
+                    let ts = cursor.get_i64_le() as u64;
+                    let key = format!("{:020}", ts);
+                    debug!(
+                        "persist trade update: key={} payload_len={}",
+                        key,
+                        payload.len()
+                    );
+                    let _ = persist_matched_trade_update(
+                        &self.store,
+                        key.as_bytes(),
+                        payload.as_ref(),
+                        ts as i64,
+                        self.sync_cqg_trades && cqg,
+                    );
                 }
                 Ok(None) => break,
                 Err(err) => {
@@ -100,32 +99,30 @@ impl TradeUpdateUnmatchedPersistor {
             match self.subscriber.receive() {
                 Ok(Some(sample)) => {
                     stats.record_received();
-                    let payload = trim_trade_update_payload(sample.payload());
-                    if !payload.is_empty() {
-                        if payload.len() < 8 {
-                            warn!(
-                                "trade update unmatched payload too short: {} bytes",
-                                payload.len()
-                            );
+                    let payload = match trim_trade_update_payload(sample.payload()) {
+                        Ok((payload, _)) => payload,
+                        Err(err) => {
+                            warn!("trade update unmatched payload rejected: {err:#}");
+                            stats.record_invalid_payload();
                             continue;
                         }
-                        let mut cursor = &payload[..];
-                        let ts = cursor.get_i64_le() as u64;
-                        let key = format!("{:020}", ts);
-                        debug!(
-                            "persist trade update unmatched: key={} payload_len={}",
-                            key,
-                            payload.len()
-                        );
-                        let _ = persist_with_outbox(
-                            &self.store,
-                            CF_TRADE_UPDATE_UNMATCHED,
-                            key.as_bytes(),
-                            payload.as_ref(),
-                            ts as i64,
-                            self.sync_enabled,
-                        );
-                    }
+                    };
+                    let mut cursor = &payload[..];
+                    let ts = cursor.get_i64_le() as u64;
+                    let key = format!("{:020}", ts);
+                    debug!(
+                        "persist trade update unmatched: key={} payload_len={}",
+                        key,
+                        payload.len()
+                    );
+                    let _ = persist_with_outbox(
+                        &self.store,
+                        CF_TRADE_UPDATE_UNMATCHED,
+                        key.as_bytes(),
+                        payload.as_ref(),
+                        ts as i64,
+                        self.sync_enabled,
+                    );
                 }
                 Ok(None) => break,
                 Err(err) => {
@@ -138,3 +135,6 @@ impl TradeUpdateUnmatchedPersistor {
         stats
     }
 }
+
+#[cfg(test)]
+mod tests;

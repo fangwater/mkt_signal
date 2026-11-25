@@ -583,6 +583,7 @@ async fn cqg_fake_wss_sparse_fill_correction_has_distinct_fact_ids_and_bust_clea
     );
     assert!(sent.cl_order_id.len() <= 64);
     let mut canceled = status("fak", "fak", 7, 11);
+    canceled.exec_order_id = Some("cme-exec-exact".into());
     canceled.order = Some(attrs(&sent.cl_order_id, 5));
     canceled.fill_qty = Some(qty(2));
     canceled.fill_cnt = 1;
@@ -659,6 +660,20 @@ async fn cqg_fake_wss_sparse_fill_correction_has_distinct_fact_ids_and_bust_clea
         .map(|(_, value)| serde_json::from_value(value.clone()).unwrap())
         .collect();
     assert!(facts.iter().all(|fact| fact.trade_id == "trade-1"));
+    assert_eq!(
+        facts[0].native.exec_order_id.as_deref(),
+        Some("cme-exec-exact")
+    );
+    assert_eq!(facts[0].native.order_status, Some(7));
+    assert_eq!(facts[0].native.price.unwrap().scale_significand, 25);
+    assert_eq!(facts[0].native.price.unwrap().scale_exponent, -2);
+    assert_eq!(
+        facts[1].native.transaction_status,
+        Some(Tx::FillCorrect as u32)
+    );
+    assert_eq!(facts[2].native.ref_trans_id, Some(2));
+    assert_eq!(facts[2].native.ref_trade_id.as_deref(), Some("trade-1"));
+    assert_eq!(facts[2].native.quantity.unwrap().significand, 3);
     assert_eq!(
         facts
             .iter()

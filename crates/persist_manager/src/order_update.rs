@@ -41,30 +41,30 @@ impl OrderUpdatePersistor {
             match self.subscriber.receive() {
                 Ok(Some(sample)) => {
                     stats.record_received();
-                    let payload = trim_order_update_payload(sample.payload());
-                    if !payload.is_empty() {
-                        // 从消息头部读取接收时间戳（前8字节）
-                        if payload.len() < 8 {
-                            warn!("order update payload too short: {} bytes", payload.len());
+                    let payload = match trim_order_update_payload(sample.payload()) {
+                        Ok(payload) => payload,
+                        Err(err) => {
+                            warn!("order update payload rejected: {err:#}");
+                            stats.record_invalid_payload();
                             continue;
                         }
-                        let mut cursor = &payload[..];
-                        let ts = cursor.get_i64_le() as u64;
-                        let key = format!("{:020}", ts);
-                        debug!(
-                            "persist order update: key={} payload_len={}",
-                            key,
-                            payload.len()
-                        );
-                        let _ = persist_with_outbox(
-                            &self.store,
-                            CF_ORDER_UPDATE,
-                            key.as_bytes(),
-                            payload.as_ref(),
-                            ts as i64,
-                            self.sync_enabled,
-                        );
-                    }
+                    };
+                    let mut cursor = &payload[..];
+                    let ts = cursor.get_i64_le() as u64;
+                    let key = format!("{:020}", ts);
+                    debug!(
+                        "persist order update: key={} payload_len={}",
+                        key,
+                        payload.len()
+                    );
+                    let _ = persist_with_outbox(
+                        &self.store,
+                        CF_ORDER_UPDATE,
+                        key.as_bytes(),
+                        payload.as_ref(),
+                        ts as i64,
+                        self.sync_enabled,
+                    );
                 }
                 Ok(None) => break,
                 Err(err) => {
@@ -100,32 +100,30 @@ impl OrderUpdateUnmatchedPersistor {
             match self.subscriber.receive() {
                 Ok(Some(sample)) => {
                     stats.record_received();
-                    let payload = trim_order_update_payload(sample.payload());
-                    if !payload.is_empty() {
-                        if payload.len() < 8 {
-                            warn!(
-                                "order update unmatched payload too short: {} bytes",
-                                payload.len()
-                            );
+                    let payload = match trim_order_update_payload(sample.payload()) {
+                        Ok(payload) => payload,
+                        Err(err) => {
+                            warn!("order update unmatched payload rejected: {err:#}");
+                            stats.record_invalid_payload();
                             continue;
                         }
-                        let mut cursor = &payload[..];
-                        let ts = cursor.get_i64_le() as u64;
-                        let key = format!("{:020}", ts);
-                        debug!(
-                            "persist order update unmatched: key={} payload_len={}",
-                            key,
-                            payload.len()
-                        );
-                        let _ = persist_with_outbox(
-                            &self.store,
-                            CF_ORDER_UPDATE_UNMATCHED,
-                            key.as_bytes(),
-                            payload.as_ref(),
-                            ts as i64,
-                            self.sync_enabled,
-                        );
-                    }
+                    };
+                    let mut cursor = &payload[..];
+                    let ts = cursor.get_i64_le() as u64;
+                    let key = format!("{:020}", ts);
+                    debug!(
+                        "persist order update unmatched: key={} payload_len={}",
+                        key,
+                        payload.len()
+                    );
+                    let _ = persist_with_outbox(
+                        &self.store,
+                        CF_ORDER_UPDATE_UNMATCHED,
+                        key.as_bytes(),
+                        payload.as_ref(),
+                        ts as i64,
+                        self.sync_enabled,
+                    );
                 }
                 Ok(None) => break,
                 Err(err) => {

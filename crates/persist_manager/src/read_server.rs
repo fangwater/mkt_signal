@@ -20,7 +20,8 @@ use super::order_queue_position::CF_ORDER_QUEUE_POSITION;
 use super::order_update::{CF_ORDER_UPDATE, CF_ORDER_UPDATE_UNMATCHED};
 use super::parquet::{
     build_order_queue_positions_df, build_order_updates_df, build_trade_updates_df,
-    build_uniform_orders_df, RangeFilter,
+    build_trade_updates_df_with_cqg, build_uniform_orders_df, build_uniform_orders_df_with_options,
+    RangeFilter, UniformOrderExportOptions,
 };
 use super::storage::RocksDbStore;
 use super::sync::center_source_cf_name;
@@ -111,6 +112,8 @@ struct ReadParams {
 struct SchemaParams {
     table: String,
     source_id: Option<String>,
+    #[serde(default)]
+    include_cqg_columns: bool,
 }
 
 #[derive(Serialize)]
@@ -440,6 +443,15 @@ impl TableKind {
             ],
         }
     }
+
+    fn cqg_columns(self) -> &'static [&'static str] {
+        match self {
+            Self::UniformOrders | Self::TradeUpdates | Self::TradeUpdatesUnmatched => {
+                crate::parquet::CQG_COLUMNS
+            }
+            _ => &[],
+        }
+    }
 }
 
 impl OutputFormat {
@@ -500,9 +512,13 @@ async fn get_schema(
     if state.config.enable_parquet {
         formats.push("parquet".to_string());
     }
+    let mut columns = table.columns().to_vec();
+    if params.include_cqg_columns {
+        columns.extend_from_slice(table.cqg_columns());
+    }
     Json(SchemaResponse {
         table: table.cf_name().to_string(),
-        columns: table.columns().iter().map(|s| (*s).to_string()).collect(),
+        columns: columns.into_iter().map(str::to_owned).collect(),
         formats,
         source_id: Some(source_id),
     })
@@ -666,6 +682,9 @@ fn read_dataframe_batched(
 ) -> Result<(DataFrame, usize)> {
     let mut row_count = 0usize;
     let mut merged: Option<DataFrame> = None;
+    let include_cqg_columns = columns
+        .iter()
+        .any(|column| table.cqg_columns().contains(&column.as_str()));
 
     store.scan_range_batches(cf_name, start_key, end_key, batch_rows, |entries| {
         if row_count.saturating_add(entries.len()) > max_result_rows {
@@ -676,7 +695,10 @@ fn read_dataframe_batched(
         }
 
         row_count += entries.len();
-        let batch_df = select_columns(build_dataframe(table, entries, range)?, columns)?;
+        let batch_df = select_columns(
+            build_dataframe(table, entries, range, include_cqg_columns)?,
+            columns,
+        )?;
         if let Some(acc) = merged.as_mut() {
             acc.vstack_mut(&batch_df)
                 .context("failed to append dataframe batch")?;
@@ -688,7 +710,10 @@ fn read_dataframe_batched(
 
     let df = match merged {
         Some(df) => df,
-        None => select_columns(build_dataframe(table, Vec::new(), range)?, columns)?,
+        None => select_columns(
+            build_dataframe(table, Vec::new(), range, include_cqg_columns)?,
+            columns,
+        )?,
     };
 
     Ok((df, row_count))
@@ -703,11 +728,20 @@ fn build_dataframe(
     table: TableKind,
     entries: Vec<(Vec<u8>, Vec<u8>)>,
     range: &RangeFilter,
+    include_cqg_columns: bool,
 ) -> Result<DataFrame> {
     match table {
+        TableKind::UniformOrders if include_cqg_columns => build_uniform_orders_df_with_options(
+            entries,
+            range,
+            UniformOrderExportOptions::default().with_cqg_columns(),
+        ),
         TableKind::UniformOrders => build_uniform_orders_df(entries, range),
         TableKind::OrderUpdates | TableKind::OrderUpdatesUnmatched => {
             build_order_updates_df(entries, range)
+        }
+        TableKind::TradeUpdates | TableKind::TradeUpdatesUnmatched if include_cqg_columns => {
+            build_trade_updates_df_with_cqg(entries, range)
         }
         TableKind::TradeUpdates | TableKind::TradeUpdatesUnmatched => {
             build_trade_updates_df(entries, range)
@@ -722,7 +756,7 @@ fn parse_columns(table: TableKind, raw: Option<&str>) -> Result<Vec<String>> {
         Some(raw) => {
             let mut out = Vec::new();
             for name in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
-                if !allowed.contains(&name) {
+                if !allowed.contains(&name) && !table.cqg_columns().contains(&name) {
                     return Err(anyhow!("unknown column for {}: {}", table.cf_name(), name));
                 }
                 out.push(name.to_string());
@@ -790,19 +824,100 @@ fn internal_err(err: anyhow::Error) -> Response {
 
 #[cfg(test)]
 mod tests {
-    use super::{build_dataframe, TableKind};
-    use crate::parquet::RangeFilter;
+    use super::*;
+    use crate::parquet::test_fixtures;
+    use order_common::TradingVenue;
 
     #[test]
-    fn uniform_order_table_columns_match_dataframe() {
-        let table = TableKind::UniformOrders;
-        let frame = build_dataframe(table, Vec::new(), &RangeFilter::all()).unwrap();
-        let frame_columns = frame.get_column_names();
-        let table_columns = table.columns();
+    fn phase_6a_read_schema_matches_uniform_and_trade_frames() {
+        for table in [
+            TableKind::UniformOrders,
+            TableKind::TradeUpdates,
+            TableKind::TradeUpdatesUnmatched,
+        ] {
+            let frame = build_dataframe(table, Vec::new(), &RangeFilter::all(), false).unwrap();
+            let table_columns = table.columns();
+            assert_eq!(frame.get_column_names().len(), table_columns.len());
+            assert_eq!(parse_columns(table, None).unwrap(), table_columns);
+            for (actual, expected) in frame.get_column_names().iter().zip(table_columns) {
+                assert_eq!(actual.as_str(), *expected);
+            }
+            let expanded = build_dataframe(table, Vec::new(), &RangeFilter::all(), true).unwrap();
+            assert_eq!(expanded.width(), frame.width() + table.cqg_columns().len());
+            assert_eq!(
+                super::parse_columns(table, Some("symbol,cqg_fact_id,cqg_extension_hex")).unwrap(),
+                ["symbol", "cqg_fact_id", "cqg_extension_hex"]
+            );
+        }
+    }
 
-        assert_eq!(frame_columns.len(), table_columns.len());
-        for (actual, expected) in frame_columns.iter().zip(table_columns) {
-            assert_eq!(actual.as_str(), *expected);
+    #[test]
+    fn phase_6a_review_batched_read_keeps_padded_crypto_and_nulls_damaged_cqg() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = RocksDbStore::open(
+            tmp.path().to_str().unwrap(),
+            &[CF_TRADE_UPDATE, CF_TRADE_UPDATE_UNMATCHED],
+            false,
+        )
+        .unwrap();
+        let (key, plain) = test_fixtures::trade(1000, "BTCUSDT", TradingVenue::BinanceFutures, 1);
+        let (_, mut padded) =
+            test_fixtures::trade(1000, "BTCUSDT", TradingVenue::BinanceFutures, 2);
+        padded.extend_from_slice(&[0; 64]);
+        let (valid_key, valid) = test_fixtures::cqg_trade(1001, false);
+        let (damaged_key, damaged) = test_fixtures::cqg_trade(1002, true);
+        for table in [TableKind::TradeUpdates, TableKind::TradeUpdatesUnmatched] {
+            let cf = table.cf_name();
+            let start = format_time_key(1000);
+            let read = |end, columns: &[String]| {
+                let end = format_time_key(end);
+                read_dataframe_batched(
+                    &store,
+                    cf,
+                    table,
+                    start.as_bytes(),
+                    end.as_bytes(),
+                    &RangeFilter::all(),
+                    columns,
+                    1,
+                    10,
+                )
+                .unwrap()
+            };
+            let columns = parse_columns(table, None).unwrap();
+            store.put(cf, &key, &plain).unwrap();
+            let (expected, _) = read(1001, &columns);
+            store.put(cf, &key, &padded).unwrap();
+            let (restored, _) = read(1001, &columns);
+            assert!(expected.equals_missing(&restored));
+            assert_eq!(restored.shape(), (1, 13));
+
+            store.put(cf, &valid_key, &valid).unwrap();
+            store.put(cf, &damaged_key, &damaged).unwrap();
+            let columns =
+                parse_columns(table, Some("symbol,price,cqg_fact_id,cqg_extension_hex")).unwrap();
+            let (rows, count) = read(1003, &columns);
+            assert_eq!(count, 3);
+            assert_eq!(
+                rows.column("symbol").unwrap().str().unwrap().get(2),
+                Some("CL-Z26")
+            );
+            assert_eq!(
+                rows.column("price").unwrap().f64().unwrap().get(2),
+                Some(-0.25)
+            );
+            let ids = rows.column("cqg_fact_id").unwrap().str().unwrap();
+            assert_eq!(
+                ids.into_iter().collect::<Vec<_>>(),
+                [None, Some("cqg-fact"), None]
+            );
+            let raw = rows.column("cqg_extension_hex").unwrap().str().unwrap();
+            assert!(raw.get(1).is_some());
+            assert_eq!(raw.get(2), None);
+            assert_eq!(
+                read(1003, &parse_columns(table, None).unwrap()).0.shape(),
+                (3, 13)
+            );
         }
     }
 }

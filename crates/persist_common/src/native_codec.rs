@@ -1,8 +1,9 @@
 //! Current production native persistence codec. Inputs are already normalized by
 //! the producer. No clocks, IPC publishers, or market metadata are accessed here.
-use crate::record_extension::ExtensionRef;
+use crate::record_extension::{CqgExtension, ExtensionRef, RecordExtension};
 use crate::{SignalBbo, UnifiedOrderRecord, UniformOrderRef, UNIFORM_ORDER_TAIL_BINARY_LEN};
-use bytes::{BufMut, Bytes, BytesMut};
+use anyhow::{Context, Result};
+use bytes::{Buf, BufMut, Bytes, BytesMut};
 use order_common::TradeUpdate;
 fn put_string(buf: &mut impl BufMut, value: &str) {
     buf.put_u32_le(value.len() as u32);
@@ -28,6 +29,45 @@ pub fn serialize_trade_update(
 /// Writes one trade update into a caller-owned buffer (no allocation), followed
 /// by the optional cross-market extension when the adapter reports one.
 pub fn write_trade_update(
+    buf: &mut impl BufMut,
+    trade: &dyn TradeUpdate,
+    recv_ts_us: i64,
+    normalized_symbol: &str,
+    normalized_cum_qty: f64,
+) {
+    write_trade_update_base(
+        buf,
+        trade,
+        recv_ts_us,
+        normalized_symbol,
+        normalized_cum_qty,
+    );
+    ExtensionRef::of_trade(trade).write(buf);
+}
+
+pub fn serialize_cqg_trade_update(
+    trade: &order_common::cqg_updates::TradeFact,
+    recv_ts_us: i64,
+    extension: &CqgExtension,
+) -> Bytes {
+    use order_common::TradeUpdate;
+    let mut buf = BytesMut::with_capacity(512);
+    write_trade_update_base(
+        &mut buf,
+        trade,
+        recv_ts_us,
+        trade.symbol(),
+        trade.cumulative_filled_quantity(),
+    );
+    ExtensionRef {
+        cqg: Some(extension),
+        ..ExtensionRef::default()
+    }
+    .write(&mut buf);
+    buf.freeze()
+}
+
+fn write_trade_update_base(
     buf: &mut impl BufMut,
     trade: &dyn TradeUpdate,
     recv_ts_us: i64,
@@ -61,7 +101,6 @@ pub fn write_trade_update(
     } else {
         buf.put_u8(0); // no value
     }
-    ExtensionRef::of_trade(trade).write(buf);
 }
 
 /// Stored uniform-order layout: received time, the record, the BBO spread
@@ -150,20 +189,40 @@ pub fn serialize_uniform_order(
 
     buf.put_slice(&SignalBbo::encode_optional(record.signal_bbo));
     buf.put_u8(record.fill_liquidity as u8);
+    if let Some(extension) = &record.extension {
+        extension.as_ref().write(&mut buf);
+    }
 
     buf.freeze()
 }
 
-pub fn append_bbo_spread(payload: Bytes, bbo_spread: &str) -> Bytes {
+/// Locate the signal BBO and role from the base fields of an IPC uniform order.
+pub fn uniform_order_ipc_tail(payload: &[u8]) -> Result<&[u8]> {
+    let mut cursor = payload
+        .get(8..)
+        .context("uniform order missing receive time")?;
+    let symbol_len = cursor.try_get_u16_le()? as usize;
+    // Symbol, seven timestamps/IDs, three enums, four f64s, and status.
+    cursor = cursor
+        .get(symbol_len + 7 * 8 + 3 + 4 * 8 + 1..)
+        .context("truncated uniform order base")?;
+    let from_key_len = cursor.try_get_u32_le()? as usize;
+    cursor
+        .get(from_key_len..)
+        .filter(|tail| tail.len() >= UNIFORM_ORDER_TAIL_BINARY_LEN)
+        .context("truncated uniform order provenance or signal BBO")
+}
+
+pub fn append_bbo_spread(payload: Bytes, bbo_spread: &str) -> Result<Bytes> {
     let bbo_bytes = bbo_spread.as_bytes();
     let len = bbo_bytes.len().min(u16::MAX as usize);
-    let signal_start = payload.len().saturating_sub(UNIFORM_ORDER_TAIL_BINARY_LEN);
+    let signal_start = payload.len() - uniform_order_ipc_tail(&payload)?.len();
     let mut out = BytesMut::with_capacity(payload.len() + 2 + len);
     out.extend_from_slice(&payload[..signal_start]);
     out.put_u16_le(len as u16);
     out.extend_from_slice(&bbo_bytes[..len]);
     out.extend_from_slice(&payload[signal_start..]);
-    out.freeze()
+    Ok(out.freeze())
 }
 
 /// One stored trade update, as written by [`write_trade_update`].
@@ -181,7 +240,7 @@ pub struct TradeUpdateRecord {
     pub venue: u8,
     pub cumulative_filled_quantity: f64,
     pub order_status: Option<u8>,
-    pub extension: Option<crate::record_extension::RecordExtension>,
+    pub extension: Option<RecordExtension>,
 }
 
 pub fn decode_trade_update(payload: &[u8]) -> anyhow::Result<TradeUpdateRecord> {
@@ -218,7 +277,7 @@ pub fn decode_trade_update(payload: &[u8]) -> anyhow::Result<TradeUpdateRecord> 
         1 => Some(take(&mut input, 1)?[0]),
         flag => bail!("invalid trade update status flag {flag}"),
     };
-    let extension = crate::record_extension::RecordExtension::read(&mut input)?;
+    let extension = RecordExtension::read(&mut input)?;
     ensure!(input.is_empty(), "trailing bytes in trade update");
     Ok(TradeUpdateRecord {
         recv_ts_us,
@@ -235,4 +294,89 @@ pub fn decode_trade_update(payload: &[u8]) -> anyhow::Result<TradeUpdateRecord> 
         order_status,
         extension,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use order_common::{OrderStatus, PositionEffect, Side, TradingVenue};
+
+    struct FixtureTrade {
+        venue: TradingVenue,
+        position_effect: Option<PositionEffect>,
+    }
+
+    impl TradeUpdate for FixtureTrade {
+        fn event_time(&self) -> i64 {
+            2
+        }
+        fn trade_time(&self) -> i64 {
+            3
+        }
+        fn symbol(&self) -> &str {
+            "A"
+        }
+        fn order_id(&self) -> i64 {
+            4
+        }
+        fn client_order_id(&self) -> i64 {
+            5
+        }
+        fn side(&self) -> Side {
+            Side::Sell
+        }
+        fn price(&self) -> f64 {
+            1.5
+        }
+        fn is_maker(&self) -> bool {
+            true
+        }
+        fn trading_venue(&self) -> TradingVenue {
+            self.venue
+        }
+        fn cumulative_filled_quantity(&self) -> f64 {
+            2.0
+        }
+        fn order_status(&self) -> Option<OrderStatus> {
+            Some(OrderStatus::Filled)
+        }
+        fn position_effect(&self) -> Option<PositionEffect> {
+            self.position_effect
+        }
+    }
+
+    #[test]
+    fn crypto_and_cn_trade_records_match_existing_wire_vectors() {
+        const CRYPTO: &[u8] = b"\x01\0\0\0\0\0\0\0\x02\0\0\0\0\0\0\0\x03\0\0\0\0\0\0\0\
+            \x01\0\0\0A\x04\0\0\0\0\0\0\0\x05\0\0\0\0\0\0\0\
+            \x02\0\0\0\0\0\0\xf8\x3f\x01\x01\0\0\0\0\0\0\0\x40\x01\x02";
+        const CN: &[u8] = b"\x01\0\0\0\0\0\0\0\x02\0\0\0\0\0\0\0\x03\0\0\0\0\0\0\0\
+            \x01\0\0\0A\x04\0\0\0\0\0\0\0\x05\0\0\0\0\0\0\0\
+            \x02\0\0\0\0\0\0\xf8\x3f\x01\x41\0\0\0\0\0\0\0\x40\x01\x02\xfe\xff\xff\xff\x01\x03";
+        for (venue, position_effect, expected) in [
+            (TradingVenue::BinanceFutures, None, CRYPTO),
+            (
+                TradingVenue::ShfeFutures,
+                Some(PositionEffect::CloseToday),
+                CN,
+            ),
+        ] {
+            let trade = FixtureTrade {
+                venue,
+                position_effect,
+            };
+            let actual = serialize_trade_update(
+                &trade,
+                1,
+                trade.symbol(),
+                trade.cumulative_filled_quantity(),
+            );
+            assert_eq!(actual.as_ref(), expected);
+            let decoded = decode_trade_update(expected).unwrap();
+            assert_eq!(
+                decoded.extension.and_then(|ext| ext.position_effect),
+                position_effect
+            );
+        }
+    }
 }

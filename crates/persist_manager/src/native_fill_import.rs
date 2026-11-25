@@ -919,7 +919,7 @@ impl Inputs {
                             record.amount_update,
                         ),
                         "",
-                    )
+                    )?
                 } else {
                     native_codec::serialize_trade_update(&raw, next, symbol, cumulative)
                 };
@@ -1261,6 +1261,10 @@ mod tests {
             std::process::id(),
             SEQ.fetch_add(1, Ordering::Relaxed)
         ));
+        fixture_at(root)
+    }
+
+    fn fixture_at(root: PathBuf) -> Fixture {
         let db_path = root.join("env/data/persist_manager");
         fs::create_dir_all(&db_path).unwrap();
         let mut opts = Options::default();
@@ -1285,7 +1289,8 @@ mod tests {
             let raw = native_codec::append_bbo_spread(
                 native_codec::serialize_uniform_order(&r, i as i64 + 100, symbol, 0.0, 0.0),
                 "",
-            );
+            )
+            .unwrap();
             db.put_cf(
                 db.cf_handle("uniform_orders").unwrap(),
                 format!("{:020}", i + 100),
@@ -1303,7 +1308,8 @@ mod tests {
         let raw = native_codec::append_bbo_spread(
             native_codec::serialize_uniform_order(&r, 10, "HBARUSDT", 155.0, 155.0),
             "",
-        );
+        )
+        .unwrap();
         db.put_cf(
             db.cf_handle("uniform_orders").unwrap(),
             "00000000000000000010",
@@ -1358,6 +1364,35 @@ mod tests {
             }
         }
         rows
+    }
+    #[test]
+    fn phase_6a_review_native_fill_import_matches_unpadded_head_plan() {
+        let tmp = tempfile::tempdir().unwrap();
+        let fixture = fixture_at(tmp.path().join("review"));
+        let key = b"00000000000000000011";
+        let db = fixture.input.open(true).unwrap();
+        let matched = db.cf_handle("trade_updates").unwrap();
+        let unmatched = db.cf_handle("trade_updates_unmatched").unwrap();
+        let mut raw = db.get_cf(matched, key).unwrap().unwrap();
+        db.put_cf(unmatched, key, &raw).unwrap();
+        drop(db);
+        let baseline = fixture.input.run(false, None).unwrap();
+        assert_eq!(baseline.add_fills, 24);
+
+        // The legacy format used any nonzero flag for a present status.
+        let len = raw.len();
+        raw[len - 2] = 2;
+        raw.extend_from_slice(&[0; 64]);
+        let db = fixture.input.open(true).unwrap();
+        for name in ["trade_updates", "trade_updates_unmatched"] {
+            db.put_cf(db.cf_handle(name).unwrap(), key, &raw).unwrap();
+        }
+        drop(db);
+        let restored = fixture.input.run(false, None).unwrap();
+        assert_eq!(
+            serde_json::to_value(restored).unwrap(),
+            serde_json::to_value(baseline).unwrap()
+        );
     }
     #[test]
     fn another_source_requires_its_own_identity_without_trade03_hbar() {
@@ -1479,7 +1514,8 @@ mod tests {
                 native_codec::append_bbo_spread(
                     native_codec::serialize_uniform_order(&r, i as i64 + 100, symbol, 0.0, 0.0),
                     "",
-                ),
+                )
+                .unwrap(),
             )
             .unwrap();
         }
@@ -1925,7 +1961,8 @@ mod tests {
             native_codec::append_bbo_spread(
                 native_codec::serialize_uniform_order(&r, 12, symbol, 0.0, 0.0),
                 "",
-            ),
+            )
+            .unwrap(),
         )
         .unwrap();
         drop(db);
@@ -1947,7 +1984,8 @@ mod tests {
             native_codec::append_bbo_spread(
                 native_codec::serialize_uniform_order(&r, 900, "OTHERUSDT", 1.0, 1.0),
                 "",
-            ),
+            )
+            .unwrap(),
         )
         .unwrap();
         let before = native_rows(&db);
@@ -2024,7 +2062,8 @@ mod tests {
         let payload = native_codec::append_bbo_spread(
             native_codec::serialize_uniform_order(&r, 900, "OTHERUSDT", 1.0, 1.0),
             "",
-        );
+        )
+        .unwrap();
         let key = "00000000000000000900";
         db.put_cf(db.cf_handle("uniform_orders").unwrap(), key, &payload)
             .unwrap();

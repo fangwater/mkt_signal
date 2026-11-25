@@ -22,7 +22,7 @@ use super::rapidx_execution::{
     CF_RAPIDX_EXECUTION, CF_RAPIDX_ROLE, CF_RAPIDX_STATEMENT, CF_RAPIDX_STATEMENT_OBSERVATIONS,
 };
 use super::storage::RocksDbStore;
-use super::trade_update::CF_TRADE_UPDATE_UNMATCHED;
+use super::trade_update::{CF_TRADE_UPDATE, CF_TRADE_UPDATE_UNMATCHED};
 use super::uniform_order_persist::CF_UNIFORM_ORDER;
 
 pub mod pb {
@@ -68,6 +68,7 @@ pub struct SyncOutboxRecord {
 pub struct PersistSyncConfig {
     pub source_id: String,
     pub bind_addr: Option<SocketAddr>,
+    pub cqg_trade_updates: bool,
 }
 
 impl PersistSyncConfig {
@@ -85,6 +86,8 @@ impl PersistSyncConfig {
         Ok(Some(Self {
             source_id,
             bind_addr,
+            cqg_trade_updates: read_non_empty_env("PERSIST_SYNC_CQG_TRADE_UPDATES").as_deref()
+                == Some("1"),
         }))
     }
 
@@ -158,6 +161,9 @@ fn required_multi_center_column_families(sources: &[MultiCollectorSource]) -> Ve
         for base_cf in persist_sync_column_families() {
             names.push(center_source_cf_name(&source.id, base_cf));
         }
+        if source.cqg_trade_updates {
+            names.push(center_source_cf_name(&source.id, CF_TRADE_UPDATE));
+        }
     }
     names.sort();
     names.dedup();
@@ -172,7 +178,15 @@ pub fn persist_with_outbox(
     write_ts_us: i64,
     sync_enabled: bool,
 ) -> Result<()> {
-    persist_with_outbox_write_mode(store, cf_name, key, value, write_ts_us, sync_enabled, false)
+    persist_with_outbox_write_mode(
+        store,
+        cf_name,
+        key,
+        value,
+        write_ts_us,
+        sync_enabled && is_persist_sync_cf(cf_name),
+        false,
+    )
 }
 
 pub fn persist_with_outbox_sync(
@@ -183,7 +197,33 @@ pub fn persist_with_outbox_sync(
     write_ts_us: i64,
     sync_enabled: bool,
 ) -> Result<()> {
-    persist_with_outbox_write_mode(store, cf_name, key, value, write_ts_us, sync_enabled, true)
+    persist_with_outbox_write_mode(
+        store,
+        cf_name,
+        key,
+        value,
+        write_ts_us,
+        sync_enabled && is_persist_sync_cf(cf_name),
+        true,
+    )
+}
+
+pub(crate) fn persist_matched_trade_update(
+    store: &RocksDbStore,
+    key: &[u8],
+    value: &[u8],
+    write_ts_us: i64,
+    sync_cqg: bool,
+) -> Result<()> {
+    persist_with_outbox_write_mode(
+        store,
+        CF_TRADE_UPDATE,
+        key,
+        value,
+        write_ts_us,
+        sync_cqg,
+        false,
+    )
 }
 
 fn persist_with_outbox_write_mode(
@@ -195,7 +235,7 @@ fn persist_with_outbox_write_mode(
     sync_enabled: bool,
     force_sync: bool,
 ) -> Result<()> {
-    if !sync_enabled || !is_persist_sync_cf(cf_name) {
+    if !sync_enabled {
         return if force_sync {
             store.put_sync(cf_name, key, value)
         } else {
@@ -250,10 +290,11 @@ pub async fn serve_sync_source(
 
 pub async fn run_collector(args: CollectorArgs) -> Result<()> {
     let source_args = args.clone().into_source_args();
-    let center_store = open_center_store_for_sources(
+    let center_store = open_center_store_for_source(
         &args.center_db_path,
         args.sync_writes,
-        std::slice::from_ref(&source_args.source_id),
+        &source_args.source_id,
+        source_args.cqg_trade_updates,
     )?;
     run_source_collector_once(center_store, source_args).await
 }
@@ -297,6 +338,7 @@ pub async fn run_multi_collector(config: MultiCollectorConfig) -> Result<()> {
             batch_records,
             batch_bytes,
             status: Some(status.clone()),
+            cqg_trade_updates: source.cqg_trade_updates,
         };
         let store = center_store.clone();
         tokio::task::spawn_local(async move {
@@ -585,7 +627,12 @@ async fn run_source_collector_once(
             continue;
         }
         let batch_bytes = record_batch_payload_bytes(&batch);
-        let last_seq = apply_record_batch(&center_store, &args.source_id, &batch)?;
+        let last_seq = apply_record_batch(
+            &center_store,
+            &args.source_id,
+            &batch,
+            args.cqg_trade_updates,
+        )?;
         write_center_cursor(&center_store, &args.source_id, last_seq)?;
         args.status_response(
             "stream_batch",
@@ -638,30 +685,42 @@ fn open_center_store_for_config(
     sync_writes: bool,
     config: &MultiCollectorConfig,
 ) -> Result<Arc<RocksDbStore>> {
-    let cf_names = required_multi_center_column_families(&config.sources);
-    let refs = cf_names.iter().map(String::as_str).collect::<Vec<_>>();
-    let tuning = crate::default_tuning();
-    Ok(Arc::new(RocksDbStore::open_with_tuning(
-        center_db_path,
-        refs.as_slice(),
-        sync_writes,
-        &tuning,
-    )?))
+    open_center_store_for_sources(center_db_path, sync_writes, &config.sources)
+}
+
+fn open_center_store_for_source(
+    center_db_path: &str,
+    sync_writes: bool,
+    source_id: &str,
+    cqg_trade_updates: bool,
+) -> Result<Arc<RocksDbStore>> {
+    let source = MultiCollectorSource {
+        id: source_id.to_owned(),
+        url: String::new(),
+        cqg_trade_updates,
+    };
+    open_center_store_for_sources(center_db_path, sync_writes, &[source])
 }
 
 fn open_center_store_for_sources(
     center_db_path: &str,
     sync_writes: bool,
-    source_ids: &[String],
+    sources: &[MultiCollectorSource],
 ) -> Result<Arc<RocksDbStore>> {
-    let sources = source_ids
-        .iter()
-        .map(|id| MultiCollectorSource {
-            id: id.clone(),
-            url: String::new(),
-        })
-        .collect::<Vec<_>>();
-    let cf_names = required_multi_center_column_families(&sources);
+    let mut cf_names = required_multi_center_column_families(sources);
+    let path = Path::new(center_db_path);
+    // RocksDB opens every existing column family for writes. Retain a
+    // previously enabled CQG family when the collector or verifier opens it
+    // with the feature off. Stream acceptance is controlled per source.
+    if path.join("CURRENT").is_file() {
+        let existing = rocksdb::DB::list_cf(&rocksdb::Options::default(), path)?;
+        for source in sources.iter().filter(|source| !source.cqg_trade_updates) {
+            let name = center_source_cf_name(&source.id, CF_TRADE_UPDATE);
+            if existing.contains(&name) {
+                cf_names.push(name);
+            }
+        }
+    }
     let refs = cf_names.iter().map(String::as_str).collect::<Vec<_>>();
     let tuning = crate::default_tuning();
     Ok(Arc::new(RocksDbStore::open_with_tuning(
@@ -673,10 +732,11 @@ fn open_center_store_for_sources(
 }
 
 pub async fn run_verify_recent(args: VerifyArgs) -> Result<VerifyReport> {
-    let center_store = open_center_store_for_sources(
+    let center_store = open_center_store_for_source(
         &args.center_db_path,
         args.sync_writes,
-        std::slice::from_ref(&args.source_id),
+        &args.source_id,
+        false,
     )?;
     verify_recent_with_store(center_store.as_ref(), args, None).await
 }
@@ -881,6 +941,7 @@ pub struct CollectorArgs {
     pub batch_records: usize,
     pub batch_bytes: usize,
     pub sync_writes: bool,
+    pub cqg_trade_updates: bool,
 }
 
 impl CollectorArgs {
@@ -891,6 +952,7 @@ impl CollectorArgs {
             batch_records: self.batch_records,
             batch_bytes: self.batch_bytes,
             status: None,
+            cqg_trade_updates: self.cqg_trade_updates,
         }
     }
 }
@@ -902,6 +964,7 @@ struct SourceCollectorArgs {
     batch_records: usize,
     batch_bytes: usize,
     status: Option<SyncStatusWriter>,
+    cqg_trade_updates: bool,
 }
 
 impl SourceCollectorArgs {
@@ -1260,6 +1323,8 @@ pub struct MultiCollectorConfig {
 pub struct MultiCollectorSource {
     pub id: String,
     pub url: String,
+    #[serde(default)]
+    pub cqg_trade_updates: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -1763,7 +1828,12 @@ fn crc32(value: &[u8]) -> u32 {
     crc32fast::hash(value)
 }
 
-fn apply_record_batch(store: &RocksDbStore, source_id: &str, batch: &RecordBatch) -> Result<u64> {
+fn apply_record_batch(
+    store: &RocksDbStore,
+    source_id: &str,
+    batch: &RecordBatch,
+    cqg_trade_updates: bool,
+) -> Result<u64> {
     if batch.source_id != source_id {
         return Err(anyhow!(
             "batch source_id mismatch expected={} got={}",
@@ -1774,7 +1844,7 @@ fn apply_record_batch(store: &RocksDbStore, source_id: &str, batch: &RecordBatch
     let mut writes = Vec::with_capacity(batch.records.len() * 2);
     let mut last_seq = 0u64;
     for record in &batch.records {
-        validate_record(record)?;
+        validate_record(record, cqg_trade_updates)?;
         let center_cf = center_source_cf_name(source_id, record.cf_name.as_str());
         writes.push((center_cf, record.key.clone(), record.value.clone()));
         writes.push((
@@ -1790,8 +1860,10 @@ fn apply_record_batch(store: &RocksDbStore, source_id: &str, batch: &RecordBatch
     Ok(last_seq)
 }
 
-fn validate_record(record: &SyncRecord) -> Result<()> {
-    if !is_persist_sync_cf(record.cf_name.as_str()) {
+fn validate_record(record: &SyncRecord, cqg_trade_updates: bool) -> Result<()> {
+    if !(is_persist_sync_cf(record.cf_name.as_str())
+        || cqg_trade_updates && record.cf_name == CF_TRADE_UPDATE)
+    {
         return Err(anyhow!("unexpected sync cf: {}", record.cf_name));
     }
     let actual = crc32(&record.value);
@@ -2190,7 +2262,7 @@ async fn fetch_and_apply_records(
         } {
             let mut writes = Vec::with_capacity(batch.records.len());
             for record in batch.records {
-                validate_record(&record)?;
+                validate_record(&record, false)?;
                 let center_cf = center_source_cf_name(source_id, cf_name);
                 writes.push((center_cf, record.key, record.value));
             }
@@ -2231,6 +2303,96 @@ mod tests {
     };
     use crate::storage::RocksDbStore;
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn phase_6a_review_sync_keeps_head_defaults_and_scopes_cqg_to_opted_in_source() {
+        use super::{
+            apply_record_batch,
+            pb::{RecordBatch, SyncRecord},
+            required_multi_center_column_families, CF_TRADE_UPDATE,
+        };
+        assert_eq!(
+            persist_sync_column_families(),
+            [
+                "order_updates_unmatched",
+                "trade_updates_unmatched",
+                "order_queue_positions",
+                "uniform_orders",
+                "hyperliquid_account_facts",
+                "rapidx_executions",
+                "rapidx_statements",
+                "rapidx_execution_roles",
+                "rapidx_statement_observations",
+            ]
+        );
+        assert_eq!(
+            super::order_export_optional_column_families(),
+            ["order_queue_positions"]
+        );
+        let config: MultiCollectorConfig = toml::from_str(
+            r#"
+            [[sources]]
+            id = "crypto"
+            url = "http://127.0.0.1:1"
+
+            [[sources]]
+            id = "cqg"
+            url = "http://127.0.0.1:2"
+            cqg_trade_updates = true
+        "#,
+        )
+        .unwrap();
+        let cfs = required_multi_center_column_families(&config.sources);
+        let cqg_cf = center_source_cf_name("cqg", CF_TRADE_UPDATE);
+        assert!(cfs.contains(&cqg_cf));
+        assert!(!cfs.contains(&center_source_cf_name("crypto", CF_TRADE_UPDATE)));
+        assert!(!config.sources[0].cqg_trade_updates);
+
+        let dir = tempfile::tempdir().unwrap();
+        let store =
+            open_center_store_for_config(dir.path().to_str().unwrap(), false, &config).unwrap();
+        let make_record = |cf_name: &str, seq, value: &[u8]| SyncRecord {
+            cf_name: cf_name.to_owned(),
+            seq,
+            key: b"00000000000000001000".to_vec(),
+            value: value.to_vec(),
+            value_crc32: crc32fast::hash(value),
+            ..Default::default()
+        };
+        let (_, cqg_trade) = crate::parquet::test_fixtures::cqg_trade(1000, false);
+        let raw = make_record(CF_TRADE_UPDATE, 2, &cqg_trade);
+        let legacy = make_record("uniform_orders", 1, b"uniform bytes");
+        let batch = RecordBatch {
+            source_id: "cqg".into(),
+            records: vec![legacy.clone(), raw.clone()],
+            ..Default::default()
+        };
+        assert!(apply_record_batch(&store, "cqg", &batch, false)
+            .unwrap_err()
+            .to_string()
+            .contains("unexpected sync cf"));
+        let uniform_cf = center_source_cf_name("cqg", "uniform_orders");
+        assert!(store.get(&uniform_cf, &legacy.key).unwrap().is_none());
+        assert_eq!(apply_record_batch(&store, "cqg", &batch, true).unwrap(), 2);
+        assert_eq!(store.get(&cqg_cf, &raw.key).unwrap().unwrap(), raw.value);
+        assert_eq!(
+            store.get(&uniform_cf, &legacy.key).unwrap().unwrap(),
+            legacy.value
+        );
+        drop(store);
+        let mut disabled = config;
+        disabled.sources[1].cqg_trade_updates = false;
+        let reopened =
+            open_center_store_for_config(dir.path().to_str().unwrap(), false, &disabled).unwrap();
+        assert_eq!(reopened.get(&cqg_cf, &raw.key).unwrap().unwrap(), raw.value);
+        assert!(apply_record_batch(
+            &reopened,
+            "cqg",
+            &batch,
+            disabled.sources[1].cqg_trade_updates
+        )
+        .is_err());
+    }
 
     #[test]
     fn outbox_record_roundtrip() {
@@ -2278,10 +2440,12 @@ mod tests {
                 MultiCollectorSource {
                     id: "source-a".to_string(),
                     url: "http://127.0.0.1:1".to_string(),
+                    cqg_trade_updates: false,
                 },
                 MultiCollectorSource {
                     id: "source-b".to_string(),
                     url: "http://127.0.0.1:2".to_string(),
+                    cqg_trade_updates: false,
                 },
             ],
         };

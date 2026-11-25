@@ -54,6 +54,9 @@ enum Command {
         /// Use RocksDB sync writes for center DB.
         #[arg(long, default_value_t = false)]
         sync_writes: bool,
+        /// Open the optional CQG trade column family for this source.
+        #[arg(long)]
+        cqg_trade_updates: bool,
     },
 
     /// Continuously pull all configured manager sources into one local center RocksDB.
@@ -170,6 +173,7 @@ async fn main() -> Result<()> {
                 batch_records,
                 batch_bytes,
                 sync_writes,
+                cqg_trade_updates,
             } => {
                 run_collector(CollectorArgs {
                     source_id,
@@ -178,6 +182,7 @@ async fn main() -> Result<()> {
                     batch_records,
                     batch_bytes,
                     sync_writes,
+                    cqg_trade_updates,
                 })
                 .await
             }
@@ -247,7 +252,7 @@ async fn main() -> Result<()> {
                     bucket_us,
                     repair,
                     sync_writes,
-                })
+                    })
                 .await?;
                 println!(
                     "matched_buckets={} mismatched_buckets={} missing_records={} mismatched_records={} repaired_records={}",

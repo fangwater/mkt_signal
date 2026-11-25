@@ -179,7 +179,7 @@ fn trade(client_order_id: i64, delta: i64, filled: u64) -> TradeFact {
         reversal_trans_id: None,
         side: Side::Buy,
         price: -0.25,
-        scaled_price: -1,
+        native: Default::default(),
         delta,
         filled,
         maker: Some(false),
@@ -235,6 +235,7 @@ fn cqg_batch_fak_partial_terminal_requires_facts_then_plans_residual() {
         status: OrderStatus::Canceled,
         execution: ExecutionType::Canceled,
         native_status: 7,
+        native: Default::default(),
         amendment: None,
         reconciling: false,
     };
@@ -312,6 +313,12 @@ fn cqg_batch_cross_uses_valid_mid_and_publishes_two_zero_sum_legs() {
     assert_eq!(state.ledger.lots("alpha"), 4);
     assert_eq!(state.ledger.lots("beta"), -4);
     assert_eq!(state.ledger.net(), 0);
+
+    CqgAccount::install_test_account();
+    let local = local_order_extension(None).unwrap().cqg.unwrap();
+    assert_eq!(local.account_id, 9);
+    assert_eq!(local.liquidity, FillLiquidity::Unknown as u8);
+    assert_eq!(local.trade_id, None);
 }
 
 #[test]
@@ -995,6 +1002,7 @@ fn zero_terminal(id: i64, price: f64) -> OrderFact {
         status: OrderStatus::Expired,
         execution: ExecutionType::Expired,
         native_status: 4,
+        native: Default::default(),
         amendment: None,
         reconciling: false,
     }

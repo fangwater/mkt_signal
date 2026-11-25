@@ -167,6 +167,10 @@ impl PriceScale {
         self.scaled_to_f64(1)
     }
 
+    pub fn decimal_parts(self) -> Result<(i64, i32)> {
+        Ok((i64::try_from(self.0.significand)?, self.0.exponent))
+    }
+
     pub fn scaled_to_correct(self, scaled_price: i64) -> Result<ExactPrice> {
         let scale = self.0.exact()?;
         let scaled = i128::from(scaled_price);

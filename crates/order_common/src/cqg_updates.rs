@@ -42,8 +42,45 @@ pub struct OrderFact {
     pub status: OrderStatus,
     pub execution: ExecutionType,
     pub native_status: u32,
+    pub native: NativeDetails,
     pub amendment: Option<bool>,
     pub reconciling: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NativePrice {
+    pub scaled: i64,
+    pub scale_significand: i64,
+    pub scale_exponent: i32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NativeQuantity {
+    pub significand: i64,
+    pub exponent: i32,
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+pub struct NativeDetails {
+    pub order_id: Option<String>,
+    pub exec_order_id: Option<String>,
+    pub orig_cl_order_id: Option<String>,
+    pub cl_order_id: Option<String>,
+    pub order_status: Option<u32>,
+    pub transaction_status: Option<u32>,
+    pub trans_id: Option<u64>,
+    pub ref_trans_id: Option<u64>,
+    pub reject_code: Option<u32>,
+    pub price: Option<NativePrice>,
+    pub quantity: Option<NativeQuantity>,
+    pub leg_execution_id: Option<String>,
+    pub trade_match_id: Option<String>,
+    pub trade_date: Option<i64>,
+    pub statement_date: Option<i64>,
+    pub position_effect: Option<u32>,
+    pub cumulative_fee: Option<(String, f64)>,
+    pub transaction_fee: Option<(String, f64)>,
+    pub ref_trade_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -72,7 +109,7 @@ pub struct TradeFact {
     pub reversal_trans_id: Option<u64>,
     pub side: Side,
     pub price: f64,
-    pub scaled_price: i64,
+    pub native: NativeDetails,
     pub delta: i64,
     pub filled: u64,
     pub maker: Option<bool>,

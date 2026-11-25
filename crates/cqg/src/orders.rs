@@ -39,14 +39,58 @@ pub struct Fill {
     pub trans_id: u64,
     pub qty: u64,
     pub maker: Option<bool>,
-    pub commission: Option<(String, f64)>,
 }
 
 pub struct FillChange {
     pub fill: Fill,
     pub reversal: Option<u64>,
+    pub evidence: TransactionEvidence,
+    pub commission: Option<(String, f64)>,
+    pub ref_trade_id: Option<String>,
     pub event_us: i64,
     pub cumulative: u64,
+}
+
+#[derive(Clone, Default)]
+pub struct OrderEvidence {
+    pub order_id: String,
+    pub exec_order_id: Option<String>,
+    pub status: u32,
+    pub cumulative_fee: Option<(String, f64)>,
+}
+
+#[derive(Clone)]
+pub struct TransactionEvidence {
+    pub order: OrderEvidence,
+    pub status: u32,
+    pub trans_id: u64,
+    pub ref_trans_id: Option<u64>,
+    pub orig_cl_order_id: Option<String>,
+    pub cl_order_id: String,
+    pub reject_code: Option<u32>,
+    pub trade_match_id: Option<String>,
+    pub position_effect: Option<u32>,
+    pub commission: Option<(String, f64)>,
+}
+
+impl TransactionEvidence {
+    fn new(order: &OrderEvidence, tx: &TransactionStatus) -> Self {
+        Self {
+            order: order.clone(),
+            status: tx.status,
+            trans_id: tx.trans_id,
+            ref_trans_id: tx.ref_trans_id,
+            orig_cl_order_id: tx.orig_cl_order_id.clone(),
+            cl_order_id: tx.cl_order_id.clone(),
+            reject_code: tx.reject_code,
+            trade_match_id: tx.trade_match_id.clone(),
+            position_effect: tx.open_close_effect,
+            commission: tx
+                .fill_commission
+                .as_ref()
+                .map(|fee| (fee.commission_currency.clone(), fee.commission)),
+        }
+    }
 }
 
 pub struct Merge {
@@ -72,6 +116,8 @@ pub struct Chain {
     pub active: Option<ActiveOrder>,
     pub lifecycle: Option<Lifecycle>,
     pub raw_status: u32,
+    pub evidence: OrderEvidence,
+    pub transaction_evidence: Option<TransactionEvidence>,
     pub event_us: i64,
     pub filled: u64,
     pub remaining: Option<u64>,
@@ -87,7 +133,7 @@ pub struct Chain {
     uncertain_tx: bool,
     transient_rejection: bool,
     seen: HashSet<u64>,
-    waiting: BTreeMap<u64, TransactionStatus>,
+    waiting: BTreeMap<u64, (OrderEvidence, TransactionStatus)>,
     fills: HashMap<u64, Vec<Fill>>,
 }
 
@@ -158,6 +204,14 @@ impl Orders {
         let last_transaction = status.transaction_statuses.iter().map(|t| t.trans_id).max();
         let revision = (last_transaction.unwrap_or(chain.revision.0), event_us);
         let fresh = revision >= chain.revision;
+        let evidence = OrderEvidence {
+            order_id: status.order_id.clone(),
+            exec_order_id: status.exec_order_id,
+            status: status.status,
+            cumulative_fee: status
+                .fill_commission
+                .map(|fee| (fee.commission_currency, fee.commission)),
+        };
         let previous = (
             chain.lifecycle,
             chain.filled,
@@ -187,6 +241,11 @@ impl Orders {
         let mut terminal_tx = None;
         let mut txs = status.transaction_statuses;
         txs.sort_unstable_by_key(|tx| tx.trans_id);
+        if fresh {
+            chain.evidence = evidence.clone();
+            chain.transaction_evidence =
+                txs.last().map(|tx| TransactionEvidence::new(&evidence, tx));
+        }
         for tx in txs {
             let code = TxCode::try_from(tx.status as i32).ok();
             if code == Some(TxCode::AckModify) {
@@ -209,9 +268,20 @@ impl Orders {
                 }
             }
             if !chain.seen.insert(tx.trans_id) {
-                if let Some(waiting) = chain.waiting.get_mut(&tx.trans_id) {
+                if let Some((order, waiting)) = chain.waiting.get_mut(&tx.trans_id) {
                     if waiting.status == tx.status {
+                        if order.order_id == evidence.order_id {
+                            order.exec_order_id = order
+                                .exec_order_id
+                                .take()
+                                .or_else(|| evidence.exec_order_id.clone());
+                        }
                         waiting.ref_trans_id = waiting.ref_trans_id.or(tx.ref_trans_id);
+                        waiting.trade_match_id =
+                            waiting.trade_match_id.take().or(tx.trade_match_id);
+                        waiting.is_aggressive = waiting.is_aggressive.or(tx.is_aggressive);
+                        waiting.open_close_effect =
+                            waiting.open_close_effect.or(tx.open_close_effect);
                         if waiting.trades.is_empty() && !tx.trades.is_empty() {
                             waiting.trades = tx.trades;
                         }
@@ -262,14 +332,15 @@ impl Orders {
                     reject_code: tx.reject_code,
                 });
             }
-            chain.waiting.insert(tx.trans_id, tx);
+            chain.waiting.insert(tx.trans_id, (evidence.clone(), tx));
         }
         // A correction may arrive before its reference. Keep it pending until
         // the original transaction is received, even if the order is terminal.
         let mut waiting = BTreeMap::new();
-        for (id, mut tx) in std::mem::take(&mut chain.waiting) {
+        for (id, (order, mut tx)) in std::mem::take(&mut chain.waiting) {
             let code = TxCode::try_from(tx.status as i32).ok();
             let event_us = timestamp_us(&tx.trans_utc_timestamp)?;
+            let evidence = TransactionEvidence::new(&order, &tx);
             let correction = matches!(
                 code,
                 Some(
@@ -281,16 +352,17 @@ impl Orders {
                 )
             );
             if code == Some(TxCode::Fill) && tx.trades.is_empty() {
-                waiting.insert(id, tx);
+                waiting.insert(id, (order, tx));
                 continue;
             }
+            let mut referenced_trade_ids = Vec::new();
             if correction {
                 let Some(ref_id) = tx.ref_trans_id else {
-                    waiting.insert(id, tx);
+                    waiting.insert(id, (order, tx));
                     continue;
                 };
                 let Some(old_fills) = chain.fills.get(&ref_id) else {
-                    waiting.insert(id, tx);
+                    waiting.insert(id, (order, tx));
                     continue;
                 };
                 if code == Some(TxCode::FillCorrect)
@@ -302,7 +374,7 @@ impl Orders {
                         tx.trades.push(replacement);
                     } else {
                         // Retain the original economics until a complete correction arrives.
-                        waiting.insert(id, tx);
+                        waiting.insert(id, (order, tx));
                         continue;
                     }
                 }
@@ -310,8 +382,17 @@ impl Orders {
                     .fills
                     .remove(&ref_id)
                     .context("CQG correction lost reference")?;
+                // The transaction fee is assignable to a reversal only when
+                // the transaction names one original and supplies no replacement.
+                let reversal_fee = tx
+                    .fill_commission
+                    .as_ref()
+                    .filter(|_| tx.trades.is_empty() && old_fills.len() == 1)
+                    .map(|fee| (fee.commission_currency.clone(), fee.commission));
                 revised_fill = true;
                 for fill in old_fills {
+                    let ref_trade_id = fill.trade.trade_id.clone();
+                    referenced_trade_ids.push(ref_trade_id.clone());
                     chain.filled = chain
                         .filled
                         .checked_sub(fill.qty)
@@ -319,12 +400,18 @@ impl Orders {
                     merge.fills.push(FillChange {
                         fill,
                         reversal: Some(id),
+                        evidence: evidence.clone(),
+                        commission: reversal_fee.clone(),
+                        ref_trade_id: Some(ref_trade_id),
                         event_us,
                         cumulative: chain.filled,
                     });
                 }
             }
-            let single_trade = tx.trades.len() == 1;
+            let commission = tx
+                .fill_commission
+                .filter(|_| tx.trades.len() == 1)
+                .map(|fee| (fee.commission_currency, fee.commission));
             if matches!(
                 code,
                 Some(
@@ -355,6 +442,10 @@ impl Orders {
                     }
                     let qty = quantity(trade.qty.as_ref())?.context("CQG fill missing quantity")?;
                     ensure!(qty > 0, "zero CQG fill quantity");
+                    let ref_trade_id = match referenced_trade_ids.as_slice() {
+                        [only] => Some(only.clone()),
+                        many => many.iter().find(|id| **id == trade.trade_id).cloned(),
+                    };
                     self.trade_ids
                         .insert(trade.trade_id.clone(), (chain_id.clone(), id));
                     let fill = Fill {
@@ -365,16 +456,14 @@ impl Orders {
                             .map(|aggressive| !aggressive),
                         trade,
                         trans_id: id,
-                        commission: tx
-                            .fill_commission
-                            .as_ref()
-                            .filter(|_| single_trade)
-                            .map(|fee| (fee.commission_currency.clone(), fee.commission)),
                     };
                     chain.filled = chain.filled.checked_add(qty).context("CQG fill overflow")?;
                     merge.fills.push(FillChange {
                         fill: fill.clone(),
                         reversal: None,
+                        evidence: evidence.clone(),
+                        commission: commission.clone(),
+                        ref_trade_id,
                         event_us,
                         cumulative: chain.filled,
                     });
@@ -546,6 +635,10 @@ fn fill_correction_trade(
         return Ok(None);
     }
     let mut trade = original.trade.clone();
+    trade.is_aggressive = None;
+    trade.leg_execution_id = None;
+    trade.trade_match_id = None;
+    trade.open_close_effect = None;
     trade.qty.clone_from(&tx.fill_qty);
     trade.trade_utc_timestamp = tx.trans_utc_timestamp;
     if let Some(scaled) = tx.scaled_fill_price {
@@ -733,6 +826,7 @@ mod tests {
             account_id: 1,
             order_id: "chain".into(),
             chain_order_id: "chain".into(),
+            exec_order_id: Some(format!("exec-{}", code as u32)),
             transaction_statuses: transactions,
             ..Default::default()
         };
@@ -743,6 +837,11 @@ mod tests {
         };
         let bust = TransactionStatus {
             ref_trans_id: Some(1),
+            cl_order_id: "bust-cl".into(),
+            fill_commission: Some(crate::proto::order_2::Commission {
+                commission_currency: "USD".into(),
+                commission: -0.25,
+            }),
             ..trans(TxCode::FillCancel, 2)
         };
         let out = orders
@@ -771,8 +870,87 @@ mod tests {
         assert_eq!(out.fills.len(), 2);
         assert_eq!(out.fills[0].reversal, None);
         assert_eq!(out.fills[1].reversal, Some(2));
+        assert_eq!(out.fills[1].evidence.cl_order_id, "bust-cl");
+        assert_eq!(
+            out.fills[1].evidence.order.status,
+            OrderCode::Working as u32
+        );
+        assert_eq!(
+            out.fills[1].evidence.order.exec_order_id,
+            Some(format!("exec-{}", OrderCode::Working as u32))
+        );
+        assert_eq!(out.fills[1].ref_trade_id.as_deref(), Some("fill"));
+        assert_eq!(out.fills[1].commission, Some(("USD".into(), -0.25)));
         assert_eq!(orders.chains["chain"].lifecycle, Some(Lifecycle::New));
         assert_eq!(orders.chains["chain"].filled, 0);
         assert!(!orders.chains["chain"].needs_query);
+    }
+
+    #[test]
+    fn replacement_keeps_exact_quantity_and_reference_with_unknown_liquidity() {
+        let mut orders = Orders::new(1);
+        let status = |tx| OrderStatus {
+            status: OrderCode::Working as u32,
+            account_id: 1,
+            order_id: "order".into(),
+            chain_order_id: "chain".into(),
+            transaction_statuses: vec![tx],
+            ..Default::default()
+        };
+        let qty = |significand, exponent| {
+            Some(
+                DecimalValue {
+                    significand,
+                    exponent,
+                }
+                .to_proto(),
+            )
+        };
+        let scale = |_: u32| Some(PriceScale::new(0.01).unwrap());
+        let fill = TransactionStatus {
+            status: TxCode::Fill as u32,
+            trans_id: 1,
+            trades: vec![Trade {
+                trade_id: "original".into(),
+                price_correct: -1.0,
+                scaled_price: -100,
+                qty: qty(1, 0),
+                is_aggressive: Some(false),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        assert_eq!(
+            orders.merge(status(fill), true, scale).unwrap().fills[0]
+                .fill
+                .maker,
+            Some(true)
+        );
+        let correction = TransactionStatus {
+            status: TxCode::FillCorrect as u32,
+            trans_id: 2,
+            ref_trans_id: Some(1),
+            fill_qty: qty(200, -2),
+            scaled_fill_price: Some(-25),
+            ..Default::default()
+        };
+        let merged = orders.merge(status(correction), true, scale).unwrap();
+        let [reversal, replacement] = merged.fills.as_slice() else {
+            panic!("expected reversal followed by replacement");
+        };
+        assert_eq!(reversal.reversal, Some(2));
+        assert_eq!(replacement.reversal, None);
+        assert_eq!(replacement.evidence.ref_trans_id, Some(1));
+        assert_eq!(replacement.ref_trade_id.as_deref(), Some("original"));
+        assert_eq!(
+            DecimalValue::from_optional(replacement.fill.trade.qty.as_ref()),
+            Some(DecimalValue {
+                significand: 200,
+                exponent: -2
+            })
+        );
+        assert_eq!(replacement.fill.trade.scaled_price, -25);
+        assert_eq!(replacement.fill.trade.price_correct, -0.25);
+        assert_eq!(replacement.fill.maker, None);
     }
 }

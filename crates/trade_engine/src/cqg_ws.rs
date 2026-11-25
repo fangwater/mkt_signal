@@ -44,7 +44,10 @@ use mkt_parsers::msg::basic_account_msg::{
 use order_common::{
     cqg_cancel_cl_order_id, cqg_cl_order_id_from_client_order_id,
     cqg_client_order_id_from_cl_order_id,
-    cqg_updates::{trade_fact_id, Identity, OrderFact, Recovery, TradeFact},
+    cqg_updates::{
+        trade_fact_id, Identity, NativeDetails, NativePrice, NativeQuantity, OrderFact, Recovery,
+        TradeFact,
+    },
     trade_error_code::{ACTION_RESULT_UNKNOWN, CQG_ACTION_NOT_SENT, CQG_CANCEL_NOT_EFFECTIVE},
     CqgOrderSource, ExecutionType, OrderStatus, OrderType, Side, TimeInForce, TradingVenue,
 };
@@ -722,6 +725,15 @@ impl<'a> Actor<'a> {
             let reversal_trans_id = change.reversal.map(|_| fill.trans_id);
             let fact_id =
                 trade_fact_id(&identity, &fill.trade.trade_id, trans_id, reversal_trans_id);
+            let mut native = native_details(&change.evidence.order, Some(&change.evidence));
+            native.price = Some(native_price(rules, fill.trade.scaled_price)?);
+            native.quantity = native_quantity(fill.trade.qty.as_ref());
+            native.leg_execution_id = fill.trade.leg_execution_id;
+            native.trade_match_id = fill.trade.trade_match_id.or(native.trade_match_id);
+            native.trade_date = Some(fill.trade.trade_date);
+            native.statement_date = Some(fill.trade.statement_date);
+            native.position_effect = fill.trade.open_close_effect.or(native.position_effect);
+            native.ref_trade_id = change.ref_trade_id;
             let fact = TradeFact {
                 identity,
                 received_us,
@@ -733,13 +745,11 @@ impl<'a> Actor<'a> {
                 reversal_trans_id,
                 side: cqg_side(fill.trade.side)?,
                 price: fill.trade.price_correct,
-                scaled_price: fill.trade.scaled_price,
+                native,
                 delta,
                 filled: change.cumulative,
                 maker: fill.maker,
-                commission: fill
-                    .commission
-                    .map(|(currency, fee)| (currency, if reversing { -fee } else { fee })),
+                commission: change.commission,
             };
             out.fact(Event::TradeUpdateLite, serde_json::to_vec(&fact)?)?;
         }
@@ -2386,6 +2396,47 @@ fn cqg_side(side: u32) -> Result<Side> {
         .context("unknown CQG order side")
 }
 
+fn native_details(
+    order: &orders::OrderEvidence,
+    transaction: Option<&orders::TransactionEvidence>,
+) -> NativeDetails {
+    let mut native = NativeDetails {
+        order_id: Some(order.order_id.clone()),
+        exec_order_id: order.exec_order_id.clone(),
+        order_status: Some(order.status),
+        ..Default::default()
+    };
+    if let Some(tx) = transaction {
+        native.orig_cl_order_id.clone_from(&tx.orig_cl_order_id);
+        native.cl_order_id = Some(tx.cl_order_id.clone());
+        native.transaction_status = Some(tx.status);
+        native.trans_id = Some(tx.trans_id);
+        native.ref_trans_id = tx.ref_trans_id;
+        native.reject_code = tx.reject_code;
+        native.trade_match_id.clone_from(&tx.trade_match_id);
+        native.position_effect = tx.position_effect;
+        native.transaction_fee.clone_from(&tx.commission);
+    }
+    native
+}
+
+fn native_price(rules: &cqg::contract::ContractRules, scaled: i64) -> Result<NativePrice> {
+    let (scale_significand, scale_exponent) = rules.prices.scale().decimal_parts()?;
+    Ok(NativePrice {
+        scaled,
+        scale_significand,
+        scale_exponent,
+    })
+}
+
+fn native_quantity(value: Option<&cqg::proto::cqg::Decimal>) -> Option<NativeQuantity> {
+    let value = cqg::decimal::DecimalValue::from_optional(value)?;
+    Some(NativeQuantity {
+        significand: value.significand,
+        exponent: value.exponent,
+    })
+}
+
 fn project_order(
     identity: Identity,
     order: &Order,
@@ -2422,7 +2473,8 @@ fn project_order(
         qty <= MAX_EXACT_QTY && chain.filled <= MAX_EXACT_QTY,
         "CQG order exceeds exact quantity range"
     );
-    let price = if let Some(price) = order.scaled_limit_price.or(order.scaled_stop_price) {
+    let scaled_price = order.scaled_limit_price.or(order.scaled_stop_price);
+    let price = if let Some(price) = scaled_price {
         let (n, d) = rules.prices.scale().scaled_to_correct(price)?.ratio();
         n as f64 / d as f64
     } else {
@@ -2439,6 +2491,18 @@ fn project_order(
         (_, Some(true), _) => ExecutionType::Replaced,
         _ => ExecutionType::New,
     };
+    let mut native = native_details(&chain.evidence, chain.transaction_evidence.as_ref());
+    if native.cl_order_id.is_none() {
+        native.cl_order_id = Some(order.cl_order_id.clone());
+    }
+    native.price = scaled_price
+        .map(|scaled| native_price(rules, scaled))
+        .transpose()?;
+    native.quantity = native_quantity(order.qty.as_ref());
+    native.position_effect = order.open_close_instruction;
+    native
+        .cumulative_fee
+        .clone_from(&chain.evidence.cumulative_fee);
     Ok(Some(OrderFact {
         identity,
         event_us: chain.event_us,
@@ -2456,6 +2520,7 @@ fn project_order(
         status,
         execution,
         native_status: chain.raw_status,
+        native,
         amendment: chain.amendment,
         reconciling: chain.needs_query,
     }))
