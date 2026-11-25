@@ -160,6 +160,10 @@ impl ExchangeMap {
         Ok(map)
     }
 
+    pub fn contains_venue(&self, venue: TradingVenue) -> bool {
+        self.by_id.values().any(|listing| listing.venue == venue)
+    }
+
     pub fn venue_for_id(&self, id: i32) -> Result<TradingVenue> {
         self.by_id
             .get(&id)

@@ -5,12 +5,13 @@ edition.workspace = true
 
 [dependencies]
 anyhow.workspace = true
+log = "0.4"
 futures-util = { version = "0.3", features = ["sink"] }
 chrono = { version = "0.4", default-features = false, features = ["std"] }
 prost = "0.14"
 prost-types = "0.14"
 symbol_utils = { path = "../symbol_utils" }
-tokio = { version = "1", features = ["net", "time"] }
+tokio = { version = "1", features = ["net", "time", "macros"] }
 tokio-tungstenite = { version = "0.30", features = ["rustls-tls-native-roots"] }
 
 url = "2.4"

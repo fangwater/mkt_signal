@@ -1,13 +1,20 @@
 //! CQG session messages and time conversion, independent of transport and clocks.
 
 use crate::proto::{
+    api_limit_2::ApiLimitRequest,
     user_session_2::{self, Logoff, Logon, LogonResult, Ping, Pong},
-    web_api_2::{ClientMsg, ProtocolVersionMajor, ProtocolVersionMinor},
+    web_api_2::{
+        ClientMsg, InformationRequest, ProtocolVersionMajor, ProtocolVersionMinor, ServerMsg,
+    },
 };
+use crate::transport::{RestartRequired, CONTROL_TIMEOUT};
 use anyhow::{ensure, Context, Result};
 use chrono::{DateTime, NaiveDateTime};
 use prost_types::Timestamp;
-use std::fmt;
+use std::{
+    fmt,
+    time::{Duration, Instant},
+};
 
 pub const PROTOCOL_MAJOR: u32 = ProtocolVersionMajor::ProtocolVersionMajor as u32;
 pub const PROTOCOL_MINOR: u32 = ProtocolVersionMinor::ProtocolVersionMinor as u32;
@@ -183,4 +190,87 @@ pub fn timestamp_us(timestamp: &Timestamp) -> Result<i64> {
         "invalid protobuf Timestamp"
     );
     Ok(timestamp.seconds * 1_000_000 + i64::from(timestamp.nanos / 1_000))
+}
+
+pub const LIMITS_ID: u32 = 2;
+
+pub fn limits_request() -> InformationRequest {
+    InformationRequest {
+        id: LIMITS_ID,
+        subscribe: Some(true),
+        api_limit_request: Some(ApiLimitRequest::default()),
+        ..Default::default()
+    }
+}
+
+pub(crate) struct Heartbeat {
+    next_ping: Instant,
+    interval: Duration,
+    pending: Option<(String, i64, Instant)>,
+}
+
+impl Heartbeat {
+    pub(crate) fn new(login: &LogonSession, now: Instant) -> Self {
+        let interval = Duration::from_secs(
+            login
+                .inactivity_timeout_minutes
+                .filter(|&minutes| minutes > 0)
+                .map_or(20, |minutes| (u64::from(minutes) * 60 / 3).min(20)),
+        );
+        Self {
+            next_ping: now + interval,
+            interval,
+            pending: None,
+        }
+    }
+
+    pub(crate) fn on_frame(
+        &mut self,
+        frame: &ServerMsg,
+        base_time: BaseTime,
+        now_us: i64,
+    ) -> Result<Option<ClientMsg>, RestartRequired> {
+        if frame.logged_off.is_some() {
+            return Err(RestartRequired("logged off by server"));
+        }
+        if let Some(pong) = &frame.pong {
+            if self.pending.as_ref().is_some_and(|(token, sent, _)| {
+                pong.token.as_ref() == Some(token) && pong.ping_utc_time == *sent
+            }) {
+                self.pending = None;
+            }
+        }
+        Ok(frame
+            .ping
+            .as_ref()
+            .map(|ping| self::pong(ping, base_time, now_us)))
+    }
+
+    pub(crate) fn tick(
+        &mut self,
+        base_time: BaseTime,
+        now: Instant,
+        now_us: i64,
+    ) -> Result<Option<ClientMsg>, RestartRequired> {
+        if let Some((_, _, deadline)) = &self.pending {
+            if now >= *deadline {
+                return Err(RestartRequired("application Pong timed out"));
+            }
+            return Ok(None);
+        }
+        if now < self.next_ping {
+            return Ok(None);
+        }
+        self.next_ping = now + self.interval;
+        let token = now_us.to_string();
+        let sent = base_time.offset_ms(now_us);
+        self.pending = Some((token.clone(), sent, now + CONTROL_TIMEOUT));
+        Ok(Some(ClientMsg {
+            ping: Some(Ping {
+                token: Some(token),
+                ping_utc_time: sent,
+            }),
+            ..Default::default()
+        }))
+    }
 }

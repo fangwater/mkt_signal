@@ -1815,6 +1815,15 @@ mod parser_tests {
     }
 }
 
+#[cfg(test)]
+pub(crate) fn decode_depth25_for_test(
+    data: &[u8],
+    venue: TradingVenue,
+) -> Option<(String, f64, f64)> {
+    parse_depth_snapshot(data, DepthChannel::Depth25, venue)
+        .map(|(symbol, depth)| (symbol, depth.best_bid_price, depth.best_ask_price))
+}
+
 fn parse_depth_snapshot(
     data: &[u8],
     channel: DepthChannel,

@@ -1,0 +1,17 @@
+# Supply exchange IDs and abbreviations from the CQG catalog for this entitlement.
+# Use a concrete listed month symbol in the CQG dialect for each contract.
+stale_after_ms = 10000
+
+# [[exchanges]]
+# venue = "cme_futures"
+# exchange_id = <CQG catalog ID>
+# abbreviation = "CME"
+
+# [[contracts]]
+# key = "CME:ESZ26"
+# level = "l2"
+# implied = true
+
+# [[contracts]]
+# key = "CME:NQZ26"
+# level = "l1"

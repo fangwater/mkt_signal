@@ -102,6 +102,10 @@ name = "cqg_account_monitor"
 path = "src/bin/cqg_account_monitor.rs"
 
 [[bin]]
+name = "cqg_md"
+path = "src/bin/cqg_md.rs"
+
+[[bin]]
 name = "gate_account_monitor"
 path = "src/bin/gate_account_monitor.rs"
 
@@ -454,6 +458,7 @@ default = []
 model-ort = ["dep:mkt_model_runtime"]
 
 [dev-dependencies]
+prost-cqg = { package = "prost", version = "0.14" }
 tempfile = "3"
 signal_common = { path = "crates/signal_common", features = ["test-utils"] }
 

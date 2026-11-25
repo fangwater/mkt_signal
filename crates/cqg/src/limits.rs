@@ -14,6 +14,8 @@ pub enum Class {
     Control,
     Account,
     TradeSubscription,
+    MarketSubscribe,
+    MarketUnsubscribe,
     Information,
     New,
     Cancel,
@@ -29,6 +31,9 @@ impl Class {
         use Kind::*;
         match self {
             Self::Pong | Self::Control | Self::TradeSubscription => &[ClientMessagesRate],
+            Self::MarketSubscribe | Self::MarketUnsubscribe => {
+                &[ClientMessagesRate, MarketDataSubscriptionRate]
+            }
             Self::Account => &[
                 ClientMessagesRate,
                 InformationRequestsRate,
@@ -57,6 +62,7 @@ impl Class {
 
     pub fn slot(self) -> Option<Kind> {
         match self {
+            Self::MarketSubscribe => Some(Kind::MarketDataSubscriptions),
             Self::History => Some(Kind::HistoricalOrdersRequestsInProcessing),
             Self::Entitlement => Some(Kind::OrderEntitlementRequestsInProcessing),
             _ => None,
@@ -91,6 +97,7 @@ impl Default for Limits {
         use Kind::*;
         let rates = [
             (ClientMessagesRate, 1000, 10),
+            (MarketDataSubscriptionRate, usize::MAX, 1),
             (InformationRequestsRate, 1000, 100),
             (AccountsRequestsRate, 100, 86400),
             (OrderRequestsRate, 300, 10),
@@ -117,6 +124,7 @@ impl Default for Limits {
                 (HistoricalOrdersRequestsInProcessing, Some(1)),
                 (OrderEntitlementRequestsInProcessing, Some(100)),
                 (TradeSubscriptions, Some(200)),
+                (MarketDataSubscriptions, Some(200)),
                 (TradeSubscriptionsAccounts, Some(200)),
             ]
             .into_iter()
@@ -252,7 +260,9 @@ impl Limits {
 fn default_slots(kind: Kind) -> usize {
     match kind {
         Kind::HistoricalOrdersRequestsInProcessing => 1,
-        Kind::TradeSubscriptions | Kind::TradeSubscriptionsAccounts => 200,
+        Kind::TradeSubscriptions
+        | Kind::TradeSubscriptionsAccounts
+        | Kind::MarketDataSubscriptions => 200,
         _ => 100,
     }
 }

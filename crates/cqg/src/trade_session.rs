@@ -2,24 +2,22 @@
 
 use crate::{
     proto::{
-        api_limit_2::ApiLimitRequest,
         trade_routing_2::{
             trade_subscription::{PublicationType, SubscriptionScope},
             trade_subscription_status::StatusCode,
             AccountSummaryParameters, TradeSubscription,
         },
         trading_account_2::{account, Account, AccountsRequest},
-        user_session_2::Ping,
         web_api_2::{ClientMsg, InformationRequest, ServerMsg},
     },
-    session::{self, LogonSession},
+    session::{self, Heartbeat, LogonSession},
     transport::{RestartRequired, CONTROL_TIMEOUT},
 };
 use anyhow::{ensure, Context, Result};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 pub const ACCOUNTS_ID: u32 = 1;
-pub const LIMITS_ID: u32 = 2;
+pub use crate::session::LIMITS_ID;
 pub const SUBSCRIPTION_ID: u32 = 3;
 pub const ORDERS: u32 = SubscriptionScope::Orders as u32;
 pub const POSITIONS: u32 = SubscriptionScope::Positions as u32;
@@ -95,9 +93,7 @@ pub struct TradeSession {
     subscribed: bool,
     completed_scopes: Vec<u32>,
     deadline: Option<Instant>,
-    next_ping: Instant,
-    ping_interval: Duration,
-    ping: Option<(String, i64, Instant)>,
+    heartbeat: Heartbeat,
 }
 
 impl TradeSession {
@@ -112,12 +108,7 @@ impl TradeSession {
             .as_ref()
             .context("CQG expected LogonResult")?;
         let login = session::parse_logon_result(result)?;
-        let ping_interval = Duration::from_secs(
-            login
-                .inactivity_timeout_minutes
-                .filter(|&minutes| minutes > 0)
-                .map_or(20, |minutes| (u64::from(minutes) * 60 / 3).min(20)),
-        );
+        let heartbeat = Heartbeat::new(&login, now);
         Ok(Self {
             login,
             account_id,
@@ -127,9 +118,7 @@ impl TradeSession {
             subscribed: false,
             completed_scopes: Vec::new(),
             deadline: Some(now + CONTROL_TIMEOUT),
-            next_ping: now + ping_interval,
-            ping_interval,
-            ping: None,
+            heartbeat,
         })
     }
 
@@ -140,12 +129,7 @@ impl TradeSession {
                 accounts_request: Some(AccountsRequest::default()),
                 ..Default::default()
             },
-            InformationRequest {
-                id: LIMITS_ID,
-                subscribe: Some(true),
-                api_limit_request: Some(ApiLimitRequest::default()),
-                ..Default::default()
-            },
+            session::limits_request(),
         ]
     }
 
@@ -180,19 +164,10 @@ impl TradeSession {
         now_us: i64,
     ) -> Result<Vec<ClientMsg>> {
         let mut out = Vec::new();
-        if frame.logged_off.is_some() {
-            return Err(RestartRequired("logged off by server").into());
-        }
-        if let Some(ping) = &frame.ping {
-            out.push(session::pong(ping, self.login.base_time, now_us));
-        }
-        if let Some(pong) = &frame.pong {
-            if self.ping.as_ref().is_some_and(|(token, sent, _)| {
-                pong.token.as_ref() == Some(token) && pong.ping_utc_time == *sent
-            }) {
-                self.ping = None;
-            }
-        }
+        out.extend(
+            self.heartbeat
+                .on_frame(frame, self.login.base_time, now_us)?,
+        );
         for report in frame
             .information_reports
             .iter()
@@ -294,26 +269,7 @@ impl TradeSession {
                 "account binding or trade subscription control timed out",
             ));
         }
-        if let Some((_, _, deadline)) = &self.ping {
-            if now >= *deadline {
-                return Err(RestartRequired("application Pong timed out"));
-            }
-            return Ok(None);
-        }
-        if now < self.next_ping {
-            return Ok(None);
-        }
-        self.next_ping = now + self.ping_interval;
-        let token = now_us.to_string();
-        let sent = self.login.base_time.offset_ms(now_us);
-        self.ping = Some((token.clone(), sent, now + CONTROL_TIMEOUT));
-        Ok(Some(ClientMsg {
-            ping: Some(Ping {
-                token: Some(token),
-                ping_utc_time: sent,
-            }),
-            ..Default::default()
-        }))
+        self.heartbeat.tick(self.login.base_time, now, now_us)
     }
 }
 
@@ -324,6 +280,7 @@ mod tests {
         trade_routing_2::{TradeSnapshotCompletion, TradeSubscriptionStatus},
         user_session_2::{LogonResult, Pong},
     };
+    use std::time::Duration;
 
     #[test]
     fn subscription_resumes_without_a_second_completion_and_duplicate_disconnect_cannot_extend_timeout(

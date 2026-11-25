@@ -285,6 +285,32 @@ CQG 新单的 `cl_order_id` 由账户与部署命名空间派生的前缀和 pre
 
 行情传输复用 [`IceOryxForwarder`](../src/mkt_pub/iceoryx_forwarder.rs) 的固定载荷和 `TPReset` 思路。CQG 需要扩充 `MktChannel::spawn_askbid_listener`、`process_askbid_payload`、`ExecVolumeChannel` 与 depth 消费端，明确处理恢复的基线、行情代次、按合约 reset、源断流和盘口时效。建议在现有行情服务上增加固定大小的控制消息类型，以原子状态标记市场允许动作、source sequence、规则代次与最近观察时间。公共 BBO/成交/depth 负载继续走现有类型。缺源时间的报价保留接收时刻与来源标志，使用已验证的接收时效控制，不伪造交易所时钟。控制消息不可用时，这份合约报价不可用于自动执行。原生纠正、unknown direction、零量、交易属性等无法透传的事实必须增加现行事件扩展或由历史/因子数据入口保真读取，不能冒充已有 `TradeMsg` 的有效方向。依据 `market_data_2.proto: Quote, TradeAttributes, RealTimeMarketData`。
 
+### 阶段 4a 的运行配置与 IPC
+
+`cqg_md --config config/cqg_md.toml` 独立登录。配置样例见 [cqg_md.example.toml](../config/cqg_md.example.toml)。每个 `[[exchanges]]` 使用 CQG 目录对应的 `exchange_id` 和 `abbreviation`，每个 `[[contracts]]` 给出具体月合约的稳定键、`level = "l1"` 或 `"l2"`。L2 可设 `implied = true`。配置顺序决定额度不足时的排队顺序。环境使用 `CQG_WSS_URL`、第 3 节的认证变量及共享连接配置要求的 `IPC_NAMESPACE`。行情服务名与公共发布器一致，沿用同一 iceoryx2 配置。行情不绑定交易账户。
+
+独立会话申请 `max_collapsing_level=NONE`，先订阅额度报告。未收到报告时使用协议默认值。默认最多 200 个挂起、活动、临时断开或退订待确认的行情订阅。超额合约保持排队，随服务端额度或空出的槽位推进，不建立额外连接。行情订阅发送速率也受已报告的额度约束。每个合约先校验解析出的挂牌所和规范月合约键，再订阅其元数据及行情。临时行情 `DISCONNECTED` 保留槽位并等待服务器 `SUCCESS` 和新快照。退订中的 `DISCONNECTED` 只有在匹配本次退订请求且有效级别为 `LEVEL_NONE` 时才确认释放。状态仍不确定时保留槽位，超时后仅重试该合约的退订。元数据返回 `DISCONNECTED` 时，仅暂停对应合约的行情，等待服务器 `SUBSCRIBED`。超过 10 秒后经额度调度用同一信息订阅 ID 重试，并在元数据恢复后等待行情新快照。无可用基线、元数据换代或 DOM 折叠后，先给新快照留出 1 秒，再按额度有序退订并重订。连续 `Malformed` 触发的重订按合约从 1 秒起倍增至 5 分钟，基线恢复并连续 5 分钟未再因坏行情失效后恢复初始间隔。失去 WSS 或合约解析超时返回 `restart_required`（75），本地发布故障返回 1，退出前尽力发布失效状态。驱动串行解码、合并和发布，内部没有会丢帧的行情队列。
+
+发布 slug 分别是 `cme-futures`、`cbot-futures`、`nymex-futures`、`comex-futures`。负价和零价保留在 CQG 状态。需要正价的公共通道抑制受影响的输出，控制原因设为 `NonPositivePrice`，非正价成交记为成交覆盖缺口。版本 2.303 的整数数量字段名为 `Quote.scaled_volume`，按元数据的非单位 `volume_scale` 精确乘算。优先使用已是正确张数的 `Quote.volume`（Decimal）；单位尺度或未提供固定尺度时整数数量视作未知。未知 DOM 数量使该簿失效，覆盖恢复后用全簿重建。Combined DOM 才发布到 `incremental` 和 `depth25`，Implied DOM 在内存独立维护。L2 应答省略 `actual_dom_subscription_type` 时，按 proto2 未指定显式默认值的 `uint32` 读取为 0，即 `MarketDataSubscription.DomType.DOM_TYPE_COMBINED`。请求 Implied+Combined 时据此报告 Implied 降级。见 [market_data_2.proto](../crates/cqg/proto/WebAPI/market_data_2.proto) 的订阅 DOM 类型与状态字段。降级后仍可按实得级别发布可用的实时流，延迟或 EOD 数据只体现为控制状态。若快照尺度与已订阅的元数据不一致，暂停该合约投影，直到规则与新快照一致。
+
+`stale_after_ms` 按 BBO 两侧各自最近接收时间、已知 BBO 源时间、DOM 最近变更和最近行情接收时间判定时效。报价源时间未知时旧负载时间字段写 0。连续 WSS 中单纯过期的 DOM 可在收到下一次 DOM 变更后用保留簿生成 IPC 全量快照；此时连续性位仍撤销。每组 `IncMsg` 使用同一个本地 `first_update_id = final_update_id`，快照所有片均置 `is_snapshot`，片号从 0 起，末片置 `is_last`。有效的空 Combined DOM 快照也发布空 `IncMsg` 和补零的 depth25，用于清除旧档。Combined DOM 双边均存在时要求买一低于卖一。锁盘或交叉时撤销 DOM 有效位，恢复后发布全簿快照。快照恢复、控制变更与消息乱序检测由第 5 阶段的消费者落实。
+
+成交 `TradeMsg.id` 是合约在进程 epoch 内的连续发布号。方向只使用 CQG 的 Hit、Take 或买卖 aggressor；方向、数量或源时间不全的成交形成覆盖缺口。`side` 后第一个 padding 字节为原生 `match_id` 存在标志（1 表示有非空 ID，0 表示无），字符串原值只保存在近期内存匹配状态。快照及 past 成交不进入实时成交流。更正按独立列表的时间继承和精确价量匹配，内存保留最近 4096 条成交事实供插入和唯一删除；无法唯一关联时保留候选。旧 `TradeMsg` 无冲正语义，插入或删除均通过控制面的成交覆盖缺口报告，执行历史回补留到 4b。结算价更正仅影响结算观察缓存，无法在已合并盘口中回溯的报价更正仅撤销报价基线，并保留同帧已确认成交。后续确需停订或丢弃行情时，成交缺口起点以最近成功发布的成交回退计入，缺少该时间时保留未知。
+
+四类行情负载没有字段可表达合约级动作许可、代次及失效。新增 `dat_pbs/<venue>/cqg_market_state`，载荷为 [`CqgMarketDataMsg`](../crates/mkt_parsers/src/msg/cqg_market_data_msg.rs) 定长 `[u8; 208]`。同一合约的控制样本包含完整状态，所有整数小端。未知可选 `u32` 为 `u32::MAX`，未知时间为 `i64::MIN`。时间为 UTC 微秒。
+
+| 字节偏移 | 类型 | 字段 |
+| --- | --- | --- |
+| 0–7 | `u16, u8, u8, u16, u8, u8` | 版本 1、原因、symbol 字节数、状态位、动作已知位、动作允许位 |
+| 8–23 | `u32 × 4` | 实得级别、实际 DOM 类型、折叠级别、CQG exchange state |
+| 24–87 | `u64 × 8` | 进程 epoch、feed generation、规则 generation、control/BBO/trade/incremental/depth25 序号 |
+| 88–127 | `i64 × 5` | 最近已知源时间、最近行情接收、BBO 较早侧接收、Combined DOM 接收、最早已知成交缺口时间 |
+| 128–207 | `[u8; 80]` | 挂牌所服务内的原生合约 symbol，UTF-8，余位补零 |
+
+状态位 0–8 依次为 BBO 有效、Combined DOM 有效、Implied DOM 有效、实时成交可投影、BBO 连续、Combined DOM 连续、成交覆盖有缺口、权限降级、延迟数据。动作位 0–3 依次为报单、撤单、改单、撮合；以已知位区分未知和明确禁止。原因 1–19 分别为排队、等快照、活动、订阅断开、拒绝或终止、折叠、无基线、过期、BBO 无效、规则变化、尺度未知或不匹配、延迟、消息无法投影、会话结束、本地丢失、非正价、DOM 数量未知、Combined DOM 锁盘或交叉、元数据订阅断开。
+
+进程 epoch 每次启动独立生成。feed generation 随完整状态换代，单流连续性由状态位表达。控制快照在换代后的行情前可发一条撤销有效位的屏障。控制发布随后提交同批行情的各流序号。公共 BBO 和 depth25 仍是原有字节布局，其序号是控制面的水位；`TradeMsg.id` 与 `IncMsg.final_update_id` 则随对应行情传送序号。跨 iceoryx2 服务不保证到达顺序，消费者须按 epoch、代次、状态、时效和水位处理，控制缺失时暂停使用。序号只描述本发布器可观察的连续性。
+
 ### 历史接口与实时接续
 
 - `cqg-history` 提供按规范月合约、时间范围和粒度读取的异步接口，返回区间、水位、实际权限与截断状态及有序批次。历史 tick 走 `ClientMsg.time_and_sales_requests`。`TimeAndSalesParameters.contract_id/level/from_utc_time/to_utc_time` 选 `LEVEL_TRADES=1` 或 `LEVEL_TRADES_BBA_VOLUMES=3`，按 `TimeAndSalesRequest.request_id/request_type` 关联。收齐 `TimeAndSalesReport.result_code/is_report_complete/truncated/quotes/corrections/up_to_utc_time`，默认深度 30 天，不能用它回填历史 L2。历史行情缺稳定 trade ID 时保持同一时刻组内顺序和重复次数，时间戳仅作覆盖边界。优先用 up-to-current 请求给的 `up_to_utc_time` 做接续切点，CQG 保证该时刻同组记录整体包含于报告，切点内用历史，切点后用缓冲实时；同时核对业务时间和有无晚到，歧义则重新取重叠窗并比较组多重集，持续歧义保留缺口。依据 `webapi_2.proto: ClientMsg.time_and_sales_requests, ServerMsg.time_and_sales_reports`，`historical_2.proto: TimeAndSalesParameters, TimeAndSalesRequest, TimeAndSalesReport`。

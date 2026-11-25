@@ -23,6 +23,64 @@ use depth_pub_common::query_server::{DepthQueryConnection, DepthQuerySocketServe
 use order_common::TradingVenue;
 use signal_common::venue_min_qty_table::VenueMinQtyTable;
 
+pub(crate) struct DecodedIncremental {
+    pub symbol: String,
+    pub first_update_id: i64,
+    pub final_update_id: i64,
+    pub timestamp: i64,
+    pub is_snapshot: bool,
+    pub is_last: bool,
+    pub chunk_index: u8,
+    pub bids: Vec<(f64, f64)>,
+    pub asks: Vec<(f64, f64)>,
+}
+
+pub(crate) fn decode_incremental(data: &[u8], venue: TradingVenue) -> Option<DecodedIncremental> {
+    use bytes::Buf;
+    let mut header = data.get(..8)?;
+    if header.get_u32_le() != mkt_parsers::msg::mkt_msg::MktMsgType::OrderBookInc as u32 {
+        return None;
+    }
+    let symbol_len = header.get_u32_le() as usize;
+    let symbol_end = 8usize.checked_add(symbol_len)?;
+    let symbol = std::str::from_utf8(data.get(8..symbol_end)?).ok()?;
+    if venue.market_data_venue_for_symbol(symbol) != venue {
+        return None;
+    }
+    let mut fields = data.get(symbol_end..)?;
+    if fields.len() < 40 {
+        return None;
+    }
+    let first_update_id = fields.get_i64_le();
+    let final_update_id = fields.get_i64_le();
+    let timestamp = fields.get_i64_le();
+    let is_snapshot = fields.get_u8() != 0;
+    let is_last = fields.get_u8() != 0;
+    let chunk_index = fields.get_u8();
+    fields.advance(5);
+    let bids_count = fields.get_u32_le() as usize;
+    let asks_count = fields.get_u32_le() as usize;
+    if fields.len() < bids_count.checked_add(asks_count)?.checked_mul(16)? {
+        return None;
+    }
+    let mut read_levels = |count| {
+        (0..count)
+            .map(|_| (fields.get_f64_le(), fields.get_f64_le()))
+            .collect()
+    };
+    Some(DecodedIncremental {
+        symbol: symbol.to_owned(),
+        first_update_id,
+        final_update_id,
+        timestamp,
+        is_snapshot,
+        is_last,
+        chunk_index,
+        bids: read_levels(bids_count),
+        asks: read_levels(asks_count),
+    })
+}
+
 /// IceOryx 增量消息缓冲区大小 (与 mkt_pub 一致)
 const INC_MAX_BYTES: usize = 2048;
 const TIMER_CHECK_EVERY_INCS: u64 = 500;
@@ -542,155 +600,22 @@ impl DepthPubApp {
 
     /// 处理增量消息
     fn process_message(&mut self, data: &[u8]) {
-        // 解析消息类型
-        if data.len() < 8 {
+        let Some(DecodedIncremental {
+            symbol,
+            first_update_id,
+            final_update_id,
+            timestamp,
+            is_snapshot,
+            is_last,
+            chunk_index,
+            bids,
+            asks,
+        }) = decode_incremental(data, self.venue)
+        else {
             return;
-        }
-
-        let msg_type = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
-        // OrderBookInc = 1005
-        if msg_type != 1005 {
-            return;
-        }
-
-        // 解析 symbol
-        let symbol_len = u32::from_le_bytes([data[4], data[5], data[6], data[7]]) as usize;
-        if data.len() < 8 + symbol_len + 32 {
-            return;
-        }
-
-        let symbol = match std::str::from_utf8(&data[8..8 + symbol_len]) {
-            Ok(s) => s.to_string(),
-            Err(_) => return,
         };
-
-        if self.venue.market_data_venue_for_symbol(&symbol) != self.venue {
-            return;
-        }
-
-        // 解析 update_id 和 timestamp
-        let mut offset = 8 + symbol_len;
-        let first_update_id = i64::from_le_bytes([
-            data[offset],
-            data[offset + 1],
-            data[offset + 2],
-            data[offset + 3],
-            data[offset + 4],
-            data[offset + 5],
-            data[offset + 6],
-            data[offset + 7],
-        ]);
-        offset += 8;
-
-        let final_update_id = i64::from_le_bytes([
-            data[offset],
-            data[offset + 1],
-            data[offset + 2],
-            data[offset + 3],
-            data[offset + 4],
-            data[offset + 5],
-            data[offset + 6],
-            data[offset + 7],
-        ]);
-        offset += 8;
-
-        let timestamp = i64::from_le_bytes([
-            data[offset],
-            data[offset + 1],
-            data[offset + 2],
-            data[offset + 3],
-            data[offset + 4],
-            data[offset + 5],
-            data[offset + 6],
-            data[offset + 7],
-        ]);
-        offset += 8;
-
-        // is_snapshot (1 byte) + padding (7 bytes, padding[0] is is_last, padding[1] is chunk_index)
-        let is_snapshot = data[offset] != 0;
-        let is_last = data[offset + 1] != 0;
-        let chunk_index = data[offset + 2];
-        offset += 8;
-
-        // bids_count 和 asks_count
-        if data.len() < offset + 8 {
-            return;
-        }
-        let bids_count = u32::from_le_bytes([
-            data[offset],
-            data[offset + 1],
-            data[offset + 2],
-            data[offset + 3],
-        ]) as usize;
-        offset += 4;
-        let asks_count = u32::from_le_bytes([
-            data[offset],
-            data[offset + 1],
-            data[offset + 2],
-            data[offset + 3],
-        ]) as usize;
-        offset += 4;
-
-        // 解析 levels
-        let total_levels = bids_count + asks_count;
-        if data.len() < offset + total_levels * 16 {
-            return;
-        }
-
-        let mut bids = Vec::with_capacity(bids_count);
-        let mut asks = Vec::with_capacity(asks_count);
-
-        for _ in 0..bids_count {
-            let price = f64::from_le_bytes([
-                data[offset],
-                data[offset + 1],
-                data[offset + 2],
-                data[offset + 3],
-                data[offset + 4],
-                data[offset + 5],
-                data[offset + 6],
-                data[offset + 7],
-            ]);
-            offset += 8;
-            let amount = f64::from_le_bytes([
-                data[offset],
-                data[offset + 1],
-                data[offset + 2],
-                data[offset + 3],
-                data[offset + 4],
-                data[offset + 5],
-                data[offset + 6],
-                data[offset + 7],
-            ]);
-            offset += 8;
-            bids.push((price, amount));
-        }
-
-        for _ in 0..asks_count {
-            let price = f64::from_le_bytes([
-                data[offset],
-                data[offset + 1],
-                data[offset + 2],
-                data[offset + 3],
-                data[offset + 4],
-                data[offset + 5],
-                data[offset + 6],
-                data[offset + 7],
-            ]);
-            offset += 8;
-            let amount = f64::from_le_bytes([
-                data[offset],
-                data[offset + 1],
-                data[offset + 2],
-                data[offset + 3],
-                data[offset + 4],
-                data[offset + 5],
-                data[offset + 6],
-                data[offset + 7],
-            ]);
-            offset += 8;
-            asks.push((price, amount));
-        }
+        let bids_count = bids.len();
+        let asks_count = asks.len();
 
         // 更新订单簿
         let state = self

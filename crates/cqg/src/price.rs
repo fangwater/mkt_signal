@@ -144,6 +144,17 @@ impl PriceScale {
         })
     }
 
+    /// Project only when the f64 still identifies the same exact CQG grid point.
+    pub fn project(self, scaled_price: i64) -> Result<f64> {
+        let exact = self.scaled_to_correct(scaled_price)?;
+        let projected = self.scaled_to_f64(scaled_price)?;
+        ensure!(
+            RoundTripDecimal::from_f64(projected)?.exact()? == exact,
+            "CQG grid price cannot round-trip through f64"
+        );
+        Ok(projected)
+    }
+
     pub fn correct_to_scaled(self, price: ExactPrice) -> Result<i64> {
         price.checked_div(self.0.exact()?)?.wire_integer()
     }

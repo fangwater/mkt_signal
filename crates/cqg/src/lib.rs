@@ -5,6 +5,7 @@ pub mod config;
 pub mod contract;
 pub mod decimal;
 pub mod limits;
+pub mod market_data;
 pub mod orders;
 pub mod price;
 pub mod session;

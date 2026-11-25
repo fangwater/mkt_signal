@@ -22,6 +22,44 @@ pub struct Config {
 impl Config {
     pub fn from_env(venue: TradingVenue) -> Result<Self> {
         let required = |name| env::var(name).with_context(|| format!("missing {name}"));
+        let ConnectionConfig {
+            url,
+            namespace,
+            logon,
+        } = ConnectionConfig::from_env()?;
+        let account: i32 = required("CQG_ACCOUNT_ID")?
+            .parse()
+            .context("invalid CQG_ACCOUNT_ID")?;
+        ensure!(account > 0, "CQG_ACCOUNT_ID must be positive");
+        let exchange_id = required("CQG_EXCHANGE_ID")?
+            .parse()
+            .context("invalid CQG_EXCHANGE_ID")?;
+        let exchanges = ExchangeMap::new([ExchangeListing {
+            exchange_id,
+            abbreviation: required("CQG_EXCHANGE_ABBREVIATION")?,
+            venue,
+        }])?;
+        Ok(Self {
+            url,
+            namespace,
+            logon,
+            account,
+            venue,
+            exchange_id,
+            exchanges,
+        })
+    }
+}
+
+pub struct ConnectionConfig {
+    pub url: String,
+    pub logon: ClientMsg,
+    pub namespace: String,
+}
+
+impl ConnectionConfig {
+    pub fn from_env() -> Result<Self> {
+        let required = |name| env::var(name).with_context(|| format!("missing {name}"));
         let namespace = required("IPC_NAMESPACE")?;
         ensure!(!namespace.trim().is_empty(), "empty IPC_NAMESPACE");
         let url = required("CQG_WSS_URL")?;
@@ -35,18 +73,6 @@ impl Config {
                 && endpoint.query().is_none(),
             "CQG_WSS_URL must be a WSS endpoint without embedded credentials or query"
         );
-        let account: i32 = required("CQG_ACCOUNT_ID")?
-            .parse()
-            .context("invalid CQG_ACCOUNT_ID")?;
-        ensure!(account > 0, "CQG_ACCOUNT_ID must be positive");
-        let exchange_id = required("CQG_EXCHANGE_ID")?
-            .parse()
-            .context("invalid CQG_EXCHANGE_ID")?;
-        let exchanges = ExchangeMap::new([ExchangeListing {
-            exchange_id,
-            abbreviation: required("CQG_EXCHANGE_ABBREVIATION")?,
-            venue,
-        }])?;
         let token = env::var("CQG_ACCESS_TOKEN").ok();
         let username = env::var("CQG_USERNAME").ok();
         let password = env::var("CQG_PASSWORD").ok();
@@ -75,10 +101,6 @@ impl Config {
             url,
             namespace,
             logon,
-            account,
-            venue,
-            exchange_id,
-            exchanges,
         })
     }
 }
