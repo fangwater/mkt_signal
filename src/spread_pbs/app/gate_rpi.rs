@@ -506,7 +506,7 @@ pub(super) fn spawn(
                         url: url.clone(),
                         local_ip: local_ip.to_string(),
                         remote_ip: None,
-                        headers: Vec::new(),
+                        headers: Default::default(),
                         subscribe_msgs: batch_msgs.clone(),
                         keepalive: market.keepalive(),
                         parse_okex_notices: false,

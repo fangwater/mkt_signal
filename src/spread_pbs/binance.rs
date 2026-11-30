@@ -13,7 +13,7 @@ use std::cell::RefCell;
 
 use crate::spread_pbs::adapter::{
     BboFrame, IncrementalFrame, KeepaliveSpec, RawBboFrame, RawIncremental, RawIncrementalView,
-    RawTradeFrame, TradeFrame, VenueAdapter,
+    RawTradeFrame, TradeFrame, VenueAdapter, WsHeaders,
 };
 use mkt_parsers::msg::mkt_msg::{FundingRateMsg, IndexPriceMsg, LiquidationMsg, MarkPriceMsg};
 use order_common::TradingVenue;
@@ -129,15 +129,16 @@ impl VenueAdapter for BinanceAdapter {
         }
     }
 
-    fn ws_headers(&self) -> Vec<(String, String)> {
+    fn ws_headers(&self) -> WsHeaders {
         if self.venue != TradingVenue::BinanceMargin {
-            return Vec::new();
+            return WsHeaders::default();
         }
-        std::env::var("BINANCE_SBE_API_KEY")
+        let headers = std::env::var("BINANCE_SBE_API_KEY")
             .or_else(|_| std::env::var("BINANCE_API_KEY"))
             .ok()
             .map(|key| vec![("X-MBX-APIKEY".to_string(), key)])
-            .unwrap_or_default()
+            .unwrap_or_default();
+        WsHeaders::Static(headers)
     }
 
     fn build_subscribe(&self, symbols: &[String]) -> Vec<Value> {

@@ -447,7 +447,7 @@ fn spawn_leg(
             url: URL.into(),
             local_ip: source.clone(),
             remote_ip: remote.map(|ip| ip.to_string()),
-            headers: Vec::new(),
+            headers: Default::default(),
             subscribe_msgs: subs.to_vec(),
             keepalive: None,
             parse_okex_notices: false,

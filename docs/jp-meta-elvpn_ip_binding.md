@@ -1,6 +1,17 @@
 # jp-meta-elvpn IP 绑定
 
-最后更新于 2026-11-24 06:13 UTC。**分配、改写 `trade_engine.toml local_ips`、新开或下线任何用独立 source IP 的环境时，请同步更新本文件。**
+最后更新于 2026-11-27 07:14 UTC。**分配、改写 `trade_engine.toml local_ips`、新开或下线任何用独立 source IP 的环境时，请同步更新本文件。**
+
+2026-11-27 07:14 UTC，`binance_fr_arb01`（`ltp048_virtual`）和 `bybit_fr_arb02`
+（`LTbybit528`）各自启动账户监控。NAV 登记对应的 REST 出口占用，Binance 为
+`172.31.35.231`，Bybit 为 `172.31.35.232/172.31.35.233`。NAV 通过本机 IPC
+订阅风险信息，CTA Manager 通过原有只读 HTTP 来源接收权益。交易链路处于停止状态。
+
+2026-11-27 07:01 UTC，JP 冷部署 `binance_fr_arb01`（账户别名 `ltp048_virtual`）和
+`bybit_fr_arb02`（账户别名 `LTbybit528`）。Binance 沿用 `ens41` 上共享出口
+`172.31.35.231`，配置两槽同址；Bybit 与 `bybit_fr_arb01` 共用
+`172.31.35.232/172.31.35.233`。从配置的地址发出签名只读请求均成功，源策略路由为
+`ens41` 表 100。两套环境均保持停止。端口和回执见 [隔离核心分配登记](core_allocation.md)。
 
 2026-11-24 06:12 UTC，JP `binance_exec_sbh12` 启用实盘，继续使用
 `172.31.35.229/172.31.35.230`。启用时与 `binance_exec_sbh11` 的 `trade_engine.toml`
@@ -1150,9 +1161,9 @@ curl --interface <private-ip> https://checkip.amazonaws.com
 | `172.31.35.228` | `13.115.227.29` | 已使用 / 固定 | 套利；SSH/默认出口。`binance-cta-rx01`、`okex-intra-arb01`；RX01/03分别接Exec06/07，Exec02–04的首地址；新 `binance_exec_spread01` 为81857独立只读环境。旧trade08/RX02停止，IOTA尾仓未动；trade05已归档 |
 | `172.31.35.229` | `52.193.90.33` | 已使用 | `okex_exec_trade01 local_ips[0]`；不同子账户 `okex_mm_83777`、`binance_exec_sbh11 local_ips[0]`、`binance_exec_sbh12 local_ips[0]` 共用 |
 | `172.31.35.230` | `54.238.72.43` | 已使用 | `okex_exec_trade01 local_ips[1]`；不同子账户 `okex_mm_83777`、`binance_exec_sbh11 local_ips[1]`、`binance_exec_sbh12 local_ips[1]` 共用 |
-| `172.31.35.231` | `52.69.78.134` | 已使用 / 固定 | 资金费率。`binance_fr_arb02`–`04`、`gate_fr_arb01`/`03`/`04`/`05`（01/03/04于11-12恢复含signal的全部服务，05继续停止）、`bitget_fr_arb01`/`02`/`03`；Bitget 01于11-12发布，02/03保持原版运行 |
-| `172.31.35.232` | `54.238.97.67` | 已使用 | `gate_fr_arb02`（11-12恢复含signal的全部服务）、`bybit_fr_arb01` `local_ips[0]` |
-| `172.31.35.233` | `54.64.165.84` | 已使用 | `gate_fr_arb02`（11-12恢复含signal的全部服务）、`bybit_fr_arb01` `local_ips[1]` |
+| `172.31.35.231` | `52.69.78.134` | 已使用 / 固定 | 资金费率。`binance_fr_arb01`（冷部署）、`binance_fr_arb02`–`04`、`gate_fr_arb01`/`03`/`04`/`05`（01/03/04于11-12恢复含signal的全部服务，05继续停止）、`bitget_fr_arb01`/`02`/`03`；Bitget 01于11-12发布，02/03保持原版运行 |
+| `172.31.35.232` | `54.238.97.67` | 已使用 | `gate_fr_arb02`（11-12恢复含signal的全部服务）、`bybit_fr_arb01` 和 `bybit_fr_arb02`（冷部署）的 `local_ips[0]` |
+| `172.31.35.233` | `54.64.165.84` | 已使用 | `gate_fr_arb02`（11-12恢复含signal的全部服务）、`bybit_fr_arb01` 和 `bybit_fr_arb02`（冷部署）的 `local_ips[1]` |
 | `172.31.35.234` | `54.64.228.233` | 已配置 | Exec `trade02`、`trade03`、`trade04` `local_ips[1]` |
 
 ## ens42 映射
@@ -1226,6 +1237,7 @@ okex_mm_83777                172.31.35.229, 172.31.35.230   UID55641106514457853
 okex_exec_trade01            172.31.35.229, 172.31.35.230   LTOKEx656（UID577437828112804477），Spread01/02各四频段每表1份
 binance_exec_spread01        172.31.35.228, 172.31.35.228   81857独立source，Spread01/02各四频段每表1份
 okex-binance-cta-spread-rx01  两腿由独立Exec交易             旧signal/publisher/config停止，旧配置410；新Spread计算及发布开启
+binance_fr_arb01             172.31.35.231, 172.31.35.231   ltp048_virtual；冷部署
 binance_fr_arb02             172.31.35.231, 172.31.35.231
 binance_fr_arb03             172.31.35.231, 172.31.35.231
 binance_fr_arb04             172.31.35.231, 172.31.35.231
@@ -1238,6 +1250,7 @@ bitget_fr_arb02              172.31.35.231, 172.31.35.231
 bitget_fr_arb03              172.31.35.231, 172.31.35.231   全部服务停止，配置保留
 gate_fr_arb02                172.31.35.232, 172.31.35.233
 bybit_fr_arb01               172.31.35.232, 172.31.35.233   SG 迁入；与 gate_fr_arb02 共用
+bybit_fr_arb02               172.31.35.232, 172.31.35.233   LTbybit528；冷部署
 bitget-gate-cross-arb01      0.0.0.0, 0.0.0.0
 binance_exec_trade01         0.0.0.0, 0.0.0.0
 binance_exec_trade02         172.31.35.228, 172.31.35.234

@@ -190,6 +190,17 @@ impl KeepaliveSpec {
     }
 }
 
+pub enum WsHeaders {
+    Static(Vec<(String, String)>),
+    PerHandshake(fn() -> Result<Vec<(String, String)>>),
+}
+
+impl Default for WsHeaders {
+    fn default() -> Self {
+        Self::Static(Vec::new())
+    }
+}
+
 /// 单 venue 的连接 + 解析 + 心跳适配器。
 ///
 /// `current_thread` runtime 下被 `Rc<dyn VenueAdapter>` 共享给两条 ws task，
@@ -211,8 +222,8 @@ pub trait VenueAdapter {
     fn normalize_sbe_symbol(&self, symbol: &str) -> String {
         symbol.to_ascii_uppercase()
     }
-    fn ws_headers(&self) -> Vec<(String, String)> {
-        Vec::new()
+    fn ws_headers(&self) -> WsHeaders {
+        WsHeaders::default()
     }
     fn build_subscribe(&self, symbols: &[String]) -> Vec<Value>;
     fn build_trade_subscribe(&self, _symbols: &[String]) -> Vec<Value> {

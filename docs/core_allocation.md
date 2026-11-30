@@ -79,6 +79,25 @@ PID 3878392，CPU `0-5,48-95`。04:23:54 UTC 健康检查通过，8 路行情和
 PID 3867365。各套回执、原制品及日志保存在
 `~/<env>/run/adl-bbo-20261130T033313Z/`。
 
+2026-11-27 07:14 UTC，`ltp048_virtual`（`binance_fr_arb01`）和 `LTbybit528`
+（`bybit_fr_arb02`）接入 NAV 及 CTA Manager 的 FR 总览。两个 `account_monitor`
+通过环境脚本启动，PID 分别为 3362789 和 3363004，均继承共享 CPU `0-5,48-95`。
+交易链路处于停止状态。NAV 发布 `b3ca8dc` 后 PID 3363652、CPU 35，CTA Manager
+PID 2809382，按既有 `jp-meta-nav` 只读接入授权 `lgq`。两个新 NAV 账户从
+2026-11-27 07:01:27 UTC 起算。原 Binance NAV schema、3 份快照及 4 个采集水位
+归在停用目录项 `binance_fr_arb01_retired_20261109`。核验及回退材料在
+`~/crypto_nav_manager/maintenance-backups/fr-account-bind-20261127.ZJGX4zHr/`。
+
+2026-11-27 07:01 UTC，JP 冷部署两套原生 FR 环境。`binance_fr_arb01` 账户别名
+`ltp048_virtual`，使用 Binance 组合保证金和单向 USDⓈ-M；`bybit_fr_arb02` 账户别名
+`LTbybit528`，使用 Bybit UTA 2.0 Pro、全仓及现货杠杆。别名写入各自 `env.sh`、
+Viz 实例标签及 `run/identity.txt`。本地 `arbmm a9e549b1` 构建的制品经 SHA-256
+校验安装。两套服务均停止，未分配专用 CPU。Config、Viz、信号面板依次预留
+`20031/20131/20331` 和 `20042/20242/20342`，均配置为回环地址。
+旧 `binance_fr_arb01` 的 6 个环境 Redis 键移至
+`retired:binance_fr_arb01:20261109:20261127T070127Z:`，两套活动前缀未配置交易名单或风控参数。
+安装回执见各自 `run/install-verification.txt`。
+
 2026-11-24 06:12 UTC，按操作员确认启用 JP `binance_exec_sbh12` 实盘。经环境脚本启动
 `trade_engine`（PID 2812255）和 `exec-pre-trade`（PID 2812383），均继承共享 CPU
 `0-5,48-95`。账户模式及仓位快照就绪。启动前后策略绑定、跟随、待发布、Exec 目标、

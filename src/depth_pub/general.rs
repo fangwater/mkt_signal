@@ -26,7 +26,7 @@ use super::app::DepthPubApp;
 use super::depth_msg::DepthMsg;
 use super::publisher::DepthMsgPublisher;
 use crate::mkt_pub::cfg::Config;
-use crate::spread_pbs::adapter::KeepaliveSpec;
+use crate::spread_pbs::adapter::{KeepaliveSpec, WsHeaders};
 use crate::spread_pbs::binance::binance_futures_mm_ws_enabled;
 use crate::spread_pbs::ws::{run_public_ws, FrameHandler, WsLoopParams};
 use order_common::TradingVenue;
@@ -243,7 +243,7 @@ fn spawn_snapshot_ws(
             url,
             local_ip,
             remote_ip: None,
-            headers,
+            headers: WsHeaders::Static(headers),
             subscribe_msgs,
             keepalive,
             parse_okex_notices: false,

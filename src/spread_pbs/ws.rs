@@ -27,7 +27,7 @@ use tokio_tungstenite_v030::tungstenite::{
 use tokio_tungstenite_v030::{client_async, MaybeTlsStream, WebSocketStream};
 use url::Url;
 
-use crate::spread_pbs::adapter::{KeepaliveSpec, SubscriptionAckPolicy};
+use crate::spread_pbs::adapter::{KeepaliveSpec, SubscriptionAckPolicy, WsHeaders};
 use runtime_common::okex_notice::parse_okex_notice;
 use runtime_common::socket_tuning::{tune_tcp_stream, TcpSocketTuning, DEFAULT_WS_BUSY_POLL_US};
 use runtime_common::time_util::get_timestamp_us;
@@ -89,7 +89,7 @@ pub struct WsLoopParams {
     pub url: String,
     pub local_ip: String,
     pub remote_ip: Option<String>,
-    pub headers: Vec<(String, String)>,
+    pub headers: WsHeaders,
     pub subscribe_msgs: Vec<serde_json::Value>,
     pub keepalive: Option<KeepaliveSpec>,
     pub parse_okex_notices: bool,
@@ -332,7 +332,7 @@ async fn connect_and_subscribe(
     url: &str,
     local_ip: &str,
     remote_ip: Option<&str>,
-    headers: &[(String, String)],
+    headers: &WsHeaders,
     subscribe_msgs: &[serde_json::Value],
 ) -> Result<(WsSink, WsRead, Option<IpAddr>)> {
     let stream = open_ws(url, local_ip, remote_ip, headers).await?;
@@ -356,7 +356,7 @@ async fn open_ws(
     url: &str,
     local_ip: &str,
     remote_ip: Option<&str>,
-    headers: &[(String, String)],
+    headers: &WsHeaders,
 ) -> Result<WsStream> {
     let parsed = Url::parse(url).with_context(|| format!("invalid ws url: {}", url))?;
     let scheme = parsed.scheme().to_string();
@@ -406,7 +406,28 @@ async fn open_ws(
         },
     );
 
-    // tungstenite 0.21+ 移除了 url::Url 的 IntoClientRequest 实现,直接用原始字符串。
+    let stream = if scheme.eq_ignore_ascii_case("wss") {
+        let connector = TlsConnector::from(shared_rustls_config()?);
+        let server_name = ServerName::try_from(host.clone())
+            .with_context(|| format!("invalid TLS server name {}", host))?;
+        let tls_stream = connector
+            .connect(server_name, tcp)
+            .await
+            .with_context(|| "TLS handshake")?;
+        MaybeTlsStream::Rustls(tls_stream)
+    } else {
+        MaybeTlsStream::Plain(tcp)
+    };
+
+    // Build signed headers immediately before every HTTP upgrade, after TCP and TLS.
+    let signed_headers;
+    let headers = match headers {
+        WsHeaders::Static(headers) => headers,
+        WsHeaders::PerHandshake(build) => {
+            signed_headers = build().context("build WebSocket handshake headers")?;
+            &signed_headers
+        }
+    };
     let mut request = url.into_client_request()?;
     for (name, value) in headers {
         let name = HeaderName::from_bytes(name.as_bytes())
@@ -416,23 +437,8 @@ async fn open_ws(
         request.headers_mut().insert(name, value);
     }
 
-    let stream = if scheme.eq_ignore_ascii_case("wss") {
-        let connector = TlsConnector::from(shared_rustls_config()?);
-        let server_name = ServerName::try_from(host.clone())
-            .with_context(|| format!("invalid TLS server name {}", host))?;
-        let tls_stream = connector
-            .connect(server_name, tcp)
-            .await
-            .with_context(|| "TLS handshake")?;
-        let wrapped = MaybeTlsStream::Rustls(tls_stream);
-        let (ws_stream, _resp) = client_async(request, wrapped).await?;
-        ws_stream
-    } else {
-        let plain = MaybeTlsStream::Plain(tcp);
-        let (ws_stream, _resp) = client_async(request, plain).await?;
-        ws_stream
-    };
-    Ok(stream)
+    let (ws_stream, _response) = client_async(request, stream).await?;
+    Ok(ws_stream)
 }
 
 async fn connect_tcp_with_local_ip(
@@ -929,6 +935,78 @@ mod observed_tests {
     use super::*;
     use futures_util::{SinkExt, StreamExt};
     use std::cell::Cell;
+    use tokio_tungstenite_v030::tungstenite::handshake::server::{Request, Response};
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn reconnect_refreshes_signed_handshake_headers() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let mut last_timestamp = 0;
+            for connection in 0..2 {
+                let (tcp, _) = listener.accept().await.unwrap();
+                let mut ws = tokio_tungstenite_v030::accept_hdr_async(
+                    tcp,
+                    |request: &Request, response: Response| {
+                        let timestamp: i64 = request.headers()["ok-access-timestamp"]
+                            .to_str()
+                            .unwrap()
+                            .parse()
+                            .unwrap();
+                        assert!(timestamp > last_timestamp, "reused handshake timestamp");
+                        assert_eq!(
+                            request.headers()["ok-access-sign"].to_str().unwrap(),
+                            format!("test-signature-{timestamp}")
+                        );
+                        last_timestamp = timestamp;
+                        Ok(response)
+                    },
+                )
+                .await
+                .unwrap();
+                if connection == 1 {
+                    ws.send(Message::Binary(b"book update".to_vec().into()))
+                        .await
+                        .unwrap();
+                }
+            }
+        });
+
+        let (stop, shutdown_rx) = watch::channel(false);
+        let handler: FrameHandler = Rc::new(move |_, payload| {
+            assert_eq!(payload, b"book update");
+            stop.send(true).unwrap();
+            Ok(())
+        });
+        let params = WsLoopParams {
+            label: "test-signed-ws".into(),
+            url: format!("ws://{address}/"),
+            local_ip: "127.0.0.1".into(),
+            remote_ip: None,
+            headers: WsHeaders::PerHandshake(|| {
+                let timestamp = get_timestamp_us() / 1_000_000;
+                Ok(vec![
+                    ("OK-ACCESS-TIMESTAMP".into(), timestamp.to_string()),
+                    (
+                        "OK-ACCESS-SIGN".into(),
+                        format!("test-signature-{timestamp}"),
+                    ),
+                ])
+            }),
+            subscribe_msgs: Vec::new(),
+            keepalive: None,
+            parse_okex_notices: true,
+            business_idle_timeout: None,
+            rolling_restart: None,
+        };
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            run_public_ws(params, handler, shutdown_rx),
+        )
+        .await
+        .unwrap();
+        server.await.unwrap();
+    }
 
     #[tokio::test(flavor = "current_thread")]
     async fn observed_session_delivers_ack_and_peer_without_changing_legacy_filtering() {
@@ -962,7 +1040,7 @@ mod observed_tests {
                 });
                 tokio::time::timeout(Duration::from_secs(3), run_public_ws_observed(
                     WsLoopParams { label: "test".into(), url: format!("ws://{address}/"),
-                        local_ip: "127.0.0.1".into(), remote_ip: None, headers: vec![],
+                        local_ip: "127.0.0.1".into(), remote_ip: None, headers: WsHeaders::default(),
                         subscribe_msgs: vec![serde_json::json!({"method":"SUBSCRIBE","params":["btcusdt@bookTicker"],"id":1})],
                         keepalive: None, parse_okex_notices: false, business_idle_timeout: None, rolling_restart: None },
                     handler, rx, SubscriptionAckPolicy::None, observed.then_some(observer),

@@ -1908,7 +1908,7 @@ fn spawn_okex_derivatives_leg(
             url: OKEX_PUBLIC_WS_URL.to_string(),
             local_ip: local_ip.clone(),
             remote_ip: None,
-            headers: Vec::new(),
+            headers: Default::default(),
             subscribe_msgs,
             keepalive: Some(KeepaliveSpec::text(Duration::from_secs(25), "ping")),
             parse_okex_notices: true,

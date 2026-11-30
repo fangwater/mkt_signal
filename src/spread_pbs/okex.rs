@@ -25,7 +25,7 @@ use sha2::Sha256;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::spread_pbs::adapter::{
-    BboFrame, IncrementalFrame, KeepaliveSpec, TradeFrame, VenueAdapter,
+    BboFrame, IncrementalFrame, KeepaliveSpec, TradeFrame, VenueAdapter, WsHeaders,
 };
 use mkt_parsers::msg::mkt_msg::Level;
 use order_common::TradingVenue;
@@ -40,7 +40,6 @@ pub fn normalize_okex_symbol(symbol: &str) -> String {
 }
 
 pub struct OkexAdapter {
-    venue: TradingVenue,
     /// instId (e.g. `BTC-USDT-SWAP`) → instIdCode (e.g. 10459)
     sym_to_code: FastHashMap<String, i64>,
     /// instIdCode → 归一化后的 symbol（与 JSON 时代输出格式一致）
@@ -77,7 +76,6 @@ impl OkexAdapter {
             inst_type
         );
         Ok(Self {
-            venue,
             sym_to_code,
             code_to_norm,
         })
@@ -340,19 +338,8 @@ impl VenueAdapter for OkexAdapter {
         OKEX_PUBLIC_SBE_WS_URL.to_string()
     }
 
-    fn ws_headers(&self) -> Vec<(String, String)> {
-        match build_sbe_handshake_headers() {
-            Ok(h) => h,
-            Err(e) => {
-                // env 缺失或系统时钟异常；handshake 必 401，由 ws.rs 主循环重试
-                log::error!(
-                    "OkexAdapter[{:?}] SBE handshake header build failed: {:#}",
-                    self.venue,
-                    e
-                );
-                Vec::new()
-            }
-        }
+    fn ws_headers(&self) -> WsHeaders {
+        WsHeaders::PerHandshake(build_sbe_handshake_headers)
     }
 
     fn build_subscribe(&self, symbols: &[String]) -> Vec<Value> {
@@ -441,7 +428,6 @@ mod tests {
         code_to_norm.insert(10459i64, "BTCUSDT".to_string());
         code_to_norm.insert(10461i64, "ETHUSDT".to_string());
         OkexAdapter {
-            venue: TradingVenue::OkexFutures,
             sym_to_code,
             code_to_norm,
         }
