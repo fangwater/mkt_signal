@@ -95,8 +95,9 @@ cargo build -p fr_monitor
 2026-10-11 起，行情巡检由独立 FR Monitor 接管，NAV 移除行情网络页面，
 `public-infra-monitor.service` 停用以卸载常驻 BPF。FR Monitor 使用业务 BBO 的
 逐币新鲜度判断行情状态，不保留原采集器的 TCP/BPF 网络诊断和 24 小时网络历史。
-当前部署目录为 `/home/ubuntu/fr_monitor`，使用 `--dry-run` 常驻运行；用户明确
-要求暂不启用新告警，因此不读取 webhook、不发送钉钉消息。
+当前部署目录为 `/home/ubuntu/fr_monitor`。自 2026-11-30 04:43 UTC 起，生产巡检使用
+`--execute` 常驻运行。行情与账户告警共用现有 FR 签名钉钉机器人。`env.sh` 引用
+同主机 Delist 的受限 FR 钉钉配置，两路签名均读取 `FR_DINGTALK_SECRET`。
 
 4191 网关通过 `deploy/nginx-fr-monitor.conf` 提供 `/fr-monitor/` 及其
 `api/status`、`healthz` 子路径，复用 NAV 管理员会话鉴权。先在 `/nav/` 登录管理员，
@@ -137,8 +138,7 @@ env.sh
 ```bash
 cd ~/fr_monitor
 ./fr_monitor --config config/fr_monitor.toml --once --dry-run
-./scripts/start_fr_monitor.sh --dry-run
-# 经授权启用实际钉钉推送时：
+# 生产巡检与钉钉推送
 ./scripts/start_fr_monitor.sh --execute
 ./scripts/stop_fr_monitor.sh
 ```
