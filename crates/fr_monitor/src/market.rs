@@ -263,18 +263,24 @@ mod tests {
     }
 
     #[test]
-    fn nine_accounts_share_six_venue_checks() {
+    fn active_accounts_share_six_venue_checks() {
         let sources = sources();
         let watches = MarketWatch::from_sources(&sources, &[]);
         assert_eq!(watches.len(), 6);
         let feed = MarketFeed::default();
         for watch in &watches {
             let (view, check) = feed.check(watch, &Monitor::default(), NOW);
-            assert_eq!(view.source_ids.len(), 3);
-            assert_eq!(view.affected_sources.len(), 3);
+            let expected_accounts = if watch.venue.starts_with("bitget-") {
+                2
+            } else {
+                3
+            };
+            assert_eq!(view.source_ids.len(), expected_accounts);
+            assert_eq!(view.affected_sources.len(), expected_accounts);
             assert_eq!(check.issues.len(), 1);
             assert!(check.scope.starts_with("market/"));
             assert!(!view.source_ids.contains(&"binance_fr_arb01".to_string()));
+            assert!(!view.source_ids.contains(&"bitget_fr_arb03".to_string()));
         }
     }
 

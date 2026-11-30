@@ -98,6 +98,10 @@ cargo build -p fr_monitor
 当前部署目录为 `/home/ubuntu/fr_monitor`。自 2026-11-30 04:43 UTC 起，生产巡检使用
 `--execute` 常驻运行。行情与账户告警共用现有 FR 签名钉钉机器人。`env.sh` 引用
 同主机 Delist 的受限 FR 钉钉配置，两路签名均读取 `FR_DINGTALK_SECRET`。
+`bitget_fr_arb03` 计划停机期间在 `config/fr_monitor.toml` 中停用巡检，恢复上线时再启用。
+主动调整策略杠杆期间，`binance_fr_arb04`、`bitget_fr_arb01/02` 的
+`alert_on_leverage_limit` 设为 `false`。看板仍显示杠杆与上限，敞口、订单和 UniMMR
+按原规则巡检。其他账户默认启用策略杠杆上限告警。
 
 4191 网关通过 `deploy/nginx-fr-monitor.conf` 提供 `/fr-monitor/` 及其
 `api/status`、`healthz` 子路径，复用 NAV 管理员会话鉴权。先在 `/nav/` 登录管理员，

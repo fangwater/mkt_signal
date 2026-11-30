@@ -527,6 +527,7 @@ mod tests {
             }],
             max_asset_exposure_usdt: 1000.0,
             max_total_exposure_usdt: 5000.0,
+            alert_on_leverage_limit: true,
             enabled: true,
         }
     }

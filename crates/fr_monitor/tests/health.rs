@@ -52,6 +52,27 @@ fn healthy_snapshot() {
     );
 }
 #[test]
+fn disabling_leverage_alert_keeps_account_risk_and_exposure_alerts() {
+    let mut source = source();
+    let mut v = snapshot();
+    let risk = &mut v["entries"][0]["entry"];
+    risk["leverage"] = json!(2.5);
+    risk["account_risks"][0]["margin_ratio"] = json!(1.8);
+    v["entries"][1]["entry"]["rows"][0]["net_usdt"] = json!(1500.0);
+
+    let default = check_snapshot(&v, &source, &Monitor::default(), NOW);
+    assert!(default[0].issues.iter().any(|i| i.key == "leverage"));
+
+    source.alert_on_leverage_limit = false;
+    let muted = check_snapshot(&v, &source, &Monitor::default(), NOW);
+    assert!(muted.iter().all(|check| check.complete));
+    assert_eq!(muted[0].issues.len(), 1);
+    assert_eq!(muted[0].issues[0].key, "account-0");
+    assert_eq!(muted[0].issues[0].severity, "critical");
+    assert_eq!(muted[1].issues, default[1].issues);
+    assert_eq!(muted[1].issues[0].key, "asset-BTC");
+}
+#[test]
 fn fresh_viz_does_not_mask_stale_account() {
     let mut v = snapshot();
     v["entries"][0]["entry"]["account_risks"][0]["ts_ms"] = json!(NOW - 100_000);

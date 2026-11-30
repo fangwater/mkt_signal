@@ -104,7 +104,7 @@ pub fn check_snapshot(snapshot: &Value, s: &Source, m: &Monitor, now: i64) -> Ve
         let scope = format!("{}/{name}", s.id);
         let result = entry(snapshot, s, kind, now, m).and_then(|value| {
             if name == "risk" {
-                risk(value, m, now)
+                risk(value, s, m, now)
             } else {
                 exposure(value, s)
             }
@@ -117,7 +117,7 @@ pub fn check_snapshot(snapshot: &Value, s: &Source, m: &Monitor, now: i64) -> Ve
     .collect()
 }
 
-fn risk(v: &Value, m: &Monitor, now: i64) -> Result<Vec<Issue>> {
+fn risk(v: &Value, s: &Source, m: &Monitor, now: i64) -> Result<Vec<Issue>> {
     let mut issues = Vec::new();
     let equity = number(v, "total_equity")?;
     if equity <= 0.0 {
@@ -128,7 +128,7 @@ fn risk(v: &Value, m: &Monitor, now: i64) -> Result<Vec<Issue>> {
     }
     let leverage = number(v, "leverage")?;
     let max = number(v, "max_leverage")?;
-    if max > 0.0 && leverage > max {
+    if s.alert_on_leverage_limit && max > 0.0 && leverage > max {
         issues.push(Issue::warning(
             "leverage",
             format!("杠杆 {leverage:.3} > 上限 {max:.3}"),

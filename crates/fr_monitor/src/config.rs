@@ -72,6 +72,9 @@ pub struct Source {
     /// Sustained per-asset residual; deliberately explicit for each account.
     pub max_asset_exposure_usdt: f64,
     pub max_total_exposure_usdt: f64,
+    /// Alert when the effective leverage exceeds this account's strategy limit.
+    #[serde(default = "yes")]
+    pub alert_on_leverage_limit: bool,
     #[serde(default = "yes")]
     pub enabled: bool,
 }
