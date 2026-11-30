@@ -19,7 +19,7 @@ use mkt_signal::pre_trade::gate_fr_risk_limit_guard::GateFrRiskLimitGuard;
 use mkt_signal::pre_trade::intra_bwd_symbol_list::IntraBwdSymbolList;
 use mkt_signal::pre_trade::leverage_guard::LeverageGuard;
 use mkt_signal::pre_trade::manager_market_rules::ManagerMarketRulesReloader;
-use mkt_signal::pre_trade::monitor_channel::MonitorChannel;
+use mkt_signal::pre_trade::monitor_channel::{adl_spot_repair_enabled, MonitorChannel};
 use mkt_signal::pre_trade::notification_client::{
     LocalNotificationClient, NotificationRequest, NotificationSeverity,
 };
@@ -326,6 +326,28 @@ fn infer_dir_prefix_from_cwd() -> Option<String> {
 
 fn is_mm_pre_trade_mode(open_venue: TradingVenue, hedge_venue: TradingVenue) -> bool {
     open_venue == hedge_venue
+}
+
+fn pre_trade_protection_bbo_venues(
+    open_venue: TradingVenue,
+    hedge_venue: TradingVenue,
+    arb_mode: ArbMode,
+) -> Option<(TradingVenue, TradingVenue)> {
+    if arb_mode == ArbMode::IntraArb
+        || matches!(
+            open_venue,
+            TradingVenue::HyperliquidMargin | TradingVenue::HyperliquidFutures
+        )
+        || matches!(
+            hedge_venue,
+            TradingVenue::HyperliquidMargin | TradingVenue::HyperliquidFutures
+        )
+    {
+        return Some((open_venue, hedge_venue));
+    }
+    // Passing the spot venue twice creates one subscriber for ADL repair.
+    adl_spot_repair_enabled(open_venue, hedge_venue, arb_mode, false)
+        .then_some((open_venue, open_venue))
 }
 
 fn exec_cancel_script(name: &str) -> Result<PathBuf> {
@@ -1089,21 +1111,14 @@ async fn run_pre_trade(startup_stable: Arc<AtomicBool>) -> Result<()> {
                     open_venue.data_pub_slug(),
                     hedge_venue.data_pub_slug()
                 );
-            } else if matches!(
-                arb_mode,
-                ArbMode::IntraArb
-            ) || matches!(
-                open_venue,
-                TradingVenue::HyperliquidMargin | TradingVenue::HyperliquidFutures
-            ) || matches!(
-                hedge_venue,
-                TradingVenue::HyperliquidMargin | TradingVenue::HyperliquidFutures
-            ) {
-                trade_signal::MktChannel::init_bbo_singleton_readonly(open_venue, hedge_venue)?;
+            } else if let Some((first, second)) =
+                pre_trade_protection_bbo_venues(open_venue, hedge_venue, arb_mode)
+            {
+                trade_signal::MktChannel::init_bbo_singleton_readonly(first, second)?;
                 info!(
-                    "Pre-trade protection BBO subscribers initialized: open={} hedge={}",
-                    open_venue.data_pub_slug(),
-                    hedge_venue.data_pub_slug()
+                    "Pre-trade protection BBO subscribers initialized: first={} second={}",
+                    first.data_pub_slug(),
+                    second.data_pub_slug()
                 );
             }
             UnimmrOpenLock::initialize(dir_prefix.clone(), arb_mode, binance_account_mode)?;
@@ -1618,6 +1633,44 @@ mod tests {
             None
         );
         assert_eq!(infer_venues_from_dir_name("binance-cta-special-rx02"), None);
+    }
+
+    #[test]
+    fn funding_rate_pre_trade_subscribes_to_spot_bbo_for_adl_repair() {
+        use TradingVenue::*;
+
+        for env in [
+            "binance_fr_arb04",
+            "bybit_fr_arb01",
+            "gate_fr_arb01",
+            "bitget_fr_arb01",
+            "okex_fr_arb01",
+        ] {
+            let (spot, futures) = infer_venues_from_dir_name(env).unwrap();
+            let mode = infer_arb_mode_from_dir_name(env).unwrap();
+            assert_eq!(
+                pre_trade_protection_bbo_venues(spot, futures, mode),
+                Some((spot, spot)),
+                "{env} must load its own spot BBO for ADL"
+            );
+        }
+
+        assert_eq!(
+            pre_trade_protection_bbo_venues(BinanceMargin, BinanceCoinFutures, ArbMode::FundingArb),
+            None
+        );
+        assert_eq!(
+            pre_trade_protection_bbo_venues(BinanceMargin, BybitFutures, ArbMode::FundingArb),
+            None
+        );
+        assert_eq!(
+            pre_trade_protection_bbo_venues(BinanceMargin, BinanceFutures, ArbMode::IntraArb),
+            Some((BinanceMargin, BinanceFutures))
+        );
+        assert_eq!(
+            pre_trade_protection_bbo_venues(BinanceMargin, HyperliquidFutures, ArbMode::CrossArb),
+            Some((BinanceMargin, HyperliquidFutures))
+        );
     }
 
     #[test]

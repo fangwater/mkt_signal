@@ -313,7 +313,7 @@ impl ArbHedgeStrategy {
     }
 
     fn check_intra_trailing_stops(&mut self, now_ts: i64) -> bool {
-        if !self.is_intra() {
+        if !self.is_intra() || MonitorChannel::is_adl_spot_repair_enabled() {
             return false;
         }
         let config = PreTradeParamsLoader::instance().intra_trailing_stop_for_symbol(&self.symbol);

@@ -2435,12 +2435,7 @@ impl BasicAccountListener {
                             MonitorChannel::instance().bump_trade_update_seq();
                             if fill.reason.as_deref() == Some("adl")
                                 && venue == self.hedge_venue
-                                && adl_spot_repair_enabled(
-                                    self.open_venue,
-                                    self.hedge_venue,
-                                    MonitorChannel::instance().arb_mode(),
-                                    EXEC_RUNTIME_MODE.with(Cell::get),
-                                )
+                                && MonitorChannel::is_adl_spot_repair_enabled()
                             {
                                 dispatch_adl_spot_repair(&self.strategy_mgr, &fill, None);
                             }
@@ -4549,6 +4544,18 @@ impl MonitorChannel {
 
     pub fn arb_mode(&self) -> ArbMode {
         Self::with_inner(|inner| inner.arb_mode)
+    }
+
+    pub(crate) fn is_adl_spot_repair_enabled() -> bool {
+        Self::try_with_inner(|inner| {
+            adl_spot_repair_enabled(
+                inner.open_venue,
+                inner.hedge_venue,
+                inner.arb_mode,
+                EXEC_RUNTIME_MODE.with(Cell::get),
+            )
+        })
+        .unwrap_or(false)
     }
 
     /// `e_ts`：见 `cancel_arb_open_strategies_for_symbol_side`，交易所侧事件时间(µs)，
@@ -8333,12 +8340,7 @@ fn dispatch_binance_external_order_update(update: &BinanceBasicOrderMsg) {
         let monitor = MonitorChannel::instance();
         if reason == "adl"
             && venue == monitor.hedge_venue()
-            && adl_spot_repair_enabled(
-                monitor.open_venue(),
-                monitor.hedge_venue(),
-                monitor.arb_mode(),
-                EXEC_RUNTIME_MODE.with(Cell::get),
-            )
+            && MonitorChannel::is_adl_spot_repair_enabled()
         {
             if let Some(fill) = binance_adl_repair_fill(update) {
                 dispatch_adl_spot_repair(
@@ -8362,7 +8364,7 @@ fn dispatch_binance_external_order_update(update: &BinanceBasicOrderMsg) {
     }
 }
 
-fn adl_spot_repair_enabled(
+pub fn adl_spot_repair_enabled(
     spot: TradingVenue,
     futures: TradingVenue,
     mode: trade_signal::ArbMode,
