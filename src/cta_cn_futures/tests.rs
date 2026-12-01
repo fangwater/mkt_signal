@@ -862,6 +862,14 @@ fn live_context() -> super::live::Context {
 }
 
 fn session_context(windows: &[(u32, u32)]) -> super::live::Context {
+    market_context(windows, "2026-11-01", 202611)
+}
+
+fn market_context(
+    windows: &[(u32, u32)],
+    snapshot: &str,
+    applies_month: u32,
+) -> super::live::Context {
     use cn_market_proto::*;
     super::live::Context::new(
         cn_futures_core::session::Exchange::Xsge,
@@ -870,14 +878,14 @@ fn session_context(windows: &[(u32, u32)]) -> super::live::Context {
             products: vec![ProductThresholds {
                 product: "SN".into(),
                 thresholds: vec![SizeThreshold {
-                    applies_month: 202611,
+                    applies_month,
                     p50_turnover_cny: 100000.,
                     p90_turnover_cny: 500000.,
                 }],
             }],
         },
         GetTradingSessionsResponse {
-            snapshot_as_of: "2026-11-01".into(),
+            snapshot_as_of: snapshot.into(),
             products: vec![ProductSessions {
                 product: "SN".into(),
                 windows: windows
@@ -894,6 +902,65 @@ fn shanghai_ms(local: &str) -> i64 {
     chrono::DateTime::parse_from_rfc3339(&format!("{local}+08:00"))
         .unwrap()
         .timestamp_millis()
+}
+
+#[test]
+fn month_roll_uses_previous_threshold_until_live_parameters_refresh() {
+    let windows = [(21 * 3600, 3600)];
+    let mut context = session_context(&windows);
+    // Monday 30 November's day session is November's trading day; its night
+    // session already trades for 1 December.
+    let november = shanghai_ms("2026-11-30T14:59:59") * 1000;
+    let december = shanghai_ms("2026-11-30T21:00:00") * 1000;
+    assert_eq!(context.threshold(december).unwrap().applies_month, 202611);
+    assert!(context
+        .threshold(shanghai_ms("2026-10-29T10:00:00") * 1000)
+        .is_err());
+
+    let mut stream = super::Stream {
+        aligned: true,
+        input: Some(super::live::Input::new(
+            context.clone(),
+            10.,
+            november / 1000,
+        )),
+        ..super::Stream::default()
+    };
+    stream.refresh_parameters(&mut context, market_context(&windows, "2026-11-26", 202612));
+    assert!(stream.aligned);
+    assert_eq!(context.snapshot_as_of, "2026-11-26");
+    let input = stream.input.as_ref().unwrap();
+    assert_eq!(input.context.snapshot_as_of, "2026-11-26");
+    assert_eq!(
+        input.context.threshold(november).unwrap().applies_month,
+        202611
+    );
+    assert_eq!(
+        input.context.threshold(december).unwrap().applies_month,
+        202612
+    );
+    // One trading day uses one month on both sides of midnight.
+    for local in [
+        "2026-11-30T23:59:59",
+        "2026-12-01T00:00:00",
+        "2026-12-01T14:59:00",
+    ] {
+        assert_eq!(
+            input
+                .context
+                .threshold(shanghai_ms(local) * 1000)
+                .unwrap()
+                .applies_month,
+            202612
+        );
+    }
+
+    stream.refresh_parameters(
+        &mut context,
+        market_context(&[(21 * 3600, 2 * 3600)], "2026-11-27", 202612),
+    );
+    assert!(!stream.aligned);
+    assert!(stream.needs_restart);
 }
 
 #[test]
@@ -1166,18 +1233,29 @@ fn reconnect_clears_the_first_minute_and_cached_tail_but_keeps_targets() {
     assert_eq!(engine.targets(), targets);
 }
 #[test]
-fn missing_applicable_threshold_month_blocks_classification() {
-    let (_dir, _cfg, main) = live_fixture();
-    let mut input = super::live::Input::new(live_context(), 1., night_open());
-    let next_month = chrono::DateTime::parse_from_rfc3339("2026-12-01T21:00:00+08:00")
-        .unwrap()
-        .timestamp_millis();
-    assert!(input
-        .observe(quote(next_month, 100), &main)
-        .err()
-        .unwrap()
-        .to_string()
-        .contains("202612"));
+fn live_minutes_stay_classified_through_midnight_without_the_new_threshold() {
+    let (_dir, _cfg, mut main) = live_fixture();
+    main.trading_day = 20261201;
+    let midnight = shanghai_ms("2026-12-01T00:00:00");
+    let start = midnight - 60_000;
+    let mut input = super::live::Input::new(live_context(), 1., start);
+    let mut rows = Vec::new();
+    for slot in 0..=240 {
+        let ts = start + slot * 500;
+        let super::live::Event::Quote(mut q) = quote(ts, 100 + slot as u64) else {
+            unreachable!()
+        };
+        q.trading_day = 20261201;
+        q.action_day = if ts < midnight { 20261130 } else { 20261201 };
+        rows.extend(input.observe(super::live::Event::Quote(q), &main).unwrap());
+    }
+    let row = rows
+        .iter()
+        .find(|row| row.open_time_ms == midnight)
+        .unwrap();
+    let sizes = row.size_buckets.as_ref().unwrap();
+    assert!(row.turnover_cny > 0.);
+    assert_eq!(sizes.medium_turnover_cny, row.turnover_cny);
 }
 #[test]
 fn duplicate_snapshots_are_ignored_and_conflicting_identities_block() {

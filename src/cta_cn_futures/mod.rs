@@ -483,6 +483,21 @@ impl Stream {
             })
     }
 
+    fn refresh_parameters(&mut self, current: &mut live::Context, mut updated: live::Context) {
+        updated.retain_thresholds(current);
+        if current.same_windows(&updated) {
+            if let Some(input) = &mut self.input {
+                input.context = updated.clone();
+            }
+            if let Some((context, _)) = &mut self.resume {
+                *context = updated.clone();
+            }
+        } else {
+            self.reset();
+        }
+        *current = updated;
+    }
+
     fn repair_point(&self) -> RepairPoint {
         RepairPoint {
             last_closed: self.last_closed,
@@ -576,6 +591,7 @@ struct PreparedRepair {
 struct RepairJob {
     cutoff: i64,
     contract: String,
+    session_snapshot: String,
     config: Vec<u8>,
     point: RepairPoint,
     task: tokio::task::JoinHandle<Result<PreparedRepair>>,
@@ -901,11 +917,29 @@ async fn run_worker(worker: Worker) -> Result<()> {
     let mut next_repair = next_fetch;
     let mut repair_job: Option<RepairJob> = None;
     let mut repair_error: Option<String> = None;
+    let mut parameter_job: Option<tokio::task::JoinHandle<Result<live::Context>>> = None;
+    let mut next_parameters = next_fetch;
     let mut next_dominant = tokio::time::Instant::now() + Duration::from_secs(60);
     let mut tick = tokio::time::interval(Duration::from_millis(100));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
         tick.tick().await;
+        if !stream.aligned {
+            if let Some(job) = parameter_job.take() {
+                job.abort();
+            }
+            next_parameters = tokio::time::Instant::now();
+        } else if let Some(job) = parameter_job.take_if(|job| job.is_finished()) {
+            if let (Ok(Ok(updated)), Some(market)) = (job.await, &mut market_context) {
+                stream.refresh_parameters(market, updated);
+            }
+        } else if parameter_job.is_none() && tokio::time::Instant::now() >= next_parameters {
+            let parameter_cfg = cfg.clone();
+            parameter_job = Some(tokio::spawn(async move {
+                history::parameters(&parameter_cfg).await
+            }));
+            next_parameters = tokio::time::Instant::now() + Duration::from_secs(30);
+        }
         // A saved configuration (lots included) is a decision of its own:
         // changed targets are pushed at once instead of at the next bar.
         let mut saved_decision = None;
@@ -1149,11 +1183,13 @@ async fn run_worker(worker: Worker) -> Result<()> {
                 let RepairJob {
                     cutoff,
                     contract,
+                    session_snapshot,
                     config,
                     point,
                     task,
                 } = repair_job.take().expect("ready repair job");
                 if contract == current.contract
+                    && session_snapshot == market.snapshot_as_of
                     && stream.same_gaps(&point)
                     && config == serde_json::to_vec(&cfg)?
                 {
@@ -1217,6 +1253,7 @@ async fn run_worker(worker: Worker) -> Result<()> {
                 repair_job = Some(RepairJob {
                     cutoff,
                     contract: current.contract.clone(),
+                    session_snapshot: market.snapshot_as_of.clone(),
                     config: serde_json::to_vec(&cfg)?,
                     point: reference,
                     task,
@@ -1261,6 +1298,12 @@ async fn run_worker(worker: Worker) -> Result<()> {
         ));
         report["initialization_complete"] = json!(history.is_none());
         report["restart_required"] = json!(stream.needs_restart);
+        report["session_snapshot"] =
+            json!(market_context.as_ref().map(|market| &market.snapshot_as_of));
+        report["size_threshold_applies_month"] = json!(market_context
+            .as_ref()
+            .and_then(|market| market.threshold(now_ms * 1000).ok())
+            .map(|threshold| threshold.applies_month));
         report["grpc_through_ms"] = json!(history.as_ref().map(|h| h.through_ms));
         report["history_rows"] = json!(history.as_ref().map_or(0, |h| h.minutes.len()
             + h.hfq.as_ref().map_or(0, |hfq| hfq.rows.len())));

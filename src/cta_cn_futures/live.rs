@@ -148,7 +148,7 @@ pub fn capture<'a>(
     Ok((receivers, clocks))
 }
 
-/// All market parameters come from the dedicated gRPC methods, once per catch-up.
+/// Validated trading sessions and size thresholds from the market service.
 #[derive(Clone)]
 pub struct Context {
     exchange: Exchange,
@@ -226,11 +226,26 @@ impl Context {
             snapshot_as_of: sessions.snapshot_as_of,
         })
     }
-    fn threshold(&self, ts_us: i64) -> Result<&SizeThreshold> {
-        let day = shanghai(ts_us / 1_000_000);
+    pub(super) fn retain_thresholds(&mut self, previous: &Self) {
+        for (month, threshold) in &previous.thresholds {
+            self.thresholds.entry(*month).or_insert(*threshold);
+        }
+    }
+
+    pub(super) fn same_windows(&self, other: &Self) -> bool {
+        self.windows == other.windows
+    }
+
+    /// The latest threshold at or before the month of the trade's trading day,
+    /// the same rule as Market Replay: a night session belongs to the next
+    /// trading day, so one trading day never mixes two months' thresholds.
+    pub(super) fn threshold(&self, ts_us: i64) -> Result<&SizeThreshold> {
+        let day = cn_futures_core::segments::trad_day_from_ts(ts_us.div_euclid(1_000_000));
         let month = day.year() as u32 * 100 + day.month();
         self.thresholds
-            .get(&month)
+            .range(..=month)
+            .next_back()
+            .map(|(_, threshold)| threshold)
             .with_context(|| format!("gRPC has no applicable size thresholds for {month}"))
     }
     /// A continuous-trading minute: inside a session window and on a weekday
@@ -662,10 +677,16 @@ impl Input {
         let now_ms = chrono::Utc::now().timestamp_millis();
         for row in &rows {
             let end = row.open_time_ms + 60_000;
+            let threshold_month = self
+                .context
+                .threshold(row.open_time_ms * 1000)
+                .ok()
+                .map(|threshold| threshold.applies_month);
             println!(
                 "{}",
                 serde_json::json!({"type":"minute_sealed","contract":main.contract,
                     "secondary":main.secondary,"minute_ms":row.open_time_ms,"by":by,
+                    "size_threshold_applies_month":threshold_month,
                     "wall_lag_ms":now_ms - end,"exchange_lag_ms":self.last_quote_ms - end})
             );
         }
