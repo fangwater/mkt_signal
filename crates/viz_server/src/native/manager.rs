@@ -4,7 +4,11 @@ use anyhow::{ensure, Context, Result};
 use axum::http::{header, HeaderMap, StatusCode};
 use cn_futures_state::Adapter;
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
-use std::{collections::BTreeMap, sync::Arc, time::Duration};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+    time::Duration,
+};
 
 const SESSION: &str = "cn_cta_session=";
 const MAX_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
@@ -174,17 +178,30 @@ impl Ledger {
         self,
         mut signals: BTreeMap<String, (String, cta::FactorSignals)>,
     ) -> Result<BTreeMap<String, ContractPositions>> {
-        self.net_targets
+        // Manager lists only active contracts. A contract every target has left
+        // stays visible while Exec still attributes lots there; omitted targets are 0.
+        let markets: BTreeSet<String> = self
+            .net_targets
+            .keys()
+            .chain(
+                self.exec_ledger
+                    .iter()
+                    .filter(|(_, row)| row.values().any(|lots| *lots != 0))
+                    .map(|(market, _)| market),
+            )
+            .cloned()
+            .collect();
+        markets
             .into_iter()
-            .map(|(market, net)| {
+            .map(|market| {
+                let net = self.net_targets.get(&market).copied().unwrap_or(0);
                 let attributed = self.exec_ledger.get(&market);
                 let mut strategies = self
                     .portfolio
                     .targets
                     .iter()
                     .map(|(name, targets)| {
-                        let target_lots =
-                            *targets.get(&market).context("missing strategy target")?;
+                        let target_lots = targets.get(&market).copied().unwrap_or(0);
                         Ok(StrategyPosition {
                             name: name.clone(),
                             signal_target_lots: target_lots,
@@ -233,5 +250,31 @@ impl Ledger {
                 ))
             })
             .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_rolled_out_contract_stays_visible_while_exec_still_holds_it() {
+        let ledger: Ledger = serde_json::from_value(serde_json::json!({
+            "portfolio": {
+                "source_id": "manager-ctp",
+                "strategy_groups": {"ao": {}},
+                "targets": {"ao-1h": {"SHFE:ao2702": 3}, "ao-2h": {"SHFE:ao2702": 0}}
+            },
+            "net_targets": {"SHFE:ao2702": 3},
+            "exec_ledger": {"SHFE:ao2701": {"ao-1h": 2}, "SHFE:ao2702": {"ao-1h": 1}}
+        }))
+        .unwrap();
+        let rows = ledger.project(BTreeMap::new()).unwrap();
+        assert_eq!(rows.len(), 2);
+        let old = &rows["SHFE:ao2701"];
+        assert_eq!((old.target_lots, old.attributed_lots), (0, 2));
+        assert!(old.strategies.iter().all(|row| row.target_lots == 0));
+        let new = &rows["SHFE:ao2702"];
+        assert_eq!((new.target_lots, new.attributed_lots), (3, 1));
     }
 }

@@ -99,7 +99,7 @@ fn settings(url: String) -> PublicationConfig {
 }
 
 #[tokio::test]
-async fn ten_factors_are_one_request_with_a_complete_contract_vector() {
+async fn ten_factors_are_one_request_with_each_strategys_own_contracts() {
     let desired = desired();
     let (url, state, task) = server(&desired, false).await;
     let temp = tempfile::tempdir().unwrap();
@@ -120,8 +120,9 @@ async fn ten_factors_are_one_request_with_a_complete_contract_vector() {
     assert_eq!(request["signal_times"].as_object().unwrap().len(), 10);
     assert_eq!(request["expected_revision"], 7);
     assert_eq!(request["trading_day"], "20261118");
+    // Manager admits any contract; a contract a strategy omits targets zero.
     for value in request["strategies"].as_object().unwrap().values() {
-        assert_eq!(value["SHFE:sn2611"], 0);
+        assert!(value.get("SHFE:sn2611").is_none());
     }
     assert_eq!(
         request["strategies"]
@@ -222,7 +223,7 @@ async fn aggregate_hourly_batch_zeroes_only_retired_members_and_retries_exactly(
         .strategies
         .get_mut(old_name)
         .unwrap()
-        .insert("SHFE:sn2612".into(), 0);
+        .remove("SHFE:sn2612");
     restarted.deliver().await.unwrap();
     let mut state = state.lock().unwrap();
     assert_eq!(state.requests[0], state.requests[1]);
@@ -231,7 +232,7 @@ async fn aggregate_hourly_batch_zeroes_only_retired_members_and_retries_exactly(
     assert!(old
         .positions
         .keys()
-        .all(|name| rows[name]["SHFE:sn2612"] == 0));
+        .all(|name| rows[name].as_object().unwrap().is_empty()));
     state.members.insert("unrelated-manual".into());
     drop(state);
     assert!(restarted.prepare(&aggregate).await.is_err());
@@ -312,5 +313,36 @@ async fn strategies_manager_retired_are_skipped_instead_of_halting_the_group() {
     assert_eq!(request.strategies.len(), desired.positions.len() - 1);
     assert!(!request.strategies.contains_key(&retired));
     assert!(!request.signal_times.contains_key(&retired));
+    task.abort();
+}
+
+#[tokio::test]
+async fn a_rolled_contract_publishes_without_manager_registration() {
+    let mut desired = desired();
+    for position in desired.positions.values_mut() {
+        let lots = position.targets.remove("SHFE:sn2612").unwrap();
+        position.targets =
+            BTreeMap::from([("SHFE:ao2701".into(), 0), ("SHFE:ao2702".into(), lots)]);
+    }
+    desired.signature = signature(&desired.positions).unwrap();
+    // The mock Manager's contract list knows neither AO contract.
+    let (url, state, task) = server(&desired, false).await;
+    let temp = tempfile::tempdir().unwrap();
+    let mut client = Client::with_token(
+        &settings(url),
+        "cn-futures-01".into(),
+        temp.path().join("outbox.json"),
+        "test-secret",
+    )
+    .unwrap();
+    client.prepare(&desired).await.unwrap();
+    assert!(client.deliver().await.unwrap().is_some());
+    let state = state.lock().unwrap();
+    for (name, rows) in state.requests[0]["strategies"].as_object().unwrap() {
+        let expected = &desired.positions[name].targets;
+        assert_eq!(rows["SHFE:ao2701"], 0);
+        assert_eq!(rows["SHFE:ao2702"], expected["SHFE:ao2702"]);
+        assert_eq!(rows.as_object().unwrap().len(), 2);
+    }
     task.abort();
 }

@@ -35,10 +35,15 @@ The local private JSON-line command channel accepts:
 ```
 
 This is a documentation example, not a live order instruction. Every
-strategy carries the same complete native contract vector, including explicit
-zeros; `__unallocated__` is reserved. Contracts retain their exchange, case and
-delivery month. Another source, unknown contracts, missing zero entries,
-mismatched strategy vectors and old/conflicting revisions are rejected.
+strategy carries the same native contract vector, including explicit zeros;
+`__unallocated__` is reserved. Contracts retain their exchange, case and
+delivery month. Since 2026-12-01 Manager registers no contracts and lists only
+active ones (a nonzero target in some strategy), so a rolled-out contract simply
+leaves the plan: Exec flattens any contract the target omits that it still
+holds, works or attributes, at an implicit zero target. Yida accepts any subset
+of its subscribed contracts and rejects contracts outside them. Another source,
+malformed contracts, mismatched strategy vectors and old/conflicting revisions
+are rejected.
 A target has no lease and no trading day (2026-11-23): it stands until a newer
 batch replaces it, across sessions, breaks, MD reconnects and order rejections,
 and is executed whenever the account, MD and quote gates allow. An identical

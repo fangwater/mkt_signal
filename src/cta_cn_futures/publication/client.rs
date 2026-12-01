@@ -35,7 +35,6 @@ struct Watermark {
     strategy_group: String,
     revision: i64,
     members: BTreeSet<String>,
-    contracts: BTreeSet<String>,
 }
 #[derive(Deserialize)]
 struct Receipt {
@@ -201,19 +200,10 @@ impl Client {
         );
         let mut strategies = BTreeMap::new();
         let mut signal_times = BTreeMap::new();
+        // Manager admits any contract: each strategy sends its own targets, and a
+        // contract it omits (the rolled-out one, say) targets zero.
         for (name, position) in positions {
-            ensure!(position.targets.iter().all(|(market,qty)|*qty==0 || watermark.contracts.contains(market)),"native target contract is not registered in Manager; retain old targets and configure rollover first");
-            let rows = watermark
-                .contracts
-                .iter()
-                .map(|market| {
-                    (
-                        market.clone(),
-                        position.targets.get(market).copied().unwrap_or(0),
-                    )
-                })
-                .collect();
-            strategies.insert(name.clone(), rows);
+            strategies.insert(name.clone(), position.targets.clone());
             signal_times.insert(
                 name.clone(),
                 position
@@ -224,14 +214,7 @@ impl Client {
         }
         // Keep historical member identities in Manager's complete roster while clearing their targets.
         for name in retired {
-            strategies.insert(
-                name.clone(),
-                watermark
-                    .contracts
-                    .iter()
-                    .map(|market| (market.clone(), 0))
-                    .collect(),
-            );
+            strategies.insert(name.clone(), BTreeMap::new());
             signal_times.insert(name.clone(), desired.trigger_us);
         }
         let now = chrono::Utc::now().timestamp_micros();

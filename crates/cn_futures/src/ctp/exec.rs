@@ -432,9 +432,13 @@ impl Exec {
             self.fixed_scope.is_some(),
         )?;
         if let Some(scope) = &self.fixed_scope {
+            // Manager lists only active contracts; a subscribed contract the
+            // plan omits is flattened at an implicit zero like any other.
             ensure!(
-                target.strategies.is_empty() || target.markets().eq(scope.contracts.iter()),
-                "exec requires the complete fixed native contract vector including zeros"
+                target
+                    .markets()
+                    .all(|market| scope.contracts.contains(market)),
+                "exec target names a contract outside the subscribed native scope"
             );
             ensure!(
                 target
