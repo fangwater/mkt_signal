@@ -195,10 +195,9 @@ impl MktConnectionHandler for BinanceUserDataConnection {
             match connect_result {
                 Ok(connection) => {
                     debug!(
-                        "[{}] Connected to Binance user-data: {:?} url={} local_ip={}",
+                        "[{}] Connected to Binance user-data: {:?} local_ip={}",
                         self.connection_label,
                         connection.connected_at,
-                        self.base_connection.url,
                         self.base_connection
                             .local_ip
                             .as_deref()
@@ -216,10 +215,9 @@ impl MktConnectionHandler for BinanceUserDataConnection {
                 }
                 Err(e) => {
                     error!(
-                        "[{}] Failed to connect to user-data WS: {:?} url={} local_ip={}",
+                        "[{}] Failed to connect to user-data WS: {:?} local_ip={}",
                         self.connection_label,
                         e,
-                        self.base_connection.url,
                         self.base_connection
                             .local_ip
                             .as_deref()

@@ -1792,6 +1792,60 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn listen_key_rotation_replaces_live_and_connecting_sockets() {
+        use super::{spawn_user_stream_path, UserStreamKind};
+        use std::time::Duration;
+        use tokio::{net::TcpListener, sync::watch, time::timeout};
+        use tokio_tungstenite::tungstenite::handshake::server::{Request, Response};
+
+        let server = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (key, rx) = watch::channel("first".to_string());
+        let (stop, shutdown) = watch::channel(false);
+        let task = spawn_user_stream_path(
+            "test".to_string(),
+            format!("ws://{}/private", server.local_addr().unwrap()),
+            "127.0.0.1".to_string(),
+            Some(rx),
+            shutdown,
+            None,
+            true,
+            BasicAccountScope::BinanceStdUm,
+            UserStreamKind::ListenKeyUrl,
+        );
+
+        timeout(Duration::from_secs(3), async {
+            let (first, _) = server.accept().await.unwrap();
+            let _open =
+                tokio_tungstenite::accept_hdr_async(first, |r: &Request, response: Response| {
+                    assert_eq!(r.uri().query(), Some("listenKey=first"));
+                    Ok(response)
+                })
+                .await
+                .unwrap();
+            key.send("first".to_string()).unwrap();
+            assert!(timeout(Duration::from_millis(40), server.accept())
+                .await
+                .is_err());
+
+            key.send("second".to_string()).unwrap();
+            let (_stalled_handshake, _) = server.accept().await.unwrap();
+            key.send("third".to_string()).unwrap();
+            let (third, _) = server.accept().await.unwrap();
+            let _active =
+                tokio_tungstenite::accept_hdr_async(third, |r: &Request, response: Response| {
+                    assert_eq!(r.uri().query(), Some("listenKey=third"));
+                    Ok(response)
+                })
+                .await
+                .unwrap();
+            stop.send(true).unwrap();
+            task.await.unwrap();
+        })
+        .await
+        .expect("rotation and shutdown must interrupt the connection");
+    }
+
     #[test]
     fn build_ws_url_uses_private_query_format_for_new_private_base() {
         assert_eq!(
@@ -1965,7 +2019,8 @@ fn spawn_user_stream_path(
     account_scope: BasicAccountScope,
     stream_kind: UserStreamKind,
 ) -> tokio::task::JoinHandle<()> {
-    tokio::spawn(async move {
+    let mut stopping = shutdown_rx.clone();
+    let run_path = async move {
         loop {
             let listen_key = match &stream_kind {
                 UserStreamKind::ListenKeyUrl => {
@@ -1993,7 +2048,10 @@ fn spawn_user_stream_path(
                 UserStreamKind::ListenKeyUrl => build_ws_url(&ws_base, &listen_key),
                 UserStreamKind::SpotWsApiSignature { .. } => ws_base.clone(),
             };
-            info!("[{}] connecting to {} (local_ip='{}')", name, url, local_ip);
+            info!(
+                "[{}] connecting to {} (local_ip='{}')",
+                name, ws_base, local_ip
+            );
             let (raw_tx, _) = tokio::sync::broadcast::channel::<Bytes>(1);
             let mut conn = MktConnection::new(
                 url,
@@ -2045,31 +2103,35 @@ fn spawn_user_stream_path(
                 }
             };
 
-            // run connection until it exits (closed or error)
-            if let Err(e) = runner.start_ws().await {
-                error!("[{}] connection error: {}", name, e);
-            }
-
-            // for listenKey streams, reconnect quickly on key rotation; otherwise short backoff
-            match &stream_kind {
-                UserStreamKind::ListenKeyUrl => {
-                    let prev = listen_key;
-                    if let Some(rx) = listen_key_rx.as_mut() {
-                        tokio::select! {
-                            _ = rx.changed() => {
-                                let new_key = rx.borrow().clone();
-                                if new_key != prev { info!("[{}] detected listenKey rotation -> reconnect", name); }
-                            }
-                            _ = tokio::time::sleep(Duration::from_secs(2)) => {}
+            // start_ws retries internally, including while the socket is idle or connecting.
+            // Dropping it on rotation also drops the old socket and its pending retries.
+            let run = async {
+                if let Err(e) = runner.start_ws().await {
+                    error!("[{}] connection error: {}", name, e);
+                }
+                tokio::time::sleep(Duration::from_secs(2)).await;
+            };
+            if let Some(rx) = listen_key_rx.as_mut() {
+                tokio::select! {
+                    biased;
+                    changed = rx.wait_for(|key| key != &listen_key) => {
+                        if changed.is_err() {
+                            return;
                         }
-                    } else {
-                        tokio::time::sleep(Duration::from_secs(2)).await;
+                        info!("[{}] listenKey changed; rebuilding user-data connection", name);
                     }
+                    _ = run => {}
                 }
-                UserStreamKind::SpotWsApiSignature { .. } => {
-                    tokio::time::sleep(Duration::from_secs(2)).await;
-                }
+            } else {
+                run.await;
             }
+        }
+    };
+    tokio::spawn(async move {
+        tokio::select! {
+            biased;
+            _ = stopping.wait_for(|stop| *stop) => {}
+            _ = run_path => {}
         }
     })
 }
