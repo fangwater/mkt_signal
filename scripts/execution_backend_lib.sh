@@ -40,7 +40,7 @@ execution_backend_for_exchange() {
         wildcard="$parsed"
         wildcard_set=1
         ;;
-      binance|okex|bybit|bitget|gate|hyperliquid)
+      binance|okex|bybit|bitget|gate|hyperliquid|cqg)
         if [[ "$key" == "$exchange" ]]; then
           ((specific_set == 0)) || { echo "[ERROR] duplicate $exchange execution backend mapping" >&2; return 1; }
           specific="$parsed"

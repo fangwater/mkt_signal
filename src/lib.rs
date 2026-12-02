@@ -6,6 +6,7 @@ pub mod account;
 pub mod bridge;
 pub mod common;
 pub mod connection;
+pub mod cqg_md;
 pub mod cta_cn_futures;
 pub mod cta_factor_calc;
 pub mod cta_perp;

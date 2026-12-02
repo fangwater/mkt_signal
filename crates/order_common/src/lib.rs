@@ -1,3 +1,4 @@
+pub mod cqg_updates;
 use ahash::RandomState;
 use log::{debug, info, warn};
 use serde::{Deserialize, Serialize};
@@ -62,8 +63,9 @@ pub use trade_engine_response::{
     HYPERLIQUID_TRADE_RESPONSE_ACCOUNT_HASH_OFFSET,
 };
 pub use trade_request_type::{
-    hyperliquid_client_order_id_from_cloid, hyperliquid_cloid_from_client_order_id,
-    TradeRequestType,
+    cqg_cancel_cl_order_id, cqg_cl_order_id_from_client_order_id,
+    cqg_client_order_id_from_cl_order_id, hyperliquid_client_order_id_from_cloid,
+    hyperliquid_cloid_from_client_order_id, CqgOrderSource, TradeRequestType,
 };
 pub use trade_update::TradeUpdate;
 pub use trade_update_lite::TradeUpdateLite;
@@ -105,12 +107,13 @@ pub struct OrderSubmitSignalMeta {
     pub mkt_t: i64,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum TimeInForce {
     GTC,
     IOC,
     FOK,
     GTX,
+    DAY,
 }
 
 impl TimeInForce {
@@ -120,6 +123,7 @@ impl TimeInForce {
             "IOC" => Some(TimeInForce::IOC),
             "FOK" => Some(TimeInForce::FOK),
             "GTX" => Some(TimeInForce::GTX),
+            "DAY" => Some(TimeInForce::DAY),
             _ => None,
         }
     }
@@ -130,6 +134,7 @@ impl TimeInForce {
             TimeInForce::IOC => "IOC",
             TimeInForce::FOK => "FOK",
             TimeInForce::GTX => "GTX",
+            TimeInForce::DAY => "DAY",
         }
     }
 
@@ -139,6 +144,7 @@ impl TimeInForce {
             1 => Some(TimeInForce::IOC),
             2 => Some(TimeInForce::FOK),
             3 => Some(TimeInForce::GTX),
+            4 => Some(TimeInForce::DAY),
             _ => None,
         }
     }
@@ -149,6 +155,7 @@ impl TimeInForce {
             TimeInForce::IOC => 1,
             TimeInForce::FOK => 2,
             TimeInForce::GTX => 3,
+            TimeInForce::DAY => 4,
         }
     }
 }
@@ -173,7 +180,7 @@ pub fn hyperliquid_time_in_force(
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum ExecutionType {
     New,
     Canceled,
@@ -250,7 +257,7 @@ impl ExecutionType {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum OrderStatus {
     New,
     PartiallyFilled,
@@ -857,12 +864,16 @@ impl OrderManager {
             );
             1.0
         };
-        let symbol = normalize_symbol_for_internal(&symbol);
+        let symbol = if venue.is_cqg() {
+            symbol
+        } else {
+            normalize_symbol_for_internal(&symbol)
+        };
         let order = Order::new(
             venue,
             id,
             order_type,
-            symbol.clone(),
+            symbol,
             side,
             quantity,
             price,
@@ -892,7 +903,11 @@ impl OrderManager {
     where
         F: FnOnce(&mut Order) -> R,
     {
-        let symbol = normalize_symbol_for_internal(&symbol);
+        let symbol = if venue.is_cqg() {
+            symbol
+        } else {
+            normalize_symbol_for_internal(&symbol)
+        };
         self.create_order_with_mut_normalized_symbol(
             venue,
             id,

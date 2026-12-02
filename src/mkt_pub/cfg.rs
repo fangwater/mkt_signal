@@ -177,6 +177,10 @@ pub struct Config {
 
 impl Config {
     pub async fn load_config(path: &str, venue: TradingVenue) -> Result<Self> {
+        anyhow::ensure!(
+            !venue.is_cqg(),
+            "CQG market-data publishing is not implemented"
+        );
         let content = fs::read_to_string(path)
             .await
             .with_context(|| format!("read mkt cfg: {}", path))?;
@@ -206,8 +210,8 @@ impl Config {
             .expect("Invalid exchange name in venue configuration")
     }
 
-    pub fn get_batch_size(&self) -> usize {
-        match self.venue {
+    pub fn get_batch_size(&self) -> Result<usize> {
+        Ok(match self.venue {
             TradingVenue::BinanceFutures | TradingVenue::BinanceCoinFutures => 50,
             TradingVenue::BinanceMargin => 100,
             TradingVenue::OkexFutures | TradingVenue::OkexMargin => 50,
@@ -220,10 +224,16 @@ impl Config {
             TradingVenue::AsterFutures => 50,
             TradingVenue::AsterMargin => 100,
             TradingVenue::HyperliquidMargin | TradingVenue::HyperliquidFutures => 200,
+            TradingVenue::CmeFutures
+            | TradingVenue::CbotFutures
+            | TradingVenue::NymexFutures
+            | TradingVenue::ComexFutures => {
+                anyhow::bail!("CQG market-data batching is not implemented");
+            }
             order_common::domestic_venues!() => {
                 unreachable!("crypto market-data publisher never serves domestic futures")
             }
-        }
+        })
     }
 
     fn collect_matched_symbols<F>(
@@ -1184,6 +1194,12 @@ impl Config {
             TradingVenue::AsterFutures => Self::get_futures_symbols_related_to_aster_spot().await,
             //Aster现货（与 futures 关联）
             TradingVenue::AsterMargin => Self::get_spot_symbols_related_to_aster_futures().await,
+            TradingVenue::CmeFutures
+            | TradingVenue::CbotFutures
+            | TradingVenue::NymexFutures
+            | TradingVenue::ComexFutures => {
+                anyhow::bail!("CQG market-data symbol discovery is not implemented");
+            }
             order_common::domestic_venues!() => {
                 anyhow::bail!("domestic futures symbols come from the native counter catalogue")
             }

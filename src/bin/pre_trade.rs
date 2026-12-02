@@ -94,6 +94,14 @@ enum ExecVenue {
     BinanceFutures,
     BinanceCoinFutures,
     OkexFutures,
+    #[value(name = "cme-futures")]
+    Cme,
+    #[value(name = "cbot-futures")]
+    Cbot,
+    #[value(name = "nymex-futures")]
+    Nymex,
+    #[value(name = "comex-futures")]
+    Comex,
 }
 
 const FR_STARTUP_STABILITY_DELAY: Duration = Duration::from_secs(3);
@@ -121,6 +129,10 @@ impl From<ExecVenue> for TradingVenue {
             ExecVenue::BinanceFutures => Self::BinanceFutures,
             ExecVenue::BinanceCoinFutures => Self::BinanceCoinFutures,
             ExecVenue::OkexFutures => Self::OkexFutures,
+            ExecVenue::Cme => Self::CmeFutures,
+            ExecVenue::Cbot => Self::CbotFutures,
+            ExecVenue::Nymex => Self::NymexFutures,
+            ExecVenue::Comex => Self::ComexFutures,
         }
     }
 }
@@ -691,6 +703,41 @@ fn main() -> Result<()> {
     }
 }
 
+async fn run_cqg_inputs(venue: TradingVenue, reload_ms: u64) -> Result<()> {
+    tokio::task::LocalSet::new()
+        .run_until(async move {
+            let strategies = Rc::new(RefCell::new(StrategyManager::new()));
+            MonitorChannel::init_singleton(
+                strategies,
+                venue,
+                venue,
+                ArbMode::from_venues(venue, venue),
+                None,
+                None,
+                false,
+            )
+            .await?;
+            trade_signal::MktChannel::init_bbo_singleton_readonly(venue, venue)?;
+            TradeEngHub::initialize(["cqg"])?;
+            QueryEngHub::initialize(["cqg"])?;
+            PersistChannel::with(|_| ());
+            let redis = RedisSettings {
+                prefix: Some(exec_redis_prefix(
+                    infer_dir_prefix_from_cwd().as_deref(),
+                    venue,
+                )),
+                ..RedisSettings::default()
+            };
+            mkt_signal::strategy::batch_exec_strategy::run_cqg_batch(
+                venue,
+                redis,
+                Duration::from_millis(reload_ms.max(100)),
+            )
+            .await
+        })
+        .await
+}
+
 async fn run_pre_trade(startup_stable: Arc<AtomicBool>) -> Result<()> {
     // 解析命令行参数
     let args = Args::parse();
@@ -704,23 +751,27 @@ async fn run_pre_trade(startup_stable: Arc<AtomicBool>) -> Result<()> {
                 "exec-pre-trade accepts --venue, not --open-venue/--hedge-venue"
             ));
         }
+        let configured = runtime_common::exec_market::configured_venue()?;
         let venue = args
             .venue
-            .ok_or_else(|| anyhow::anyhow!("exec-pre-trade requires --venue"))?
-            .into();
-        if !matches!(
-            venue,
-            TradingVenue::BinanceFutures
-                | TradingVenue::OkexFutures
-                | TradingVenue::BinanceCoinFutures
-                | TradingVenue::BybitFutures
-                | TradingVenue::BitgetFutures
-        ) {
+            .map(TradingVenue::from)
+            .or(configured.filter(|venue| venue.is_cqg()))
+            .context("exec-pre-trade requires --venue or a CQG EXEC_VENUE")?;
+        if !venue.is_cqg()
+            && !matches!(
+                venue,
+                TradingVenue::BinanceFutures
+                    | TradingVenue::OkexFutures
+                    | TradingVenue::BinanceCoinFutures
+                    | TradingVenue::BybitFutures
+                    | TradingVenue::BitgetFutures
+            )
+        {
             return Err(anyhow::anyhow!(
                 "exec-pre-trade requires a supported native futures venue or RapidX Binance/OKX"
             ));
         }
-        if let Some(configured) = runtime_common::exec_market::configured_venue()? {
+        if let Some(configured) = configured {
             anyhow::ensure!(
                 configured == venue,
                 "Exec --venue must match EXEC_VENUE / EXEC_START_VENUE"
@@ -756,6 +807,17 @@ async fn run_pre_trade(startup_stable: Arc<AtomicBool>) -> Result<()> {
             }
         }
     };
+    if open_venue.is_cqg() || hedge_venue.is_cqg() {
+        anyhow::ensure!(
+            exec_pre_trade && open_venue == hedge_venue,
+            "CQG requires one exec-pre-trade listing"
+        );
+        anyhow::ensure!(
+            exec_runtime_venues(open_venue)? == [open_venue],
+            "CQG Exec venue scope mismatch"
+        );
+        return run_cqg_inputs(open_venue, args.config_reload_ms).await;
+    }
     let venue_arb_mode = ArbMode::from_venues(open_venue, hedge_venue);
     let cwd_arb_mode = infer_arb_mode_from_cwd();
     let arb_mode = cwd_arb_mode.unwrap_or(venue_arb_mode);

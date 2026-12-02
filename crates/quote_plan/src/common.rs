@@ -22,9 +22,11 @@ pub enum Venue {
     HyperliquidFutures,
 }
 
-impl From<TradingVenue> for Venue {
-    fn from(value: TradingVenue) -> Self {
-        match value {
+impl TryFrom<TradingVenue> for Venue {
+    type Error = String;
+
+    fn try_from(value: TradingVenue) -> Result<Self, Self::Error> {
+        Ok(match value {
             TradingVenue::BinanceMargin => Venue::BinanceMargin,
             TradingVenue::BinanceFutures => Venue::BinanceFutures,
             TradingVenue::BinanceCoinFutures => Venue::BinanceCoinFutures,
@@ -41,10 +43,16 @@ impl From<TradingVenue> for Venue {
             TradingVenue::AsterFutures => Venue::AsterFutures,
             TradingVenue::HyperliquidMargin => Venue::HyperliquidMargin,
             TradingVenue::HyperliquidFutures => Venue::HyperliquidFutures,
-            order_common::domestic_venues!() => {
-                unreachable!("domestic futures never enter crypto quote planning")
+            order_common::domestic_venues!()
+            | TradingVenue::CmeFutures
+            | TradingVenue::CbotFutures
+            | TradingVenue::NymexFutures
+            | TradingVenue::ComexFutures => {
+                return Err(format!(
+                    "unsupported venue for crypto quote planning: {value:?}"
+                ));
             }
-        }
+        })
     }
 }
 
@@ -415,5 +423,19 @@ mod tests {
             min_qty_symbol_key(Venue::BitgetCoinFutures, "BTCUSDCM"),
             "BTCUSD_CM"
         );
+    }
+}
+
+#[cfg(test)]
+mod cqg_tests {
+    use super::*;
+
+    #[test]
+    fn cqg_venues_cannot_enter_crypto_quote_planning() {
+        for code in 80..=83 {
+            let venue = TradingVenue::from_u8(code).unwrap();
+            assert!(Venue::try_from(venue).is_err());
+            assert!(crate::order_align::ensure_supported_mm_open_venue(venue).is_err());
+        }
     }
 }

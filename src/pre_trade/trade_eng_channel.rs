@@ -1,4 +1,4 @@
-use anyhow::{anyhow, Result};
+use anyhow::{anyhow, Context, Result};
 use bytes::Bytes;
 use iceoryx2::port::{publisher::Publisher, subscriber::Subscriber};
 use iceoryx2::prelude::*;
@@ -259,6 +259,15 @@ impl TradeEngHub {
         exchange: &str,
         bytes: &Bytes,
     ) -> Result<()> {
+        if exchange.trim() == "cqg" {
+            let request =
+                PreparedTradeRequest::from_bytes(bytes).context("invalid CQG trade request")?;
+            return Self::publish_prepared_order_request_for_inner(
+                client_order_id,
+                TradeEngExchangeSlot::Cqg,
+                &request,
+            );
+        }
         let publish_start_us = get_timestamp_us();
         let create_time_us = trade_request_create_time_us(bytes);
         let req_type = trade_request_type(bytes);
@@ -355,7 +364,7 @@ impl TradeEngHub {
     ) -> Result<()> {
         Self::publish_prepared_order_request_for_inner(
             client_order_id,
-            TradeEngExchangeSlot::from_venue(venue),
+            TradeEngExchangeSlot::from_venue(venue)?,
             request,
         )
     }
@@ -369,6 +378,12 @@ impl TradeEngHub {
         let create_time_us = Some(request.create_time());
         let req_type = Some(request.req_type());
         let exchange = slot.as_str();
+        if matches!(slot, TradeEngExchangeSlot::Cqg) {
+            anyhow::ensure!(
+                client_order_id == request.client_order_id(),
+                "CQG request client ID mismatch"
+            );
+        }
         let mut submit_meta = None;
         let mut submit_signal_type = None;
         let order_manager = MonitorChannel::try_order_manager();
@@ -545,11 +560,12 @@ enum TradeEngExchangeSlot {
     Gate,
     Hyperliquid,
     Aster,
+    Cqg,
 }
 
 impl TradeEngExchangeSlot {
-    fn from_venue(venue: TradingVenue) -> Self {
-        match venue {
+    fn from_venue(venue: TradingVenue) -> Result<Self> {
+        Ok(match venue {
             TradingVenue::BinanceMargin
             | TradingVenue::BinanceFutures
             | TradingVenue::BinanceCoinFutures => Self::Binance,
@@ -561,10 +577,14 @@ impl TradeEngExchangeSlot {
             TradingVenue::GateMargin | TradingVenue::GateFutures => Self::Gate,
             TradingVenue::HyperliquidMargin | TradingVenue::HyperliquidFutures => Self::Hyperliquid,
             TradingVenue::AsterMargin | TradingVenue::AsterFutures => Self::Aster,
+            TradingVenue::CmeFutures
+            | TradingVenue::CbotFutures
+            | TradingVenue::NymexFutures
+            | TradingVenue::ComexFutures => Self::Cqg,
             order_common::domestic_venues!() => {
                 unreachable!("domestic futures orders go through the native Exec, not trade_engine")
             }
-        }
+        })
     }
 
     fn parse(exchange: &str) -> Result<Self> {
@@ -576,6 +596,7 @@ impl TradeEngExchangeSlot {
             "gate" => Ok(Self::Gate),
             "hyperliquid" => Ok(Self::Hyperliquid),
             "aster" => Ok(Self::Aster),
+            "cqg" => Ok(Self::Cqg),
             other => Err(anyhow!("TradeEngHub: unsupported exchange '{}'", other)),
         }
     }
@@ -589,6 +610,7 @@ impl TradeEngExchangeSlot {
             Self::Gate => "gate",
             Self::Hyperliquid => "hyperliquid",
             Self::Aster => "aster",
+            Self::Cqg => "cqg",
         }
     }
 }
@@ -601,6 +623,7 @@ struct TradeEngChannels {
     gate: Option<TradeEngChannel>,
     hyperliquid: Option<TradeEngChannel>,
     aster: Option<TradeEngChannel>,
+    cqg: Option<TradeEngChannel>,
 }
 
 impl TradeEngChannels {
@@ -613,6 +636,7 @@ impl TradeEngChannels {
             gate: None,
             hyperliquid: None,
             aster: None,
+            cqg: None,
         }
     }
 
@@ -625,6 +649,7 @@ impl TradeEngChannels {
             TradeEngExchangeSlot::Gate => self.gate.as_ref(),
             TradeEngExchangeSlot::Hyperliquid => self.hyperliquid.as_ref(),
             TradeEngExchangeSlot::Aster => self.aster.as_ref(),
+            TradeEngExchangeSlot::Cqg => self.cqg.as_ref(),
         }
     }
 
@@ -637,6 +662,7 @@ impl TradeEngChannels {
             TradeEngExchangeSlot::Gate => self.gate = Some(channel),
             TradeEngExchangeSlot::Hyperliquid => self.hyperliquid = Some(channel),
             TradeEngExchangeSlot::Aster => self.aster = Some(channel),
+            TradeEngExchangeSlot::Cqg => self.cqg = Some(channel),
         }
     }
 
@@ -652,6 +678,7 @@ impl TradeEngChannels {
         Self::drain_one(&mut self.gate, responses, max_responses);
         Self::drain_one(&mut self.hyperliquid, responses, max_responses);
         Self::drain_one(&mut self.aster, responses, max_responses);
+        Self::drain_one(&mut self.cqg, responses, max_responses);
     }
 
     fn drain_one(
@@ -681,6 +708,17 @@ struct TradeEngChannel {
     resp_subscriber: Subscriber<ipc::Service, [u8; TRADE_RESP_PAYLOAD], ()>,
 }
 
+#[derive(Debug)]
+pub(crate) struct CqgDispatchUncertain(iceoryx2::port::SendError);
+
+impl std::fmt::Display for CqgDispatchUncertain {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "CQG IPC delivery is unconfirmed: {}", self.0)
+    }
+}
+
+impl std::error::Error for CqgDispatchUncertain {}
+
 impl TradeEngChannel {
     fn new(exchange: &str, internal_open_terminate_enabled: bool) -> Result<Self> {
         let order_req_service = build_service_name(&format!("order_reqs/{}", exchange));
@@ -699,6 +737,12 @@ impl TradeEngChannel {
             .publish_subscribe::<TradeRequestIpcPayload>()
             .subscriber_max_buffer_size(TRADE_ENG_SUBSCRIBER_MAX_BUFFER_SIZE)
             .open_or_create()?;
+        if exchange == "cqg" {
+            anyhow::ensure!(
+                req_service.static_config().history_size() == 0,
+                "CQG order requests must not be replayed to new subscribers"
+            );
+        }
 
         let order_req_publisher = req_service.publisher_builder().create()?;
         info!(
@@ -706,7 +750,7 @@ impl TradeEngChannel {
             order_req_service, exchange
         );
 
-        let order_control_publisher = if internal_open_terminate_enabled {
+        let order_control_publisher = if internal_open_terminate_enabled && exchange != "cqg" {
             let control_service = req_node
                 .service_builder(&ServiceName::new(&order_control_service)?)
                 .publish_subscribe::<[u8; ORDER_TERMINATE_PAYLOAD_LEN]>()
@@ -745,6 +789,11 @@ impl TradeEngChannel {
     }
 
     fn publish_order_request(&self, bytes: &Bytes) -> Result<()> {
+        if self.exchange == "cqg" {
+            let request =
+                PreparedTradeRequest::from_bytes(bytes).context("invalid CQG trade request")?;
+            return self.publish_prepared_order_request(&request);
+        }
         if bytes.is_empty() {
             return Ok(());
         }
@@ -769,6 +818,10 @@ impl TradeEngChannel {
     }
 
     fn publish_prepared_order_request(&self, request: &PreparedTradeRequest) -> Result<()> {
+        let cqg = self.exchange == "cqg";
+        if cqg {
+            super::cqg_routing::validate_trade_request(request)?;
+        }
         if request.encoded_len() > TRADE_REQ_PAYLOAD {
             warn!(
                 "Order request exceeds payload: len={} capacity={}",
@@ -787,7 +840,19 @@ impl TradeEngChannel {
                 )
             })?;
         let sample = unsafe { sample.assume_init() };
-        sample.send()?;
+        let delivered = match sample.send() {
+            Ok(delivered) => delivered,
+            Err(error) if cqg => {
+                // Delivery can fail after an earlier subscriber received the sample.
+                super::cqg_routing::note_trade_published(request);
+                return Err(CqgDispatchUncertain(error).into());
+            }
+            Err(error) => return Err(error.into()),
+        };
+        if cqg {
+            anyhow::ensure!(delivered != 0, "CQG trade engine is not subscribed");
+            super::cqg_routing::note_trade_published(request);
+        }
 
         Ok(())
     }
@@ -937,6 +1002,12 @@ impl TradeEngChannel {
                             ]);
                         }
                     }
+                    if (self.exchange == "cqg" || exchange == Exchange::Cqg as u32)
+                        && (self.exchange != "cqg" || exchange != Exchange::Cqg as u32)
+                    {
+                        warn!("drop mismatched CQG trade response");
+                        continue;
+                    }
                     let response = TradeEngineResponseMessage::new_with_tail(
                         status,
                         req_type,
@@ -948,7 +1019,8 @@ impl TradeEngChannel {
                         order_update_time,
                         executed_qty,
                         response_price,
-                    );
+                    )
+                    .with_cqg_action_tail(payload);
 
                     responses.push(response);
                 }
@@ -977,6 +1049,10 @@ fn sanitize_node_suffix(exchange: &str) -> String {
 }
 
 fn dispatch_trade_engine_response(response: &TradeEngineResponseMessage) {
+    if response.exchange_enum() == Some(Exchange::Cqg) {
+        super::cqg_routing::apply_trade_response(response);
+        return;
+    }
     if RebalanceUsdtService::handle_trade_engine_response(response) {
         return;
     }
@@ -1222,6 +1298,26 @@ fn execution_type_from_status(status: OrderStatus) -> ExecutionType {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cqg_listing_venues_use_the_native_trade_engine_slot() {
+        for venue in [
+            TradingVenue::CmeFutures,
+            TradingVenue::CbotFutures,
+            TradingVenue::NymexFutures,
+            TradingVenue::ComexFutures,
+        ] {
+            assert!(venue.supports_pre_trade_stack());
+            assert_eq!(
+                TradeEngExchangeSlot::from_venue(venue).unwrap().as_str(),
+                "cqg"
+            );
+        }
+        assert!(matches!(
+            TradeEngExchangeSlot::parse("cqg"),
+            Ok(TradeEngExchangeSlot::Cqg)
+        ));
+    }
 
     #[test]
     fn hyperliquid_trade_response_accepts_only_exact_account_and_network_hash() {

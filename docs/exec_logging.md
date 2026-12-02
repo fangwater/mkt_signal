@@ -117,6 +117,18 @@ editing source or process environment files does not change a running logger.
 `signature`, `apiKey`, `access_token` and `token`) before echoing startup logs,
 alongside the existing JSON credential, key-preview and authorization masks.
 
+## CQG Batch/taker
+
+The `exec-pre-trade` trader log records accepted standing targets, per-contract
+decisions and their blocked reasons, FAK and cancel dispatches, rejection codes
+and retry deadlines, factual fills, internal crosses, and account reconciliation.
+Use the native contract symbol and client order ID to join messages with the CQG
+trade_engine log. Repeated decisions with the same reason include a suppressed
+count at the next summary. Decisions use the projected net position in
+contracts. Quote, rule, and order-feed failures leave standing targets in memory. An evidence publisher
+failure is logged at ERROR before CQG Exec exits with status 1, the ordinary
+process-failure status used by native Exec and pre_trade.
+
 ## el01 rollout verification
 
 On 2026-10-08 UTC, `stable_happiness` (`binance_exec_trade06`) was republished

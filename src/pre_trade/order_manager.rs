@@ -926,12 +926,27 @@ pub trait PreTradeOrderRequestExt {
     fn get_order_modify_to_best_price_bytes(&self) -> Result<Bytes, String>;
     fn get_order_request_bytes(&self) -> Result<Bytes, String>;
     fn get_order_request_prepared(&self) -> Result<PreparedTradeRequest, String>;
+    fn get_cqg_new_order_prepared(
+        &self,
+        valid_until_us: i64,
+    ) -> Result<PreparedTradeRequest, String>;
 }
 
 impl PreTradeOrderRequestExt for Order {
+    fn get_cqg_new_order_prepared(
+        &self,
+        valid_until_us: i64,
+    ) -> Result<PreparedTradeRequest, String> {
+        super::cqg_routing::prepare_new_order(self, get_timestamp_us(), valid_until_us)
+            .map_err(|error| format!("{error:#}"))
+    }
+
     fn get_order_cancel_bytes(&self) -> Result<Bytes, String> {
         let now = get_timestamp_us();
         match self.venue {
+            venue if venue.is_cqg() => super::cqg_routing::prepare_cancel(self, now)
+                .map(|request| request.to_bytes())
+                .map_err(|error| format!("{error:#}")),
             TradingVenue::BinanceMargin => {
                 // 使用 origClientOrderId 以客户端订单ID撤单；当前未保存交易所 orderId
                 let req_type =

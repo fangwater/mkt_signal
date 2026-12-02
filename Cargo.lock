@@ -26,6 +26,7 @@ dependencies = [
  "base64 0.21.7",
  "bytes",
  "chrono",
+ "cqg",
  "futures-util",
  "hex",
  "hmac",
@@ -33,13 +34,17 @@ dependencies = [
  "log",
  "mkt_parsers",
  "order_common",
+ "prost 0.14.6",
  "reqwest",
  "runtime_common",
  "serde",
  "serde_json",
  "sha2",
+ "symbol_utils",
  "tokio",
+ "tokio-rustls",
  "tokio-tungstenite 0.20.1",
+ "tokio-tungstenite 0.30.0",
  "url",
  "uuid",
 ]
@@ -982,6 +987,24 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8b2a41393f66f16b0823bb79094d54ac5fbd34ab292ddafb9a0456ac9f87d201"
 dependencies = [
  "libc",
+]
+
+[[package]]
+name = "cqg"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "chrono",
+ "futures-util",
+ "log",
+ "prost 0.14.6",
+ "prost-build 0.14.6",
+ "prost-types 0.14.6",
+ "protoc-bin-vendored",
+ "symbol_utils",
+ "tokio",
+ "tokio-tungstenite 0.30.0",
+ "url",
 ]
 
 [[package]]
@@ -2920,8 +2943,10 @@ dependencies = [
  "cme_roll_metadata",
  "cn_futures_core 0.1.0 (git+ssh://git@github.com/fangwater/market_replay.git?rev=3b8b05d2781266482eccf55b3d13b62e80f058e1)",
  "cn_futures_pbs",
+ "cn_futures_target",
  "cn_market_proto",
  "comfy-table",
+ "cqg",
  "crc32fast",
  "crossbeam-channel",
  "csv",
@@ -2955,6 +2980,7 @@ dependencies = [
  "postgres",
  "prettytable",
  "prost 0.13.5",
+ "prost 0.14.6",
  "quote_plan",
  "rayon",
  "rdkafka",
@@ -3312,6 +3338,7 @@ dependencies = [
  "log",
  "mkt_parsers",
  "serde",
+ "sha2",
  "symbol_utils",
 ]
 
@@ -3410,6 +3437,7 @@ dependencies = [
  "anyhow",
  "bigdecimal",
  "bytes",
+ "crc32fast",
  "order_common",
  "serde",
  "serde_json",
@@ -3449,6 +3477,7 @@ dependencies = [
  "serde_json",
  "sha2",
  "tar",
+ "tempfile",
  "tokio",
  "tokio-stream",
  "toml 0.8.23",
@@ -5688,6 +5717,7 @@ version = "0.1.0"
 dependencies = [
  "clap",
  "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -6423,6 +6453,7 @@ dependencies = [
  "bigdecimal",
  "bytes",
  "chrono",
+ "cqg",
  "futures",
  "futures-util",
  "hex",
@@ -6438,6 +6469,8 @@ dependencies = [
  "openssl",
  "order_common",
  "persist_common",
+ "prost 0.14.6",
+ "prost-types 0.14.6",
  "reqwest",
  "rmp-serde",
  "rolling_common",
@@ -6451,7 +6484,9 @@ dependencies = [
  "symbol_utils",
  "tokio",
  "tokio-native-tls",
+ "tokio-rustls",
  "tokio-tungstenite 0.20.1",
+ "tokio-tungstenite 0.30.0",
  "tokio-util",
  "url",
  "uuid",
@@ -6729,6 +6764,7 @@ dependencies = [
  "runtime_common",
  "serde",
  "serde_json",
+ "tempfile",
  "tokio",
  "tokio-tungstenite 0.24.0",
  "toml 0.8.23",

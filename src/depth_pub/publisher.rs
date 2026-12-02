@@ -24,13 +24,23 @@ impl DepthMsgPublisher {
     /// 创建新的发布器
     /// venue_slug: 例如 "binance-futures", "okex-margin"
     pub fn new(venue_slug: &str) -> Result<Self> {
+        Self::with_root(venue_slug, "depth_pubs", None)
+    }
+
+    pub(crate) fn with_root(
+        venue_slug: &str,
+        root: &str,
+        config: Option<&iceoryx2::config::Config>,
+    ) -> Result<Self> {
         let node_name = format!("depth_msg_{}", venue_slug.replace('-', "_"));
-        let node = NodeBuilder::new()
-            .name(&NodeName::new(&node_name)?)
-            .create::<ipc::Service>()?;
+        let mut builder = NodeBuilder::new().name(&NodeName::new(&node_name)?);
+        if let Some(config) = config {
+            builder = builder.config(config);
+        }
+        let node = builder.create::<ipc::Service>()?;
 
         // 发布通道格式: depth_pubs/{venue}/depth25
-        let service_name = format!("depth_pubs/{}/depth25", venue_slug);
+        let service_name = format!("{root}/{venue_slug}/depth25");
         let service = node
             .service_builder(&ServiceName::new(&service_name)?)
             .publish_subscribe::<[u8; DEPTH25_MAX_BYTES]>()

@@ -17,7 +17,8 @@ Usage: scripts/publish-exec.sh --env-name <nameNN> [options]
 Options:
   --host <ssh-host>     SSH config host (default: cta_exec)
   --env-name <nameNN>   Exec environment (required), e.g. binance_exec_trade01
-  --venue <name>        Venue (binance-futures, binance-coin-futures, okex-futures, bybit-futures or bitget-futures)
+  --venue <name>        Venue (binance-futures, binance-coin-futures, okex-futures, bybit-futures, bitget-futures, or a CQG listing)
+                        For cqg_exec_<suffixNN> specify cme-futures, cbot-futures, nymex-futures or comex-futures
   --check-only          Only verify that publish target processes are stopped
   --skip-build          Reuse already-built release binaries
   -h, --help            Show this help
@@ -67,8 +68,8 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
-if [[ ! "$ENV_NAME" =~ ^(binance|okex|bybit|bitget)_exec_[a-z0-9][a-z0-9_-]*([0-9]{2})$ ]]; then
-  echo "[ERROR] env-name must match binance_exec_<suffixNN> or okex_exec_<suffixNN>: $ENV_NAME" >&2
+if [[ ! "$ENV_NAME" =~ ^(binance|okex|bybit|bitget|cqg)_exec_[a-z0-9][a-z0-9_-]*([0-9]{2})$ ]]; then
+  echo "[ERROR] env-name must match <exchange>_exec_<suffixNN>: $ENV_NAME" >&2
   exit 2
 fi
 INFERRED_EXCHANGE="${BASH_REMATCH[1]}"
@@ -78,6 +79,10 @@ if ((INSTANCE_INDEX < 1 || INSTANCE_INDEX > 99)); then
   echo "[ERROR] instance number must be 01..99: $ENV_NAME" >&2
   exit 2
 fi
+if [[ "$INFERRED_EXCHANGE" == cqg && -z "$VENUE" ]]; then
+  echo "[ERROR] a CQG environment requires an explicit listing venue" >&2
+  exit 2
+fi
 INFERRED_VENUE="${INFERRED_EXCHANGE}-futures"
 VENUE="${VENUE:-$INFERRED_VENUE}"
 case "$VENUE" in
@@ -85,6 +90,7 @@ case "$VENUE" in
   okex-futures) VENUE_EXCHANGE="okex" ;;
   bybit-futures) VENUE_EXCHANGE="bybit" ;;
   bitget-futures) VENUE_EXCHANGE="bitget" ;;
+  cme-futures|cbot-futures|nymex-futures|comex-futures) VENUE_EXCHANGE="cqg" ;;
   *) echo "[ERROR] unsupported venue: $VENUE" >&2; exit 2 ;;
 esac
 if [[ "$VENUE_EXCHANGE" != "$INFERRED_EXCHANGE" ]]; then
@@ -183,6 +189,9 @@ if [[ "$CHECK_ONLY" -eq 0 && "$SKIP_BUILD" -eq 0 ]]; then
       --bin exec-pre-trade \
       --bin trade_engine \
       --bin "$ACCOUNT_MONITOR_BIN"
+    if [[ "$EXCHANGE" == "cqg" ]]; then
+      cargo build --release -p mkt_signal --bin cqg_md
+    fi
     cargo build --release -p trade_signal --bin trade_signal
     cargo build --release -p viz_server --bin viz_server
     cargo build --release -p persist_manager --features runtime --bin persist_manager
@@ -218,6 +227,8 @@ target_executables=(
   "$target/okex_account_monitor"
   "$target/bybit_account_monitor"
   "$target/bitget_account_monitor"
+  "$target/cqg_account_monitor"
+  "$target/cqg_md"
   "$target/rapidx_account_monitor"
   "$target/viz_server"
   "$target/trade_engine"
@@ -229,7 +240,7 @@ found=0
 while read -r pid comm; do
   [[ -n "$pid" ]] || continue
   case "$comm" in
-    exec-pre-trade|trade_signal|account_monitor|*_account*|viz_server|trade_engine|persist_manager) ;;
+    exec-pre-trade|trade_signal|account_monitor|*_account*|viz_server|trade_engine|persist_manager|cqg_md) ;;
     *) continue ;;
   esac
   exe="$(readlink "/proc/$pid/exe" 2>/dev/null || true)"
@@ -384,6 +395,11 @@ DESTINATIONS=(
 )
 
 case "$EXCHANGE" in
+  cqg)
+    LOCAL_RELATIVE+=("target/release/cqg_md")
+    UPLOAD_NAMES+=("cqg_md")
+    DESTINATIONS+=("cqg_md")
+    ;;
   binance)
     LOCAL_RELATIVE+=(
       "scripts/binance_cancel_all_std_um_ws_orders.py"

@@ -1,4 +1,4 @@
-use anyhow::{Context, Result};
+use anyhow::{ensure, Context, Result};
 use bytes::{Buf, Bytes};
 use iceoryx2::port::publisher::Publisher;
 use iceoryx2::port::subscriber::Subscriber;
@@ -6,7 +6,10 @@ use iceoryx2::prelude::*;
 use iceoryx2::service::ipc;
 
 use crate::runtime_common::{build_service_name, SIGNAL_PAYLOAD};
-use persist_common::{FillLiquidity, OrderQueuePositionRecord, SIGNAL_BBO_BINARY_LEN};
+use persist_common::{
+    native_codec::uniform_order_ipc_tail, record_extension::RecordExtension, FillLiquidity,
+    OrderQueuePositionRecord, UNIFORM_ORDER_TAIL_BINARY_LEN,
+};
 
 const NODE_PREFIX: &str = "persist_record_";
 
@@ -84,14 +87,14 @@ pub(crate) fn create_sized_record_subscriber_with_max_publishers<const PAYLOAD: 
     Ok(subscriber)
 }
 
-pub fn trim_trade_update_payload(payload: &[u8]) -> Bytes {
-    let used = trade_update_used_len(payload).unwrap_or(payload.len());
-    Bytes::copy_from_slice(&payload[..used])
+pub fn trim_trade_update_payload(payload: &[u8]) -> Result<(Bytes, bool)> {
+    let (used, cqg) = trade_update_used_len(payload)?;
+    Ok((Bytes::copy_from_slice(&payload[..used]), cqg))
 }
 
-pub fn trim_order_update_payload(payload: &[u8]) -> Bytes {
-    let used = order_update_used_len(payload).unwrap_or(payload.len());
-    Bytes::copy_from_slice(&payload[..used])
+pub fn trim_order_update_payload(payload: &[u8]) -> Result<Bytes> {
+    let used = order_update_used_len(payload)?;
+    Ok(Bytes::copy_from_slice(&payload[..used]))
 }
 
 pub fn trim_order_queue_position_payload(payload: &[u8]) -> Option<Bytes> {
@@ -99,167 +102,85 @@ pub fn trim_order_queue_position_payload(payload: &[u8]) -> Option<Bytes> {
     Some(Bytes::copy_from_slice(&payload[..used]))
 }
 
-pub fn trim_uniform_order_payload(payload: &[u8]) -> Option<Bytes> {
-    let used = uniform_order_used_len(payload)?;
-    Some(Bytes::copy_from_slice(&payload[..used]))
+pub fn trim_uniform_order_payload(payload: &[u8]) -> Result<Bytes> {
+    let tail = uniform_order_ipc_tail(payload)?;
+    FillLiquidity::from_u8(tail[UNIFORM_ORDER_TAIL_BINARY_LEN - 1])
+        .context("invalid uniform fill role")?;
+    let used = extension_used_len(payload, &tail[UNIFORM_ORDER_TAIL_BINARY_LEN..])?;
+    Ok(Bytes::copy_from_slice(&payload[..used]))
 }
 
-fn trade_update_used_len(payload: &[u8]) -> Option<usize> {
-    // Format must match pre_trade::persist_channel::serialize_trade_update
-    let mut cursor = Bytes::copy_from_slice(payload);
-
-    skip_i64(&mut cursor)?; // recv_ts_us
-    skip_i64(&mut cursor)?; // event_time
-    skip_i64(&mut cursor)?; // trade_time
-    skip_string(&mut cursor)?; // symbol
-    skip_i64(&mut cursor)?; // order_id
-    skip_i64(&mut cursor)?; // client_order_id
-    skip_u8(&mut cursor)?; // side
-    skip_f64(&mut cursor)?; // price
-    skip_u8(&mut cursor)?; // is_maker
-    skip_u8(&mut cursor)?; // trading_venue
-    skip_f64(&mut cursor)?; // cumulative_filled_quantity
-
-    let has_status = read_u8(&mut cursor)?;
-    if has_status != 0 {
-        skip_u8(&mut cursor)?; // status
-    }
-
-    Some(payload.len().saturating_sub(cursor.remaining()))
+fn trade_update_used_len(payload: &[u8]) -> Result<(usize, bool)> {
+    // Receive, event and trade times, symbol, two IDs, side, price,
+    // maker flag, venue, cumulative quantity, and optional status.
+    let mut cursor = payload
+        .get(24..)
+        .context("truncated trade update timestamps")?;
+    skip_string(&mut cursor)?;
+    cursor = cursor
+        .get(16 + 1 + 8 + 1 + 1 + 8..)
+        .context("truncated trade update base")?;
+    let has_status = cursor.try_get_u8()?;
+    ensure!(
+        has_status <= 1,
+        "invalid trade update status flag {has_status}"
+    );
+    cursor = cursor
+        .get(usize::from(has_status)..)
+        .context("truncated trade update status")?;
+    let (used, extension) = parse_extension_and_padding(payload, cursor)?;
+    Ok((
+        used,
+        extension.is_some_and(|extension| extension.cqg.is_some()),
+    ))
 }
 
-fn order_update_used_len(payload: &[u8]) -> Option<usize> {
-    // Format must match pre_trade::persist_channel::serialize_order_update
-    let mut cursor = Bytes::copy_from_slice(payload);
-
-    skip_i64(&mut cursor)?; // recv_ts_us
-    skip_i64(&mut cursor)?; // event_time
-    skip_string(&mut cursor)?; // symbol
-    skip_i64(&mut cursor)?; // order_id
-    skip_i64(&mut cursor)?; // client_order_id
-    skip_opt_string(&mut cursor)?; // client_order_id_str
-    skip_u8(&mut cursor)?; // side
-    skip_u8(&mut cursor)?; // order_type
-    skip_u8(&mut cursor)?; // time_in_force
-    skip_f64(&mut cursor)?; // price
-    skip_f64(&mut cursor)?; // quantity
-    skip_f64(&mut cursor)?; // cumulative_filled_quantity
-    skip_u8(&mut cursor)?; // status
-    skip_string(&mut cursor)?; // raw_status
-    skip_u8(&mut cursor)?; // execution_type
-    skip_string(&mut cursor)?; // raw_execution_type
-    skip_u8(&mut cursor)?; // trading_venue
-
-    Some(payload.len().saturating_sub(cursor.remaining()))
+fn order_update_used_len(payload: &[u8]) -> Result<usize> {
+    // Receive and event times, symbol, two IDs, optional client order ID,
+    // side/type/TIF, three f64s, status, raw status, exec type, raw exec type, venue.
+    let mut cursor = payload
+        .get(16..)
+        .context("truncated order update timestamps")?;
+    skip_string(&mut cursor)?;
+    cursor = cursor.get(16..).context("truncated order update IDs")?;
+    let has_client_order_id = cursor.try_get_u8()?;
+    ensure!(
+        has_client_order_id <= 1,
+        "invalid order update client ID flag {has_client_order_id}"
+    );
+    if has_client_order_id == 1 {
+        skip_string(&mut cursor)?;
+    }
+    cursor = cursor
+        .get(3 + 24 + 1..)
+        .context("truncated order update base")?;
+    skip_string(&mut cursor)?;
+    cursor.try_get_u8()?;
+    skip_string(&mut cursor)?;
+    cursor.try_get_u8()?;
+    extension_used_len(payload, cursor)
 }
 
-fn uniform_order_used_len(payload: &[u8]) -> Option<usize> {
-    // Format must match pre_trade::persist_channel::serialize_uniform_order
-    let mut cursor = Bytes::copy_from_slice(payload);
-
-    skip_i64(&mut cursor)?; // recv_ts_us
-
-    let symbol_len = read_u16(&mut cursor)? as usize;
-    if cursor.remaining() < symbol_len {
-        return None;
-    }
-    cursor.advance(symbol_len);
-
-    skip_i64(&mut cursor)?; // create_ts
-    skip_i64(&mut cursor)?; // update_ts
-    skip_i64(&mut cursor)?; // signal_ts
-    skip_i64(&mut cursor)?; // submit_ts
-    skip_i64(&mut cursor)?; // local_ts
-    skip_i64(&mut cursor)?; // mkt_ts
-
-    skip_i64(&mut cursor)?; // client_order_id
-
-    skip_u8(&mut cursor)?; // venue
-    skip_u8(&mut cursor)?; // ttype
-    skip_u8(&mut cursor)?; // side
-
-    skip_f64(&mut cursor)?; // price
-    skip_f64(&mut cursor)?; // price_offset
-    skip_f64(&mut cursor)?; // amount_init
-    skip_f64(&mut cursor)?; // amount_update
-
-    skip_u8(&mut cursor)?; // status
-
-    let from_key_len = read_u32(&mut cursor)? as usize;
-    if cursor.remaining() < from_key_len {
-        return None;
-    }
-    cursor.advance(from_key_len);
-
-    if cursor.remaining() < SIGNAL_BBO_BINARY_LEN {
-        return None;
-    }
-    cursor.advance(SIGNAL_BBO_BINARY_LEN);
-    FillLiquidity::from_u8(read_u8(&mut cursor)?)?;
-
-    Some(payload.len().saturating_sub(cursor.remaining()))
+fn extension_used_len(payload: &[u8], tail: &[u8]) -> Result<usize> {
+    Ok(parse_extension_and_padding(payload, tail)?.0)
 }
 
-fn skip_string(cursor: &mut Bytes) -> Option<()> {
-    let len = read_u32(cursor)? as usize;
-    if cursor.remaining() < len {
-        return None;
-    }
-    cursor.advance(len);
-    Some(())
+fn parse_extension_and_padding(
+    payload: &[u8],
+    mut tail: &[u8],
+) -> Result<(usize, Option<RecordExtension>)> {
+    let extension = RecordExtension::read(&mut tail).context("invalid IPC record extension")?;
+    ensure!(
+        tail.iter().all(|byte| *byte == 0),
+        "nonzero IPC record padding"
+    );
+    Ok((payload.len() - tail.len(), extension))
 }
 
-fn skip_opt_string(cursor: &mut Bytes) -> Option<()> {
-    let flag = read_u8(cursor)?;
-    if flag == 0 {
-        return Some(());
-    }
-    skip_string(cursor)
-}
-
-fn skip_i64(cursor: &mut Bytes) -> Option<()> {
-    if cursor.remaining() < 8 {
-        return None;
-    }
-    cursor.advance(8);
-    Some(())
-}
-
-fn skip_f64(cursor: &mut Bytes) -> Option<()> {
-    if cursor.remaining() < 8 {
-        return None;
-    }
-    cursor.advance(8);
-    Some(())
-}
-
-fn skip_u8(cursor: &mut Bytes) -> Option<()> {
-    if cursor.remaining() < 1 {
-        return None;
-    }
-    cursor.advance(1);
-    Some(())
-}
-
-fn read_u8(cursor: &mut Bytes) -> Option<u8> {
-    if cursor.remaining() < 1 {
-        return None;
-    }
-    Some(cursor.get_u8())
-}
-
-fn read_u32(cursor: &mut Bytes) -> Option<u32> {
-    if cursor.remaining() < 4 {
-        return None;
-    }
-    Some(cursor.get_u32_le())
-}
-
-fn read_u16(cursor: &mut Bytes) -> Option<u16> {
-    if cursor.remaining() < 2 {
-        return None;
-    }
-    Some(cursor.get_u16_le())
+fn skip_string(cursor: &mut &[u8]) -> Result<()> {
+    let len = cursor.try_get_u32_le()? as usize;
+    *cursor = cursor.get(len..).context("truncated IPC record string")?;
+    Ok(())
 }
 
 fn sanitize_suffix(raw: &str) -> std::borrow::Cow<'_, str> {
@@ -281,7 +202,7 @@ fn is_valid_node_char(c: char) -> bool {
 mod tests {
     use super::*;
     use bytes::{BufMut, BytesMut};
-    use persist_common::OrderQueuePositionAction;
+    use persist_common::{OrderQueuePositionAction, SIGNAL_BBO_BINARY_LEN};
 
     #[test]
     fn order_queue_position_trim_drops_fixed_payload_padding() {
@@ -332,7 +253,7 @@ mod tests {
     }
 
     #[test]
-    fn uniform_trim_keeps_fixed_signal_bbo_and_drops_padding() {
+    fn phase_6a_uniform_trim_keeps_fixed_signal_bbo_and_drops_padding() {
         let expected = uniform_payload();
         let mut padded = expected.clone();
         padded.extend_from_slice(&[0; 32]);
@@ -342,17 +263,34 @@ mod tests {
     }
 
     #[test]
-    fn uniform_trim_rejects_missing_signal_bbo_bytes() {
+    fn phase_6a_uniform_trim_rejects_missing_signal_bbo_bytes() {
         let mut payload = uniform_payload();
         payload.pop();
-        assert!(trim_uniform_order_payload(&payload).is_none());
+        assert!(trim_uniform_order_payload(&payload).is_err());
     }
 
     #[test]
-    fn uniform_trim_rejects_invalid_fill_role() {
+    fn phase_6a_uniform_trim_rejects_invalid_fill_role() {
         let mut payload = uniform_payload();
         *payload.last_mut().unwrap() = 3;
         payload.extend_from_slice(&[0; 32]);
-        assert!(trim_uniform_order_payload(&payload).is_none());
+        assert!(trim_uniform_order_payload(&payload).is_err());
+    }
+
+    #[test]
+    fn phase_6a_order_trim_preserves_extension_or_rejects_corruption() {
+        let mut payload = vec![0; 16 + 4 + 16 + 1 + 3 + 24 + 1 + 4 + 1 + 4 + 1];
+        let mut section = persist_common::record_extension::CqgExtension::default();
+        section.exec_order_id = Some("合约\0ID".into());
+        let extension = RecordExtension::with_cqg(section);
+        extension.as_ref().write(&mut payload);
+        let mut padded = [0; SIGNAL_PAYLOAD];
+        padded[..payload.len()].copy_from_slice(&payload);
+        assert_eq!(
+            trim_order_update_payload(&padded).unwrap().as_ref(),
+            payload
+        );
+        padded[payload.len() - 1] ^= 1;
+        assert!(trim_order_update_payload(&padded).is_err());
     }
 }

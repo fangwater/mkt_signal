@@ -181,7 +181,7 @@ impl DepthPubGeneralRunner {
                 );
             }
             let app = Rc::new(RefCell::new(SnapshotFeedApp::new(venue)?));
-            ws_keepalive.push(spawn_snapshot_ws(venue, &config, symbols, app.clone()));
+            ws_keepalive.push(spawn_snapshot_ws(venue, &config, symbols, app.clone())?);
             snapshots.push(app);
         }
 
@@ -222,7 +222,7 @@ fn spawn_snapshot_ws(
     config: &Config,
     symbols: Vec<String>,
     app: Rc<RefCell<SnapshotFeedApp>>,
-) -> watch::Sender<bool> {
+) -> Result<watch::Sender<bool>> {
     let local_ip = config.primary_local_ip.clone();
     let (url, headers, subscribe_msgs, keepalive, label, handler) = match venue {
         TradingVenue::BinanceMargin
@@ -234,7 +234,7 @@ fn spawn_snapshot_ws(
         TradingVenue::GateMargin | TradingVenue::GateFutures => {
             spawn_gate_params(venue, &symbols, app)
         }
-        other => unreachable!("snapshot feed on {other:?}"),
+        other => anyhow::bail!("unsupported snapshot feed venue {other:?}"),
     };
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     tokio::task::spawn_local(run_public_ws(
@@ -253,7 +253,7 @@ fn spawn_snapshot_ws(
         handler,
         shutdown_rx,
     ));
-    shutdown_tx
+    Ok(shutdown_tx)
 }
 
 fn spawn_binance_params(

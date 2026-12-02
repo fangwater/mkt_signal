@@ -1,0 +1,134 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>CQG Exec 执行监控</title>
+<style>
+:root{color-scheme:light dark;font-family:system-ui,sans-serif;background:Canvas;color:CanvasText}
+body{margin:0 auto;padding:2rem 1rem;max-width:90rem}
+h1{margin:0;font-size:1.65rem} h2{font-size:1.2rem;margin:0 0 .6rem}
+section{margin-top:1.5rem} .muted{color:GrayText} .table{overflow:auto}
+table{width:100%;border-collapse:collapse;font-variant-numeric:tabular-nums}
+td,th{padding:.6rem;text-align:left;border-bottom:1px solid GrayText;vertical-align:top}
+summary{cursor:pointer} p{margin:.4rem 0} .mono{font-family:ui-monospace,monospace}
+#funds,#risk{display:flex;flex-wrap:wrap;gap:.45rem 1.3rem}
+</style>
+</head>
+<body>
+<header>
+<h1>CQG Exec 执行监控 <span id="venue" class="muted"></span></h1>
+<p id="status" role="status">等待观察源</p>
+<p id="streams" class="muted"></p>
+</header>
+<section aria-labelledby="funds-title">
+<h2 id="funds-title">原币资金 <span id="currency" class="muted"></span></h2>
+<p id="funds-state" class="muted"></p>
+<div id="funds"></div>
+</section>
+<section aria-labelledby="risk-title"><h2 id="risk-title">USD 风险</h2><div id="risk">—</div></section>
+<section aria-labelledby="positions-title">
+<h2 id="positions-title">交割月合约</h2>
+<p id="coverage" class="muted"></p>
+<div class="table"><table>
+<thead><tr><th>合约 / 报价币</th><th>目标 / 净仓（张）</th><th>市场允许动作</th><th>行情链路 / BBO</th><th>对账 / 决策</th><th>账本与订单</th></tr></thead>
+<tbody id="contracts"></tbody>
+</table></div>
+</section>
+<script>
+const el = id => document.getElementById(id);
+const stateLabel = {unknown:'未知',loading:'恢复中',ready:'就绪',stale:'已失效',observed:'已收到',absent:'无资金快照'};
+const reconcileLabel = {
+  awaiting_streams:'等待订单流',awaiting_position:'等待仓位',awaiting_baseline:'等待账本基线',
+  awaiting_order_facts:'等待订单事实',awaiting_position_update:'等待仓位更新',mismatch:'账本与柜台不一致',
+  ledger_fault:'账本故障',reconciled:'已对账'
+};
+const fundNames = {4:'资金币种',6:'总保证金',7:'持仓保证金',8:'可用资金',9:'持仓浮盈',15:'当前余额',40:'现金储备'};
+const amount = new Intl.NumberFormat('zh-CN',{maximumFractionDigits:6});
+const fmt = value => value == null ? '—' : amount.format(value);
+const time = us => us == null ? '—' : new Date(us / 1000).toLocaleTimeString();
+const text = (tag, content) => Object.assign(document.createElement(tag), {textContent:content});
+const expanded = new Set();
+let frame;
+let connected = false;
+
+function actions(market) {
+  if (!market) return '未知';
+  return [[1,'下单'],[2,'撤单'],[4,'改单'],[8,'撮合']]
+    .map(([bit,label]) => label + ((market.actions_known & bit) === 0 ? '未知' : (market.actions_allowed & bit) ? '允许' : '禁止')).join(' · ');
+}
+
+function render() {
+  const entry = frame?.entry;
+  const now = Date.now();
+  const live = connected && frame?.source_state === 'live' && now - frame.ts_ms <= frame.stale_after_ms;
+  el('status').textContent = !connected ? 'WebSocket 已断开' : live ? '观察源在线' : entry ? '观察源已失效' : '等待观察源';
+  if (!entry) return;
+  el('venue').textContent = frame.venue;
+  const {state,risk} = entry;
+  el('streams').textContent = [
+    '订单流 ' + stateLabel[live ? state.orders_stream.state : 'stale'] + ' · 代次 ' + state.orders_stream.generation,
+    '持仓流 ' + stateLabel[live ? state.positions_stream.state : 'stale'] + ' · 代次 ' + state.positions_stream.generation,
+    '采集 ' + time(entry.observed_us)
+  ].join('　');
+  el('currency').textContent = risk.funds_currency ?? '币种未知';
+  el('funds-state').textContent = stateLabel[live ? risk.funds_state : 'stale'] + ' · ' + time(risk.funds_observed_us)
+    + (risk.funds_fields_truncated ? ' · 部分字段省略' : '');
+  el('funds').replaceChildren(...(live ? Object.entries(risk.funds_fields)
+    .map(([id,f]) => text('span', (fundNames[id] ?? '字段 ' + id) + ' ' +
+      ({value:fmt(f.value),cleared:'已清除',failed:'计算失败'}[f.state]))) : []));
+  el('risk').replaceChildren(...[
+    ['可用资金',risk.usd_purchasing_power],['多头名义',risk.long_notional_usdt],
+    ['空头名义',risk.short_notional_usdt],['净名义',risk.net_notional_usdt],['总名义',risk.gross_notional_usdt]
+  ].map(([label,value]) => text('span', label + ' ' + fmt(live ? value : null))));
+  el('coverage').textContent = state.contracts_truncated ? '观察快照超过容量，部分合约或订单省略。' : '';
+  el('contracts').replaceChildren(...state.contracts.map(row => {
+    const tr = document.createElement('tr');
+    const p = row.position;
+    const market = row.market;
+    const tradeable = live && market?.liveness_deadline_us != null && now * 1000 <= market.liveness_deadline_us;
+    const age = market?.liveness_age_ms == null ? '未知' : Math.max(0, now - frame.ts_ms + market.liveness_age_ms) + ' ms';
+    const net = !live || p.state === 'stale' ? '已失效' : p.state === 'unknown' ? '未知' : p.net_contracts === 0 ? '0（确认零仓）' : String(p.net_contracts);
+    const marketState = !live ? '已失效' : !market ? '未知' : tradeable ? actions(market) : '链路已过期 · ' + actions(market);
+    const decision = text('td',live ? reconcileLabel[row.reconciliation] : '已失效');
+    if (row.decision_reason) decision.append(text('p', row.decision_reason + ' · ' + time(row.decision_us)));
+    if (live && (row.place_backoff_ms || row.cancel_backoff_ms)) {
+      const elapsed = Math.max(0, now - frame.ts_ms);
+      decision.append(text('p', '下单 / 撤单退避 ' + Math.max(0,row.place_backoff_ms-elapsed) + ' / ' + Math.max(0,row.cancel_backoff_ms-elapsed) + ' ms'));
+    }
+    const detail = document.createElement('details');
+    detail.open = expanded.has(row.symbol);
+    detail.addEventListener('toggle',() => detail.open ? expanded.add(row.symbol) : expanded.delete(row.symbol));
+    detail.append(text('summary', row.strategies.length + ' 策略 · ' + row.orders.length + ' 订单'));
+    for (const strategy of row.strategies) {
+      detail.append(text('p', strategy.strategy + ' · 目标 ' + (strategy.target_contracts ?? '—') + ' · 账本 ' + strategy.ledger_contracts));
+    }
+    detail.append(text('p', '__unallocated__ · 账本 ' + row.unallocated_contracts));
+    for (const order of row.orders) {
+      detail.append(text('p', '#' + (order.client_id ?? order.public_id) + ' · ' + order.side + ' · ' + order.potential_contracts + ' 张 · ' +
+        order.status + (order.unconfirmed ? ' · 未确认' : '')));
+    }
+    if (row.strategies_truncated || row.orders_truncated) detail.append(text('p','部分策略或订单省略'));
+    const detailsCell = document.createElement('td');
+    detailsCell.append(detail);
+    tr.append(text('td',row.symbol + ' / ' + (row.quote_currency ?? '未知')),text('td',(row.target_contracts ?? '—') + ' / ' + net),
+      text('td',marketState),text('td',age + ' · ' + (tradeable && market.bbo_usable ? '可用' : '不可用')),decision,detailsCell);
+    return tr;
+  }));
+}
+
+const wsPath = new URLSearchParams(location.search).get('ws') || '/ws';
+function connect() {
+  const ws = new WebSocket(new URL(wsPath, location.origin.replace(/^http/,'ws')));
+  ws.onopen = () => { connected = true; render(); };
+  ws.onmessage = event => {
+    const next = JSON.parse(event.data);
+    if (next.type === 'exec_cqg_observation') { frame = next; render(); }
+  };
+  ws.onclose = () => { connected = false; render(); setTimeout(connect, 1000); };
+}
+connect();
+setInterval(render,1000);
+</script>
+</body>
+</html>

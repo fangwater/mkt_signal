@@ -2223,6 +2223,8 @@ fn log_parsed_event(msg: &Bytes) {
         | BasicAccountEventType::HyperliquidTwapHistory
         | BasicAccountEventType::HyperliquidNativeEvent
         | BasicAccountEventType::ExternalFuturesFill
+        | BasicAccountEventType::CqgOrderRecovery
+        | BasicAccountEventType::CqgAccount
         | BasicAccountEventType::RapidXFinancial => {}
         BasicAccountEventType::Error => {}
     }
@@ -2293,6 +2295,8 @@ impl AccountEventDeduper {
             | BasicAccountEventType::HyperliquidTwapHistory
             | BasicAccountEventType::HyperliquidNativeEvent
             | BasicAccountEventType::ExternalFuturesFill
+            | BasicAccountEventType::CqgOrderRecovery
+            | BasicAccountEventType::CqgAccount
             | BasicAccountEventType::RapidXFinancial => return true,
             BasicAccountEventType::Error => return true,
         };

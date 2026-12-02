@@ -255,12 +255,126 @@ pub fn cross_family_unexecuted_targets(
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct ExecPositionLedger {
+pub(crate) struct ExecPositionLedger {
     version: u32,
     pub(super) updated_at_us: i64,
     pub(super) positions: BTreeMap<String, BTreeMap<String, f64>>,
     #[serde(default)]
     pub(super) inverse_notionals: BTreeMap<String, BTreeMap<String, f64>>,
+}
+
+pub(crate) use cn_futures_target::ledger::UNALLOCATED as CQG_UNALLOCATED;
+pub(crate) const CQG_MAX_CONTRACTS: i64 = 1 << 53;
+
+pub(crate) fn cqg_whole_contracts(qty: f64) -> Option<i64> {
+    (qty.fract() == 0.0 && qty.abs() <= CQG_MAX_CONTRACTS as f64).then_some(qty as i64)
+}
+
+/// An integer partition of the account position for one native month.
+#[derive(Clone, Default)]
+pub(crate) struct CqgContractLedger(BTreeMap<String, i64>);
+
+impl CqgContractLedger {
+    pub(crate) fn net(&self) -> i128 {
+        self.0.values().map(|&qty| i128::from(qty)).sum()
+    }
+
+    pub(crate) fn positions(&self) -> &BTreeMap<String, i64> {
+        &self.0
+    }
+
+    pub(crate) fn reconcile(&mut self, net: i64) -> Result<()> {
+        let delta = i64::try_from(i128::from(net) - self.net())?;
+        self.apply(&[(CQG_UNALLOCATED.to_owned(), delta)])
+    }
+
+    pub(crate) fn apply(&mut self, changes: &[(String, i64)]) -> Result<()> {
+        let mut positions = self.0.clone();
+        for (name, delta) in changes {
+            let qty = positions.entry(name.clone()).or_default();
+            *qty = qty.checked_add(*delta).context("CQG position overflow")?;
+            anyhow::ensure!(
+                qty.unsigned_abs() <= CQG_MAX_CONTRACTS as u64,
+                "CQG position exceeds exact range"
+            );
+        }
+        positions.retain(|_, qty| *qty != 0);
+        self.0 = positions;
+        Ok(())
+    }
+
+    fn native(&self, symbol: &str) -> Result<(cn_futures_target::ledger::Ledger, i64)> {
+        // The shared ledger sums its named holdings in i64. Leave room
+        // for the account net and one full exact CQG quantity.
+        let named: BTreeMap<_, _> = self
+            .0
+            .iter()
+            .filter(|(name, _)| name.as_str() != CQG_UNALLOCATED)
+            .map(|(name, &qty)| (name.clone(), qty))
+            .collect();
+        let magnitude = named
+            .values()
+            .map(|qty| i128::from(qty.abs()))
+            .sum::<i128>();
+        anyhow::ensure!(
+            magnitude <= i128::from(i64::MAX - 2 * CQG_MAX_CONTRACTS),
+            "CQG named ledger exceeds shared integer range"
+        );
+        let net = i64::try_from(self.net())?;
+        anyhow::ensure!(
+            net.unsigned_abs() <= CQG_MAX_CONTRACTS as u64,
+            "CQG account net exceeds exact range"
+        );
+        Ok((
+            cn_futures_target::ledger::Ledger::from_rows([(symbol.to_owned(), named)])?,
+            net,
+        ))
+    }
+
+    pub(crate) fn allocate(
+        &mut self,
+        symbol: &str,
+        signed: i64,
+        targets: &[(String, i64)],
+    ) -> Result<Vec<(String, i64)>> {
+        let (mut ledger, _) = self.native(symbol)?;
+        let changes: Vec<_> = ledger
+            .allocate_fill(symbol, targets, signed)
+            .into_iter()
+            .collect();
+        self.apply(&changes)?;
+        Ok(changes)
+    }
+
+    pub(crate) fn cross(
+        &mut self,
+        symbol: &str,
+        targets: &[(String, i64)],
+    ) -> Result<Vec<cn_futures_target::ledger::Transfer>> {
+        let (mut ledger, net) = self.native(symbol)?;
+        if !ledger.needs_cross(symbol, targets, net) {
+            return Ok(Vec::new());
+        }
+        let transfers = ledger.cross(symbol, targets, net);
+        let mut row = ledger.row(symbol);
+        let unallocated = i64::try_from(
+            i128::from(net) - row.values().map(|&qty| i128::from(qty)).sum::<i128>(),
+        )?;
+        anyhow::ensure!(
+            unallocated.unsigned_abs() <= CQG_MAX_CONTRACTS as u64,
+            "CQG remainder exceeds exact range"
+        );
+        if unallocated != 0 {
+            row.insert(CQG_UNALLOCATED.to_owned(), unallocated);
+        }
+        self.0 = row;
+        Ok(transfers)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn lots(&self, strategy: &str) -> i64 {
+        self.0.get(strategy).copied().unwrap_or(0)
+    }
 }
 
 impl ExecPositionLedger {
@@ -406,6 +520,45 @@ impl ExecPositionLedger {
     pub(super) fn remove_strategy(&mut self, strategy_name: &str) {
         self.positions.remove(strategy_name);
         self.inverse_notionals.remove(strategy_name);
+    }
+
+    pub(crate) fn into_cqg(
+        self,
+        venue: TradingVenue,
+    ) -> Result<BTreeMap<String, CqgContractLedger>> {
+        anyhow::ensure!(
+            self.version == POSITION_LEDGER_VERSION && self.inverse_notionals.is_empty(),
+            "invalid CQG Exec position ledger"
+        );
+        let mut contracts = BTreeMap::<String, CqgContractLedger>::new();
+        for (name, positions) in self.positions {
+            if name != CQG_UNALLOCATED {
+                super::batch_exec_config::validate_config_strategy_name(&name)?;
+            }
+            for (symbol, qty) in positions {
+                cqg::contract::ContractKey::new(venue, &symbol)?;
+                let qty = cqg_whole_contracts(qty).context("invalid CQG ledger quantity")?;
+                contracts
+                    .entry(symbol)
+                    .or_default()
+                    .apply(&[(name.clone(), qty)])?;
+            }
+        }
+        Ok(contracts)
+    }
+
+    pub(crate) fn from_cqg<'a>(
+        contracts: impl Iterator<Item = (&'a str, &'a CqgContractLedger)>,
+        now: i64,
+    ) -> Self {
+        let mut ledger = Self::empty();
+        ledger.updated_at_us = now;
+        for (symbol, contract) in contracts {
+            for (name, &qty) in &contract.0 {
+                ledger.set(name, symbol, qty as f64);
+            }
+        }
+        ledger
     }
 }
 

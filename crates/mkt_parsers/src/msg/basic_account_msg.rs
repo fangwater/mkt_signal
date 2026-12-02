@@ -47,6 +47,9 @@ pub enum BasicAccountEventType {
     ExternalFuturesFill = 4019,
     /// RapidX live financial readiness, frozen margin and durable-delivery backlog (JSON).
     RapidXFinancial = 4020,
+    CqgOrderRecovery = 4021,
+    /// CQG positions and account summary with independent snapshot boundaries.
+    CqgAccount = 4022,
     /// 错误
     Error = 4999,
 }
@@ -1782,6 +1785,8 @@ pub fn get_basic_event_type(data: &[u8]) -> BasicAccountEventType {
         4018 => BasicAccountEventType::HyperliquidNativeEvent,
         4019 => BasicAccountEventType::ExternalFuturesFill,
         4020 => BasicAccountEventType::RapidXFinancial,
+        4021 => BasicAccountEventType::CqgOrderRecovery,
+        4022 => BasicAccountEventType::CqgAccount,
         _ => BasicAccountEventType::Error,
     }
 }

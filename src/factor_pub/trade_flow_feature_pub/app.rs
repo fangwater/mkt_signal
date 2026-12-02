@@ -41,8 +41,8 @@ const MAX_DEPTH_LEVELS_CACHE: usize = 20;
 const APPENDED_DEPTH_DIM: usize = MAX_DEPTH_LEVELS_CACHE * 4;
 const DEFAULT_BAR_CLOSE_DELAY_MS: i64 = 100;
 
-fn bar_close_delay_ms(venue: TradingVenue) -> i64 {
-    match venue {
+fn bar_close_delay_ms(venue: TradingVenue) -> Result<i64> {
+    Ok(match venue {
         TradingVenue::BinanceMargin
         | TradingVenue::BinanceFutures
         | TradingVenue::BinanceCoinFutures => 3,
@@ -59,7 +59,11 @@ fn bar_close_delay_ms(venue: TradingVenue) -> i64 {
         | TradingVenue::HyperliquidMargin
         | TradingVenue::HyperliquidFutures
         | order_common::domestic_venues!() => DEFAULT_BAR_CLOSE_DELAY_MS,
-    }
+        TradingVenue::CmeFutures
+        | TradingVenue::CbotFutures
+        | TradingVenue::NymexFutures
+        | TradingVenue::ComexFutures => anyhow::bail!("CQG trade flow factors are not implemented"),
+    })
 }
 #[derive(Debug, Clone)]
 struct RlReturnVolatilityRuntimeConfig {
@@ -850,6 +854,7 @@ impl TradeFlowFeaturePubApp {
         venue_u8: u8,
         venue: TradingVenue,
     ) -> Result<Self> {
+        let bar_close_delay_ms = bar_close_delay_ms(venue)?;
         let config = TradeFlowFeaturePubConfig::load(config_path)?;
         let depth_channel = DepthChannel::from_cfg(config.data_source.depth_channel.as_str())?;
         let rl_config = RlReturnVolatilityRuntimeConfig::from_config(&config.rl_factor)?;
@@ -882,7 +887,6 @@ impl TradeFlowFeaturePubApp {
         let threshold_store = AmountThresholdRedisStore::new(fixed_redis_settings())?;
         let threshold_reload_interval = Duration::from_secs(config.runtime.threshold_reload_secs);
         let heartbeat_symbol = normalize_symbol_for_venue("BTCUSDT", venue);
-        let bar_close_delay_ms = bar_close_delay_ms(venue);
 
         let mut app = Self {
             venue_slug: venue_slug.to_string(),
@@ -1684,13 +1688,13 @@ mod symbol_state_tests {
 
     #[test]
     fn bar_close_delay_is_selected_by_venue() {
-        assert_eq!(bar_close_delay_ms(TradingVenue::BinanceFutures), 3);
-        assert_eq!(bar_close_delay_ms(TradingVenue::BinanceMargin), 3);
-        assert_eq!(bar_close_delay_ms(TradingVenue::GateFutures), 5);
-        assert_eq!(bar_close_delay_ms(TradingVenue::BybitFutures), 5);
-        assert_eq!(bar_close_delay_ms(TradingVenue::BitgetFutures), 10);
-        assert_eq!(bar_close_delay_ms(TradingVenue::OkexFutures), 3);
-        assert_eq!(bar_close_delay_ms(TradingVenue::AsterFutures), 100);
+        assert_eq!(bar_close_delay_ms(TradingVenue::BinanceFutures).unwrap(), 3);
+        assert_eq!(bar_close_delay_ms(TradingVenue::BinanceMargin).unwrap(), 3);
+        assert_eq!(bar_close_delay_ms(TradingVenue::GateFutures).unwrap(), 5);
+        assert_eq!(bar_close_delay_ms(TradingVenue::BybitFutures).unwrap(), 5);
+        assert_eq!(bar_close_delay_ms(TradingVenue::BitgetFutures).unwrap(), 10);
+        assert_eq!(bar_close_delay_ms(TradingVenue::OkexFutures).unwrap(), 3);
+        assert_eq!(bar_close_delay_ms(TradingVenue::AsterFutures).unwrap(), 100);
     }
 
     #[test]
@@ -1809,6 +1813,15 @@ mod parser_tests {
         assert_eq!(snapshot.best_bid_price, 0.0);
         assert_eq!(snapshot.best_ask_price, 101.0);
     }
+}
+
+#[cfg(test)]
+pub(crate) fn decode_depth25_for_test(
+    data: &[u8],
+    venue: TradingVenue,
+) -> Option<(String, f64, f64)> {
+    parse_depth_snapshot(data, DepthChannel::Depth25, venue)
+        .map(|(symbol, depth)| (symbol, depth.best_bid_price, depth.best_ask_price))
 }
 
 fn parse_depth_snapshot(

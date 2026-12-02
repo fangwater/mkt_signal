@@ -45,6 +45,7 @@ pub fn construct_connection_with_ip(
             gate_is_futures,
         ))),
         Exchange::Hyperliquid => Ok(Box::new(HyperliquidConnection::new(base_connection))),
+        Exchange::Cqg => anyhow::bail!("CQG market-data connection is not implemented"),
     }
 }
 
@@ -88,5 +89,6 @@ pub fn construct_connection(
             gate_is_futures,
         ))),
         Exchange::Hyperliquid => Ok(Box::new(HyperliquidConnection::new(base_connection))),
+        Exchange::Cqg => anyhow::bail!("CQG market-data connection is not implemented"),
     }
 }

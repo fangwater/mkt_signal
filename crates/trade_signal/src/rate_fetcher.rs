@@ -461,8 +461,8 @@ impl RateFetcher {
         ))
     }
 
-    fn exchange_from_venue(venue: TradingVenue) -> Exchange {
-        match venue {
+    fn exchange_from_venue(venue: TradingVenue) -> Result<Exchange> {
+        Ok(match venue {
             TradingVenue::BinanceMargin
             | TradingVenue::BinanceFutures
             | TradingVenue::BinanceCoinFutures => Exchange::Binance,
@@ -476,10 +476,16 @@ impl RateFetcher {
                 Exchange::Hyperliquid
             }
             TradingVenue::AsterMargin | TradingVenue::AsterFutures => Exchange::Aster,
+            TradingVenue::CmeFutures
+            | TradingVenue::CbotFutures
+            | TradingVenue::NymexFutures
+            | TradingVenue::ComexFutures => {
+                anyhow::bail!("CQG has no crypto funding or lending rates");
+            }
             order_common::domestic_venues!() => {
                 unreachable!("domestic futures have no crypto funding or lending rates")
             }
-        }
+        })
     }
 
     fn required_env(name: &str, exchange: &str) -> Result<String> {
@@ -498,6 +504,9 @@ impl RateFetcher {
 
     /// 根据 Exchange 初始化对应的费率拉取任务
     pub fn init(exchange: Exchange) -> Result<()> {
+        if exchange == Exchange::Cqg {
+            anyhow::bail!("CQG has no crypto funding or lending rates");
+        }
         Self::ensure_initialized()?;
 
         let is_first_init = Self::with_inner_mut(|inner| inner.started_exchanges.insert(exchange));
@@ -577,6 +586,7 @@ impl RateFetcher {
                 });
                 info!("RateFetcher: Hyperliquid initialized (fetch task not enabled)");
             }
+            Exchange::Cqg => anyhow::bail!("CQG has no crypto funding or lending rates"),
             Exchange::Aster => {
                 Self::with_inner_mut(|inner| {
                     inner
@@ -592,8 +602,8 @@ impl RateFetcher {
     }
 
     pub fn init_for_venues(open_venue: TradingVenue, hedge_venue: TradingVenue) -> Result<()> {
-        let open_exchange = Self::exchange_from_venue(open_venue);
-        let hedge_exchange = Self::exchange_from_venue(hedge_venue);
+        let open_exchange = Self::exchange_from_venue(open_venue)?;
+        let hedge_exchange = Self::exchange_from_venue(hedge_venue)?;
 
         let venues = [open_venue, hedge_venue];
         let has_binance = venues.iter().any(|venue| {

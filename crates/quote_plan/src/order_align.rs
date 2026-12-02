@@ -1,20 +1,18 @@
 use crate::common::{
-    align_price_ceil, align_price_floor, is_futures_venue,
-    min_qty_symbol_key as common_min_qty_symbol_key, venue_qty_is_contracts, MinQtyLookup, Venue,
+    align_price_ceil, align_price_floor, is_futures_venue, venue_qty_is_contracts, MinQtyLookup,
+    Venue,
 };
+use order_common::TradingVenue;
 
-pub fn min_qty_symbol_key<V>(venue: V, symbol: &str) -> String
-where
-    V: Into<Venue>,
-{
-    common_min_qty_symbol_key(venue.into(), symbol)
+pub fn min_qty_symbol_key<V: Into<TradingVenue>>(venue: V, symbol: &str) -> String {
+    Venue::try_from(venue.into()).map_or_else(
+        |_| symbol.to_owned(),
+        |venue| crate::common::min_qty_symbol_key(venue, symbol),
+    )
 }
 
-pub fn ensure_supported_mm_open_venue<V>(_venue: V) -> Result<(), String>
-where
-    V: Into<Venue>,
-{
-    Ok(())
+pub fn ensure_supported_mm_open_venue<V: Into<TradingVenue>>(venue: V) -> Result<(), String> {
+    Venue::try_from(venue.into()).map(|_| ())
 }
 
 pub fn contract_qty_multiplier<T, V>(
@@ -25,9 +23,9 @@ pub fn contract_qty_multiplier<T, V>(
 ) -> Option<f64>
 where
     T: MinQtyLookup + ?Sized,
-    V: Into<Venue>,
+    V: Into<TradingVenue>,
 {
-    match venue.into() {
+    match Venue::try_from(venue.into()).ok()? {
         Venue::BinanceFutures => Some(1.0),
         Venue::BinanceCoinFutures | Venue::BitgetCoinFutures => table
             .contract_multiplier_opt(symbol_key)
@@ -132,9 +130,9 @@ pub fn align_order_for_venue<T, V>(
 ) -> Result<(f64, f64), String>
 where
     T: MinQtyLookup + ?Sized,
-    V: Into<Venue> + Copy,
+    V: Into<TradingVenue> + Copy,
 {
-    let venue_qp = venue.into();
+    let venue_qp = Venue::try_from(venue.into())?;
     let enforce_min_notional = is_futures_venue(venue_qp);
     let raw_qty = if venue_qty_is_contracts(venue_qp) {
         let contract_size = contract_qty_multiplier(table, venue_qp, symbol_key, raw_price)

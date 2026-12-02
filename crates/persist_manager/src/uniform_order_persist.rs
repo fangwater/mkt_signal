@@ -82,18 +82,23 @@ impl UniformOrderPersistor {
             match self.subscriber.receive() {
                 Ok(Some(sample)) => {
                     stats.record_received();
-                    let Some(payload) = trim_uniform_order_payload(sample.payload()) else {
-                        warn!(
-                            "uniform order payload has invalid base, signal_bbo or fill_liquidity: {}",
-                            sample.payload().len()
-                        );
-                        stats.record_error();
-                        continue;
+                    let payload = match trim_uniform_order_payload(sample.payload()) {
+                        Ok(payload) => payload,
+                        Err(err) => {
+                            warn!("uniform order payload rejected: {err:#}");
+                            // The subscriber received a sample successfully. Drop
+                            // that sample and keep draining healthy IPC traffic.
+                            stats.record_invalid_payload();
+                            continue;
+                        }
                     };
                     match PendingUniformOrder::new(payload, self.bbo_enrich_delay) {
                         Ok(Some(order)) => pending.push_back(order),
                         Ok(None) => {}
-                        Err(err) => warn!("uniform order payload decode failed: {err:#}"),
+                        Err(err) => {
+                            warn!("uniform order payload decode failed: {err:#}");
+                            stats.record_invalid_payload();
+                        }
                     }
                 }
                 Ok(None) => break,
@@ -121,7 +126,17 @@ impl UniformOrderPersistor {
                 .as_ref()
                 .map(|store| store.format_spread_for_symbol(&order.symbol, order.update_ts))
                 .unwrap_or_default();
-            let payload = append_bbo_spread(order.payload.clone(), &bbo_spread);
+            let payload = match append_bbo_spread(order.payload.clone(), &bbo_spread) {
+                Ok(payload) => payload,
+                Err(err) => {
+                    warn!(
+                        "uniform order BBO enrichment failed key={}: {err:#}",
+                        order.key
+                    );
+                    pending.pop_front();
+                    continue;
+                }
+            };
             debug!(
                 "persist uniform order: key={} payload_len={} bbo_spread_len={}",
                 order.key,
@@ -242,18 +257,75 @@ fn skip(cursor: &mut Bytes, len: usize, field: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use iceoryx2::prelude::*;
 
     #[test]
-    fn append_bbo_spread_uses_u16_length_prefix() {
-        let mut raw = vec![1, 2, 3];
+    fn phase_6a_review_invalid_uniform_does_not_mark_receive_error() {
+        use crate::runtime_common::SIGNAL_PAYLOAD;
+        use persist_common::UNIFORM_ORDER_TAIL_BINARY_LEN;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let ipc_dir = tempfile::Builder::new()
+            .prefix("cqg-uniform-ipc-")
+            .tempdir_in(env!("CARGO_MANIFEST_DIR"))
+            .unwrap();
+        let store = Arc::new(
+            RocksDbStore::open(tmp.path().to_str().unwrap(), &[CF_UNIFORM_ORDER], false).unwrap(),
+        );
+        let mut config = iceoryx2::config::Config::default();
+        config
+            .global
+            .set_root_path(&Path::new(ipc_dir.path().as_os_str().as_encoded_bytes()).unwrap());
+        let node = NodeBuilder::new()
+            .config(&config)
+            .create::<ipc::Service>()
+            .unwrap();
+        let service = node
+            .service_builder(&ServiceName::new("cqg/phase_6a_review/uniform").unwrap())
+            .publish_subscribe::<[u8; SIGNAL_PAYLOAD]>()
+            .create()
+            .unwrap();
+        let publisher = service.publisher_builder().create().unwrap();
+        let persistor = UniformOrderPersistor {
+            subscriber: service.subscriber_builder().create().unwrap(),
+            store: store.clone(),
+            bbo_store: None,
+            bbo_enrich_delay: Duration::ZERO,
+            sync_enabled: false,
+        };
+        let mut good = [0; SIGNAL_PAYLOAD];
+        good[..8].copy_from_slice(&1000_i64.to_le_bytes());
+        let mut bad = good;
+        bad[..8].copy_from_slice(&999_i64.to_le_bytes());
+        bad[8 + 2 + 7 * 8 + 3 + 4 * 8 + 1 + 4 + UNIFORM_ORDER_TAIL_BINARY_LEN - 1] = 255;
+        publisher.send_copy(bad).unwrap();
+        publisher.send_copy(good).unwrap();
+        let stats = persistor.poll_available(&mut VecDeque::new());
+        assert_eq!(stats.received, 2);
+        assert_eq!(stats.invalid_payloads, 1);
+        assert!(!stats.receive_error);
+        assert!(store
+            .get(CF_UNIFORM_ORDER, b"00000000000000000999")
+            .unwrap()
+            .is_none());
+        assert!(store
+            .get(CF_UNIFORM_ORDER, b"00000000000000001000")
+            .unwrap()
+            .is_some());
+    }
+
+    #[test]
+    fn phase_6a_append_bbo_spread_uses_u16_length_prefix() {
+        // Empty symbol and provenance, with the remaining base fields initialized.
+        let mut raw = vec![0; 8 + 2 + 7 * 8 + 3 + 4 * 8 + 1 + 4];
+        let offset = raw.len();
         let mut tail = persist_common::SignalBbo::encode_optional(None).to_vec();
         tail.push(persist_common::FillLiquidity::Taker as u8);
         raw.extend_from_slice(&tail);
         let payload = Bytes::from(raw);
-        let out = append_bbo_spread(payload, "1,2,3");
-        assert_eq!(&out[..3], &[1, 2, 3]);
-        assert_eq!(u16::from_le_bytes([out[3], out[4]]), 5);
-        assert_eq!(&out[5..10], b"1,2,3");
-        assert_eq!(&out[10..], tail.as_slice());
+        let out = append_bbo_spread(payload, "1,2,3").unwrap();
+        assert_eq!(u16::from_le_bytes([out[offset], out[offset + 1]]), 5);
+        assert_eq!(&out[offset + 2..offset + 7], b"1,2,3");
+        assert_eq!(&out[offset + 7..], tail.as_slice());
     }
 }

@@ -193,6 +193,10 @@ impl MmDecision {
     }
 
     pub async fn init_singleton(open_venue: TradingVenue, hedge_venue: TradingVenue) -> Result<()> {
+        anyhow::ensure!(
+            !open_venue.is_cqg() && !hedge_venue.is_cqg(),
+            "CQG has no crypto market-making route"
+        );
         let result: Result<()> = MM_DECISION.with(|cell| {
             if cell.get().is_some() {
                 return Ok(());
@@ -570,8 +574,15 @@ impl MmDecision {
             }
         };
         let (offset_low, offset_high_limit) = self.state.resolve_hedge_price_offset_limits(&symbol);
+        let venue = match quote_plan::Venue::try_from(self.state.hedge_venue) {
+            Ok(venue) => venue,
+            Err(err) => {
+                warn!("MmDecision: {err}");
+                return;
+            }
+        };
         let input = InventoryHedgeBuildInput {
-            venue: self.state.hedge_venue.into(),
+            venue,
             symbol: &symbol,
             quote,
             volatility,

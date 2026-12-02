@@ -13,7 +13,7 @@ use anyhow::{anyhow, Result};
 use iceoryx2::config::Config;
 use iceoryx2::port::publisher::Publisher;
 use iceoryx2::prelude::*;
-use iceoryx2::service::ipc;
+use iceoryx2::service::{ipc, port_factory::publish_subscribe::PortFactory as PubSubFactory};
 use log::{info, warn};
 
 use runtime_common::ipc_service_name::build_service_name;
@@ -25,6 +25,7 @@ use account_common::pm_ipc::{
 /// PM 转发器，内部持有 Iceoryx publisher
 pub struct PmForwarder {
     publisher: Publisher<ipc::Service, [u8; PM_MAX_BYTES], ()>,
+    bounded: Option<PubSubFactory<ipc::Service, [u8; PM_MAX_BYTES], ()>>,
     sent: u64,
     dropped: u64,
     max_seen: usize,
@@ -46,18 +47,24 @@ impl PmForwarder {
     /// 创建 PM 转发器
     /// - `exchange` 交易所名（用于拼接服务名）
     pub fn new(exchange: &str) -> Result<Self> {
-        Self::new_with_safe_overflow(exchange, None)
+        Self::new_with_delivery(exchange, None, false)
     }
 
     /// Creates a PM forwarder whose subscriber queue cannot silently overwrite
     /// older samples. A slow subscriber applies backpressure to the publisher.
     pub fn new_non_overflowing(exchange: &str) -> Result<Self> {
-        Self::new_with_safe_overflow(exchange, Some(false))
+        Self::new_with_delivery(exchange, Some(false), false)
     }
 
-    fn new_with_safe_overflow(
+    /// Fails publication when a connected subscriber cannot keep up.
+    pub fn new_non_overflowing_bounded(exchange: &str) -> Result<Self> {
+        Self::new_with_delivery(exchange, Some(false), true)
+    }
+
+    fn new_with_delivery(
         exchange: &str,
         required_safe_overflow: Option<bool>,
+        bounded: bool,
     ) -> Result<Self> {
         info!("开始创建 PM forwarder，exchange: {}", exchange);
         info!(
@@ -177,9 +184,14 @@ impl PmForwarder {
             }
         };
 
+        let strategy = if bounded {
+            UnableToDeliverStrategy::DiscardSample
+        } else {
+            UnableToDeliverStrategy::Block
+        };
         let publisher_builder = service
             .publisher_builder()
-            .unable_to_deliver_strategy(UnableToDeliverStrategy::Block);
+            .unable_to_deliver_strategy(strategy);
         let publisher = match publisher_builder.create() {
             Ok(publisher) => publisher,
             Err(err) => {
@@ -196,7 +208,7 @@ impl PmForwarder {
                     );
                     service
                         .publisher_builder()
-                        .unable_to_deliver_strategy(UnableToDeliverStrategy::Block)
+                        .unable_to_deliver_strategy(strategy)
                         .create()
                         .map_err(|retry_err| {
                             anyhow!(
@@ -215,6 +227,7 @@ impl PmForwarder {
 
         Ok(Self {
             publisher,
+            bounded: bounded.then_some(service),
             sent: 0,
             dropped: 0,
             max_seen: 0,
@@ -246,7 +259,16 @@ impl PmForwarder {
                     }
                 }
                 let sample = unsafe { sample.assume_init() };
-                if sample.send().is_ok() {
+                let subscribers = self.bounded.as_ref().map_or(0, |service| {
+                    service.dynamic_config().number_of_subscribers()
+                });
+                let delivered = sample.send().is_ok_and(|count| {
+                    let current = self.bounded.as_ref().map_or(0, |service| {
+                        service.dynamic_config().number_of_subscribers()
+                    });
+                    count >= subscribers.min(current)
+                });
+                if delivered {
                     self.sent += 1;
                     if msg.len() > self.max_seen {
                         self.max_seen = msg.len();

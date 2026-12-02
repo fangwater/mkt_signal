@@ -1,4 +1,5 @@
 use anyhow::Result;
+use bincode::Options;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 
@@ -225,6 +226,8 @@ pub struct ExecStrategyStateResampleEntry {
     pub pov_statuses: Vec<String>,
     pub completion_reasons: Vec<String>,
     pub groups: Vec<ExecStrategyStateWireGroup>,
+    #[serde(skip)]
+    pub cqg: Option<crate::cqg_exec::CqgExecState>,
 }
 
 impl ExecStrategyStateResampleEntry {
@@ -323,6 +326,7 @@ impl ExecStrategyStateResampleEntry {
             pov_statuses,
             completion_reasons,
             groups,
+            cqg: None,
         })
     }
 
@@ -426,6 +430,8 @@ pub struct ExecAccountRiskResampleEntry {
     pub net_notional_usdt: f64,
     pub gross_notional_usdt: f64,
     pub leverage: f64,
+    #[serde(skip)]
+    pub cqg: Option<crate::cqg_exec::CqgExecRisk>,
 }
 
 macro_rules! impl_codec {
@@ -444,12 +450,43 @@ macro_rules! impl_codec {
 
 impl_codec!(PreTradeExposureResampleEntry);
 impl_codec!(PreTradeRiskResampleEntry);
-impl_codec!(ExecStrategyStateResampleEntry);
-impl_codec!(ExecAccountRiskResampleEntry);
+// CQG is an optional trailer. Serde still describes the exact legacy fields,
+// including the JSON representation consumed by the existing crypto relay.
+const CQG_TRAILER: &[u8] = b"CQG\0";
+
+macro_rules! impl_exec_codec {
+    ($ty:ty) => {
+        impl $ty {
+            pub fn to_bytes(&self) -> Result<Vec<u8>> {
+                let mut bytes = bincode::serialize(self)?;
+                if let Some(cqg) = &self.cqg {
+                    bytes.extend_from_slice(CQG_TRAILER);
+                    crate::cqg_exec::codec().serialize_into(&mut bytes, cqg)?;
+                }
+                Ok(bytes)
+            }
+
+            pub fn from_bytes(data: &[u8]) -> Result<Self> {
+                let mut cursor = std::io::Cursor::new(data);
+                let mut entry: Self = bincode::deserialize_from(&mut cursor)?;
+                if let Some(tail) = data[cursor.position() as usize..].strip_prefix(CQG_TRAILER) {
+                    entry.cqg = Some(crate::cqg_exec::codec().deserialize(tail)?);
+                }
+                Ok(entry)
+            }
+        }
+    };
+}
+
+impl_exec_codec!(ExecStrategyStateResampleEntry);
+impl_exec_codec!(ExecAccountRiskResampleEntry);
 
 #[cfg(test)]
 mod tests {
-    use super::{ExecPovState, ExecStrategyStateResampleEntry, ExecStrategyStateRow};
+    use super::{
+        ExecAccountRiskResampleEntry, ExecPovState, ExecStrategyStateResampleEntry,
+        ExecStrategyStateRow,
+    };
 
     fn sample_row(strategy_name: &str, symbol: &str) -> ExecStrategyStateRow {
         ExecStrategyStateRow {
@@ -481,6 +518,65 @@ mod tests {
         }
     }
 
+    #[test]
+    fn crypto_exec_resample_fixed_vectors() {
+        let state = ExecStrategyStateResampleEntry::from_rows(
+            123,
+            true,
+            vec![sample_row("cta_alpha", "BTCUSDT")],
+        )
+        .unwrap();
+        let risk = ExecAccountRiskResampleEntry {
+            ts_ms: 123,
+            venue: "binance-futures".into(),
+            equity_usdt: 100.0,
+            long_notional_usdt: 25.0,
+            short_notional_usdt: 10.0,
+            net_notional_usdt: 15.0,
+            gross_notional_usdt: 35.0,
+            leverage: 0.35,
+            cqg: None,
+        };
+        fn hex(bytes: Vec<u8>) -> String {
+            use std::fmt::Write;
+            bytes.into_iter().fold(String::new(), |mut text, byte| {
+                write!(&mut text, "{byte:02x}").unwrap();
+                text
+            })
+        }
+        assert_eq!(
+            hex(state.to_bytes().unwrap()),
+            concat!(
+                "7b00000000000000010100000000000000050000000000000062617463680100",
+                "0000000000000700000000000000425443555344540000000000000000010000",
+                "000000000010000000000000007461726765745f746f6c6572616e6365010000",
+                "000000000009000000000000006374615f616c70686101000000000000000000",
+                "00000068e5cf8b01000001000000000000d03f000000000000f03f0000000000",
+                "00d03f333333333333d33f9a9999999999a93fcdcccccccccce43f0000000000",
+                "005940000100000003000000c801000000000000000000",
+            )
+        );
+        assert_eq!(
+            hex(risk.to_bytes().unwrap()),
+            concat!(
+                "7b000000000000000f0000000000000062696e616e63652d6675747572657300",
+                "00000000005940000000000000394000000000000024400000000000002e4000",
+                "00000000804140666666666666d63f",
+            )
+        );
+        assert!(
+            ExecStrategyStateResampleEntry::from_bytes(&state.to_bytes().unwrap())
+                .unwrap()
+                .cqg
+                .is_none()
+        );
+        assert!(
+            ExecAccountRiskResampleEntry::from_bytes(&risk.to_bytes().unwrap())
+                .unwrap()
+                .cqg
+                .is_none()
+        );
+    }
     #[test]
     fn exec_strategy_state_codec_round_trip() {
         let entry = ExecStrategyStateResampleEntry::from_rows(

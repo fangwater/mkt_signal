@@ -81,7 +81,7 @@ impl MktSignalApp {
         let message_queues = MessageQueues::new();
 
         // 初始化订阅消息
-        let subscribe_msgs = SubscribeMsgs::new(config).await;
+        let subscribe_msgs = SubscribeMsgs::new(config).await?;
 
         // markPrice / forceOrder 是永续合约概念，spot/margin venue 即便配置 enable_derivatives 也不订阅。
         let derivatives_subscribe_msgs = if !config.data_types.enable_derivatives {
@@ -97,7 +97,7 @@ impl MktSignalApp {
                 "Initializing derivatives metrics subscriptions for {}",
                 config.get_exchange()
             );
-            let msgs = DerivativesMetricsSubscribeMsgs::new(config).await;
+            let msgs = DerivativesMetricsSubscribeMsgs::new(config).await?;
             info!(
                 "Derivatives symbols loaded: {}",
                 msgs.get_active_symbols().len()
@@ -268,12 +268,12 @@ impl MktSignalApp {
         // 启动主备两个管理器的所有连接
         if let Some(ref mut manager) = self.primary_mkt_manager {
             info!("Starting PRIMARY market data connections...");
-            manager.start_all_connections().await;
+            manager.start_all_connections().await?;
         }
 
         if let Some(ref mut manager) = self.secondary_mkt_manager {
             info!("Starting SECONDARY market data connections...");
-            manager.start_all_connections().await;
+            manager.start_all_connections().await?;
         }
 
         info!("All services started successfully");
@@ -334,13 +334,13 @@ impl MktSignalApp {
     async fn update_subscribe_msgs(&mut self) -> Result<()> {
         // 更新普通订阅消息并比较
         let prev_symbols = self.subscribe_msgs.get_active_symbols();
-        self.subscribe_msgs = SubscribeMsgs::new(self.config).await;
+        self.subscribe_msgs = SubscribeMsgs::new(self.config).await?;
         SubscribeMsgs::compare_symbol_set(&prev_symbols, &self.subscribe_msgs.get_active_symbols());
 
         // 更新衍生品订阅消息
         if self.derivatives_subscribe_msgs.is_some() {
             self.derivatives_subscribe_msgs =
-                Some(DerivativesMetricsSubscribeMsgs::new(self.config).await);
+                Some(DerivativesMetricsSubscribeMsgs::new(self.config).await?);
         }
 
         Ok(())
@@ -382,7 +382,7 @@ impl MktSignalApp {
         self.primary_mkt_manager = Some(primary_mkt_manager);
         if let Some(ref mut manager) = self.primary_mkt_manager {
             info!("Starting PRIMARY market data connections...");
-            manager.start_all_connections().await;
+            manager.start_all_connections().await?;
         }
 
         info!("主管理器重启成功");
@@ -425,7 +425,7 @@ impl MktSignalApp {
         self.secondary_mkt_manager = Some(secondary_mkt_manager);
         if let Some(ref mut manager) = self.secondary_mkt_manager {
             info!("Starting SECONDARY market data connections...");
-            manager.start_all_connections().await;
+            manager.start_all_connections().await?;
         }
 
         info!("备管理器重启成功");

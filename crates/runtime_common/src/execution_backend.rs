@@ -89,7 +89,7 @@ impl ExecBackend {
             } else {
                 if !matches!(
                     key.as_str(),
-                    "binance" | "okex" | "bybit" | "bitget" | "gate" | "hyperliquid"
+                    "binance" | "okex" | "bybit" | "bitget" | "gate" | "hyperliquid" | "cqg"
                 ) {
                     bail!("unknown exchange in execution backend map");
                 }
@@ -118,7 +118,10 @@ impl ExecBackend {
     }
 
     pub fn supports_exchange(self, exchange: Exchange) -> bool {
-        self == Self::Native || matches!(exchange, Exchange::Binance | Exchange::Okex)
+        match self {
+            Self::Native => true,
+            Self::Ltp => matches!(exchange, Exchange::Binance | Exchange::Okex),
+        }
     }
 }
 
@@ -150,6 +153,21 @@ pub fn account_stream_slug(exchange: Exchange) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn cqg_uses_native_backend() {
+        assert!(ExecBackend::Native.supports_exchange(Exchange::Cqg));
+        assert!(!ExecBackend::Ltp.supports_exchange(Exchange::Cqg));
+        assert_eq!(
+            ExecBackend::resolve(Exchange::Cqg, "ltp", "cqg=native").unwrap(),
+            ExecBackend::Native
+        );
+        let ltp = ExecBackend::resolve(Exchange::Cqg, "native", "*=ltp").unwrap_err();
+        assert_eq!(
+            ltp.to_string(),
+            "execution backend ltp does not support cqg"
+        );
+    }
+
     #[test]
     fn backend_configuration_fails_closed() {
         assert!(ExecBackend::resolve(Exchange::Binance, "typo", "").is_err());

@@ -251,7 +251,7 @@ pub struct UnifiedOrderRecord {
     pub signal_bbo: Option<SignalBbo>,
     /// Factual role for this fill; order/query-only and non-fill records are Unknown.
     pub fill_liquidity: FillLiquidity,
-    /// Optional cross-market facts (domestic futures); crypto records carry None.
+    /// Optional native facts for domestic futures and CQG.
     pub extension: Option<RecordExtension>,
 }
 

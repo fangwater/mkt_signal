@@ -249,6 +249,7 @@ fn stored_uniform_order_round_trips_the_cross_market_extension() {
         last_filled_quantity: Some(2.0),
         commission: Some(1.5),
         client_order_text: Some("ctp:1:2/17".into()),
+        cqg: None,
     });
     let encoded = encode(&value).unwrap();
     let decoded = decode(&encoded).unwrap();

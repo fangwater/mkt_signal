@@ -64,7 +64,9 @@ impl TradeTypeMapping {
             | TradeRequestType::HyperliquidNewMarginOrder
             | TradeRequestType::HyperliquidNewUMOrder
             | TradeRequestType::HyperliquidCancelMarginOrder
-            | TradeRequestType::HyperliquidCancelUMOrder => true,
+            | TradeRequestType::HyperliquidCancelUMOrder
+            | TradeRequestType::CqgNewOrder
+            | TradeRequestType::CqgCancelOrder => true,
         }
     }
 
@@ -132,6 +134,9 @@ impl TradeTypeMapping {
             | TradeRequestType::BitgetNewCoinFuturesOrder
             | TradeRequestType::BitgetCancelCoinFuturesOrder => {
                 unreachable!("Bitget requests run via websocket; REST mapping not used")
+            }
+            TradeRequestType::CqgNewOrder | TradeRequestType::CqgCancelOrder => {
+                unreachable!("CQG requests run via websocket; REST mapping not used")
             }
             TradeRequestType::HyperliquidNewMarginOrder
             | TradeRequestType::HyperliquidNewUMOrder
@@ -206,6 +211,9 @@ impl TradeTypeMapping {
             | TradeRequestType::BitgetCancelCoinFuturesOrder => {
                 unreachable!("Bitget requests run via websocket; REST mapping not used")
             }
+            TradeRequestType::CqgNewOrder | TradeRequestType::CqgCancelOrder => {
+                unreachable!("CQG requests run via websocket; REST mapping not used")
+            }
             TradeRequestType::HyperliquidNewMarginOrder
             | TradeRequestType::HyperliquidNewUMOrder
             | TradeRequestType::HyperliquidCancelMarginOrder
@@ -277,6 +285,9 @@ impl TradeTypeMapping {
             | TradeRequestType::BitgetNewCoinFuturesOrder
             | TradeRequestType::BitgetCancelCoinFuturesOrder => {
                 unreachable!("Bitget requests run via websocket; REST mapping not used")
+            }
+            TradeRequestType::CqgNewOrder | TradeRequestType::CqgCancelOrder => {
+                unreachable!("CQG requests run via websocket; REST mapping not used")
             }
             TradeRequestType::HyperliquidNewMarginOrder
             | TradeRequestType::HyperliquidNewUMOrder
@@ -350,6 +361,9 @@ impl TradeTypeMapping {
             | TradeRequestType::BitgetCancelCoinFuturesOrder => {
                 unreachable!("Bitget requests run via websocket; REST mapping not used")
             }
+            TradeRequestType::CqgNewOrder | TradeRequestType::CqgCancelOrder => {
+                unreachable!("CQG requests run via websocket; REST mapping not used")
+            }
             TradeRequestType::HyperliquidNewMarginOrder
             | TradeRequestType::HyperliquidNewUMOrder
             | TradeRequestType::HyperliquidCancelMarginOrder
@@ -421,6 +435,9 @@ impl TradeTypeMapping {
             | TradeRequestType::BitgetNewCoinFuturesOrder
             | TradeRequestType::BitgetCancelCoinFuturesOrder => {
                 unreachable!("Bitget requests run via websocket; REST mapping not used")
+            }
+            TradeRequestType::CqgNewOrder | TradeRequestType::CqgCancelOrder => {
+                unreachable!("CQG requests run via websocket; REST mapping not used")
             }
             TradeRequestType::HyperliquidNewMarginOrder
             | TradeRequestType::HyperliquidNewUMOrder

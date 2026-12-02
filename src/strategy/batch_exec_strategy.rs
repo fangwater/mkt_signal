@@ -1,3 +1,6 @@
+pub(crate) mod cqg;
+pub use cqg::run as run_cqg_batch;
+
 use crate::pre_trade::log_throttle::log_order_rate_limit_summary;
 use crate::pre_trade::monitor_channel::MonitorChannel;
 use crate::pre_trade::open_order_rate_limiter::{OrderRateBucket, OrderRateLimiter};
@@ -1253,7 +1256,7 @@ impl BatchExecStrategy {
             return monitor.inverse_position_mark_price(self.exec_venue, &self.symbol);
         }
         let exchange = monitor.try_mark_price_exchange()?;
-        let price_symbol = mark_price_lookup_symbol(&self.symbol, exchange);
+        let price_symbol = mark_price_lookup_symbol(&self.symbol, exchange)?;
         monitor
             .try_price_table()?
             .borrow()

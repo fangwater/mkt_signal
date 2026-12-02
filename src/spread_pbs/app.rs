@@ -1132,23 +1132,21 @@ impl SpreadPbsApp {
 
         let derivatives_symbols: Rc<RefCell<HashSet<String>>> =
             Rc::new(RefCell::new(initial_symbols.iter().cloned().collect()));
-        let derivatives_leg = derivatives_publisher.as_ref().map(|publisher| {
-            if is_okex_derivatives_venue(venue) {
+        let mut derivatives_leg = match derivatives_publisher.as_ref() {
+            Some(publisher) if is_okex_derivatives_venue(venue) => {
                 Some(spawn_okex_derivatives_leg(
                     primary_local_ip.clone(),
                     build_okex_derivatives_subscribe_msgs(
                         &initial_symbols,
-                        self.config.get_batch_size(),
+                        self.config.get_batch_size()?,
                     ),
                     publisher.clone(),
                     derivatives_symbols.clone(),
                     state.clone(),
                 ))
-            } else {
-                None
             }
-        });
-        let mut derivatives_leg = derivatives_leg.flatten();
+            _ => None,
+        };
         let mut direct_extra_legs = spawn_direct_extra_legs(
             &adapter,
             &initial_symbols,

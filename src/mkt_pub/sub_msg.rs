@@ -1,4 +1,5 @@
 use crate::cfg::Config;
+use anyhow::Result;
 use log::warn;
 use order_common::TradingVenue;
 use runtime_common::exchange::Exchange;
@@ -78,8 +79,8 @@ fn construct_subscribe_message(
     venue: TradingVenue,
     symbols: &[String],
     channel: &str,
-) -> Value {
-    match exchange {
+) -> Result<Value> {
+    Ok(match exchange {
         Exchange::Binance | Exchange::Aster => {
             let params: Vec<String> = symbols
                 .iter()
@@ -254,7 +255,8 @@ fn construct_subscribe_message(
                 })
             }
         }
-    }
+        Exchange::Cqg => anyhow::bail!("CQG JSON subscriptions are not implemented"),
+    })
 }
 
 //市场高频数据的订阅消息
@@ -323,9 +325,9 @@ pub struct OkexPerpsSubscribeMsgs {
 
 impl OkexPerpsSubscribeMsgs {
     pub const WS_URL: &'static str = "wss://ws.okx.com/ws/v5/public";
-    pub async fn new(cfg: &Config) -> Self {
+    pub async fn new(cfg: &Config) -> Result<Self> {
+        let batch_size = cfg.get_batch_size()?;
         let symbols: Vec<String> = cfg.wait_for_symbols().await;
-        let batch_size = cfg.get_batch_size();
         let mut mark_price_msgs = Vec::new();
         let mut index_tickers_msgs = Vec::new();
         let mut funding_rate_msgs = Vec::new();
@@ -392,12 +394,12 @@ impl OkexPerpsSubscribeMsgs {
             }));
         }
 
-        Self {
+        Ok(Self {
             mark_price_msgs,
             index_tickers_msgs,
             funding_rate_msgs,
             liquidation_orders_msgs,
-        }
+        })
     }
 }
 
@@ -409,38 +411,38 @@ pub struct BybitPerpsSubscribeMsgs {
 
 impl BybitPerpsSubscribeMsgs {
     pub const WS_URL: &'static str = BYBIT_LINEAR_PUBLIC_WS_URL;
-    pub async fn new(cfg: &Config) -> Self {
+    pub async fn new(cfg: &Config) -> Result<Self> {
         if cfg.venue != TradingVenue::BybitFutures {
             warn!(
                 "bybit derivatives metrics are only supported on bybit-futures; current venue={} will skip derivatives subscriptions",
                 cfg.venue.data_pub_slug()
             );
-            return Self {
+            return Ok(Self {
                 ticker_stream_msgs: Vec::new(),
                 liquidation_orders_msgs: Vec::new(),
-            };
+            });
         }
 
+        let batch_size = cfg.get_batch_size()?;
         let symbols: Vec<String> = cfg.wait_for_symbols().await;
-        let batch_size = cfg.get_batch_size();
         let mut ticker_stream_msgs = Vec::new();
         let mut liquidation_orders_msgs = Vec::new();
         let exchange = cfg.get_exchange();
         for chunk in symbols.chunks(batch_size) {
             ticker_stream_msgs.push(construct_subscribe_message(
                 &exchange, cfg.venue, chunk, "tickers",
-            ));
+            )?);
             liquidation_orders_msgs.push(construct_subscribe_message(
                 &exchange,
                 cfg.venue,
                 chunk,
                 "allLiquidation",
-            ));
+            )?);
         }
-        Self {
+        Ok(Self {
             ticker_stream_msgs,
             liquidation_orders_msgs,
-        }
+        })
     }
 }
 
@@ -454,30 +456,30 @@ impl BitgetPerpsSubscribeMsgs {
     // Bitget 建议单连接不超过50个频道
     pub const MAX_CHANNELS_PER_CONNECTION: usize = 50;
 
-    pub async fn new(cfg: &Config) -> Self {
+    pub async fn new(cfg: &Config) -> Result<Self> {
         if !bitget_derivatives_supported_for_venue(cfg.venue) {
             warn!(
                 "bitget derivatives metrics require a Bitget futures venue; current venue={} will skip derivatives subscriptions",
                 cfg.venue.data_pub_slug()
             );
-            return Self {
+            return Ok(Self {
                 ticker_stream_msgs: Vec::new(),
-            };
+            });
         }
 
-        let symbols: Vec<String> = cfg.wait_for_symbols().await;
         // 使用 Bitget 特定的 batch size，不超过50
-        let batch_size = cfg.get_batch_size().min(Self::MAX_CHANNELS_PER_CONNECTION);
+        let batch_size = cfg.get_batch_size()?.min(Self::MAX_CHANNELS_PER_CONNECTION);
+        let symbols: Vec<String> = cfg.wait_for_symbols().await;
         let mut ticker_stream_msgs = Vec::new();
         let exchange = cfg.get_exchange();
 
         for chunk in symbols.chunks(batch_size) {
             ticker_stream_msgs.push(construct_subscribe_message(
                 &exchange, cfg.venue, chunk, "ticker",
-            ));
+            )?);
         }
 
-        Self { ticker_stream_msgs }
+        Ok(Self { ticker_stream_msgs })
     }
 }
 
@@ -490,29 +492,29 @@ impl GatePerpsSubscribeMsgs {
     pub const WS_URL: &'static str = "wss://fx-ws.gateio.ws/v4/ws/usdt/sbe";
     pub const MAX_CHANNELS_PER_CONNECTION: usize = 100;
 
-    pub async fn new(cfg: &Config) -> Self {
+    pub async fn new(cfg: &Config) -> Result<Self> {
         if cfg.venue != TradingVenue::GateFutures {
             warn!(
                 "gate derivatives metrics are only supported on gate-futures; current venue={} will skip derivatives subscriptions",
                 cfg.venue.data_pub_slug()
             );
-            return Self {
+            return Ok(Self {
                 ticker_stream_msgs: Vec::new(),
-            };
+            });
         }
 
+        let batch_size = cfg.get_batch_size()?.min(Self::MAX_CHANNELS_PER_CONNECTION);
         let symbols: Vec<String> = cfg.wait_for_symbols().await;
-        let batch_size = cfg.get_batch_size().min(Self::MAX_CHANNELS_PER_CONNECTION);
         let mut ticker_stream_msgs = Vec::new();
         let exchange = cfg.get_exchange();
 
         for chunk in symbols.chunks(batch_size) {
             ticker_stream_msgs.push(construct_subscribe_message(
                 &exchange, cfg.venue, chunk, "tickers",
-            ));
+            )?);
         }
 
-        Self { ticker_stream_msgs }
+        Ok(Self { ticker_stream_msgs })
     }
 }
 
@@ -524,9 +526,9 @@ pub struct HyperliquidPerpsSubscribeMsgs {
 impl HyperliquidPerpsSubscribeMsgs {
     pub const WS_URL: &'static str = "wss://api.hyperliquid.xyz/ws";
 
-    pub async fn new(cfg: &Config) -> Self {
+    pub async fn new(cfg: &Config) -> Result<Self> {
+        let batch_size = cfg.get_batch_size()?;
         let symbols: Vec<String> = cfg.wait_for_symbols().await;
-        let batch_size = cfg.get_batch_size();
         let mut active_asset_ctx_msgs = Vec::new();
 
         for chunk in symbols.chunks(batch_size) {
@@ -550,9 +552,9 @@ impl HyperliquidPerpsSubscribeMsgs {
             active_asset_ctx_msgs.push(payload);
         }
 
-        Self {
+        Ok(Self {
             active_asset_ctx_msgs,
-        }
+        })
     }
 }
 
@@ -666,6 +668,7 @@ impl SubscribeMsgs {
             Exchange::Bitget => Some("books".to_string()),
             Exchange::Gate => Some("order_book_update".to_string()),
             Exchange::Hyperliquid => Some("l2Book".to_string()),
+            Exchange::Cqg => None,
         }
     }
 
@@ -677,19 +680,20 @@ impl SubscribeMsgs {
         }
     }
 
-    fn get_kline_channel(exchange: &Exchange) -> String {
-        match exchange {
+    fn get_kline_channel(exchange: &Exchange) -> Result<String> {
+        Ok(match exchange {
             Exchange::Binance | Exchange::Aster => "kline_1m".to_string(),
             Exchange::Okex => "candle1m".to_string(),
             Exchange::Bybit => "kline.1".to_string(),
             Exchange::Bitget => "candle1m".to_string(),
             Exchange::Gate => "candlesticks".to_string(),
             Exchange::Hyperliquid => "candle".to_string(),
-        }
+            Exchange::Cqg => anyhow::bail!("CQG kline subscriptions are not implemented"),
+        })
     }
 
-    fn get_trade_channel(exchange: &Exchange) -> String {
-        match exchange {
+    fn get_trade_channel(exchange: &Exchange) -> Result<String> {
+        Ok(match exchange {
             Exchange::Binance | Exchange::Aster => "trade".to_string(),
             Exchange::Okex => "trades".to_string(),
             Exchange::Bybit => "publicTrade".to_string(),
@@ -697,14 +701,15 @@ impl SubscribeMsgs {
             Exchange::Bitget => "publicTrade".to_string(),
             Exchange::Gate => "trades".to_string(),
             Exchange::Hyperliquid => "trades".to_string(),
-        }
+            Exchange::Cqg => anyhow::bail!("CQG trade subscriptions are not implemented"),
+        })
     }
 
     /// Bitget trade 走的独立 SBE endpoint (与 v2 公共 endpoint 不同, 不需要鉴权)。
     pub const BITGET_TRADE_SBE_WS_URL: &'static str = "wss://ws.bitget.com/v3/ws/public/sbe";
 
-    fn get_ask_bid_spread_channel(exchange: &Exchange, venue: TradingVenue) -> String {
-        match exchange {
+    fn get_ask_bid_spread_channel(exchange: &Exchange, venue: TradingVenue) -> Result<String> {
+        Ok(match exchange {
             Exchange::Binance | Exchange::Aster => "bookTicker".to_string(),
             Exchange::Okex => "bbo-tbt".to_string(),
             Exchange::Bybit => {
@@ -720,7 +725,8 @@ impl SubscribeMsgs {
                 _ => "book_ticker".to_string(),
             },
             Exchange::Hyperliquid => "bbo".to_string(),
-        }
+            Exchange::Cqg => anyhow::bail!("CQG BBO subscriptions are not implemented"),
+        })
     }
 }
 
@@ -813,8 +819,8 @@ impl SubscribeMsgs {
     pub fn get_exchange_mkt_data_url_with_venue(
         exchange: &Exchange,
         venue: TradingVenue,
-    ) -> &'static str {
-        match exchange {
+    ) -> Result<&'static str> {
+        Ok(match exchange {
             //币安u本位期货合约和现货
             Exchange::Binance => {
                 Self::get_binance_ws_url_with_route(venue, BinanceFuturesWsRoute::Market)
@@ -833,18 +839,19 @@ impl SubscribeMsgs {
             //Bitget
             Exchange::Bitget => "wss://ws.bitget.com/v2/ws/public",
             Exchange::Hyperliquid => "wss://api.hyperliquid.xyz/ws",
-        }
+            Exchange::Cqg => anyhow::bail!("CQG market-data endpoint is not implemented"),
+        })
     }
 
-    pub fn get_exchange_mkt_data_url(exchange: &Exchange) -> &'static str {
+    pub fn get_exchange_mkt_data_url(exchange: &Exchange) -> Result<&'static str> {
         Self::get_exchange_mkt_data_url_with_venue(exchange, TradingVenue::GateFutures)
     }
 
     pub fn get_exchange_kline_data_url_with_venue(
         exchange: &Exchange,
         venue: TradingVenue,
-    ) -> &'static str {
-        match exchange {
+    ) -> Result<&'static str> {
+        Ok(match exchange {
             //币安u本位期货合约和现货
             Exchange::Binance => {
                 Self::get_binance_ws_url_with_route(venue, BinanceFuturesWsRoute::Market)
@@ -863,15 +870,19 @@ impl SubscribeMsgs {
             //Bitget
             Exchange::Bitget => "wss://ws.bitget.com/v2/ws/public",
             Exchange::Hyperliquid => "wss://api.hyperliquid.xyz/ws",
-        }
+            Exchange::Cqg => anyhow::bail!("CQG kline endpoint is not implemented"),
+        })
     }
 
-    pub fn get_exchange_kline_data_url(exchange: &Exchange) -> &'static str {
+    pub fn get_exchange_kline_data_url(exchange: &Exchange) -> Result<&'static str> {
         Self::get_exchange_kline_data_url_with_venue(exchange, TradingVenue::GateFutures)
     }
 
-    fn get_signal_subscribe_message(exchange: &Exchange, venue: TradingVenue) -> serde_json::Value {
-        match exchange {
+    fn get_signal_subscribe_message(
+        exchange: &Exchange,
+        venue: TradingVenue,
+    ) -> Result<serde_json::Value> {
+        Ok(match exchange {
             Exchange::Binance | Exchange::Aster => {
                 let signal_symbol = if venue == TradingVenue::BinanceCoinFutures {
                     "btcusd_perp"
@@ -931,12 +942,13 @@ impl SubscribeMsgs {
                     }
                 })
             }
-        }
+            Exchange::Cqg => anyhow::bail!("CQG time-signal subscriptions are not implemented"),
+        })
     }
 
-    pub async fn new(cfg: &Config) -> Self {
+    pub async fn new(cfg: &Config) -> Result<Self> {
+        let batch_size = cfg.get_batch_size()?;
         let symbols: Vec<String> = cfg.wait_for_symbols().await;
-        let batch_size = cfg.get_batch_size();
         let mut inc_subscribe_msgs = Vec::new();
         let mut depth_subscribe_msgs = Vec::new();
         let mut trade_subscribe_msgs = Vec::new();
@@ -962,58 +974,69 @@ impl SubscribeMsgs {
             None
         };
         let trade_channel = if cfg.data_types.enable_trade {
-            Some(SubscribeMsgs::get_trade_channel(&exchange))
+            Some(SubscribeMsgs::get_trade_channel(&exchange)?)
         } else {
             None
         };
         let kline_channel = if cfg.data_types.enable_kline {
-            Some(SubscribeMsgs::get_kline_channel(&exchange))
+            Some(SubscribeMsgs::get_kline_channel(&exchange)?)
         } else {
             None
         };
         let best_price_spread_channel = if cfg.data_types.enable_ask_bid_spread {
             Some(SubscribeMsgs::get_ask_bid_spread_channel(
                 &exchange, cfg.venue,
-            ))
+            )?)
         } else {
             None
         };
         for chunk in symbols.chunks(batch_size) {
             if let Some(ref ch) = inc_channel {
-                inc_subscribe_msgs
-                    .push(construct_subscribe_message(&exchange, cfg.venue, chunk, ch));
+                inc_subscribe_msgs.push(construct_subscribe_message(
+                    &exchange, cfg.venue, chunk, ch,
+                )?);
             }
             if let Some(ref ch) = depth_channel {
-                depth_subscribe_msgs
-                    .push(construct_subscribe_message(&exchange, cfg.venue, chunk, ch));
+                depth_subscribe_msgs.push(construct_subscribe_message(
+                    &exchange, cfg.venue, chunk, ch,
+                )?);
             }
             if let Some(ref ch) = trade_channel {
-                trade_subscribe_msgs
-                    .push(construct_subscribe_message(&exchange, cfg.venue, chunk, ch));
+                trade_subscribe_msgs.push(construct_subscribe_message(
+                    &exchange, cfg.venue, chunk, ch,
+                )?);
             }
             if let Some(ref ch) = kline_channel {
-                kline_subscribe_msgs
-                    .push(construct_subscribe_message(&exchange, cfg.venue, chunk, ch));
+                kline_subscribe_msgs.push(construct_subscribe_message(
+                    &exchange, cfg.venue, chunk, ch,
+                )?);
             }
             if let Some(ref ch) = best_price_spread_channel {
-                ask_bid_spread_msgs
-                    .push(construct_subscribe_message(&exchange, cfg.venue, chunk, ch));
+                ask_bid_spread_msgs.push(construct_subscribe_message(
+                    &exchange, cfg.venue, chunk, ch,
+                )?);
             }
         }
-        Self {
+        Ok(Self {
             active_symbols: symbols.iter().cloned().collect(),
             inc_subscribe_msgs,
             depth_subscribe_msgs,
             trade_subscribe_msgs,
             kline_subscribe_msgs,
-            signal_subscribe_msg: SubscribeMsgs::get_signal_subscribe_message(&exchange, cfg.venue),
+            signal_subscribe_msg: SubscribeMsgs::get_signal_subscribe_message(
+                &exchange, cfg.venue,
+            )?,
             ask_bid_spread_msgs,
-        }
+        })
     }
 }
 
 impl DerivativesMetricsSubscribeMsgs {
-    pub async fn new(cfg: &Config) -> Self {
+    pub async fn new(cfg: &Config) -> Result<Self> {
+        anyhow::ensure!(
+            !cfg.venue.is_cqg(),
+            "CQG derivatives subscriptions are not implemented"
+        );
         let symbols: Vec<String> = cfg.wait_for_symbols().await;
         let exchange = cfg.get_exchange();
         let exchange_msgs = match exchange {
@@ -1021,29 +1044,30 @@ impl DerivativesMetricsSubscribeMsgs {
                 ExchangePerpsSubscribeMsgs::Binance(BinancePerpsSubscribeMsgs::new().await)
             }
             Exchange::Okex => {
-                ExchangePerpsSubscribeMsgs::Okex(OkexPerpsSubscribeMsgs::new(cfg).await)
+                ExchangePerpsSubscribeMsgs::Okex(OkexPerpsSubscribeMsgs::new(cfg).await?)
             }
             Exchange::Bybit => {
-                ExchangePerpsSubscribeMsgs::Bybit(BybitPerpsSubscribeMsgs::new(cfg).await)
+                ExchangePerpsSubscribeMsgs::Bybit(BybitPerpsSubscribeMsgs::new(cfg).await?)
             }
             Exchange::Bitget => {
-                ExchangePerpsSubscribeMsgs::Bitget(BitgetPerpsSubscribeMsgs::new(cfg).await)
+                ExchangePerpsSubscribeMsgs::Bitget(BitgetPerpsSubscribeMsgs::new(cfg).await?)
             }
             Exchange::Gate => {
-                ExchangePerpsSubscribeMsgs::Gate(GatePerpsSubscribeMsgs::new(cfg).await)
+                ExchangePerpsSubscribeMsgs::Gate(GatePerpsSubscribeMsgs::new(cfg).await?)
             }
             Exchange::Hyperliquid => ExchangePerpsSubscribeMsgs::Hyperliquid(
-                HyperliquidPerpsSubscribeMsgs::new(cfg).await,
+                HyperliquidPerpsSubscribeMsgs::new(cfg).await?,
             ),
+            Exchange::Cqg => anyhow::bail!("CQG derivatives subscriptions are not implemented"),
             Exchange::Aster => {
                 ExchangePerpsSubscribeMsgs::Aster(AsterPerpsSubscribeMsgs::new().await)
             }
         };
 
-        Self {
+        Ok(Self {
             active_symbols: symbols.iter().cloned().collect(),
             exchange_msgs,
-        }
+        })
     }
 
     pub fn get_active_symbols(&self) -> &HashSet<String> {
@@ -1056,6 +1080,20 @@ mod tests {
     use super::*;
 
     #[test]
+    fn cqg_has_no_crypto_market_data_subscriptions_or_endpoints() {
+        for code in 80..=83 {
+            let venue = TradingVenue::from_u8(code).unwrap();
+            let exchange = Exchange::Cqg;
+            assert!(construct_subscribe_message(&exchange, venue, &[], "trades").is_err());
+            assert!(SubscribeMsgs::get_inc_channel(&exchange, venue).is_none());
+            assert!(SubscribeMsgs::get_exchange_mkt_data_url_with_venue(&exchange, venue).is_err());
+            assert!(
+                SubscribeMsgs::get_exchange_kline_data_url_with_venue(&exchange, venue).is_err()
+            );
+        }
+    }
+
+    #[test]
     fn gate_margin_order_book_update_subscribe_is_per_symbol_with_interval() {
         let symbols = vec!["BTC_USDT".to_string(), "ETH_USDT".to_string()];
         let msg = construct_subscribe_message(
@@ -1063,7 +1101,8 @@ mod tests {
             TradingVenue::GateMargin,
             &symbols,
             "order_book_update",
-        );
+        )
+        .unwrap();
 
         let arr = msg
             .as_array()
@@ -1093,7 +1132,8 @@ mod tests {
             TradingVenue::GateFutures,
             &symbols,
             "order_book_update",
-        );
+        )
+        .unwrap();
 
         assert_eq!(
             msg.get("channel").and_then(|v| v.as_str()),
@@ -1164,7 +1204,8 @@ mod tests {
         let msg = SubscribeMsgs::get_signal_subscribe_message(
             &Exchange::Binance,
             TradingVenue::BinanceCoinFutures,
-        );
+        )
+        .unwrap();
         assert_eq!(msg["params"][0], "btcusd_perp@depth5@100ms");
     }
 
@@ -1192,14 +1233,16 @@ mod tests {
             SubscribeMsgs::get_exchange_mkt_data_url_with_venue(
                 &Exchange::Bybit,
                 TradingVenue::BybitMargin,
-            ),
+            )
+            .unwrap(),
             BYBIT_SPOT_PUBLIC_WS_URL
         );
         assert_eq!(
             SubscribeMsgs::get_exchange_kline_data_url_with_venue(
                 &Exchange::Bybit,
                 TradingVenue::BybitMargin,
-            ),
+            )
+            .unwrap(),
             BYBIT_SPOT_PUBLIC_WS_URL
         );
     }
@@ -1210,14 +1253,16 @@ mod tests {
             SubscribeMsgs::get_exchange_mkt_data_url_with_venue(
                 &Exchange::Bybit,
                 TradingVenue::BybitFutures,
-            ),
+            )
+            .unwrap(),
             BYBIT_LINEAR_PUBLIC_WS_URL
         );
         assert_eq!(
             SubscribeMsgs::get_exchange_kline_data_url_with_venue(
                 &Exchange::Bybit,
                 TradingVenue::BybitFutures,
-            ),
+            )
+            .unwrap(),
             BYBIT_LINEAR_PUBLIC_WS_URL
         );
     }
@@ -1227,7 +1272,8 @@ mod tests {
         let msg = SubscribeMsgs::get_signal_subscribe_message(
             &Exchange::Bybit,
             TradingVenue::BybitFutures,
-        );
+        )
+        .unwrap();
         let args = msg
             .get("args")
             .and_then(|value| value.as_array())
@@ -1240,7 +1286,8 @@ mod tests {
     #[test]
     fn bybit_ask_bid_uses_legacy_topic_by_default() {
         assert_eq!(
-            SubscribeMsgs::get_ask_bid_spread_channel(&Exchange::Bybit, TradingVenue::BybitFutures),
+            SubscribeMsgs::get_ask_bid_spread_channel(&Exchange::Bybit, TradingVenue::BybitFutures)
+                .unwrap(),
             "orderbook.1"
         );
 
@@ -1249,7 +1296,8 @@ mod tests {
             TradingVenue::BybitFutures,
             &["BTCUSDT".to_string()],
             "orderbook.1",
-        );
+        )
+        .unwrap();
         let args = msg
             .get("args")
             .and_then(|value| value.as_array())
@@ -1284,7 +1332,8 @@ mod tests {
         let msg = SubscribeMsgs::get_signal_subscribe_message(
             &Exchange::Bitget,
             TradingVenue::BitgetFutures,
-        );
+        )
+        .unwrap();
         let args = msg
             .get("args")
             .and_then(|value| value.as_array())

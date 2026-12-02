@@ -633,6 +633,7 @@ fn exec_trade_request_allowed(
         TradingVenue::OkexMargin => matches!(request, OkexNewMarginOrder | OkexCancelMarginOrder),
         TradingVenue::BybitFutures => matches!(request, BybitNewUMOrder | BybitCancelUMOrder),
         TradingVenue::BitgetFutures => matches!(request, BitgetNewUMOrder | BitgetCancelUMOrder),
+        venue if venue.is_cqg() => matches!(request, CqgNewOrder | CqgCancelOrder),
         _ => false,
     }
 }
@@ -695,6 +696,7 @@ fn exec_query_request_allowed(
                 | BitgetPositionsSnapshot
                 | BitgetUsdtAvailableSnapshot
         ),
+        venue if venue.is_cqg() => matches!(request, CqgOrderStatus | CqgHistoricalOrders),
         _ => false,
     }
 }
@@ -1138,7 +1140,7 @@ fn parse_internal_open_terminate_payload(
     Some(msg)
 }
 
-fn recv_trade_req_from_ipc(
+pub(crate) fn recv_trade_req_from_ipc(
     subscriber: &Subscriber<ipc::Service, TradeRequestIpcPayload, ()>,
     fast_poll: bool,
 ) -> Option<TradeRequestMsg> {
@@ -1156,7 +1158,7 @@ fn recv_trade_req_from_ipc(
     }
 }
 
-fn recv_query_req_from_ipc(
+pub(crate) fn recv_query_req_from_ipc(
     subscriber: &Subscriber<ipc::Service, [u8; QUERY_REQ_PAYLOAD], ()>,
 ) -> Option<QueryRequestMsg> {
     match subscriber.receive() {
@@ -1609,9 +1611,10 @@ impl TradeEngine {
                 | Exchange::Bitget
                 | Exchange::Gate
                 | Exchange::Hyperliquid
+                | Exchange::Cqg
         ) {
             return Err(anyhow!(
-                "unsupported exchange '{}'. Allowed: binance, okex, bybit, bitget, gate, hyperliquid",
+                "unsupported exchange '{}'. Allowed: binance, okex, bybit, bitget, gate, hyperliquid, cqg",
                 exchange
             ));
         }
@@ -1654,6 +1657,10 @@ impl TradeEngine {
             info!("trade_engine read-only mode: all trade requests are rejected; queries remain enabled");
         }
         let fast_poll = enable_ipc_fast_poll();
+        if exchange == Exchange::Cqg {
+            let venue = exec_venue.context("CQG trade_engine requires EXEC_VENUE")?;
+            return crate::cqg_ws::run(venue, read_only, fast_poll, shutdown).await;
+        }
         let router_idle_spin_iters = router_idle_spin_iters(fast_poll);
         let internal_open_terminate_enabled = fast_poll;
 

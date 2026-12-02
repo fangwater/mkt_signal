@@ -8,6 +8,7 @@ members = [
     "crates/cn_futures_pbs",
     "crates/cn_futures_state",
     "crates/cn_futures_target",
+    "crates/cqg",
     "crates/account_monitor_common",
     "crates/depth_pub",
     "crates/factor_engine",
@@ -95,6 +96,14 @@ path = "src/bin/binance_account_monitor.rs"
 [[bin]]
 name = "okex_account_monitor"
 path = "src/bin/okex_account_monitor.rs"
+
+[[bin]]
+name = "cqg_account_monitor"
+path = "src/bin/cqg_account_monitor.rs"
+
+[[bin]]
+name = "cqg_md"
+path = "src/bin/cqg_md.rs"
 
 [[bin]]
 name = "gate_account_monitor"
@@ -352,6 +361,8 @@ path = "src/bin/remote_ip_diag.rs"
 cme_roll_metadata = { git = "ssh://git@github.com/fangwater/market_replay.git", rev = "0891b11aa0c4bdf4eb18521b5d1244533f408699" }
 account_common = { path = "crates/account_common" }
 account_monitor_common = { path = "crates/account_monitor_common" }
+cqg = { path = "crates/cqg" }
+cn_futures_target = { path = "crates/cn_futures_target" }
 persist_common = { path = "crates/persist_common" }
 quote_plan = { path = "crates/quote_plan" }
 trade_signal = { path = "crates/trade_signal" }
@@ -448,6 +459,7 @@ default = []
 model-ort = ["dep:mkt_model_runtime"]
 
 [dev-dependencies]
+prost-cqg = { package = "prost", version = "0.14" }
 tempfile = "3"
 signal_common = { path = "crates/signal_common", features = ["test-utils"] }
 

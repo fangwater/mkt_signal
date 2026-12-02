@@ -3,15 +3,17 @@ use iceoryx2::port::subscriber::Subscriber;
 use iceoryx2::prelude::*;
 use iceoryx2::service::ipc;
 use log::warn;
-use std::cell::OnceCell;
+use std::cell::{Cell, OnceCell};
 
 use crate::pre_trade::monitor_channel::MonitorChannel;
 use ipc_common::iceoryx_publisher::{
     HyperliquidAccountFactPublisher, OrderUpdatePublisher, TradeUpdatePublisher,
     UniformOrderPublisher,
 };
+use order_common::cqg_updates::TradeFact;
 use order_common::TradingVenue;
 use order_common::{OrderUpdate, TradeUpdate};
+use persist_common::record_extension::CqgExtension;
 use persist_common::{
     HyperliquidAccountFactAck, UnifiedOrderRecord, HYPERLIQUID_ACCOUNT_FACT_ACK_CHANNEL,
     HYPERLIQUID_ACCOUNT_FACT_ACK_MAX_BYTES, HYPERLIQUID_ACCOUNT_FACT_RECORD_CHANNEL,
@@ -25,6 +27,16 @@ use runtime_common::time_util::get_timestamp_us;
 
 thread_local! {
     static PERSIST_CHANNEL: OnceCell<PersistChannel> = const { OnceCell::new() };
+    static CQG_RECEIVE_US: Cell<i64> = const { Cell::new(0) };
+}
+
+fn cqg_receive_us() -> i64 {
+    // Multiple rows for one event can otherwise share a RocksDB receive-time key.
+    CQG_RECEIVE_US.with(|previous| {
+        let now = get_timestamp_us().max(previous.get() + 1);
+        previous.set(now);
+        now
+    })
 }
 
 /// 持久化通道：负责将交易更新和订单更新通过 IceOryx 发布到下游持久化服务
@@ -159,6 +171,23 @@ impl PersistChannel {
                 trade_update.symbol()
             );
         }
+    }
+
+    pub(crate) fn try_publish_cqg_trade(
+        &self,
+        update: &TradeFact,
+        extension: &CqgExtension,
+    ) -> Result<(), String> {
+        let payload = persist_common::native_codec::serialize_cqg_trade_update(
+            update,
+            cqg_receive_us(),
+            extension,
+        );
+        self.trade_update_record_pub
+            .as_ref()
+            .ok_or_else(|| "CQG trade update publisher is unavailable".to_string())?
+            .publish(payload.as_ref())
+            .map_err(|error| format!("{error:#}"))
     }
 
     /// 发布订单更新记录到持久化通道（支持所有交易所）
@@ -307,6 +336,9 @@ fn create_hyperliquid_account_fact_ack_subscriber(
 // ==================== 序列化辅助函数 ====================
 
 pub(crate) fn normalize_symbol_for_venue(venue: TradingVenue, symbol: &str) -> String {
+    if venue.is_cqg() {
+        return symbol.to_owned();
+    }
     let upper = normalize_symbol_for_internal(symbol);
     match venue {
         TradingVenue::OkexMargin
@@ -322,7 +354,7 @@ pub(crate) fn resolve_futures_qty_multiplier(
     normalized_symbol: &str,
     price: f64,
 ) -> f64 {
-    if !venue.is_futures() {
+    if venue.is_cqg() || !venue.is_futures() {
         return 1.0;
     }
     if venue == TradingVenue::BinanceFutures {
@@ -510,7 +542,11 @@ fn serialize_uniform_order(record: &UnifiedOrderRecord) -> Bytes {
 
     persist_common::native_codec::serialize_uniform_order(
         record,
-        get_timestamp_us(),
+        if venue.is_cqg() {
+            cqg_receive_us()
+        } else {
+            get_timestamp_us()
+        },
         &normalized_symbol,
         normalized_amount_init,
         normalized_amount_update,
@@ -526,6 +562,55 @@ mod wire_tests {
     use persist_common::{FillLiquidity, SignalBbo};
 
     // Exercise only the offline codec; never initialize Iceoryx publishers.
+    #[test]
+    fn cqg_trade_and_uniform_quantities_preserve_native_contracts_and_symbol() {
+        use order_common::cqg_updates::{Identity, TradeFact};
+        let venue = TradingVenue::NymexFutures;
+        let fact = TradeFact {
+            identity: Identity {
+                account_id: 9,
+                venue,
+                symbol: "CL-Z26".into(),
+                public_order_id: 10,
+                client_order_id: 0,
+                chain_order_id: "chain".into(),
+                order_id: "active".into(),
+                original_cl_id: None,
+            },
+            received_us: 103,
+            event_us: 101,
+            trade_us: 99,
+            trade_id: "native".into(),
+            fact_id: "fact".into(),
+            trans_id: 7,
+            reversal_trans_id: Some(6),
+            side: order_common::Side::Buy,
+            price: -0.25,
+            native: Default::default(),
+            delta: -2,
+            filled: 3,
+            maker: None,
+            commission: None,
+        };
+        let wire = persist_common::native_codec::serialize_cqg_trade_update(
+            &fact,
+            103,
+            &CqgExtension::from_trade(&fact),
+        );
+        let decoded = persist_common::native_codec::decode_trade_update(&wire).unwrap();
+        assert_eq!(decoded.symbol, "CL-Z26");
+        assert_eq!(decoded.price, -0.25);
+        assert_eq!(decoded.cumulative_filled_quantity, 3.0);
+        let extension = decoded.extension.unwrap().cqg.unwrap();
+        assert_eq!(extension.ref_trans_id, Some(6));
+        assert_eq!(extension.liquidity, FillLiquidity::Unknown as u8);
+        assert_eq!(extension.fee_amount, None);
+        assert_eq!(
+            normalize_symbol_and_qty(venue, "CL-Z26", -2.0, -0.25),
+            ("CL-Z26".into(), -2.0)
+        );
+    }
+
     #[test]
     fn uniform_wire_keeps_incremental_qty_and_appends_fill_role_after_signal_bbo() {
         let order = Order::new(

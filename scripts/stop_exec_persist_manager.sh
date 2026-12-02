@@ -11,6 +11,7 @@ case "$VENUE" in
   okex-futures) EXCHANGE="okex" ;;
   bybit-futures) EXCHANGE="bybit" ;;
   bitget-futures) EXCHANGE="bitget" ;;
+  cme-futures|cbot-futures|nymex-futures|comex-futures) EXCHANGE="cqg" ;;
   *) echo "[ERROR] unsupported EXEC_VENUE: $VENUE" >&2; exit 1 ;;
 esac
 

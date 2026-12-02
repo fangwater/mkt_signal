@@ -84,6 +84,8 @@ pub enum QueryRequestType {
     HyperliquidClearinghouseSnapshot = 9401,
     HyperliquidSpotStateSnapshot = 9402,
     HyperliquidUserAbstraction = 9403,
+    CqgOrderStatus = 9501,
+    CqgHistoricalOrders = 9502,
 }
 
 #[repr(C, align(8))]
@@ -153,6 +155,8 @@ impl TryFrom<u32> for QueryRequestType {
             9401 => Ok(QueryRequestType::HyperliquidClearinghouseSnapshot),
             9402 => Ok(QueryRequestType::HyperliquidSpotStateSnapshot),
             9403 => Ok(QueryRequestType::HyperliquidUserAbstraction),
+            9501 => Ok(Self::CqgOrderStatus),
+            9502 => Ok(Self::CqgHistoricalOrders),
             _ => Err(()),
         }
     }

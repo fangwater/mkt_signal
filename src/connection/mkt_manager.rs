@@ -26,6 +26,7 @@ use crate::parser::okex_parser::{
     OkexSignalParser, OkexTradeParser,
 };
 use crate::sub_msg::{BinanceFuturesStreamKind, DerivativesMetricsSubscribeMsgs, SubscribeMsgs};
+use anyhow::Result;
 use bytes::Bytes;
 use log::{debug, error, info};
 use order_common::TradingVenue;
@@ -148,7 +149,7 @@ impl MktManager {
         self.tp_reset_notify.notify_waiters();
     }
 
-    pub async fn start_all_connections(&mut self) {
+    pub async fn start_all_connections(&mut self) -> Result<()> {
         info!("Starting all connections with data type configuration:");
         info!(
             "  - Incremental: {}",
@@ -167,17 +168,17 @@ impl MktManager {
 
         // 1. 启动增量连接（如果启用）
         if self.cfg.data_types.enable_incremental {
-            self.start_incremental_connections().await;
+            self.start_incremental_connections().await?;
         }
 
         // 2. 启动交易连接（如果启用）
         if self.cfg.data_types.enable_trade {
-            self.start_trade_connections().await;
+            self.start_trade_connections().await?;
         }
 
         // 3. 启动K线连接（如果启用）
         if self.cfg.data_types.enable_kline {
-            self.start_kline_connections().await;
+            self.start_kline_connections().await?;
         }
 
         // 4. 启动衍生品连接（如果启用且为期货交易所）
@@ -193,18 +194,19 @@ impl MktManager {
 
         // 5. 启动买卖价差连接（如果启用）
         if self.cfg.data_types.enable_ask_bid_spread {
-            self.start_ask_bid_spread_connections().await;
+            self.start_ask_bid_spread_connections().await?;
         }
 
         self.notify_tp_reset();
 
         // 5. 始终启动时间信号源连接
-        self.start_signal_connection().await;
+        self.start_signal_connection().await?;
 
         info!("All connections started...");
+        Ok(())
     }
 
-    async fn start_incremental_connections(&mut self) {
+    async fn start_incremental_connections(&mut self) -> Result<()> {
         let exchange = self.cfg.get_exchange();
         let max_levels = self.cfg.data_types.max_levels_per_msg;
 
@@ -213,6 +215,7 @@ impl MktManager {
             let tx = self.incremental_tx.clone();
 
             match exchange {
+                Exchange::Cqg => anyhow::bail!("CQG market-data connections are not implemented"),
                 Exchange::Binance => match self.cfg.venue {
                     TradingVenue::BinanceMargin => {
                         let url = BINANCE_SPOT_WS_URL.to_string();
@@ -267,7 +270,7 @@ impl MktManager {
                     let url = SubscribeMsgs::get_exchange_mkt_data_url_with_venue(
                         &exchange,
                         self.cfg.venue,
-                    )
+                    )?
                     .to_string();
                     let parser = BybitIncParser::with_max_levels(max_levels);
                     self.spawn_connection_with_mpsc(
@@ -281,7 +284,7 @@ impl MktManager {
                     .await;
                 }
                 Exchange::Okex => {
-                    let url = SubscribeMsgs::get_exchange_mkt_data_url(&exchange).to_string();
+                    let url = SubscribeMsgs::get_exchange_mkt_data_url(&exchange)?.to_string();
                     let parser = OkexIncParser::with_max_levels(max_levels);
                     self.spawn_connection_with_mpsc(
                         exchange,
@@ -294,7 +297,7 @@ impl MktManager {
                     .await;
                 }
                 Exchange::Bitget => {
-                    let url = SubscribeMsgs::get_exchange_mkt_data_url(&exchange).to_string();
+                    let url = SubscribeMsgs::get_exchange_mkt_data_url(&exchange)?.to_string();
                     let parser = BitgetIncParser::with_max_levels(max_levels);
                     self.spawn_connection_with_mpsc(
                         exchange,
@@ -310,7 +313,7 @@ impl MktManager {
                     let url = SubscribeMsgs::get_exchange_mkt_data_url_with_venue(
                         &exchange,
                         self.cfg.venue,
-                    )
+                    )?
                     .to_string();
                     let parser = GateIncParser::with_max_levels(max_levels);
                     self.spawn_connection_with_mpsc(
@@ -324,7 +327,7 @@ impl MktManager {
                     .await;
                 }
                 Exchange::Hyperliquid => {
-                    let url = SubscribeMsgs::get_exchange_mkt_data_url(&exchange).to_string();
+                    let url = SubscribeMsgs::get_exchange_mkt_data_url(&exchange)?.to_string();
                     let parser = HyperliquidIncParser::with_max_levels(max_levels);
                     self.spawn_connection_with_mpsc(
                         exchange,
@@ -342,6 +345,7 @@ impl MktManager {
         if self.subscribe_msgs.get_depth_subscribe_msg_len() > 0 {
             self.start_depth_snapshot_connections().await;
         }
+        Ok(())
     }
 
     async fn start_depth_snapshot_connections(&mut self) {
@@ -392,7 +396,7 @@ impl MktManager {
         }
     }
 
-    async fn start_trade_connections(&mut self) {
+    async fn start_trade_connections(&mut self) -> Result<()> {
         let exchange = self.cfg.get_exchange();
 
         for i in 0..self.subscribe_msgs.get_trade_subscribe_msg_len() {
@@ -400,6 +404,7 @@ impl MktManager {
             let tx = self.trade_tx.clone();
 
             match exchange {
+                Exchange::Cqg => anyhow::bail!("CQG market-data connections are not implemented"),
                 Exchange::Binance => match self.cfg.venue {
                     TradingVenue::BinanceMargin => {
                         let url = BINANCE_SPOT_WS_URL.to_string();
@@ -450,7 +455,7 @@ impl MktManager {
                     let url = SubscribeMsgs::get_exchange_mkt_data_url_with_venue(
                         &exchange,
                         self.cfg.venue,
-                    )
+                    )?
                     .to_string();
                     let parser = BybitTradeParser::new();
                     self.spawn_connection_with_mpsc(
@@ -464,7 +469,7 @@ impl MktManager {
                     .await;
                 }
                 Exchange::Okex => {
-                    let url = SubscribeMsgs::get_exchange_mkt_data_url(&exchange).to_string();
+                    let url = SubscribeMsgs::get_exchange_mkt_data_url(&exchange)?.to_string();
                     let parser = OkexTradeParser::new();
                     self.spawn_connection_with_mpsc(
                         exchange,
@@ -495,7 +500,7 @@ impl MktManager {
                     let url = SubscribeMsgs::get_exchange_mkt_data_url_with_venue(
                         &exchange,
                         self.cfg.venue,
-                    )
+                    )?
                     .to_string();
                     let parser = GateTradeParser::new();
                     self.spawn_connection_with_mpsc(
@@ -509,7 +514,7 @@ impl MktManager {
                     .await;
                 }
                 Exchange::Hyperliquid => {
-                    let url = SubscribeMsgs::get_exchange_mkt_data_url(&exchange).to_string();
+                    let url = SubscribeMsgs::get_exchange_mkt_data_url(&exchange)?.to_string();
                     let parser = HyperliquidTradeParser::new();
                     self.spawn_connection_with_mpsc(
                         exchange,
@@ -523,9 +528,10 @@ impl MktManager {
                 }
             }
         }
+        Ok(())
     }
 
-    async fn start_kline_connections(&mut self) {
+    async fn start_kline_connections(&mut self) -> Result<()> {
         let exchange = self.cfg.get_exchange();
         let url = if exchange == Exchange::Binance && self.cfg.venue == TradingVenue::BinanceMargin
         {
@@ -534,7 +540,7 @@ impl MktManager {
             crate::sub_msg::SubscribeMsgs::get_exchange_kline_data_url_with_venue(
                 &exchange,
                 self.cfg.venue,
-            )
+            )?
             .to_string()
         };
 
@@ -543,6 +549,7 @@ impl MktManager {
             let tx = self.kline_tx.clone();
 
             match exchange {
+                Exchange::Cqg => anyhow::bail!("CQG market-data connections are not implemented"),
                 Exchange::Binance => {
                     let parser = if self.cfg.venue == TradingVenue::BinanceMargin {
                         BinanceKlineParser::new()
@@ -645,9 +652,10 @@ impl MktManager {
                 }
             }
         }
+        Ok(())
     }
 
-    async fn start_ask_bid_spread_connections(&mut self) {
+    async fn start_ask_bid_spread_connections(&mut self) -> Result<()> {
         let exchange = self.cfg.get_exchange();
 
         for i in 0..self.subscribe_msgs.get_ask_bid_spread_subscribe_msg_len() {
@@ -658,6 +666,7 @@ impl MktManager {
             let tx = self.ask_bid_spread_tx.clone();
 
             match exchange {
+                Exchange::Cqg => anyhow::bail!("CQG market-data connections are not implemented"),
                 Exchange::Binance => match self.cfg.venue {
                     TradingVenue::BinanceMargin => {
                         let url = BINANCE_SPOT_WS_URL.to_string();
@@ -719,7 +728,7 @@ impl MktManager {
                     .await;
                 }
                 Exchange::Okex => {
-                    let url = SubscribeMsgs::get_exchange_mkt_data_url(&exchange).to_string();
+                    let url = SubscribeMsgs::get_exchange_mkt_data_url(&exchange)?.to_string();
                     let parser = OkexAskBidSpreadParser::new();
                     self.spawn_connection_with_mpsc(
                         exchange,
@@ -735,7 +744,7 @@ impl MktManager {
                     let url = SubscribeMsgs::get_exchange_mkt_data_url_with_venue(
                         &exchange,
                         self.cfg.venue,
-                    )
+                    )?
                     .to_string();
                     // Gate ticker 包含最优买卖价
                     let parser = GateTickerParser::new();
@@ -755,7 +764,7 @@ impl MktManager {
                     .await;
                 }
                 Exchange::Bitget => {
-                    let url = SubscribeMsgs::get_exchange_mkt_data_url(&exchange).to_string();
+                    let url = SubscribeMsgs::get_exchange_mkt_data_url(&exchange)?.to_string();
                     let parser = BitgetAskBidSpreadParser::new();
                     self.spawn_connection_with_mpsc(
                         exchange,
@@ -768,7 +777,7 @@ impl MktManager {
                     .await;
                 }
                 Exchange::Hyperliquid => {
-                    let url = SubscribeMsgs::get_exchange_mkt_data_url(&exchange).to_string();
+                    let url = SubscribeMsgs::get_exchange_mkt_data_url(&exchange)?.to_string();
                     let parser = HyperliquidAskBidSpreadParser::new();
                     self.spawn_connection_with_mpsc(
                         exchange,
@@ -782,6 +791,7 @@ impl MktManager {
                 }
             }
         }
+        Ok(())
     }
 
     async fn start_derivatives_connections(&mut self) {
@@ -1112,9 +1122,10 @@ impl MktManager {
         }
     }
 
-    async fn start_signal_connection(&mut self) {
+    async fn start_signal_connection(&mut self) -> Result<()> {
         let exchange = self.cfg.get_exchange();
         let url = match exchange {
+            Exchange::Cqg => anyhow::bail!("CQG market-data connections are not implemented"),
             Exchange::Binance => SubscribeMsgs::get_binance_ws_url_for_stream_kind(
                 self.cfg.venue,
                 BinanceFuturesStreamKind::Depth,
@@ -1123,13 +1134,14 @@ impl MktManager {
             Exchange::Aster => {
                 SubscribeMsgs::get_aster_ws_url_with_venue(self.cfg.venue).to_string()
             }
-            _ => SubscribeMsgs::get_exchange_mkt_data_url_with_venue(&exchange, self.cfg.venue)
+            _ => SubscribeMsgs::get_exchange_mkt_data_url_with_venue(&exchange, self.cfg.venue)?
                 .to_string(),
         };
         let signal_subscribe_msg = self.subscribe_msgs.get_time_signal_subscribe_msg();
         let tx = self.signal_tx.clone();
 
         let signal_parser: Box<dyn Parser> = match exchange {
+            Exchange::Cqg => anyhow::bail!("CQG market-data connections are not implemented"),
             Exchange::Binance => {
                 if self.cfg.venue == TradingVenue::BinanceMargin {
                     Box::new(BinanceSignalParser::new(false))
@@ -1160,6 +1172,7 @@ impl MktManager {
             tx,
         )
         .await;
+        Ok(())
     }
 
     pub async fn shutdown(

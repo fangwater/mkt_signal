@@ -11,6 +11,12 @@ pub mod rapidx;
 /// Internal transport outcome: the action may have been accepted and must be queried.
 pub const ACTION_RESULT_UNKNOWN: i32 = -32080;
 
+/// The engine stopped before handing the request to the transport.
+pub const CQG_ACTION_NOT_SENT: i32 = -32081;
+
+/// A full CQG status report shows the original order still working without this cancel.
+pub const CQG_CANCEL_NOT_EFFECTIVE: i32 = -32082;
+
 /// Map common trade/rest/ws error codes to a short, stable description.
 ///
 /// Notes:
@@ -22,6 +28,12 @@ pub const ACTION_RESULT_UNKNOWN: i32 = -32080;
 pub fn describe_trade_error_code(exchange: Exchange, code: i32) -> Option<&'static str> {
     if code == ACTION_RESULT_UNKNOWN {
         return Some("Action result unknown; order status query required");
+    }
+    if exchange == Exchange::Cqg && code == CQG_ACTION_NOT_SENT {
+        return Some("CQG action was not sent");
+    }
+    if exchange == Exchange::Cqg && code == CQG_CANCEL_NOT_EFFECTIVE {
+        return Some("CQG cancel did not take effect");
     }
     let native = match exchange {
         Exchange::Binance => binance::describe_trade_error_code(code),

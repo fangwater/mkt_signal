@@ -17,6 +17,8 @@ mod channel;
 pub mod chase_exec_config;
 pub(crate) mod close_exposure;
 pub mod close_inventory;
+pub(crate) mod cqg_account;
+pub(crate) mod cqg_routing;
 pub mod event;
 pub mod exec_algorithm_switch;
 pub mod exec_leverage_guard;

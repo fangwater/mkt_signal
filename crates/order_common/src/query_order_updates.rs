@@ -60,7 +60,7 @@ impl OrderQueryOrderUpdate {
             order_type: order.order_type,
             time_in_force,
             price: order_price
-                .filter(|price| price.is_finite() && *price > 0.0)
+                .filter(|price| price.is_finite() && (*price > 0.0 || order.venue.is_cqg()))
                 .unwrap_or(order.price),
             quantity: order.quantity,
             cumulative_filled_quantity,

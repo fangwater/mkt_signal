@@ -74,6 +74,8 @@ impl PersistManager {
         let tuning = default_tuning();
         let sync_config = PersistSyncConfig::from_env()?;
         let sync_enabled = sync_config.as_ref().is_some_and(PersistSyncConfig::enabled);
+        let sync_cqg_trades = sync_enabled
+            && sync_config.as_ref().is_some_and(|config| config.cqg_trade_updates);
 
         // Keep retired column families open so schema removals do not make an
         // existing writable database impossible to reopen.
@@ -100,7 +102,7 @@ impl PersistManager {
         let bbo_runtime = BboSpreadRuntime::start_from_env().await;
 
         info!("starting trade update persistor");
-        let trade_update = TradeUpdatePersistor::new(store.clone(), sync_enabled)?;
+        let trade_update = TradeUpdatePersistor::new(store.clone(), sync_cqg_trades)?;
 
         info!("starting trade update unmatched persistor");
         let trade_update_unmatched =
@@ -183,6 +185,7 @@ async fn run_persistors(
         polling::idle_sleep().as_millis()
     );
     let mut uniform_pending: VecDeque<PendingUniformOrder> = VecDeque::new();
+    let mut invalid_payloads = 0usize;
 
     loop {
         let mut stats = PollStats::default();
@@ -199,6 +202,10 @@ async fn run_persistors(
         stats.merge(cn_native.poll_available());
         if let Err(error) = uniform_order.poll_normalized() {
             log::warn!("RapidX uniform projection pending: {error:#}");
+        }
+        if stats.invalid_payloads != 0 {
+            invalid_payloads += stats.invalid_payloads;
+            log::warn!("rejected {} invalid persistence IPC payloads, total={invalid_payloads}", stats.invalid_payloads);
         }
 
         if stats.receive_error {

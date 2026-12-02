@@ -5,7 +5,7 @@ use chrono::{
     DateTime, Datelike, Duration, NaiveDate, NaiveDateTime, SecondsFormat, TimeZone, Utc,
 };
 use clap::Parser;
-use log::info;
+use log::{info, warn};
 use persist_manager::{self, exporter, parquet::UniformOrderExportOptions, RocksDbStore};
 
 fn main() -> Result<()> {
@@ -15,6 +15,7 @@ fn main() -> Result<()> {
     env_logger::init();
 
     let args = Args::parse();
+    let include_cqg = args.include_cqg;
     let resolved = ResolvedArgs::from_args(args)?;
 
     info!(
@@ -35,7 +36,10 @@ fn main() -> Result<()> {
         &tuning,
     )?;
 
-    let uniform_order_options = uniform_order_export_options(&resolved.env_name);
+    let mut uniform_order_options = uniform_order_export_options(&resolved.env_name);
+    if include_cqg {
+        uniform_order_options = uniform_order_options.with_cqg_columns();
+    }
     exporter::export_window_to_dir_with_options(
         &store,
         &resolved.output_dir,
@@ -43,6 +47,17 @@ fn main() -> Result<()> {
         resolved.end_us,
         uniform_order_options,
     )?;
+
+    if include_cqg {
+        if let Err(error) = exporter::export_cqg_trade_updates_window_to_dir(
+            &resolved.input_dir.to_string_lossy(),
+            &resolved.output_dir,
+            resolved.start_us,
+            resolved.end_us,
+        ) {
+            warn!("CQG trade export failed: {error:#}");
+        }
+    }
 
     info!(
         "export finished env_name={} window={} bounds={}..{}",
@@ -86,6 +101,10 @@ struct Args {
     /// Override output root directory. Relative paths resolve under base_dir.
     #[arg(long)]
     output_root: Option<PathBuf>,
+
+    /// Include native CQG columns on uniform orders and export raw CQG trades separately.
+    #[arg(long)]
+    include_cqg: bool,
 }
 
 #[derive(Debug)]

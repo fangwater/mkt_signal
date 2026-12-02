@@ -42,6 +42,11 @@ pub enum TradingVenue {
     DceFutures = 67,
     CzceFutures = 68,
     GfexFutures = 69,
+    /// US futures listing venues reached through CQG.
+    CmeFutures = 80,
+    CbotFutures = 81,
+    NymexFutures = 82,
+    ComexFutures = 83,
 }
 
 impl TradingVenue {
@@ -64,6 +69,10 @@ impl TradingVenue {
             TradingVenue::DceFutures => "dce",
             TradingVenue::CzceFutures => "czce",
             TradingVenue::GfexFutures => "gfex",
+            TradingVenue::CmeFutures
+            | TradingVenue::CbotFutures
+            | TradingVenue::NymexFutures
+            | TradingVenue::ComexFutures => "cqg",
         }
     }
 
@@ -91,6 +100,10 @@ impl TradingVenue {
             TradingVenue::DceFutures => "dce-futures",
             TradingVenue::CzceFutures => "czce-futures",
             TradingVenue::GfexFutures => "gfex-futures",
+            TradingVenue::CmeFutures => "cme-futures",
+            TradingVenue::CbotFutures => "cbot-futures",
+            TradingVenue::NymexFutures => "nymex-futures",
+            TradingVenue::ComexFutures => "comex-futures",
         }
     }
 
@@ -158,6 +171,10 @@ impl TradingVenue {
             67 => Some(TradingVenue::DceFutures),
             68 => Some(TradingVenue::CzceFutures),
             69 => Some(TradingVenue::GfexFutures),
+            80 => Some(TradingVenue::CmeFutures),
+            81 => Some(TradingVenue::CbotFutures),
+            82 => Some(TradingVenue::NymexFutures),
+            83 => Some(TradingVenue::ComexFutures),
             _ => None,
         }
     }
@@ -186,6 +203,10 @@ impl TradingVenue {
             TradingVenue::DceFutures => "DceFutures",
             TradingVenue::CzceFutures => "CzceFutures",
             TradingVenue::GfexFutures => "GfexFutures",
+            TradingVenue::CmeFutures => "CmeFutures",
+            TradingVenue::CbotFutures => "CbotFutures",
+            TradingVenue::NymexFutures => "NymexFutures",
+            TradingVenue::ComexFutures => "ComexFutures",
         }
     }
 
@@ -213,6 +234,10 @@ impl TradingVenue {
             TradingVenue::DceFutures => "dce_futures",
             TradingVenue::CzceFutures => "czce_futures",
             TradingVenue::GfexFutures => "gfex_futures",
+            TradingVenue::CmeFutures => "cme_futures",
+            TradingVenue::CbotFutures => "cbot_futures",
+            TradingVenue::NymexFutures => "nymex_futures",
+            TradingVenue::ComexFutures => "comex_futures",
         }
     }
 
@@ -239,7 +264,11 @@ impl TradingVenue {
             | TradingVenue::IneFutures
             | TradingVenue::DceFutures
             | TradingVenue::CzceFutures
-            | TradingVenue::GfexFutures => "futures",
+            | TradingVenue::GfexFutures
+            | TradingVenue::CmeFutures
+            | TradingVenue::CbotFutures
+            | TradingVenue::NymexFutures
+            | TradingVenue::ComexFutures => "futures",
         }
     }
 
@@ -261,12 +290,21 @@ impl TradingVenue {
                 | TradingVenue::DceFutures
                 | TradingVenue::CzceFutures
                 | TradingVenue::GfexFutures
+                | TradingVenue::CmeFutures
+                | TradingVenue::CbotFutures
+                | TradingVenue::NymexFutures
+                | TradingVenue::ComexFutures
         )
     }
 
     /// Domestic (China) futures exchange venue.
     pub fn is_domestic(&self) -> bool {
         (64..=69).contains(&self.to_u8())
+    }
+
+    /// US futures listing venue served by CQG.
+    pub fn is_cqg(&self) -> bool {
+        (80..=83).contains(&self.to_u8())
     }
 
     pub fn is_inverse_futures(&self) -> bool {
@@ -290,23 +328,24 @@ impl TradingVenue {
     }
 
     pub fn supports_pre_trade_stack(&self) -> bool {
-        matches!(
-            self,
-            TradingVenue::BinanceMargin
-                | TradingVenue::BinanceFutures
-                | TradingVenue::BinanceCoinFutures
-                | TradingVenue::OkexMargin
-                | TradingVenue::OkexFutures
-                | TradingVenue::BybitMargin
-                | TradingVenue::BybitFutures
-                | TradingVenue::BitgetMargin
-                | TradingVenue::BitgetFutures
-                | TradingVenue::BitgetCoinFutures
-                | TradingVenue::GateMargin
-                | TradingVenue::GateFutures
-                | TradingVenue::HyperliquidMargin
-                | TradingVenue::HyperliquidFutures
-        )
+        self.is_cqg()
+            || matches!(
+                self,
+                TradingVenue::BinanceMargin
+                    | TradingVenue::BinanceFutures
+                    | TradingVenue::BinanceCoinFutures
+                    | TradingVenue::OkexMargin
+                    | TradingVenue::OkexFutures
+                    | TradingVenue::BybitMargin
+                    | TradingVenue::BybitFutures
+                    | TradingVenue::BitgetMargin
+                    | TradingVenue::BitgetFutures
+                    | TradingVenue::BitgetCoinFutures
+                    | TradingVenue::GateMargin
+                    | TradingVenue::GateFutures
+                    | TradingVenue::HyperliquidMargin
+                    | TradingVenue::HyperliquidFutures
+            )
     }
 }
 
@@ -400,6 +439,9 @@ pub fn bitget_coin_futures_symbol(symbol: &str) -> String {
 
 /// 根据 venue 修正符号格式。
 pub fn normalize_symbol_for_venue(symbol: &str, venue: TradingVenue) -> String {
+    if venue.is_cqg() {
+        return symbol.to_owned();
+    }
     let symbol_upper = normalize_symbol_for_internal(symbol);
 
     match venue {
@@ -469,6 +511,7 @@ pub fn min_qty_symbol_key(venue: TradingVenue, symbol: &str) -> String {
         }
         TradingVenue::BinanceCoinFutures => binance_coin_futures_symbol(symbol),
         TradingVenue::BitgetCoinFutures => bitget_coin_futures_symbol(symbol),
+        venue if venue.is_cqg() => symbol.to_owned(),
         _ => symbol.to_uppercase(),
     }
 }
@@ -800,5 +843,74 @@ mod tests {
         assert_eq!(gate_currency_pair_from_symbol("CC-USDT"), "CC_USDT");
         assert_eq!(gate_currency_pair_from_symbol("CC_USDT"), "CC_USDT");
         assert_eq!(gate_currency_pair_from_symbol("CC-USDT-SWAP"), "CC_USDT");
+    }
+}
+
+#[cfg(test)]
+mod cqg_tests {
+    use super::*;
+
+    #[test]
+    fn cqg_venues_round_trip_and_preserve_symbols() {
+        for (code, venue, name, slug, serde_name) in [
+            (
+                80,
+                TradingVenue::CmeFutures,
+                "CmeFutures",
+                "cme-futures",
+                "cme_futures",
+            ),
+            (
+                81,
+                TradingVenue::CbotFutures,
+                "CbotFutures",
+                "cbot-futures",
+                "cbot_futures",
+            ),
+            (
+                82,
+                TradingVenue::NymexFutures,
+                "NymexFutures",
+                "nymex-futures",
+                "nymex_futures",
+            ),
+            (
+                83,
+                TradingVenue::ComexFutures,
+                "ComexFutures",
+                "comex-futures",
+                "comex_futures",
+            ),
+        ] {
+            assert_eq!(TradingVenue::from_u8(code), Some(venue));
+            assert_eq!(TradingVenue::try_from(code), Ok(venue));
+            assert_eq!(venue.to_u8(), code);
+            assert_eq!(venue.as_str(), name);
+            assert_eq!(TradingVenue::describe_u8(code), name);
+            assert_eq!(TradingVenue::from_str(slug, false), Ok(venue));
+            assert_eq!(venue.data_pub_slug(), slug);
+            assert_eq!(venue.market_data_pub_slug(), slug);
+            assert_eq!(venue.exchange_name(), serde_name);
+            assert_eq!(venue.trade_engine_exchange(), "cqg");
+            assert_eq!(venue.venue_type(), "futures");
+            assert!(venue.is_futures() && venue.is_cqg());
+            assert!(
+                !venue.is_spot() && !venue.is_inverse_futures() && venue.supports_pre_trade_stack()
+            );
+            assert_eq!(venue.market_data_venue_for_symbol("FOOUSD"), venue);
+            assert_eq!(normalize_symbol_for_venue("eP-Z_26", venue), "eP-Z_26");
+            assert_eq!(min_qty_symbol_key(venue, "eP-Z_26"), "eP-Z_26");
+            let serialized = serde_json::to_string(&venue).unwrap();
+            assert_eq!(serialized, format!("\"{serde_name}\""));
+            assert_eq!(
+                serde_json::from_str::<TradingVenue>(&serialized).unwrap(),
+                venue
+            );
+        }
+        for code in 0..=u8::MAX {
+            if let Some(venue) = TradingVenue::from_u8(code) {
+                assert_eq!(venue.is_domestic(), (64..=69).contains(&code));
+            }
+        }
     }
 }

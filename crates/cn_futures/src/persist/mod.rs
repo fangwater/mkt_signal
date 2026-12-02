@@ -811,6 +811,7 @@ fn order_record<'a>(
                 last_filled_quantity: Some(f64::from(fill.lots)),
                 commission,
                 client_order_text: Some(text),
+                cqg: None,
             },
         ),
     };
@@ -875,6 +876,7 @@ fn untracked_fill<'a>(
             last_filled_quantity: Some(f64::from(fill.lots)),
             commission,
             client_order_text: Some(text),
+            cqg: None,
         },
     }
 }

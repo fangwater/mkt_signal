@@ -100,7 +100,7 @@ if [[ "$MODE" == "exec" ]]; then
           wildcard="$parsed"
           wildcard_set=1
           ;;
-        binance|okex|bybit|bitget|gate|hyperliquid)
+        binance|okex|bybit|bitget|gate|hyperliquid|cqg)
           if [[ "$key" == "$exchange" ]]; then
             if ((specific_set)); then
               echo "[ERROR] duplicate $exchange execution backend mapping" >&2

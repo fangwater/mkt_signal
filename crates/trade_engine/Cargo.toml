@@ -11,6 +11,8 @@ async-trait = "0.1"
 base64 = "0.21"
 bigdecimal = "0.4"
 bytes = { version = "1.0", features = ["serde"] }
+cqg = { path = "../cqg" }
+prost-types = "0.14"
 chrono = { version = "0.4", features = ["serde"] }
 futures = "0.3"
 futures-util = "0.3"
@@ -44,3 +46,8 @@ tokio-native-tls = "0.3"
 libc = "0.2"
 native-tls = "0.2"
 openssl = "0.10"
+
+[dev-dependencies]
+prost = "0.14"
+tokio-rustls = "0.26"
+tokio-tungstenite-v030 = { package = "tokio-tungstenite", version = "0.30", features = ["rustls-tls-native-roots"] }

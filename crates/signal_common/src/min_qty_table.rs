@@ -1870,7 +1870,9 @@ impl MinQtyTable {
             Exchange::Okex => self.refresh_okex().await,
             Exchange::Bybit => self.refresh_bybit().await,
             Exchange::Hyperliquid => self.refresh_hyperliquid().await,
-            Exchange::Aster => Err(anyhow!("exchange {} not supported yet", self.exchange)),
+            Exchange::Aster | Exchange::Cqg => {
+                Err(anyhow!("exchange {} not supported yet", self.exchange))
+            }
         }
     }
 
@@ -2036,14 +2038,15 @@ impl MinQtyTable {
             .filter(|v| *v > 0.0)
     }
 
-    pub fn contract_multiplier(&self, symbol: &str) -> f64 {
-        match self.exchange {
+    pub fn contract_multiplier(&self, symbol: &str) -> Option<f64> {
+        Some(match self.exchange {
             Exchange::Binance | Exchange::Aster => 1.0, // Binance/Aster UM 合约面值默认为 1
             Exchange::Gate | Exchange::Okex | Exchange::Bitget | Exchange::Bybit => {
                 let key = symbol.to_uppercase();
                 *self.contract_multipliers.get(&key).unwrap_or(&1.0)
             }
             Exchange::Hyperliquid => 1.0,
-        }
+            Exchange::Cqg => return None,
+        })
     }
 }

@@ -141,15 +141,16 @@ impl SymbolMapper for HyperliquidSymbolMapper {
 }
 
 /// 根据交易所创建对应的 SymbolMapper
-pub fn create_symbol_mapper(exchange: Exchange) -> Box<dyn SymbolMapper> {
-    match exchange {
+pub fn create_symbol_mapper(exchange: Exchange) -> Option<Box<dyn SymbolMapper>> {
+    Some(match exchange {
         Exchange::Okex => Box::new(OkexSymbolMapper),
         Exchange::Binance | Exchange::Bybit | Exchange::Bitget | Exchange::Aster => {
             Box::new(BinanceSymbolMapper)
         }
         Exchange::Gate => Box::new(GateSymbolMapper),
         Exchange::Hyperliquid => Box::new(HyperliquidSymbolMapper),
-    }
+        Exchange::Cqg => return None,
+    })
 }
 
 #[cfg(test)]

@@ -1,3 +1,7 @@
+mod cqg;
+pub(crate) use cqg::CQG_COLUMNS;
+use persist_common::record_extension::RecordExtension;
+
 use anyhow::{anyhow, Context, Result};
 use bytes::{Buf, Bytes};
 use log::warn;
@@ -221,6 +225,22 @@ pub fn build_trade_updates_df(
     entries: Vec<(Vec<u8>, Vec<u8>)>,
     range: &RangeFilter,
 ) -> Result<DataFrame> {
+    build_trade_updates_df_inner(entries, range, false, false)
+}
+
+pub(crate) fn build_trade_updates_df_with_cqg(
+    entries: Vec<(Vec<u8>, Vec<u8>)>,
+    range: &RangeFilter,
+) -> Result<DataFrame> {
+    build_trade_updates_df_inner(entries, range, true, false)
+}
+
+fn build_trade_updates_df_inner(
+    entries: Vec<(Vec<u8>, Vec<u8>)>,
+    range: &RangeFilter,
+    include_cqg_columns: bool,
+    cqg_only: bool,
+) -> Result<DataFrame> {
     let mut key_col = Vec::with_capacity(entries.len());
     let mut ts_col = Vec::with_capacity(entries.len());
     let mut event_time_col = Vec::with_capacity(entries.len());
@@ -235,13 +255,40 @@ pub fn build_trade_updates_df(
     let mut cumulative_col = Vec::with_capacity(entries.len());
     let mut status_col: Vec<Option<String>> = Vec::with_capacity(entries.len());
 
+    let mut extensions = Vec::new();
+    let mut invalid_extensions = 0;
+
     for (key_bytes, value_bytes) in entries {
         let key = String::from_utf8(key_bytes)?;
         let ts_us = parse_simple_key(&key)?;
         if !range.contains(ts_us) {
             continue;
         }
-        let record = decode_trade_record(&value_bytes)?;
+        let (record, tail) = decode_trade_record_prefix(&value_bytes)?;
+        let is_cqg = record.is_cqg;
+        if cqg_only && !is_cqg {
+            continue;
+        }
+        let extension = if is_cqg && RecordExtension::present(&tail) {
+            let mut remaining = tail.as_ref();
+            let extension = RecordExtension::read(&mut remaining).and_then(|extension| {
+                anyhow::ensure!(
+                    remaining.iter().all(|byte| *byte == 0),
+                    "unexpected bytes after CQG trade extension"
+                );
+                Ok(extension)
+            });
+            match extension {
+                Ok(extension) => extension,
+                Err(error) => {
+                    invalid_extensions += 1;
+                    warn!("trade update key={key}: ignored damaged CQG extension: {error:#}");
+                    None
+                }
+            }
+        } else {
+            None
+        };
         let DecodedTradeRecord {
             event_time,
             trade_time,
@@ -254,6 +301,7 @@ pub fn build_trade_updates_df(
             trading_venue,
             cumulative_filled_quantity,
             order_status,
+            ..
         } = record;
         key_col.push(key);
         ts_col.push(ts_us as i64);
@@ -267,10 +315,13 @@ pub fn build_trade_updates_df(
         is_maker_col.push(is_maker);
         venue_col.push(trading_venue);
         cumulative_col.push(cumulative_filled_quantity);
-        status_col.push(order_status.clone());
+        status_col.push(order_status);
+        if include_cqg_columns {
+            extensions.push(extension);
+        }
     }
 
-    Ok(DataFrame::new(vec![
+    let mut df = DataFrame::new(vec![
         Series::new("key".into(), key_col),
         Series::new("ts_us".into(), ts_col),
         Series::new("event_time".into(), event_time_col),
@@ -284,7 +335,14 @@ pub fn build_trade_updates_df(
         Series::new("trading_venue".into(), venue_col),
         Series::new("cumulative_filled_quantity".into(), cumulative_col),
         Series::new("order_status".into(), status_col.as_slice()),
-    ])?)
+    ])?;
+    if invalid_extensions != 0 {
+        warn!("ignored {invalid_extensions} damaged CQG trade extensions in this batch");
+    }
+    if include_cqg_columns {
+        cqg::append_columns(&mut df, &extensions)?;
+    }
+    Ok(df)
 }
 
 pub fn build_parquet_trade_updates(
@@ -292,6 +350,14 @@ pub fn build_parquet_trade_updates(
     range: &RangeFilter,
 ) -> Result<Vec<u8>> {
     let mut df = build_trade_updates_df(entries, range)?;
+    dataframe_to_parquet_bytes(&mut df)
+}
+
+pub(crate) fn build_parquet_cqg_trade_updates(
+    entries: Vec<(Vec<u8>, Vec<u8>)>,
+    range: &RangeFilter,
+) -> Result<Vec<u8>> {
+    let mut df = build_trade_updates_df_inner(entries, range, true, true)?;
     dataframe_to_parquet_bytes(&mut df)
 }
 
@@ -399,12 +465,19 @@ pub fn build_parquet_order_updates(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct UniformOrderExportOptions {
     pub include_signal_hedge_bbo: bool,
+    pub include_cqg_columns: bool,
 }
 
 impl UniformOrderExportOptions {
+    pub fn with_cqg_columns(mut self) -> Self {
+        self.include_cqg_columns = true;
+        self
+    }
+
     pub const fn without_signal_hedge_bbo() -> Self {
         Self {
             include_signal_hedge_bbo: false,
+            include_cqg_columns: false,
         }
     }
 }
@@ -413,6 +486,7 @@ impl Default for UniformOrderExportOptions {
     fn default() -> Self {
         Self {
             include_signal_hedge_bbo: true,
+            include_cqg_columns: false,
         }
     }
 }
@@ -464,6 +538,8 @@ pub fn build_uniform_orders_df_with_options(
     let mut signal_hedge_ask_price_col = Vec::with_capacity(entries.len());
     let mut signal_hedge_ask_qty_col = Vec::with_capacity(entries.len());
     let mut bbo_spread_col = Vec::with_capacity(entries.len());
+
+    let mut extensions = Vec::new();
 
     let mut dropped = 0usize;
     for (key_bytes, value_bytes) in entries {
@@ -521,6 +597,7 @@ pub fn build_uniform_orders_df_with_options(
             signal_bbo,
             fill_liquidity,
             bbo_spread,
+            extension,
         } = record;
 
         key_col.push(key);
@@ -561,6 +638,9 @@ pub fn build_uniform_orders_df_with_options(
         signal_hedge_ask_price_col.push(signal_hedge.map(|leg| leg.ask_price));
         signal_hedge_ask_qty_col.push(signal_hedge.map(|leg| leg.ask_qty));
         bbo_spread_col.push(bbo_spread);
+        if options.include_cqg_columns {
+            extensions.push(extension);
+        }
     }
 
     if dropped > 0 {
@@ -645,6 +725,9 @@ pub fn build_uniform_orders_df_with_options(
         }
     }
 
+    if options.include_cqg_columns {
+        cqg::append_columns(&mut df, &extensions)?;
+    }
     Ok(df)
 }
 
@@ -681,6 +764,7 @@ pub(crate) struct DecodedTradeRecord {
     pub(crate) price: f64,
     pub(crate) is_maker: bool,
     pub(crate) trading_venue: String,
+    is_cqg: bool,
     pub(crate) cumulative_filled_quantity: f64,
     pub(crate) order_status: Option<String>,
 }
@@ -729,9 +813,16 @@ pub(crate) struct DecodedUniformOrderRecord {
     pub(crate) signal_bbo: Option<SignalBbo>,
     pub(crate) fill_liquidity: Option<FillLiquidity>,
     pub(crate) bbo_spread: String,
+    extension: Option<RecordExtension>,
 }
 
 pub(crate) fn decode_trade_record(bytes: &[u8]) -> Result<DecodedTradeRecord> {
+    Ok(decode_trade_record_prefix(bytes)?.0)
+}
+
+fn decode_trade_record_prefix(bytes: &[u8]) -> Result<(DecodedTradeRecord, Bytes)> {
+    // Historical stores can contain the original IPC padding and used any
+    // nonzero status flag to signal a value. Leave the tail to the export reader.
     let mut cursor = Bytes::copy_from_slice(bytes);
     let _recv_ts_us = read_i64(&mut cursor, "trade update recv_ts_us")?;
     let event_time = read_i64(&mut cursor, "trade update event_time")?;
@@ -755,23 +846,28 @@ pub(crate) fn decode_trade_record(bytes: &[u8]) -> Result<DecodedTradeRecord> {
     let side_str = Side::from_u8(side_raw)
         .map(|s| s.as_str().to_string())
         .unwrap_or_else(|| format!("Side({side_raw})"));
-    let venue_str = TradingVenue::from_u8(trading_venue)
+    let native_venue = TradingVenue::from_u8(trading_venue);
+    let venue_str = native_venue
         .map(|v| v.as_str().to_string())
         .unwrap_or_else(|| format!("Venue({trading_venue})"));
 
-    Ok(DecodedTradeRecord {
-        event_time,
-        trade_time,
-        symbol,
-        order_id,
-        client_order_id,
-        side: side_str,
-        price,
-        is_maker,
-        trading_venue: venue_str,
-        cumulative_filled_quantity,
-        order_status,
-    })
+    Ok((
+        DecodedTradeRecord {
+            event_time,
+            trade_time,
+            symbol,
+            order_id,
+            client_order_id,
+            side: side_str,
+            price,
+            is_maker,
+            trading_venue: venue_str,
+            is_cqg: native_venue.is_some_and(|venue| venue.is_cqg()),
+            cumulative_filled_quantity,
+            order_status,
+        },
+        cursor,
+    ))
 }
 
 pub(crate) fn decode_order_record(bytes: &[u8]) -> Result<DecodedOrderRecord> {
@@ -865,6 +961,7 @@ pub(crate) fn decode_uniform_order_record(bytes: &[u8]) -> Result<DecodedUniform
         signal_bbo: row.signal_bbo,
         fill_liquidity: decoded.role_present.then_some(row.fill_liquidity),
         bbo_spread: decoded.bbo_spread,
+        extension: row.extension,
     })
 }
 
@@ -966,6 +1063,53 @@ fn order_status_from_u8(value: u8) -> Option<OrderStatus> {
         4 => Some(OrderStatus::Expired),
         5 => Some(OrderStatus::ExpiredInMatch),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod test_fixtures {
+    use bytes::BufMut;
+    use order_common::{OrderStatus, Side, TradingVenue};
+    use persist_common::record_extension::{CqgExtension, RecordExtension};
+
+    pub(crate) fn trade(
+        ts: u64,
+        symbol: &str,
+        venue: TradingVenue,
+        status_flag: u8,
+    ) -> (Vec<u8>, Vec<u8>) {
+        let mut bytes = Vec::new();
+        bytes.put_u64_le(ts);
+        bytes.put_i64_le(42);
+        bytes.put_i64_le(41);
+        bytes.put_u32_le(symbol.len() as u32);
+        bytes.put_slice(symbol.as_bytes());
+        bytes.put_i64_le(17);
+        bytes.put_i64_le(23);
+        bytes.put_u8(Side::Buy.to_u8());
+        bytes.put_f64_le(-0.25);
+        bytes.put_u8(1);
+        bytes.put_u8(venue.to_u8());
+        bytes.put_f64_le(3.0);
+        bytes.put_u8(status_flag);
+        if status_flag != 0 {
+            bytes.put_u8(OrderStatus::Filled as u8);
+        }
+        (format!("{ts:020}").into_bytes(), bytes)
+    }
+
+    pub(crate) fn cqg_trade(ts: u64, corrupt: bool) -> (Vec<u8>, Vec<u8>) {
+        let (key, mut bytes) = trade(ts, "CL-Z26", TradingVenue::NymexFutures, 0);
+        let mut section = CqgExtension::default();
+        section.account_id = 9;
+        section.fact_id = Some("cqg-fact".into());
+        RecordExtension::with_cqg(section)
+            .as_ref()
+            .write(&mut bytes);
+        if corrupt {
+            *bytes.last_mut().unwrap() ^= 1;
+        }
+        (key, bytes)
     }
 }
 

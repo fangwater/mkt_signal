@@ -31,6 +31,9 @@ impl VizCfg {
                 "Exec Viz requires an explicit namespace"
             );
             let venue = runtime_common::exec_market::parse_venue(&exec.venue)?;
+            if venue.is_cqg() {
+                exec.cqg_account_id()?;
+            }
             if let Some(configured) = runtime_common::exec_market::configured_venue()? {
                 anyhow::ensure!(
                     venue == configured,
@@ -123,14 +126,46 @@ pub struct ExecPreTradeSrcCfg {
     /// Exactly one configured market; required when Exec Viz is enabled.
     #[serde(default)]
     pub venue: String,
+    /// Expected account identity, required only for CQG Exec.
+    pub cqg_account_id: Option<i32>,
     /// Optional local config server proxied under `/config/` on the dashboard.
     #[serde(default)]
     pub config_proxy_url: Option<String>,
 }
 
+impl ExecPreTradeSrcCfg {
+    pub(crate) fn cqg_account_id(&self) -> Result<i32> {
+        self.cqg_account_id.filter(|&id| id > 0).ok_or_else(|| {
+            anyhow::anyhow!("CQG Exec Viz requires a positive exec_pre_trade.cqg_account_id")
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::VizCfg;
+
+    #[test]
+    fn cqg_exec_requires_positive_account_binding() {
+        let mut cfg: VizCfg = toml::from_str(
+            r#"
+            [[servers]]
+            [servers.pre_trade]
+            enabled = false
+            [servers.exec_pre_trade]
+            enabled = true
+            namespace = "cqg_fixture"
+            venue = "cme-futures"
+            "#,
+        )
+        .unwrap();
+        let exec = &mut cfg.servers[0].exec_pre_trade;
+        assert!(exec.cqg_account_id().is_err());
+        exec.cqg_account_id = Some(0);
+        assert!(exec.cqg_account_id().is_err());
+        exec.cqg_account_id = Some(42);
+        assert_eq!(exec.cqg_account_id().unwrap(), 42);
+    }
 
     #[test]
     fn exec_viz_requires_one_explicit_market() {

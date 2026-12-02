@@ -20,16 +20,12 @@ while [[ $# -gt 0 ]]; do
     --config-reload-ms) CONFIG_RELOAD_MS="${2:-}"; shift 2 ;;
     --core) CORE="${2:-}"; shift 2 ;;
     -h|--help)
-      echo "Usage: scripts/start_exec_pre_trade.sh --venue <binance-futures|binance-coin-futures|okex-futures|bybit-futures|bitget-futures>"
+      echo "Usage: scripts/start_exec_pre_trade.sh --venue <binance-futures|binance-coin-futures|okex-futures|bybit-futures|bitget-futures|cme-futures|cbot-futures|nymex-futures|comex-futures>"
       exit 0
       ;;
     *) echo "[ERROR] Unknown arg: $1" >&2; exit 1 ;;
   esac
 done
-if [[ "$VENUE" != "binance-futures" && "$VENUE" != "binance-coin-futures" && "$VENUE" != "okex-futures" && "$VENUE" != "bybit-futures" && "$VENUE" != "bitget-futures" ]]; then
-  echo "[ERROR] unsupported venue: $VENUE" >&2
-  exit 1
-fi
 if [[ -n "${EXEC_VENUE:-}" && "$VENUE" != "$EXEC_VENUE" ]] || [[ -n "${EXEC_START_VENUE:-}" && "$VENUE" != "$EXEC_START_VENUE" ]]; then
   echo "[ERROR] --venue must match EXEC_VENUE / EXEC_START_VENUE" >&2
   exit 1
@@ -41,6 +37,8 @@ case "$VENUE" in
   okex-futures) EXCHANGE="okex" ;;
   bybit-futures) EXCHANGE="bybit" ;;
   bitget-futures) EXCHANGE="bitget" ;;
+  cme-futures|cbot-futures|nymex-futures|comex-futures) EXCHANGE="cqg" ;;
+  *) echo "[ERROR] unsupported venue: $VENUE" >&2; exit 1 ;;
 esac
 
 # Keep this parser aligned with runtime_common::execution_backend::ExecBackend.
@@ -87,7 +85,7 @@ exec_backend_for_exchange() {
         wildcard="$parsed"
         wildcard_set=1
         ;;
-      binance|okex|bybit|bitget|gate|hyperliquid)
+      binance|okex|bybit|bitget|gate|hyperliquid|cqg)
         if [[ "$key" == "$exchange" ]]; then
           if ((specific_set)); then
             echo "[ERROR] duplicate $exchange execution backend mapping" >&2
@@ -178,6 +176,10 @@ cat >"$cfg_file" <<JSON
 JSON
 
 PMDAEMON_NAME="$PROC_NAME" "${SCRIPT_DIR}/stop_exec_pre_trade.sh"
-echo "[INFO] Starting ${PROC_NAME}; startup will cancel every open ${VENUE} order"
+if [[ "$EXCHANGE" == "cqg" ]]; then
+  echo "[INFO] Starting ${PROC_NAME} for ${VENUE}; waiting for CQG order and account snapshots"
+else
+  echo "[INFO] Starting ${PROC_NAME}; startup will cancel every open ${VENUE} order"
+fi
 "$PMDAEMON_BIN" --config "$cfg_file" start --name "$PROC_NAME"
 echo "[INFO] Logs: ${PMDAEMON_BIN} logs ${PROC_NAME} --follow"

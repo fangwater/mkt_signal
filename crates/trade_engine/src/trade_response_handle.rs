@@ -2,6 +2,9 @@ use iceoryx2::port::publisher::Publisher;
 use iceoryx2::service::ipc;
 use log::{debug, warn};
 use mkt_parsers::msg::hyperliquid_account_msg::hyperliquid_account_identity_hash;
+use order_common::trade_engine_response::{
+    CQG_TRADE_RESPONSE_RETRY_AT_END, CQG_TRADE_RESPONSE_RETRY_AT_OFFSET,
+};
 use order_common::trade_error_code::{bitget, bybit, gate, hyperliquid};
 use order_common::{
     TradeRequestType, HYPERLIQUID_TRADE_RESPONSE_ACCOUNT_HASH_END,
@@ -24,19 +27,62 @@ fn hyperliquid_trade_response_account_hash() -> anyhow::Result<[u8; 32]> {
     hyperliquid_account_identity_hash(&account_address, endpoints.testnet)
 }
 
+fn encode_trade_header(
+    req_type: TradeRequestType,
+    client_id: i64,
+    exchange: Exchange,
+    status: u16,
+    error_code: i32,
+) -> [u8; 64] {
+    let mut buf = [0u8; 64];
+    buf[0..4].copy_from_slice(&(req_type as u32).to_le_bytes());
+    buf[4..12].copy_from_slice(&client_id.to_le_bytes());
+    buf[12..16].copy_from_slice(&(exchange as u32).to_le_bytes());
+    buf[16..18].copy_from_slice(&status.to_le_bytes());
+    buf[18..22].copy_from_slice(&error_code.to_le_bytes());
+    buf
+}
+
+#[derive(Debug)]
+pub(crate) struct CqgTradeOutcome {
+    pub req_type: TradeRequestType,
+    pub client_id: i64,
+    pub status: u16,
+    pub code: i32,
+    pub retry_at_us: Option<i64>,
+}
+
+impl CqgTradeOutcome {
+    pub(crate) fn encode(&self) -> [u8; 64] {
+        let mut buf = encode_trade_header(
+            self.req_type,
+            self.client_id,
+            Exchange::Cqg,
+            self.status,
+            self.code,
+        );
+        if self.status == 429 {
+            if let Some(retry) = self.retry_at_us {
+                buf[CQG_TRADE_RESPONSE_RETRY_AT_OFFSET..CQG_TRADE_RESPONSE_RETRY_AT_END]
+                    .copy_from_slice(&retry.to_le_bytes());
+            }
+        }
+        buf
+    }
+}
+
 fn encode_trade_response(
     out: &TradeExecOutcome,
     error_code: i32,
     hyperliquid_account_hash: Option<[u8; 32]>,
 ) -> std::result::Result<[u8; 64], &'static str> {
-    let req_type = out.req_type as u32;
-    let exchange = out.exchange as u32;
-    let mut buf = [0u8; 64];
-    buf[0..4].copy_from_slice(&req_type.to_le_bytes());
-    buf[4..12].copy_from_slice(&out.client_order_id.to_le_bytes());
-    buf[12..16].copy_from_slice(&exchange.to_le_bytes());
-    buf[16..18].copy_from_slice(&out.status.to_le_bytes());
-    buf[18..22].copy_from_slice(&error_code.to_le_bytes());
+    let mut buf = encode_trade_header(
+        out.req_type,
+        out.client_order_id,
+        out.exchange,
+        out.status,
+        error_code,
+    );
     let tail = 22;
     buf[tail..tail + 8].copy_from_slice(&out.order_id.to_le_bytes());
     buf[tail + 8] = out.order_status_u8;

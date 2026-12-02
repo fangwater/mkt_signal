@@ -785,7 +785,7 @@ thread_local! {
 
 impl FundingArbShell {
     pub async fn init_singleton(exchange: Exchange) -> Result<()> {
-        let venues = super::common::venue_pair_for_exchange(exchange);
+        let venues = super::common::venue_pair_for_exchange(exchange)?;
         init_shell_runtime(
             &FUNDING_ARB_SHELL,
             FUNDING_ARB_SHELL_NAME,
@@ -2394,8 +2394,15 @@ fn drive_shared_arb_hedge_query(
     } else {
         &runtime.hedge_min_qty_table
     };
+    let venue = match quote_plan::Venue::try_from(hedge_venue) {
+        Ok(venue) => venue,
+        Err(err) => {
+            log::warn!("{source}: {err}");
+            return;
+        }
+    };
     let input = InventoryHedgeBuildInput {
-        venue: hedge_venue.into(),
+        venue,
         symbol: &symbol,
         quote,
         volatility: params.volatility,
@@ -5712,6 +5719,10 @@ impl ArbDecision {
         hedge_venue: TradingVenue,
         exchange: Option<Exchange>,
     ) -> Result<()> {
+        anyhow::ensure!(
+            !open_venue.is_cqg() && !hedge_venue.is_cqg() && exchange != Some(Exchange::Cqg),
+            "CQG has no crypto arbitrage route"
+        );
         Self::init_mode(mode)?;
         if arb_hedge_force_taker() {
             super::spread_factor::SpreadFactor::instance().set_mode(super::common::FactorMode::MT);

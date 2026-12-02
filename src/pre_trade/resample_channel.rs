@@ -7,7 +7,7 @@ use crate::pre_trade::monitor_channel::MonitorChannel;
 use crate::pre_trade::params_load::PreTradeParamsLoader;
 use crate::pre_trade::price_table::PriceEntry;
 use crate::pre_trade::signal_channel::take_signal_counts;
-use crate::pre_trade::symbol_mapper::create_symbol_mapper;
+use crate::pre_trade::symbol_mapper::{create_symbol_mapper, SymbolMapper};
 use crate::pre_trade::symbol_util::{extract_base_asset, is_exposure_exempt_asset};
 use crate::pre_trade::taker_decision_model::PreTradeTakerDecisionModel;
 use anyhow::Result;
@@ -136,12 +136,11 @@ fn print_exposure_table(
 
 fn sum_position_usd(
     exchange: Exchange,
-    mark_price_exchange: Exchange,
+    price_mapper: &dyn SymbolMapper,
     balance_mgrs: &[&BasicBalanceManager],
     um_mgrs: &[(&BasicUmManager, &MinQtyTable)],
     price_snapshot: &HashMap<String, PriceEntry>,
 ) -> f64 {
-    let price_mapper = create_symbol_mapper(mark_price_exchange);
     BasicExposureManager::compute_exposures_for_exchange(exchange, balance_mgrs, um_mgrs)
         .into_iter()
         .filter(|entry| !is_exposure_exempt_asset(&entry.asset))
@@ -162,11 +161,10 @@ fn sum_position_usd(
 
 fn sum_spot_equity_usd(
     balance_mgr: &BasicBalanceManager,
-    mark_price_exchange: Exchange,
+    price_mapper: &dyn SymbolMapper,
     price_snapshot: &HashMap<String, PriceEntry>,
 ) -> f64 {
     let exchange = balance_mgr.exchange();
-    let price_mapper = create_symbol_mapper(mark_price_exchange);
     BasicExposureManager::compute_exposures_for_exchange(
         exchange,
         std::slice::from_ref(&balance_mgr),
@@ -195,11 +193,10 @@ fn sum_spot_equity_usd(
 
 fn sum_borrow_interest_usd(
     balance_mgr: &BasicBalanceManager,
-    mark_price_exchange: Exchange,
+    price_mapper: &dyn SymbolMapper,
     price_snapshot: &HashMap<String, PriceEntry>,
 ) -> (f64, f64) {
     let exchange = balance_mgr.exchange();
-    let price_mapper = create_symbol_mapper(mark_price_exchange);
     let mut borrowed_usd = 0.0_f64;
     let mut interest_usd = 0.0_f64;
     for entry in BasicExposureManager::compute_exposures_for_exchange(
@@ -271,7 +268,7 @@ fn arb_hedge_snapshot_asset_key(symbol: &str) -> String {
 fn compute_leg_risk_entry(
     mon: &MonitorChannel,
     venue: TradingVenue,
-    mark_price_exchange: Exchange,
+    price_mapper: &dyn SymbolMapper,
     include_usdt_scope: bool,
     price_snapshot: &HashMap<String, PriceEntry>,
 ) -> PreTradeVenueRiskResampleEntry {
@@ -292,16 +289,15 @@ fn compute_leg_risk_entry(
     if let Some(balance_mgr) = balance_mgr {
         let mgr = balance_mgr.borrow();
         let mgr_ref: &BasicBalanceManager = &mgr;
-        total_equity += sum_spot_equity_usd(mgr_ref, mark_price_exchange, price_snapshot);
+        total_equity += sum_spot_equity_usd(mgr_ref, price_mapper, price_snapshot);
         total_position += sum_position_usd(
             exchange,
-            mark_price_exchange,
+            price_mapper,
             std::slice::from_ref(&mgr_ref),
             &[],
             price_snapshot,
         );
-        let (borrowed, interest) =
-            sum_borrow_interest_usd(mgr_ref, mark_price_exchange, price_snapshot);
+        let (borrowed, interest) = sum_borrow_interest_usd(mgr_ref, price_mapper, price_snapshot);
         borrowed_usd += borrowed;
         interest_usd += interest;
     }
@@ -320,7 +316,7 @@ fn compute_leg_risk_entry(
         let min_qty_ref: &MinQtyTable = &min_qty;
         total_position += sum_position_usd(
             exchange,
-            mark_price_exchange,
+            price_mapper,
             &[],
             std::slice::from_ref(&(um_ref, min_qty_ref)),
             price_snapshot,
@@ -533,7 +529,9 @@ impl ResampleChannel {
         let ts_ms = get_timestamp_us() / 1000;
         let (exposures, _total_equity, total_abs_exposure, _total_position, _um_unrealized_usd) =
             mon.basic_state_snapshot();
-        let price_mapper = create_symbol_mapper(mon.mark_price_exchange());
+        let Some(price_mapper) = create_symbol_mapper(mon.mark_price_exchange()) else {
+            return;
+        };
 
         let mut rows = Vec::new();
         for (asset, &(open_qty, hedge_qty)) in &exposures {
@@ -592,7 +590,8 @@ impl ResampleChannel {
         let price_snapshot = mon.price_table().borrow().snapshot();
         let ts_ms = get_timestamp_us() / 1000;
         let signal_counts = take_signal_counts();
-        let exposure_price_mapper = create_symbol_mapper(mon.mark_price_exchange());
+        let exposure_price_mapper = create_symbol_mapper(mon.mark_price_exchange())
+            .ok_or_else(|| anyhow::anyhow!("unsupported mark-price exchange"))?;
 
         let (exposures, total_equity, total_abs_exposure, total_position, um_unrealized_usd) =
             mon.basic_state_snapshot();
@@ -836,18 +835,17 @@ impl ResampleChannel {
         if let Some(publisher) = self.risk_pub.as_ref() {
             let open_scope = mon.account_scope_for_venue(mon.open_venue());
             let hedge_scope = mon.account_scope_for_venue(mon.hedge_venue());
-            let mark_price_exchange = mon.mark_price_exchange();
             let open_leg = compute_leg_risk_entry(
                 &mon,
                 mon.open_venue(),
-                mark_price_exchange,
+                exposure_price_mapper.as_ref(),
                 true,
                 &price_snapshot,
             );
             let hedge_leg = compute_leg_risk_entry(
                 &mon,
                 mon.hedge_venue(),
-                mark_price_exchange,
+                exposure_price_mapper.as_ref(),
                 open_scope != hedge_scope,
                 &price_snapshot,
             );
@@ -937,7 +935,10 @@ impl ResampleChannel {
 
 #[cfg(test)]
 mod tests {
-    use super::{arb_hedge_snapshot_asset_key, hedge_snapshot_symbol_key, sum_position_usd};
+    use super::{
+        arb_hedge_snapshot_asset_key, create_symbol_mapper, hedge_snapshot_symbol_key,
+        sum_position_usd,
+    };
     use crate::common::min_qty_table::MinQtyTable;
     use crate::pre_trade::{basic_um_manager::BasicUmManager, price_table::PriceTable};
     use mkt_parsers::msg::basic_account_msg::BasicPositionMsg;
@@ -994,14 +995,14 @@ mod tests {
 
         let own_exchange_price = sum_position_usd(
             Exchange::Bitget,
-            Exchange::Bitget,
+            create_symbol_mapper(Exchange::Bitget).unwrap().as_ref(),
             &[],
             std::slice::from_ref(&(&um, &min_qty)),
             &snapshot,
         );
         let mark_source_price = sum_position_usd(
             Exchange::Bitget,
-            Exchange::Gate,
+            create_symbol_mapper(Exchange::Gate).unwrap().as_ref(),
             &[],
             std::slice::from_ref(&(&um, &min_qty)),
             &snapshot,
