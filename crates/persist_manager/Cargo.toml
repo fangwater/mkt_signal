@@ -9,6 +9,11 @@ name = "persist_manager"
 path = "src/lib.rs"
 
 [[bin]]
+name = "cn_trade_prefix_import"
+path = "src/bin/cn_trade_prefix_import.rs"
+required-features = ["trade-prefix"]
+
+[[bin]]
 name = "persist_manager"
 path = "src/bin/persist_manager.rs"
 required-features = ["runtime"]
@@ -111,6 +116,7 @@ name = "retire_spread01_history"
 required-features = ["runtime"]
 
 [features]
+trade-prefix = ["dep:rocksdb", "dep:order_common", "dep:serde", "dep:serde_json", "dep:clap"]
 default = []
 embedded = ["dep:rocksdb", "dep:serde", "dep:serde_json", "dep:cn_futures"]
 runtime = [

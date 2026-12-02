@@ -1,0 +1,12 @@
+[Unit]
+Description=Archive Chuangyuan CTP daily settlement statements
+After=network-online.target
+
+[Service]
+Type=oneshot
+UMask=0077
+Nice=10
+TimeoutStartSec=25min
+NoNewPrivileges=true
+LimitCORE=0
+ExecStart=/usr/bin/bash /home/ubuntu/ctp_chuangyuan01/data/settlement-releases/current/run.sh

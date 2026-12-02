@@ -1,0 +1,11 @@
+[Unit]
+Description=Reconcile Chuangyuan statements after settlement and retry the following morning
+
+[Timer]
+OnCalendar=Mon..Fri *-*-* 20:45:00 Asia/Shanghai
+OnCalendar=Mon..Fri *-*-* 09:10:00 Asia/Shanghai
+Persistent=true
+AccuracySec=30s
+
+[Install]
+WantedBy=timers.target
