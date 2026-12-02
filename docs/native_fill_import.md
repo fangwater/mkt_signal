@@ -11,6 +11,13 @@ against their own binding and same-source historical attribution.
 Other order types, external clients, venues, partial exchange-history coverage and replicated
 sources are refused rather than guessed.
 
+Reviewed account-only recovery for numeric-client Binance USD-M orders uses
+`allow_unassigned_native = true` in the manifest. Each selected row declares
+`attribution_kind = "signed_account_unassigned"` and
+`inferred_original_from_key = "external_account_fill:binance_usdm_unassigned"`.
+The original positive client ID and signed exchange facts remain in the audit.
+Existing same-source, same-symbol strategy evidence blocks this mode.
+
 Mobile inputs must have an original `ios_` client string, `reduceOnly=true`,
 MARKET/origType MARKET, GTC, BOTH and factual `maker=false`. They must explicitly
 declare `attribution_kind=external_account`,
@@ -140,5 +147,18 @@ record is inserted; the original unmatched report is preserved through import
 and rollback. Undeclared positive raw reports, changed references and matched
 positive reports continue to refuse. The trade03-only HBAR exclusion remains.
 Attribution may use original zero-fill uniform metadata; a unique same-source
-symbol/client-high-bits mapping is still required. No live runtime change or
-repair IPC is involved.
+symbol/client-high-bits mapping is still required for named attribution.
+A fill with pinned unmatched trade evidence may also pin its terminal
+`order_updates_unmatched` cancellation via `existing_raw_terminal_order_records`.
+The original order identity, final timestamp and cumulative quantity must match
+the signed canceled order. Both reports remain intact.
+No live runtime change or repair IPC is involved.
+
+A partially persisted named order can also be completed from its full signed
+trade sequence. For every already recorded fill, pin an
+`existing_uniform_record` in `uniform_orders` and the corresponding
+`existing_trade_records` in `trade_updates`. Include each reference's CF, key,
+value bytes, and SHA-256. The recorded fills must form the start of the signed
+order, with the same native client, market, side, price, size, trade timestamp,
+strategy, and matched cumulative quantity. Keep those bytes in place and append
+only the missing fills. Undeclared positive rows still reject the batch.
