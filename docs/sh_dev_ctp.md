@@ -309,3 +309,11 @@ Trader 在同一交易日完成账户对账。
 
 2026-11-16 账户 IPC、资金面板和首次主力接入的历史记录保存在本地
 `data/ops/ctp_dominant_viz_20261116T082201Z/`（Git 忽略）。
+
+## 创元日终结算单采集
+
+自 2026-12-02 起，`ctp-settlement.timer` 在外网 `sh_dev` 的用户 systemd 运行，工作日北京时间 20:45 收集结算，09:10 复核。程序入口在 `scripts/ctp_settlement/`，使用独立的只读登录，通过 `ReqQrySettlementInfo` 指定原生交易日。配置校验外网主机、经纪商、投资者、SDK 摘要和 Manager 来源身份。开发机与内网只允许编译 CTP 程序。
+
+服务从 2026-11-19 起补缺，复查最近一周的结算单。原件按交易日与 SHA-256 留存在账户目录的 `data/settlements/YYYYMMDD/`。采集器核验正文的户号、日期、币种、收支、逐笔手续费以及期初至期末的资金等式，区分银期出入金、利息返还和手续费返还。来源专用上传凭据保存在主机私有文件中。验证后的回执通过现有回环隧道同步到 CN Manager；服务重跑时比较远端摘要，并补传缺失或有修订的回执。核对任务状态可使用 `systemctl --user list-timers ctp-settlement.timer` 和 `systemctl --user show ctp-settlement.service -p Result -p ExecMainStatus`。
+
+发布目录包含用相同版本官方头文件编译的 `ctp-statement-query`、两个 Python 文件、`run.sh` 和两个 systemd 单元。采集器的私有 `collector.toml` 指定 `source`、`start_date`、`account_root`、`archive`、`binary` 和回环 `manager_url`。将 `external_machine_id` 绑定到已授权外网机，`sdk_sha256` 绑定到目标 SDK，`account_sha256` 为经纪商代码、一个 NUL 字节和投资者代码的 SHA-256。脚本读取账户已有的 `config/trade.toml` 和 `env.sh`；上传令牌只从 `config/settlement-upload.env` 中的 `CN_STATEMENT_UPLOAD_TOKEN` 提供。发布文件摘要核对后原子切换 `data/settlement-releases/current`。
