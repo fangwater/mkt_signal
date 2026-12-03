@@ -2693,6 +2693,11 @@ async fn binding_adds_only_what_trades_and_mints_tokens_only_where_none_exist() 
     let outcome = binder.sync(&wants).await;
     assert_eq!(outcome.status["state"], "ok", "{}", outcome.status);
     assert_eq!(outcome.rebound.into_iter().collect::<Vec<_>>(), ["SA"]);
+    assert_eq!(
+        outcome.status["added"]["cn-futures-01-sa"],
+        serde_json::json!(["cn-futures-01-sa-summary"])
+    );
+    assert_eq!(outcome.status["retired"], serde_json::json!({}));
     {
         let state = mock.lock().unwrap();
         assert_eq!(state.created, ["cn-futures-01-sa-summary"]);

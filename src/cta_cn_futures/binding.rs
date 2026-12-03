@@ -330,7 +330,8 @@ impl Binder {
         let result = self.run(wanted, &mut rebound).await;
         let now = chrono::Utc::now().timestamp_micros();
         self.status = match result {
-            Ok(added) => json!({"state":"ok","synced_us":now,"added":added}),
+            Ok(changes) => json!({"state":"ok","synced_us":now,
+                "added":changes["added"],"retired":changes["retired"]}),
             Err(error) => json!({"state":"error","synced_us":now,"error":format!("{error:#}"),
                 "rebound":rebound}),
         };
