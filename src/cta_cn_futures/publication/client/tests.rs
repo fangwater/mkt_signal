@@ -198,11 +198,11 @@ async fn aggregate_hourly_batch_zeroes_only_retired_members_and_retries_exactly(
         },
     )]);
     aggregate.signature = signature(&aggregate.positions).unwrap();
-    // Not yet bound: its target is skipped and every bound member targets zero.
-    client.prepare(&aggregate).await.unwrap();
-    let pending = client.outbox.pending.take().unwrap();
-    assert!(!pending.request.strategies.contains_key(&active));
-    assert!(pending.request.strategies.values().all(BTreeMap::is_empty));
+    // Not yet bound while it holds lots: nothing is sent, so the bound
+    // members are not zeroed in the meantime (that would flatten the book).
+    let error = client.prepare(&aggregate).await.unwrap_err();
+    assert!(format!("{error:#}").contains("waiting for Manager to bind"));
+    assert!(client.outbox.pending.is_none());
     state.lock().unwrap().members.insert(active.clone());
     client.prepare(&aggregate).await.unwrap();
     assert!(client.deliver().await.is_err());
@@ -280,6 +280,17 @@ async fn members_without_a_signal_target_zero_and_outbox_identity_changes_are_re
         "cn-futures-01-unknown-1h".into(),
         extra.positions.values().next().unwrap().clone(),
     );
+    // An unbound member holding lots waits for its binding; flat, it is skipped.
+    assert!(client.prepare(&extra).await.is_err());
+    for lots in extra
+        .positions
+        .get_mut("cn-futures-01-unknown-1h")
+        .unwrap()
+        .targets
+        .values_mut()
+    {
+        *lots = 0;
+    }
     client.prepare(&extra).await.unwrap();
     client.outbox.pending = None;
     client.prepare(&desired).await.unwrap();
@@ -326,8 +337,8 @@ async fn undurable_or_stale_decisions_are_never_sent() {
 }
 
 #[tokio::test]
-async fn strategies_manager_retired_are_skipped_instead_of_halting_the_group() {
-    let desired = desired();
+async fn an_unbound_member_with_lots_waits_and_a_flat_one_is_skipped() {
+    let mut desired = desired();
     let (url, state, task) = server(&desired, false).await;
     let retired = desired.positions.keys().next().unwrap().clone();
     state.lock().unwrap().members.remove(&retired);
@@ -339,6 +350,17 @@ async fn strategies_manager_retired_are_skipped_instead_of_halting_the_group() {
         "test-secret",
     )
     .unwrap();
+    assert!(client.prepare(&desired).await.is_err());
+    assert!(client.outbox.pending.is_none());
+    for lots in desired
+        .positions
+        .get_mut(&retired)
+        .unwrap()
+        .targets
+        .values_mut()
+    {
+        *lots = 0;
+    }
     client.prepare(&desired).await.unwrap();
     let request = &client.outbox.pending.as_ref().unwrap().request;
     assert_eq!(request.strategies.len(), desired.positions.len() - 1);

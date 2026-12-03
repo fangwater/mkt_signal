@@ -167,9 +167,11 @@ impl Client {
                 && watermark.strategy_group == self.group,
             "native Manager metadata identity mismatch"
         );
-        // Manager owns the bindings: a strategy it retired is no longer published,
-        // and Exec flattens what that strategy still holds.
-        // A flat member Manager no longer binds (cleaned up) is not worth a warning.
+        // A position this worker holds must reach Manager: while a member
+        // with lots is unbound (a new product, the v3 summary member before
+        // automatic binding adds it), sending the rest would zero the bound
+        // members and flatten what the unbound one should carry. Wait for the
+        // binding instead; a flat unbound member (cleaned up) is just skipped.
         let unbound: Vec<_> = desired
             .positions
             .iter()
@@ -177,14 +179,13 @@ impl Client {
                 !watermark.members.contains(*name)
                     && position.targets.values().any(|&lots| lots != 0)
             })
-            .map(|(name, _)| name)
+            .map(|(name, _)| name.as_str())
             .collect();
-        if !unbound.is_empty() {
-            log::warn!(
-                "native Manager group {} no longer binds {unbound:?}; skipping their targets",
-                self.group
-            );
-        }
+        ensure!(
+            unbound.is_empty(),
+            "waiting for Manager to bind {unbound:?} in group {}",
+            self.group
+        );
         let positions: BTreeMap<_, _> = desired
             .positions
             .iter()
