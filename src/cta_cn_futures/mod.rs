@@ -967,8 +967,6 @@ async fn run_worker(worker: Worker) -> Result<()> {
         mut publisher,
         venue_clocks,
     } = worker;
-    // A change decided while the feed is not live is pushed once it is.
-    let mut push_deferred = false;
     let mut current = history::dominant(&cfg)
         .await
         .with_context(|| format!("load dominant for {}/{}", cfg.exchange, cfg.symbol))?;
@@ -1413,22 +1411,13 @@ async fn run_worker(worker: Worker) -> Result<()> {
         let extra_decision = extras
             .last_live_decision()
             .filter(|decision| Some(*decision) != extra_before);
-        if saved_decision.is_some() && !ready {
-            push_deferred = true;
-        } else if ready && push_deferred {
-            push_deferred = false;
-            let now = (chrono::Utc::now().timestamp_millis(), current.trading_day);
-            saved_decision = Some(now);
-            if let Ok(Some(publisher)) = &mut publisher {
-                publisher.refresh(now.0, now.1)?;
-            }
-        }
         if let Ok(Some(publisher)) = &mut publisher {
             publisher.observe(
                 positions.clone(),
                 hour_decision.max(extra_decision).max(saved_decision),
                 current.trading_day,
                 ready,
+                saved_decision.is_some(),
             )?;
         }
         let mut report = status(&cfg, &current, &engine, health.error(), ready);

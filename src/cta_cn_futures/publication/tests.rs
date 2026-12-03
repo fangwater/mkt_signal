@@ -179,11 +179,11 @@ async fn products_publish_only_their_own_positions_on_independent_clocks() {
     let (mut tin, tin_rx) = build(sn.clone());
     let (mut rebar, rebar_rx) = build(rb.clone());
 
-    rebar.observe(rb, None, 20261118, true).unwrap();
+    rebar.observe(rb, None, 20261118, true, false).unwrap();
     assert!(rebar_rx.borrow().is_none());
     let rb_new = target("rebar", "SHFE:rb2701", 200, -1);
     rebar
-        .observe(rb_new.clone(), Some((200, 20261118)), 20261118, true)
+        .observe(rb_new.clone(), Some((200, 20261118)), 20261118, true, false)
         .unwrap();
     assert!(tin_rx.borrow().is_none());
     {
@@ -196,9 +196,9 @@ async fn products_publish_only_their_own_positions_on_independent_clocks() {
 
     // A later-arriving decision with an earlier bar time is factual for tin.
     let sn_new = target("tin", "SHFE:sn2612", 150, 2);
-    tin.observe(sn_new.clone(), Some((150, 20261118)), 20261118, true)
+    tin.observe(sn_new.clone(), Some((150, 20261118)), 20261118, true, false)
         .unwrap();
-    rebar.observe(rb_new, None, 20261118, false).unwrap();
+    rebar.observe(rb_new, None, 20261118, false, false).unwrap();
     let batch = tin_rx.borrow();
     let batch = batch.as_ref().unwrap();
     assert!(batch.live_ready);
@@ -240,11 +240,45 @@ async fn republish_sends_unchanged_positions_again_under_a_new_signature() {
     };
     let now = chrono::Utc::now().timestamp_millis();
     publisher.republish(now, 20261203).unwrap();
-    publisher.observe(positions, None, 20261203, true).unwrap();
+    publisher
+        .observe(positions, None, 20261203, true, false)
+        .unwrap();
     let sent = rx.borrow_and_update().clone().unwrap();
     assert!(sent.live_ready && sent.trigger_us == now * 1000);
     assert_eq!(
         sent.signature,
         format!("{}:1", signature(&sent.positions).unwrap())
     );
+}
+
+#[tokio::test]
+async fn operator_changes_go_out_at_once_while_bar_decisions_wait_for_a_live_feed() {
+    let positions = |lots| {
+        BTreeMap::from([(
+            "cn-futures-01-fu-1min".to_owned(),
+            StrategyPosition {
+                decision_ms: 1,
+                targets: BTreeMap::from([("SHFE:fu2701".to_owned(), lots)]),
+            },
+        )])
+    };
+    let now = chrono::Utc::now().timestamp_millis();
+    for (manual, sendable) in [(true, true), (false, false)] {
+        let (tx, mut rx) = watch::channel(None);
+        let mut publisher = Publisher {
+            epoch: 0,
+            positions: positions(-1),
+            latest: None,
+            tx,
+            state: Arc::new(Mutex::new(Status::default())),
+            task: tokio::spawn(std::future::pending()),
+        };
+        // Off-session: the feed is not live.
+        publisher
+            .observe(positions(0), Some((now, 20261203)), 20261203, false, manual)
+            .unwrap();
+        let sent = rx.borrow_and_update().clone().unwrap();
+        assert_eq!(sent.live_ready, sendable, "manual={manual}");
+        assert!(sent.positions == positions(0));
+    }
 }

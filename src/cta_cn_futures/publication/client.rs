@@ -213,7 +213,7 @@ impl Client {
             desired.live_ready
                 && desired.trigger_us > 0
                 && desired.trigger_us <= now
-                && now - desired.trigger_us <= 120_000_000,
+                && (desired.manual || now - desired.trigger_us <= 120_000_000),
             "waiting for a fresh factual native decision"
         );
         let trading_day = if self.settings.include_trading_day {

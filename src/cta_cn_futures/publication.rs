@@ -31,6 +31,10 @@ struct Desired {
     trigger_us: i64,
     trading_day: Option<u32>,
     live_ready: bool,
+    /// From an operator action (configuration, roster, recompute, binding):
+    /// sent at once at any time, since Exec holds a standing target and
+    /// Manager needs no session. Bar decisions still wait for a live feed.
+    manual: bool,
 }
 
 #[derive(Default, Serialize)]
@@ -123,6 +127,7 @@ impl Publisher {
         live_decision: Option<(i64, u32)>,
         active_trading_day: u32,
         live_ready: bool,
+        manual: bool,
     ) -> Result<()> {
         let changed = self.positions != positions;
         if changed {
@@ -136,6 +141,7 @@ impl Publisher {
                 }) {
                     latest.signature = signature;
                     latest.positions.clone_from(&positions);
+                    latest.manual |= manual;
                 } else {
                     self.latest = Some(Desired {
                         signature,
@@ -143,13 +149,15 @@ impl Publisher {
                         trigger_us,
                         trading_day: Some(trading_day),
                         live_ready,
+                        manual,
                     });
                 }
             }
             self.positions = positions;
         }
         if let Some(latest) = &mut self.latest {
-            latest.live_ready = live_ready && latest.trading_day == Some(active_trading_day);
+            latest.live_ready =
+                latest.manual || (live_ready && latest.trading_day == Some(active_trading_day));
             self.tx.send_replace(Some(latest.clone()));
         }
         Ok(())
@@ -165,19 +173,9 @@ impl Publisher {
                 .checked_mul(1000)
                 .context("native decision time overflow")?,
             trading_day: Some(trading_day),
-            live_ready: false,
+            live_ready: true,
+            manual: true,
         });
-        Ok(())
-    }
-    /// Re-stamps the pending decision when it could not be sent while the
-    /// feed was not live, so it goes out fresh once it is.
-    pub fn refresh(&mut self, trigger_ms: i64, trading_day: u32) -> Result<()> {
-        if let Some(latest) = &mut self.latest {
-            latest.trigger_us = trigger_ms
-                .checked_mul(1000)
-                .context("native decision time overflow")?;
-            latest.trading_day = Some(trading_day);
-        }
         Ok(())
     }
     pub fn status(&self) -> Value {

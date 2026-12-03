@@ -60,6 +60,7 @@ fn desired() -> Desired {
         trigger_us: now,
         trading_day: Some(20261118),
         live_ready: true,
+        manual: false,
     }
 }
 async fn server(desired: &Desired, fail_first: bool) -> (String, Arc<Mutex<Mock>>, JoinHandle<()>) {
@@ -308,6 +309,19 @@ async fn undurable_or_stale_decisions_are_never_sent() {
     expired.trigger_us -= 180_000_000;
     assert!(client.prepare(&expired).await.is_err());
     assert!(client.outbox.pending.is_none());
+    // An operator's change (a flatten, say) is still sent after a delay.
+    let mut durable = Client::with_token(
+        &settings,
+        "cn-futures-01".into(),
+        temp.path().join("outbox.json"),
+        "test-secret",
+    )
+    .unwrap();
+    assert!(durable.prepare(&expired).await.is_err());
+    let mut manual = expired.clone();
+    manual.manual = true;
+    durable.prepare(&manual).await.unwrap();
+    assert!(durable.outbox.pending.is_some());
     task.abort();
 }
 
