@@ -195,6 +195,45 @@ impl Config {
     pub fn is_additional_product(&self) -> bool {
         self.product_runtime.is_some()
     }
+    /// A new product of this (primary) instance: the primary's runtime
+    /// settings, no factors, every frequency off and off the roster.
+    pub fn new_product(&self, symbol: &str) -> Result<Config> {
+        ensure!(
+            !self.is_additional_product(),
+            "new products derive from the primary configuration"
+        );
+        let exchange = match cn_futures_core::segments::exchange_of(symbol) {
+            Some("xsge") => "SHFE",
+            Some("xsie") => "INE",
+            Some("xdce") => "DCE",
+            Some("xzce") => "CZCE",
+            Some("xgfe") => "GFEX",
+            Some("ccfx") => "CFFEX",
+            _ => anyhow::bail!("{symbol} is not a known domestic futures product"),
+        };
+        let mut cfg = self.clone();
+        cfg.symbol = symbol.to_owned();
+        cfg.exchange = exchange.to_owned();
+        cfg.enabled = false;
+        cfg.rules.clear();
+        cfg.frequencies.clear();
+        cfg.additional_products.clear();
+        cfg.publication = None;
+        cfg.data_directory = self.data_directory.join("products").join(symbol);
+        cfg.attach_to(self);
+        cfg.set_active(false);
+        cfg.validate()?;
+        Ok(cfg)
+    }
+    /// File name of a product configuration next to the primary's, e.g.
+    /// `cta_cn_futures_01_rb.json`.
+    pub fn product_file_name(&self, symbol: &str) -> String {
+        format!(
+            "{}_{}.json",
+            self.name.replace('-', "_"),
+            symbol.to_ascii_lowercase()
+        )
+    }
     pub fn attach_to(&mut self, primary: &Config) {
         let publication = primary.publication.clone().map(|mut settings| {
             settings.token_env.push('_');

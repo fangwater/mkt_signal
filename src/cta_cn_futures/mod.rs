@@ -820,110 +820,200 @@ pub async fn run() -> Result<()> {
         return Ok(());
     }
     let mut tasks = tokio::task::JoinSet::new();
-    let mut reports = BTreeMap::new();
-    let mut app = Router::new();
-    let (inputs, venue_clocks) =
+    let (inputs, venue_clocks, ingress) =
         live::capture(root.redis_endpoint, configs.iter().map(|(_, cfg)| cfg))?;
-    let mut workers = Vec::new();
     let access_digest = panel::access_digest(&root)?;
-    let mut handles = BTreeMap::new();
+    let handles: Arc<RwLock<BTreeMap<String, api::Handle>>> = Arc::default();
+    let reports: Reports = Arc::default();
+    let mut workers = Vec::new();
     for ((path, cfg), rx) in configs.into_iter().zip(inputs) {
-        std::fs::create_dir_all(cfg.state_directory())?;
-        let engine = engine::Engine::new(&cfg, ledger(&cfg)?)?;
-        let extras = extras::Extras::new(&cfg)?;
-        let positions = publication::positions(&engine, &extras)?;
-        let publisher = publication::Publisher::start(&cfg, positions.clone())
-            .map_err(|err| format!("{err:#}"));
-        if let Err(err) = &publisher {
-            eprintln!(
-                "Manager publication unavailable for {}/{}: {err}",
-                cfg.exchange, cfg.symbol
-            );
-        }
-        let state = Arc::new(RwLock::new(json!({"name":cfg.name,"phase":"warming",
-            "symbol":cfg.symbol,"exchange":cfg.exchange,"strategy_group":cfg.strategy_group()?,
-            "strategies":positions,"live_ready":false,"factor_ready":false,"positions":engine.targets(),"factor_signals":engine.factor_signals(),
-            "manager_publication": publication_status(&cfg, &publisher)})));
-        reports.insert(cfg.symbol.clone(), state.clone());
-        let (config_tx, config_rx) = tokio::sync::mpsc::channel(8);
-        let stored = Arc::new(RwLock::new(cfg.clone()));
-        handles.insert(
-            cfg.symbol.clone(),
-            api::Handle {
-                tx: config_tx,
-                stored: stored.clone(),
-            },
-        );
-        let panel_path = cfg.panel_path();
-        if cfg.is_additional_product() {
-            let read = state.clone();
-            let positions = state.clone();
-            app = panel::mount_product(
-                app,
-                &format!("/{}", panel_path.trim_end_matches('/')),
-                Router::new()
-                    .route(
-                        "/state",
-                        get(move || async move { Json(read_report(&read)) }),
-                    )
-                    .route(
-                        "/targets",
-                        get(move || async move { Json(targets_view(read_report(&positions))) }),
-                    ),
-            );
-        } else {
-            app = app.merge(panel::router());
-        }
-        let worker = Worker {
-            cfg,
-            path,
-            rx,
-            engine,
-            extras,
-            state,
-            stored,
-            config_rx,
-            publisher,
-            venue_clocks: venue_clocks.clone(),
-        };
+        let symbol = cfg.symbol.clone();
+        let (worker, handle, report) = prepare_product(path, cfg, rx, &venue_clocks)?;
+        write_lock(&handles).insert(symbol.clone(), handle);
+        write_lock(&reports).insert(symbol, report);
         workers.push(worker);
     }
+    let (spawn_tx, mut spawn_rx) = tokio::sync::mpsc::channel::<api::Spawn>(4);
     let group = api::Group {
         access_digest,
         primary: root.symbol.clone(),
-        products: Arc::new(handles),
+        products: handles.clone(),
         writes: Arc::default(),
         binder: binding::Binder::new(&root)?
             .map(|binder| Arc::new(tokio::sync::Mutex::new(binder))),
+        spawner: Some(spawn_tx),
+        config_directory: args
+            .config
+            .parent()
+            .context("missing CTA config parent")?
+            .to_path_buf(),
     };
     if group.binder.is_some() {
         tokio::spawn(api::keep_bound(group.clone()));
     }
-    let app = app.merge(api::router(group));
     for worker in workers {
         tasks.spawn(run_worker(worker));
     }
-    let primary = reports
-        .remove(&root.symbol)
-        .context("missing primary CTA state")?;
-    let read = primary.clone();
-    let read_products = reports.clone();
-    let app = app
-        .route(
-            "/state",
-            get(move || async move { Json(group_report(&read, &read_products)) }),
-        )
+    let app = panel::router()
+        .merge(api::router(group))
+        .merge(report_routes(reports.clone(), root.symbol.clone()));
+    let listener = tokio::net::TcpListener::bind(&root.bind).await?;
+    let mut server = std::pin::pin!(std::future::IntoFuture::into_future(axum::serve(
+        listener, app
+    )));
+    loop {
+        tokio::select! {
+            result = tokio::signal::ctrl_c() => return Ok(result?),
+            result = &mut server => return Ok(result?),
+            result = tasks.join_next() => {
+                result.context("no CTA product workers")???;
+                return Ok(());
+            }
+            Some(order) = spawn_rx.recv() => {
+                // A product added through the API joins without a restart.
+                let started = (|| -> Result<()> {
+                    let rx = ingress.add(&order.config)?;
+                    let symbol = order.config.symbol.clone();
+                    let (worker, handle, report) =
+                        prepare_product(order.path, order.config, rx, &venue_clocks)?;
+                    write_lock(&handles).insert(symbol.clone(), handle);
+                    write_lock(&reports).insert(symbol, report);
+                    tasks.spawn(run_worker(worker));
+                    Ok(())
+                })();
+                let _ = order.reply.send(started.map_err(|error| format!("{error:#}")));
+            }
+        }
+    }
+}
+
+type Reports = Arc<RwLock<BTreeMap<String, Report>>>;
+fn write_lock<T>(lock: &RwLock<T>) -> std::sync::RwLockWriteGuard<'_, T> {
+    lock.write().unwrap_or_else(|p| p.into_inner())
+}
+
+/// One product's worker, API handle and state report.
+fn prepare_product(
+    path: PathBuf,
+    cfg: Config,
+    rx: crossbeam_channel::Receiver<live::Event>,
+    venue_clocks: &Arc<live::VenueClocks>,
+) -> Result<(Worker, api::Handle, Report)> {
+    std::fs::create_dir_all(cfg.state_directory())?;
+    let engine = engine::Engine::new(&cfg, ledger(&cfg)?)?;
+    let extras = extras::Extras::new(&cfg)?;
+    let positions = publication::positions(&engine, &extras)?;
+    let publisher =
+        publication::Publisher::start(&cfg, positions.clone()).map_err(|err| format!("{err:#}"));
+    if let Err(err) = &publisher {
+        eprintln!(
+            "Manager publication unavailable for {}/{}: {err}",
+            cfg.exchange, cfg.symbol
+        );
+    }
+    let state = Arc::new(RwLock::new(json!({"name":cfg.name,"phase":"warming",
+        "symbol":cfg.symbol,"exchange":cfg.exchange,"strategy_group":cfg.strategy_group()?,
+        "strategies":positions,"live_ready":false,"factor_ready":false,"positions":engine.targets(),"factor_signals":engine.factor_signals(),
+        "manager_publication": publication_status(&cfg, &publisher)})));
+    let (config_tx, config_rx) = tokio::sync::mpsc::channel(8);
+    let stored = Arc::new(RwLock::new(cfg.clone()));
+    let handle = api::Handle {
+        tx: config_tx,
+        stored: stored.clone(),
+    };
+    let worker = Worker {
+        cfg,
+        path,
+        rx,
+        engine,
+        extras,
+        state: state.clone(),
+        stored,
+        config_rx,
+        publisher,
+        venue_clocks: venue_clocks.clone(),
+    };
+    Ok((worker, handle, state))
+}
+
+/// Group and per-product state routes; products added later appear at once.
+fn report_routes(reports: Reports, primary: String) -> Router {
+    use axum::{extract::Path as UrlPath, http::StatusCode, response::IntoResponse};
+    let lookup = |reports: &Reports, product: &str| {
+        reports
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(&product.to_ascii_uppercase())
+            .cloned()
+    };
+    let group = {
+        let (reports, primary) = (reports.clone(), primary.clone());
+        move || {
+            let reports = reports.read().unwrap_or_else(|p| p.into_inner());
+            let products: BTreeMap<_, _> = reports
+                .iter()
+                .filter(|(symbol, _)| **symbol != primary)
+                .map(|(symbol, report)| (symbol.clone(), report.clone()))
+                .collect();
+            reports
+                .get(&primary)
+                .map(|report| group_report(report, &products))
+                .unwrap_or_default()
+        }
+    };
+    let (state, targets) = (group.clone(), group);
+    let (page_reports, state_reports, target_reports) = (reports.clone(), reports.clone(), reports);
+    let primary_page = primary.clone();
+    Router::new()
+        .route("/state", get(move || async move { Json(state()) }))
         .route(
             "/targets",
-            get(move || async move { Json(targets_view(group_report(&primary, &reports))) }),
-        );
-    let listener = tokio::net::TcpListener::bind(&root.bind).await?;
-    tokio::select! {
-        result = tokio::signal::ctrl_c() => result?,
-        result = axum::serve(listener, app) => result?,
-        result = tasks.join_next() => result.context("no CTA product workers")???,
-    }
-    Ok(())
+            get(move || async move { Json(targets_view(targets())) }),
+        )
+        .route(
+            "/products/:product",
+            get({
+                let reports = page_reports.clone();
+                let primary = primary_page.clone();
+                move |UrlPath(product): UrlPath<String>| async move {
+                    if product.eq_ignore_ascii_case(&primary)
+                        || lookup(&reports, &product).is_none()
+                    {
+                        return StatusCode::NOT_FOUND.into_response();
+                    }
+                    panel::page().await.into_response()
+                }
+            }),
+        )
+        .route(
+            "/products/:product/",
+            get(move |UrlPath(product): UrlPath<String>| async move {
+                if product.eq_ignore_ascii_case(&primary_page)
+                    || lookup(&page_reports, &product).is_none()
+                {
+                    return StatusCode::NOT_FOUND.into_response();
+                }
+                panel::page().await.into_response()
+            }),
+        )
+        .route(
+            "/products/:product/state",
+            get(move |UrlPath(product): UrlPath<String>| async move {
+                match lookup(&state_reports, &product) {
+                    Some(report) => Json(read_report(&report)).into_response(),
+                    None => StatusCode::NOT_FOUND.into_response(),
+                }
+            }),
+        )
+        .route(
+            "/products/:product/targets",
+            get(move |UrlPath(product): UrlPath<String>| async move {
+                match lookup(&target_reports, &product) {
+                    Some(report) => Json(targets_view(read_report(&report))).into_response(),
+                    None => StatusCode::NOT_FOUND.into_response(),
+                }
+            }),
+        )
 }
 
 struct Worker {

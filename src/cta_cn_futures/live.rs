@@ -54,36 +54,55 @@ pub enum Event {
     Reset,
     Quote(Box<MarketDataMsg>),
 }
-pub fn capture<'a>(
-    endpoint: SocketAddrV4,
-    configs: impl Iterator<Item = &'a Config> + Clone,
-) -> Result<(Vec<crossbeam_channel::Receiver<Event>>, Arc<VenueClocks>)> {
-    struct Product {
-        venue: String,
-        prefix: String,
-        month_len: usize,
-        tx: crossbeam_channel::Sender<Event>,
-        lost: bool,
-    }
-
-    let clocks = Arc::new(VenueClocks::new(
-        configs.clone().map(|cfg| cfg.exchange.as_str()),
-    ));
-    let venue_clocks = clocks.clone();
-    let mut receivers = Vec::new();
-    let mut products: Vec<_> = configs
-        .map(|cfg| {
-            let (tx, rx) = crossbeam_channel::bounded(131072);
-            receivers.push(rx);
-            Product {
+struct Product {
+    venue: String,
+    prefix: String,
+    month_len: usize,
+    tx: crossbeam_channel::Sender<Event>,
+    lost: bool,
+}
+/// The Redis ingress carries every product of every venue; each product
+/// worker gets its own queue. Products added later join the routing table
+/// (no new subscription), starting with a reset like any lost queue.
+#[derive(Clone)]
+pub struct Ingress(crossbeam_channel::Sender<Product>);
+impl Ingress {
+    pub fn add(&self, cfg: &Config) -> Result<crossbeam_channel::Receiver<Event>> {
+        let (tx, rx) = crossbeam_channel::bounded(131072);
+        self.0
+            .send(Product {
                 venue: cfg.exchange.clone(),
                 prefix: cfg.native_prefix(),
                 month_len: if cfg.exchange == "CZCE" { 3 } else { 4 },
                 tx,
                 lost: true,
-            }
-        })
-        .collect();
+            })
+            .map_err(|_| anyhow::anyhow!("Redis capture thread stopped"))?;
+        Ok(rx)
+    }
+}
+pub fn capture<'a>(
+    endpoint: SocketAddrV4,
+    configs: impl Iterator<Item = &'a Config> + Clone,
+) -> Result<(
+    Vec<crossbeam_channel::Receiver<Event>>,
+    Arc<VenueClocks>,
+    Ingress,
+)> {
+    // Every venue has a clock from the start, so a product added later on a
+    // venue no configured product used is ordered like the rest.
+    let clocks = Arc::new(VenueClocks::new(
+        ["CFFEX", "CZCE", "DCE", "GFEX", "INE", "SHFE"]
+            .into_iter()
+            .chain(configs.clone().map(|cfg| cfg.exchange.as_str())),
+    ));
+    let venue_clocks = clocks.clone();
+    let (add_tx, add_rx) = crossbeam_channel::unbounded::<Product>();
+    let ingress = Ingress(add_tx);
+    let receivers = configs
+        .map(|cfg| ingress.add(cfg))
+        .collect::<Result<Vec<_>>>()?;
+    let mut products: Vec<Product> = Vec::new();
     std::thread::Builder::new()
         .name("cn-md-ingress".into())
         .spawn(move || loop {
@@ -93,6 +112,17 @@ pub fn capture<'a>(
                     product.lost = true;
                 }
                 loop {
+                    let mut stopped = false;
+                    loop {
+                        match add_rx.try_recv() {
+                            Ok(product) => products.push(product),
+                            Err(crossbeam_channel::TryRecvError::Empty) => break,
+                            Err(crossbeam_channel::TryRecvError::Disconnected) => {
+                                stopped = true;
+                                break;
+                            }
+                        }
+                    }
                     products.retain_mut(|product| {
                         if product.lost {
                             match product.tx.try_send(Event::Reset) {
@@ -105,7 +135,7 @@ pub fn capture<'a>(
                         }
                         true
                     });
-                    if products.is_empty() {
+                    if products.is_empty() && stopped {
                         return Ok(());
                     }
                     if let Some(q) = source.poll()? {
@@ -145,7 +175,7 @@ pub fn capture<'a>(
                 }
             }
         })?;
-    Ok((receivers, clocks))
+    Ok((receivers, clocks, ingress))
 }
 
 /// Validated trading sessions and size thresholds from the market service.

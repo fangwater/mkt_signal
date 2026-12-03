@@ -765,15 +765,17 @@ async fn the_page_and_reads_are_open_but_every_write_needs_the_access_token() {
     let group = Group {
         access_digest: digest,
         primary: "SN".into(),
-        products: Arc::new(BTreeMap::from([(
+        products: Arc::new(RwLock::new(BTreeMap::from([(
             "SN".to_owned(),
             Handle {
                 tx,
                 stored: Arc::new(RwLock::new(cfg.clone())),
             },
-        )])),
+        )]))),
         writes: Arc::default(),
         binder: None,
+        spawner: None,
+        config_directory: std::path::PathBuf::new(),
     };
     let app = super::panel::router().merge(super::api::router(group));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -2080,16 +2082,42 @@ fn panel_paths_put_primary_at_root_and_products_under_lowercase_paths() {
 }
 
 #[tokio::test]
-async fn mounted_product_panel_serves_its_page_with_and_without_trailing_slash() {
-    let product = axum::Router::new().route("/state", axum::routing::get(|| async { "{}" }));
-    let app = super::panel::mount_product(axum::Router::new(), "/products/ag", product);
+async fn product_pages_and_states_resolve_by_name_including_products_added_later() {
+    use std::sync::{Arc, RwLock};
+    let report = |symbol: &str| Arc::new(RwLock::new(serde_json::json!({ "symbol": symbol })));
+    let reports: super::Reports = Arc::default();
+    reports.write().unwrap().insert("SN".into(), report("SN"));
+    reports.write().unwrap().insert("AG".into(), report("AG"));
+    let app = super::report_routes(reports.clone(), "SN".into());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-    for path in ["/products/ag", "/products/ag/", "/products/ag/state"] {
-        let status = reqwest::get(format!("{url}{path}")).await.unwrap().status();
-        assert_eq!(status, 200, "{path}");
+    let status = |path: &'static str| {
+        let url = url.clone();
+        async move { reqwest::get(format!("{url}{path}")).await.unwrap().status() }
+    };
+    for path in [
+        "/products/ag",
+        "/products/ag/",
+        "/products/ag/state",
+        "/products/ag/targets",
+    ] {
+        assert_eq!(status(path).await, 200, "{path}");
     }
+    for path in ["/products/zz/", "/products/sc/state", "/products/sn/"] {
+        assert_eq!(status(path).await, 404, "{path}");
+    }
+    reports.write().unwrap().insert("SC".into(), report("SC"));
+    assert_eq!(status("/products/sc/").await, 200);
+    let group: serde_json::Value = reqwest::get(format!("{url}/state"))
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(group["symbol"], "SN");
+    assert_eq!(group["products"]["SC"]["symbol"], "SC");
+    assert!(group["products"].get("SN").is_none());
 }
 
 fn frequency_spec(cfg: &Config, rules: usize) -> super::api::FrequencySpec {
@@ -2326,9 +2354,11 @@ async fn writes_validate_everything_first_and_send_the_roster_to_the_primary_fir
     let app = super::api::router(Group {
         access_digest: sha2::Sha256::digest(b"secret").into(),
         primary: primary.clone(),
-        products: Arc::new(handles),
+        products: Arc::new(RwLock::new(handles)),
         writes: Arc::default(),
         binder: None,
+        spawner: None,
+        config_directory: std::path::PathBuf::new(),
     });
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}/api", listener.local_addr().unwrap());
@@ -2647,4 +2677,192 @@ async fn binding_adds_only_what_trades_and_mints_tokens_only_where_none_exist() 
     let outcome = binder.sync(&[foreign]).await;
     assert_eq!(outcome.status["state"], "error");
     assert_eq!(mock.lock().unwrap().extensions.len(), 1);
+}
+
+#[test]
+fn a_new_product_derives_from_the_primary_and_starts_off_the_roster() {
+    let configs = super::configs(std::path::Path::new("config/cta_cn_futures_01.json")).unwrap();
+    let primary = &configs[0].1;
+    let sc = primary.new_product("SC").unwrap();
+    assert_eq!((sc.exchange.as_str(), sc.symbol.as_str()), ("INE", "SC"));
+    assert!(sc.is_additional_product() && !sc.active() && !sc.enabled && sc.rules.is_empty());
+    assert_eq!(sc.strategy_group().unwrap(), "cn-futures-01-sc");
+    assert_eq!(
+        sc.state_directory(),
+        primary.data_directory.join("products").join("SC")
+    );
+    assert_eq!(
+        sc.publication_settings().unwrap().token_env,
+        format!("{}_SC", primary.publication.as_ref().unwrap().token_env)
+    );
+    assert_eq!(primary.product_file_name("SC"), "cta_cn_futures_01_sc.json");
+    assert!(primary.new_product("ZZ").is_err());
+    assert!(
+        configs[1].1.new_product("SC").is_err(),
+        "only from the primary"
+    );
+}
+
+#[tokio::test]
+async fn a_new_product_is_validated_written_listed_and_started_without_a_restart() {
+    use super::api::{Command, Group, Handle, Spawn};
+    use serde_json::json;
+    use sha2::Digest;
+    use std::sync::{Arc, Mutex, RwLock};
+    // Dominant service: serves SC only.
+    let dominant = axum::Router::new().route(
+        "/dominant",
+        axum::routing::get(|| async {
+            axum::Json(json!({"latest_trading_day":"2026-12-02","products":[
+                {"exchange":"xsie","product":"SC","trading_day":"2026-12-02",
+                 "dominant":"sc2701","scheduled_next":"sc2701"}]}))
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let dominant_url = format!("http://{}/dominant", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, dominant).await.unwrap() });
+    let dir = tempfile::tempdir().unwrap();
+    let mut configs: Vec<Config> =
+        super::configs(std::path::Path::new("config/cta_cn_futures_01.json"))
+            .unwrap()
+            .into_iter()
+            .map(|(_, cfg)| cfg)
+            .collect();
+    configs[0].dominant_url = dominant_url;
+    configs[0].data_directory = dir.path().join("data");
+    let primary = configs[0].symbol.clone();
+    // Fake workers record what they are told and update their mirror.
+    let received = Arc::new(Mutex::new(Vec::new()));
+    let products: Arc<RwLock<BTreeMap<String, Handle>>> = Arc::default();
+    let start = {
+        let (received, products) = (received.clone(), products.clone());
+        move |cfg: Config| {
+            let (tx, mut rx) = tokio::sync::mpsc::channel::<Command>(8);
+            let stored = Arc::new(RwLock::new(cfg.clone()));
+            let (mirror, log) = (stored.clone(), received.clone());
+            tokio::spawn(async move {
+                while let Some(command) = rx.recv().await {
+                    if let Command::Apply(order) = command {
+                        let mut next = order.config;
+                        next.set_active(order.active);
+                        log.lock().unwrap().push(next.clone());
+                        *mirror.write().unwrap() = next;
+                        let _ = order.reply.send(json!({"ok":true}));
+                    }
+                }
+            });
+            products
+                .write()
+                .unwrap()
+                .insert(cfg.symbol.clone(), Handle { tx, stored });
+        }
+    };
+    for cfg in configs {
+        start(cfg);
+    }
+    // The process side: start what the API asks for.
+    let (spawner, mut spawns) = tokio::sync::mpsc::channel::<Spawn>(4);
+    let started = Arc::new(Mutex::new(Vec::new()));
+    {
+        let started = started.clone();
+        tokio::spawn(async move {
+            while let Some(order) = spawns.recv().await {
+                started
+                    .lock()
+                    .unwrap()
+                    .push((order.path.clone(), order.config.active()));
+                start(order.config);
+                let _ = order.reply.send(Ok(()));
+            }
+        });
+    }
+    let app = super::api::router(Group {
+        access_digest: sha2::Sha256::digest(b"secret").into(),
+        primary: primary.clone(),
+        products: products.clone(),
+        writes: Arc::default(),
+        binder: None,
+        spawner: Some(spawner),
+        config_directory: dir.path().into(),
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/api", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let http = reqwest::Client::new();
+    let post = |path: &str, body: serde_json::Value| {
+        http.post(format!("{url}{path}"))
+            .bearer_auth("secret")
+            .json(&body)
+            .send()
+    };
+    let hour =
+        json!({"1h":{"enabled":true,"rules":[{"factor":"baseline_075","sign":1,"NQ":"关"}]}});
+    // Unknown product codes and products the dominant service lacks are refused.
+    for symbol in ["ZZ", "AU"] {
+        let response = post(
+            &format!("/products/{symbol}/factors"),
+            json!({"frequencies":hour}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(response.status(), 400, "{symbol}");
+    }
+    assert!(received.lock().unwrap().is_empty() && started.lock().unwrap().is_empty());
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+    // SC: written, listed by the primary, started off the roster.
+    let body: serde_json::Value = post("/products/sc/factors", json!({"frequencies":hour}))
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(body["products"]["SC"]["created"], true, "{body}");
+    assert_eq!(body["products"]["SC"]["enabled"], false);
+    let file = dir.path().join("cta_cn_futures_01_sc.json");
+    let saved = Config::load(&file).unwrap();
+    assert_eq!((saved.exchange.as_str(), saved.rules.len()), ("INE", 1));
+    {
+        let log = std::mem::take(&mut *received.lock().unwrap());
+        assert_eq!(log.len(), 1);
+        assert_eq!(log[0].symbol, primary);
+        assert!(log[0]
+            .additional_products
+            .contains(&std::path::PathBuf::from("cta_cn_futures_01_sc.json")));
+        assert_eq!(*started.lock().unwrap(), [(file.clone(), false)]);
+    }
+    let index: serde_json::Value = reqwest::get(format!("{url}/products"))
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let sc = index["products"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["symbol"] == "SC")
+        .unwrap()
+        .clone();
+    assert_eq!(sc["enabled"], false);
+    assert_eq!(sc["path"], "products/sc/");
+    // Switching it on puts it on the roster like any product.
+    post("/products/switch", json!({"products":{"SC":true}}))
+        .await
+        .unwrap();
+    let log = std::mem::take(&mut *received.lock().unwrap());
+    assert_eq!(log[0].symbol, primary);
+    assert!(log[0]
+        .publication
+        .as_ref()
+        .unwrap()
+        .products
+        .as_ref()
+        .unwrap()
+        .contains("SC"));
+    assert!(log.iter().any(|cfg| cfg.symbol == "SC" && cfg.active()));
+    // A second create is an ordinary factor update now.
+    post("/products/SC/factors", json!({"frequencies":hour}))
+        .await
+        .unwrap();
+    assert_eq!(started.lock().unwrap().len(), 1);
 }

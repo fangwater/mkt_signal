@@ -107,7 +107,7 @@ pub(super) fn access_digest(root: &super::config::Config) -> Result<[u8; 32]> {
     );
     Ok(Sha256::digest(token.as_bytes()).into())
 }
-async fn page() -> Html<&'static str> {
+pub(super) async fn page() -> Html<&'static str> {
     static PAGE: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
         include_str!("../../web/cta_factor_config/index.html").replacen(
             "<body>",
@@ -120,11 +120,4 @@ async fn page() -> Html<&'static str> {
 /// The page at the instance root.
 pub(super) fn router() -> Router {
     Router::new().route("/", get(page))
-}
-/// Mounts a product's page at `prefix` (with and without the trailing slash)
-/// next to its read-only `product` routes.
-pub(super) fn mount_product(app: Router, prefix: &str, product: Router) -> Router {
-    app.route(prefix, get(page))
-        .route(&format!("{prefix}/"), get(page))
-        .nest(prefix, product)
 }

@@ -33,7 +33,7 @@
     <div class="field"><label for="strategy-type">策略类型</label><select id="strategy-type"><option value="cta-prep-binance-futures">Prep</option><option value="cta-factor-spread">Spread</option></select></div>
     <div class="field"><label for="strategy-group">策略组</label><select id="strategy-group"></select></div>
     <div class="field"><label for="symbol-group">券池（Symbol group）</label><select id="symbol-group"></select></div>
-    <div class="actions"><button id="reload" class="ghost" type="button">读取</button><button id="save" type="button">保存当前频段</button><button id="recompute" class="secondary" type="button" hidden>立即重算</button><button id="product-switch" class="secondary" type="button" hidden></button><span id="dirty"></span></div>
+    <div class="actions"><button id="reload" class="ghost" type="button">读取</button><button id="save" type="button">保存当前频段</button><button id="recompute" class="secondary" type="button" hidden>立即重算</button><button id="product-switch" class="secondary" type="button" hidden></button><button id="add-product" class="ghost" type="button" hidden>添加品种</button><span id="dirty"></span></div>
   </div>
 </header>
 <main aria-busy="true">
@@ -292,7 +292,7 @@ function prepareNative(){
     changed();
   };
   $('enabled').parentElement.nextElementSibling.textContent='关闭后本频段按 0 仓位平掉持仓；重新启用从空仓开始。';
-  $('recompute').hidden=false;$('product-switch').hidden=false;
+  $('recompute').hidden=false;$('product-switch').hidden=false;$('add-product').hidden=false;
   $('spread-settings').hidden=true;
   $('factor-hint').textContent='每项填写「标的、nq、符号、因子」。同一公式配置多条规则时填写独立 id。符号为 -1 / 1，nq 填「0.50」「0.20/0.80」或「关闭」。';
 }
@@ -377,6 +377,15 @@ async function nativeAction(save){
     else{updateCount(doc.rules);message('校验通过：'+doc.rules.length+' 条规则；尚未保存。');}
   }catch(error){message(error.message,true);}finally{setBusy(false);}
 }
+// A new product starts off the roster with no factors: configure it, then switch it on.
+async function nativeAddProduct(){
+  if(busy)return;if(dirty&&!confirm('放弃未保存修改，添加品种？'))return;
+  const input=prompt('新增品种代码，例如 SC：');if(!input)return;const symbol=input.trim().toUpperCase();
+  setBusy(true);
+  try{const result=await api('products/'+symbol+'/factors',{method:'POST',body:JSON.stringify({frequencies:{},recompute:false})}),row=result.products?.[symbol];
+    if(row?.error)throw Error(row.error);navigate(nativeBase+'products/'+symbol.toLowerCase()+'/');}
+  catch(error){message(error.message,true);setBusy(false);}
+}
 async function nativeRecompute(){
   if(busy||!catalog)return;if(dirty&&!confirm('有未保存修改；立即重算只使用已保存的配置，继续？'))return;setBusy(true);
   try{const symbol=catalog.symbol,result=await api('recompute',{method:'POST',body:JSON.stringify({products:[symbol]})}),row=result.products?.[symbol];
@@ -405,7 +414,7 @@ $('strategy-group').onchange=()=>{if(nativeMode){switchInstance();return;}if(dir
 $('symbol-group').onchange=()=>{if(nativeMode){switchProduct();return;}if(dirty&&!confirm('放弃未保存修改，切换券池？')){$('symbol-group').value=draft.symbol_group||'';return;}const next=scopeDoc(draft?.interval||'1min')||scopeDoc('1min');if(next){show(next);message(catalog.plan.combinations[next.name]?'':'新券池配置：填写规则后保存，策略默认为关闭');}else{$('symbol-group').value=draft?.symbol_group||'';message('当前策略组没有该券池配置',true);}};
 $('symbol-groups-json').addEventListener('input',()=>{groupsDirty=true;$('dirty').textContent='券池定义有未保存修改';});
 $('save-groups').onclick=()=>groupsAction(true);$('validate-groups').onclick=()=>groupsAction(false);
-$('reload').onclick=load;$('recompute').onclick=nativeRecompute;$('product-switch').onclick=nativeSwitch;$('save').onclick=()=>action(true);$('validate').onclick=()=>action(false);
+$('reload').onclick=load;$('recompute').onclick=nativeRecompute;$('add-product').onclick=nativeAddProduct;$('product-switch').onclick=nativeSwitch;$('save').onclick=()=>action(true);$('validate').onclick=()=>action(false);
 $('format').onclick=()=>{if(!draft||busy)return;try{const doc=clone(draft);if(nativeMode){doc.rules=nativeRules();$('factor-json').value=JSON.stringify(factorRows(doc),null,2);updateCount(doc.rules);}else{doc.factor_rules=parseRules();$('factor-json').value=JSON.stringify(factorRows(doc),null,2);updateCount(doc.factor_rules);}changed();message('JSON 已格式化，尚未保存');}catch(error){message(error.message,true);}};
 for(const id of ['factor-json','enabled','max-pos','native-lots',...comboFields,'entry-long','entry-short','exit-long','exit-short','spread-long','spread-short'])$(id).addEventListener('input',changed);
 window.addEventListener('hashchange',()=>{if(nativeMode||!catalog||busy)return;const requested=decodeURIComponent(location.hash.slice(1)),next=catalog.plan.combinations[requested];if(!next||next.name===draft?.name)return;if(dirty&&!confirm('放弃未保存修改，切换频段？')){const url=new URL(location.href);url.hash=draft.name;history.replaceState(null,'',url);return;}show(next);message('');});

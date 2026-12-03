@@ -304,10 +304,19 @@ pub(super) fn build(
 }
 
 /// What every product of the instance should become.
+#[derive(Default)]
 struct Plan {
     configs: BTreeMap<String, Config>,
+    /// Products new to the instance, started without a restart.
+    created: BTreeMap<String, Config>,
     roster: BTreeSet<String>,
     recompute: BTreeSet<String>,
+}
+/// Asks the process to start a new product's worker.
+pub(super) struct Spawn {
+    pub path: std::path::PathBuf,
+    pub config: Config,
+    pub reply: oneshot::Sender<std::result::Result<(), String>>,
 }
 
 #[derive(Clone)]
@@ -320,10 +329,14 @@ pub(super) struct Handle {
 pub(super) struct Group {
     pub access_digest: [u8; 32],
     pub primary: String,
-    pub products: Arc<BTreeMap<String, Handle>>,
+    pub products: Arc<RwLock<BTreeMap<String, Handle>>>,
     pub writes: Arc<tokio::sync::Mutex<()>>,
     /// Automatic Manager binding; `None` without a Manager login.
     pub binder: Option<Arc<tokio::sync::Mutex<super::binding::Binder>>>,
+    /// Starts new products; `None` where products cannot be added.
+    pub spawner: Option<mpsc::Sender<Spawn>>,
+    /// Where product configuration files live (next to the primary's).
+    pub config_directory: std::path::PathBuf,
 }
 
 type Failure = (StatusCode, Json<Value>);
@@ -343,14 +356,20 @@ impl Group {
         let wanted = super::binding::wanted(&self.stored());
         let outcome = binder.lock().await.sync(&wanted).await;
         for symbol in &outcome.rebound {
-            if let Some(handle) = self.products.get(symbol) {
+            if let Some(handle) = self.handles().get(symbol) {
                 let _ = handle.tx.send(Command::Republish).await;
             }
         }
         Some(outcome.status)
     }
-    fn stored(&self) -> BTreeMap<String, Config> {
+    fn handles(&self) -> BTreeMap<String, Handle> {
         self.products
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+    }
+    fn stored(&self) -> BTreeMap<String, Config> {
+        self.handles()
             .iter()
             .map(|(symbol, handle)| {
                 (
@@ -418,6 +437,17 @@ impl Group {
         products: impl Iterator<Item = &'a String>,
         violations: &mut Vec<Violation>,
     ) {
+        self.check_known(products, violations, false);
+    }
+    /// With `allow_new`, an unconfigured product passes here and is checked
+    /// by `template` instead.
+    fn check_known<'a>(
+        &self,
+        products: impl Iterator<Item = &'a String>,
+        violations: &mut Vec<Violation>,
+        allow_new: bool,
+    ) {
+        let known = self.handles();
         for product in products {
             if product.is_empty() || !product.bytes().all(|b| b.is_ascii_uppercase()) {
                 violations.push(violation(
@@ -425,7 +455,7 @@ impl Group {
                     None,
                     "product must be upper-case letters",
                 ));
-            } else if !self.products.contains_key(product) {
+            } else if !known.contains_key(product) && !(allow_new && self.spawner.is_some()) {
                 violations.push(violation(
                     product,
                     None,
@@ -434,12 +464,87 @@ impl Group {
             }
         }
     }
+    /// The starting configuration of a product new to the instance, once the
+    /// product is known and the dominant-contract service serves it (a worker
+    /// that cannot load its dominant contract would stop the process).
+    async fn template(
+        &self,
+        stored: &BTreeMap<String, Config>,
+        symbol: &str,
+        violations: &mut Vec<Violation>,
+    ) -> Option<Config> {
+        let cfg = match stored[&self.primary].new_product(symbol) {
+            Ok(cfg) => cfg,
+            Err(error) => {
+                violations.push(violation(symbol, None, format!("{error:#}")));
+                return None;
+            }
+        };
+        if let Err(error) = super::history::dominant(&cfg).await {
+            violations.push(violation(
+                symbol,
+                None,
+                format!("dominant contract unavailable: {error:#}"),
+            ));
+            return None;
+        }
+        Some(cfg)
+    }
+    /// Writes each new product's file and lists it in the primary's
+    /// configuration; returns the written paths (and any file they replaced).
+    fn write_created(
+        &self,
+        primary: &mut Config,
+        created: &BTreeMap<String, Config>,
+        results: &mut BTreeMap<String, Value>,
+    ) -> Vec<(String, std::path::PathBuf, Option<std::path::PathBuf>)> {
+        let mut written = Vec::new();
+        for (symbol, cfg) in created {
+            let file = primary.product_file_name(symbol);
+            let path = self.config_directory.join(&file);
+            let replaced = path.exists().then(|| {
+                let stamp = chrono::Utc::now().format("%Y%m%dT%H%M%SZ");
+                path.with_file_name(format!("{file}.replaced-{stamp}"))
+            });
+            let result = (|| -> Result<()> {
+                if let Some(old) = &replaced {
+                    std::fs::rename(&path, old)?;
+                }
+                super::atomic(&path, cfg)
+            })();
+            match result {
+                Ok(()) => {
+                    let entry = std::path::PathBuf::from(&file);
+                    if !primary.additional_products.contains(&entry) {
+                        primary.additional_products.push(entry);
+                    }
+                    written.push((symbol.clone(), path, replaced));
+                }
+                Err(error) => {
+                    results.insert(
+                        symbol.clone(),
+                        json!({"error":format!("product file not written: {error:#}")}),
+                    );
+                }
+            }
+        }
+        written
+    }
     /// Sends every changed product its next configuration; the primary goes
-    /// first because its file carries the roster.
+    /// first because its file carries the roster and the product list.
     async fn commit(&self, plan: Plan, source_ip: Option<String>) -> Value {
         let stored = self.stored();
         let current_roster = self.roster(&stored);
         let mut configs = plan.configs;
+        let mut results = BTreeMap::new();
+        let written = if plan.created.is_empty() {
+            Vec::new()
+        } else {
+            let primary = configs
+                .entry(self.primary.clone())
+                .or_insert_with(|| stored[&self.primary].clone());
+            self.write_created(primary, &plan.created, &mut results)
+        };
         let roster_changed = current_roster != plan.roster;
         if roster_changed {
             let primary = configs
@@ -460,8 +565,8 @@ impl Group {
             }
         }
         order.sort_by_key(|symbol| *symbol != self.primary);
-        let mut results = BTreeMap::new();
         let mut roster_error = None;
+        let primary_file_changes = roster_changed || !written.is_empty();
         for symbol in order {
             // The roster lives in the primary's file: if it was not saved, no
             // other product may act on it (a restart would undo the change).
@@ -472,7 +577,9 @@ impl Group {
                 );
                 continue;
             }
-            let handle = &self.products[&symbol];
+            let Some(handle) = self.handles().remove(&symbol) else {
+                continue;
+            };
             let (reply, receive) = oneshot::channel();
             let command = Command::Apply(Box::new(Apply {
                 config: configs
@@ -483,11 +590,51 @@ impl Group {
                 source_ip: source_ip.clone(),
                 reply,
             }));
-            let result = deliver(handle, command, receive).await;
-            if roster_changed && symbol == self.primary {
+            let result = deliver(&handle, command, receive).await;
+            if primary_file_changes && symbol == self.primary {
                 roster_error = result.get("error").cloned();
             }
             results.insert(symbol, result);
+        }
+        for (symbol, path, replaced) in written {
+            let started = match (&roster_error, &self.spawner) {
+                (Some(error), _) => Err(format!(
+                    "the instance configuration could not be saved ({error})"
+                )),
+                (None, None) => Err("this instance cannot add products".to_owned()),
+                (None, Some(spawner)) => {
+                    let mut config = plan.created[&symbol].clone();
+                    config.set_active(plan.roster.contains(&symbol));
+                    let (reply, receive) = oneshot::channel();
+                    let order = Spawn {
+                        path: path.clone(),
+                        config,
+                        reply,
+                    };
+                    match spawner.send(order).await {
+                        Ok(()) => receive
+                            .await
+                            .unwrap_or_else(|_| Err("product start result lost".to_owned())),
+                        Err(_) => Err("product start unavailable".to_owned()),
+                    }
+                }
+            };
+            let value = match started {
+                Ok(()) => json!({"created":true,"enabled":plan.roster.contains(&symbol),
+                    "file":path.display().to_string(),
+                    "state":"warming: loading history, then it decides like any product"}),
+                Err(error) => {
+                    // Not listed by the primary: the file goes back as it was.
+                    if roster_error.is_some() {
+                        let _ = std::fs::remove_file(&path);
+                        if let Some(old) = replaced {
+                            let _ = std::fs::rename(old, &path);
+                        }
+                    }
+                    json!({ "error": format!("not created: {error}") })
+                }
+            };
+            results.insert(symbol, value);
         }
         let mut response = json!({ "products": results });
         if let Some(status) = self.bind().await {
@@ -569,11 +716,23 @@ async fn replace(
     let _write = group.writes.lock().await;
     let stored = group.stored();
     let mut violations = Vec::new();
-    group.check_products(request.products.keys(), &mut violations);
+    group.check_known(request.products.keys(), &mut violations, true);
     let mut configs = BTreeMap::new();
+    let mut created = BTreeMap::new();
     for (symbol, spec) in &request.products {
-        let Some(base) = stored.get(symbol) else {
+        if !violations.iter().all(|v| v.product != *symbol) {
             continue;
+        }
+        let fresh;
+        let base = match stored.get(symbol) {
+            Some(base) => base,
+            None => match group.template(&stored, symbol, &mut violations).await {
+                Some(template) => {
+                    fresh = template;
+                    &fresh
+                }
+                None => continue,
+            },
         };
         if spec.exchange.as_ref().is_some_and(|e| *e != base.exchange) {
             violations.push(violation(
@@ -583,19 +742,16 @@ async fn replace(
             ));
         }
         match build(base, &spec.frequencies, true) {
-            Ok(next) => {
+            Ok(next) if stored.contains_key(symbol) => {
                 configs.insert(symbol.clone(), next);
+            }
+            Ok(next) => {
+                created.insert(symbol.clone(), next);
             }
             Err(errors) => violations.extend(errors),
         }
     }
-    if group.products[&group.primary]
-        .stored
-        .read()
-        .unwrap_or_else(|p| p.into_inner())
-        .publication
-        .is_none()
-    {
+    if stored[&group.primary].publication.is_none() {
         violations.push(violation(
             &group.primary,
             None,
@@ -624,6 +780,7 @@ async fn replace(
             .commit(
                 Plan {
                     configs,
+                    created,
                     roster,
                     recompute,
                 },
@@ -644,11 +801,18 @@ async fn factors(
     let _write = group.writes.lock().await;
     let stored = group.stored();
     let mut violations = Vec::new();
-    group.check_products(std::iter::once(&symbol), &mut violations);
+    group.check_known(std::iter::once(&symbol), &mut violations, true);
+    // A new product is created off the roster: switch it on to trade.
+    let template = if violations.is_empty() && !stored.contains_key(&symbol) {
+        group.template(&stored, &symbol, &mut violations).await
+    } else {
+        None
+    };
     if !violations.is_empty() {
         return Err(rejected(violations));
     }
-    let next = build(&stored[&symbol], &request.frequencies, false).map_err(rejected)?;
+    let base = template.as_ref().unwrap_or_else(|| &stored[&symbol]);
+    let next = build(base, &request.frequencies, false).map_err(rejected)?;
     if request.dry_run {
         return Ok(validated());
     }
@@ -661,10 +825,19 @@ async fn factors(
     Ok(Json(
         group
             .commit(
-                Plan {
-                    configs: BTreeMap::from([(symbol, next)]),
-                    roster,
-                    recompute,
+                if template.is_some() {
+                    Plan {
+                        created: BTreeMap::from([(symbol, next)]),
+                        roster,
+                        ..Plan::default()
+                    }
+                } else {
+                    Plan {
+                        configs: BTreeMap::from([(symbol, next)]),
+                        roster,
+                        recompute,
+                        ..Plan::default()
+                    }
                 },
                 ip,
             )
@@ -704,9 +877,9 @@ async fn switch(
         group
             .commit(
                 Plan {
-                    configs: BTreeMap::new(),
                     roster,
                     recompute,
+                    ..Plan::default()
                 },
                 ip,
             )
@@ -735,7 +908,7 @@ async fn recompute(
     }
     let _write = group.writes.lock().await;
     let mut results = BTreeMap::new();
-    for (symbol, handle) in group.products.iter() {
+    for (symbol, handle) in &group.handles() {
         if request
             .products
             .as_ref()
