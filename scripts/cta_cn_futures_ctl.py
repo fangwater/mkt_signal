@@ -2,7 +2,7 @@
 """cta-cn_futures-01 操作脚本：平仓、上线、改因子、改品种合成、立即重算、新增品种。
 
 所有操作都通过 worker 的控制接口（默认 http://127.0.0.1:19401）完成，本脚本不直接改任何文件。
-只依赖 Python 3.9+ 标准库。完整说明见 docs/cta_cn_futures_01_operations.md。
+只依赖 Python 3.9+ 标准库。完整操作手册：`ctl manual`（写在本脚本里，无需其他文件）。
 
 前置条件
   - worker（PM2 进程 cta-cn_futures-01）正在运行。
@@ -34,6 +34,7 @@
   config get [文件]              导出整份配置                       否
   config put 文件                整份覆盖配置（缺少的品种会下线平仓）  是
   manager [--sync]               Manager 自动绑定状态 / 立即对齐       否
+  manual                        打印完整操作手册                    否
 
 常用示例（ctl 指 python3 ~/mkt_signal/scripts/cta_cn_futures_ctl.py）
   ctl list
@@ -81,6 +82,159 @@ RESULTS = {
     "disabled": "未交易",
     "unchanged": "未变化",
 }
+
+MANUAL = """\
+cta-cn_futures-01 操作手册
+==========================
+
+下文 ctl 指 `python3 ~/mkt_signal/scripts/cta_cn_futures_ctl.py`。
+实例：部署目录 ~/cta-cn_futures-01，PM2 进程 cta-cn_futures-01，接口 http://127.0.0.1:19401。
+
+
+一、基本规则
+------------
+1. 一个品种一个仓位（v3，默认）
+   - 各因子仍按自己配置的频段计算：1h 因子用小时 bar，15min 因子用 15 分钟 bar。
+   - 每根实时 1min bar 收盘时，以及任一频段决策、有人手动操作时，把该品种所有在交易频段
+     的因子方向（-1 / 0 / 1）等权平均，再按"品种合成阈值"决定方向：
+       均值 > 开多阈值（默认 0.5）开多；均值 < 开空阈值（默认 -0.5）开空；
+       持多且均值 < 平多阈值（默认 -0.2）平多；持空且均值 > 平空阈值（默认 0.2）平空；先平再开。
+   - 持仓 = 方向 × 品种手数。品种手数默认取各频段配置中的最大手数（AP、LC 为 2，其余 1），
+     可用 `ctl aggregate 品种 --lots N` 单独设定。
+   - Manager 里每个品种只有一个成员 <组>-summary，例如 cn-futures-01-rb-summary。
+   - 想让某品种恢复"每个频段各自持仓"，用 `ctl aggregate 品种 --algorithm per_frequency`。
+
+2. 没有信号的仓位一律为 0
+   - 下线的品种按 0 平掉全部持仓；v3 下关闭或删除的频段，其因子不再参与平均。
+   - 被清零的记录先归档到 data/products/<品种>/archive/ 再写成空仓；重新上线从空仓开始。
+
+3. 生效时间
+   - 手动操作立即推送给 Manager，不等行情。
+   - 非交易时段提交的，Exec 在下一个开盘时执行：有夜盘的品种 21:00，其余 9:00。
+   - 开盘前再次修改，以最后一次为准。
+   - bar 收盘时的自动决策仍只在行情 live 时发生。
+
+4. Manager 绑定自动完成
+   - 正在交易的品种会自动在 Manager 里加好 <组>-summary 成员；新组自动生成推送 token
+     （存到 data/manager-tokens/，已有 token 的组不会重新生成）。
+   - 不再使用、并且 Exec 与 Manager 中都已归零的旧成员，会被自动停止并删除；
+     组里始终保留至少一个正在使用的成员。
+   - 某成员在本地有仓位但 Manager 里还没绑定时，该组的推送会等待绑定完成，避免误平仓。
+
+
+二、命令详解
+------------
+所有会改动仓位的命令：先列出影响并要求确认，-y 跳过确认；--dry-run 只校验；
+--no-recompute 只保存不立即重算；--json 输出接口原始 JSON（可写在命令前或命令后）。
+
+查看
+  ctl list                  全部品种：交易所、在线/下线、状态、品种仓位
+  ctl show RB               RB 的品种合成、各频段（启用/关闭、算法、规则）
+  ctl status                全部品种的实时状态、推送给 Manager 的目标、推送错误
+  ctl status V              单个品种
+  ctl manager               Manager 自动绑定状态（state 为 ok 表示正常）
+
+设定交易品种
+  ctl roster V FU RB --dry-run     先看：哪些保持、哪些上线、哪些下线平仓
+  ctl roster V FU RB               只交易这些品种；其余全部下线并按 0 平仓
+  ctl flatten FU                   FU 下线并平仓（因子配置保留）
+  ctl online FU                    FU 上线：从空仓开始，立即按当前信号建仓
+
+改因子（只影响指定的频段，其他频段不变；保存后立即重算并推送）
+  ctl factors RB 1h --rules rb_1h.json --dry-run     先校验
+  ctl factors RB 1h --rules rb_1h.json               保存（给了规则即启用该频段）
+  ctl factors RB 5min --disable                      关闭频段（规则保留）
+  ctl factors RB 5min --enable                       重新启用
+  ctl factors RB 5min --remove                       删除频段（规则不保留）
+  cat rules.json | ctl factors RB 15min --rules -    从标准输入读规则
+
+改品种合成
+  ctl aggregate AP --lots 2                          品种手数 2 手
+  ctl aggregate AP --lots auto                       恢复为各频段配置的最大手数
+  ctl aggregate RB --open-long 0.6 --open-short -0.6 --close-long -0.1 --close-short 0.1
+  ctl aggregate RB --algorithm per_frequency         改回每个频段各自持仓（v3 为默认）
+
+立即重算（以最后一根已收盘 bar 为准，从该 bar 决策前的仓位重新算，重复执行结果不变）
+  ctl recompute                    全部品种
+  ctl recompute RB V --freq 1h     指定品种和频段
+
+新增品种（本实例没有的品种）
+  ctl add SC 1h --rules sc_1h.json  确认品种有效、主力合约服务能返回该品种后，
+                                    写配置、启动并预热；新品种处于下线状态
+  ctl status SC                    等 phase 不再是 warming
+  ctl online SC                    上线后自动在 Manager 建组、成员和 token
+  注意：Manager 每个账户最多 32 个组、128 个成员。
+
+整份配置
+  ctl config get whole.json        导出（格式与 put 相同）
+  ctl config put whole.json --dry-run
+  ctl config put whole.json        覆盖：文件里没有的品种下线平仓、没有的频段删除，
+                                   确认前会列出将被下线的品种
+
+
+三、因子规则文件
+----------------
+JSON 数组，每条一个因子：
+  [{"factor":"baseline_075","sign":1,"NQ":"0.20/0.80"},
+   {"factor":"baseline_075","sign":1,"NQ":"0.50/0.50","id":"baseline_075_breakout"}]
+  factor  因子名
+  sign    方向：1 或 -1
+  NQ      "关"、"0.50" 或 "0.20/0.80"（两个数都在 0 到 1 之间）
+  id      同一个因子出现多次时，每条必须填不同的 id（字母、数字、下划线）
+频段其他参数（lots_per_rule、position_algorithm、entry、exits、combination）不在规则文件里，
+保持原值；v3 下频段自己的 lots_per_rule 和 combination 不参与交易。
+
+
+四、输出与错误
+--------------
+成功时：
+  FU: 下线，品种仓位 0 手（fu2701，v3 1 手/方向）
+       1min: 已按 0 清仓，未交易，本频段目标（仅参考） SHFE:fu2701=0
+  "品种仓位"是实际推送给 Manager 的目标；"本频段目标"是该频段单独计算的结果，只作参考。
+  频段结果：已重算 / 已按 0 清仓 / 预热中（等下一根 bar）/ 未交易 / 未变化。
+
+失败时（什么都不会被修改）：
+  失败（HTTP 400）
+    invalid request; nothing was changed
+    - AP 5min: rule baseline_105 has sign 2; use -1 or 1
+  请求格式不对时还会打印"原因"（具体字段或行列）和该接口的"正确示例"。
+  401：token 缺失或错误；404：品种或接口不存在；某个品种执行失败时显示"失败 - 原因"，
+  其他品种照常执行。
+
+退出码：0 成功；1 请求被拒绝、部分品种失败或已取消；2 命令参数错误。
+
+
+五、故障排查
+------------
+  推送错误 waiting for Manager to bind [...]
+      成员还没在 Manager 绑定；执行 `ctl manager` 看错误，`ctl manager --sync` 立即对齐。
+  ctl manager 显示登录失败
+      检查实例配置 publication.manager_login 指向的文件：路径、权限 0600、账户密码。
+  新增品种报 dominant contract unavailable
+      主力合约服务（127.0.0.1:18313）没有返回该品种，先确认主力服务。
+  品种一直 warming
+      历史数据预热中，或 Market Replay / gRPC 不可用；`ctl status 品种` 看错误。
+  重算显示"预热中"
+      该频段还没有一根因子全部就绪的已收盘 bar，等下一根 bar。
+  下线后 Exec 仍有持仓
+      非交易时段推送的 0 在开盘后执行；查看 Manager 计划与 Exec 日志。
+  cannot reach http://127.0.0.1:19401
+      worker 没有运行：`pm2 status cta-cn_futures-01`，日志 `pm2 logs cta-cn_futures-01`。
+
+
+六、运维要点（部署 worker 新版本时）
+-----------------------------------
+  1. 时间：交易时段内或 17:00 以后；收盘后到 17:00 之间 --preflight 会失败
+     （历史数据要等 Market Replay 的日终任务）。
+  2. 备份：cta-cn-futures 二进制、config/、data/、env.sh 一起备份；
+     回滚时三者一起恢复（新版本写过的记录旧版本读不了）。
+  3. 配置：config/cta_cn_futures.json 的 publication.manager_login 指向 Manager 登录文件，
+     缺少它自动绑定关闭，新成员不会绑定，相关组会一直等待、不推送。
+  4. 步骤：pm2 stop cta-cn_futures-01 → 换二进制 → source env.sh →
+     ./cta-cn-futures --config config/cta_cn_futures.json --check → 同样加 --preflight →
+     pm2 start cta-cn_futures-01 → `ctl manager`（state ok）→ `ctl list` / `ctl status` 核对。
+  5. 接口：本脚本调用 http://127.0.0.1:19401/api/...；`curl 127.0.0.1:19401/api` 列出全部接口和示例。
+"""
 
 
 class ApiError(Exception):
@@ -493,6 +647,11 @@ def cmd_config(client: Client, args) -> int:
     return print_products(reply, args.json)
 
 
+def cmd_manual(client: Client, args) -> int:
+    sys.stdout.write(MANUAL)
+    return 0
+
+
 def cmd_manager(client: Client, args) -> int:
     reply = client.post("/api/manager/sync") if args.sync else client.get("/api/manager")
     print(json.dumps(reply, ensure_ascii=False, indent=2))
@@ -502,7 +661,7 @@ def cmd_manager(client: Client, args) -> int:
 def main() -> int:
     parser = argparse.ArgumentParser(
         prog="cta_cn_futures_ctl.py",
-        description="cta-cn_futures-01 操作脚本（详见下方说明，或 docs/cta_cn_futures_01_operations.md）",
+        description="cta-cn_futures-01 操作脚本（下方为简要说明，完整手册见 `manual` 命令）",
         epilog=__doc__,
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
@@ -617,6 +776,7 @@ def main() -> int:
     writes(p)
     p = command("manager", "Manager 自动绑定状态；--sync 立即对齐", "  ctl manager\n  ctl manager --sync")
     p.add_argument("--sync", action="store_true", help="立即对齐 Manager")
+    command("manual", "打印完整操作手册", "  ctl manual | less")
 
     args = parser.parse_args()
     client = Client(args.url, args.token_file)
@@ -633,6 +793,7 @@ def main() -> int:
         "add": cmd_add,
         "config": cmd_config,
         "manager": cmd_manager,
+        "manual": cmd_manual,
     }
     try:
         return handlers[args.command](client, args)
