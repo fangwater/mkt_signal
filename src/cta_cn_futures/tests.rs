@@ -2519,8 +2519,8 @@ async fn manager_mock(mock: SharedMock) -> String {
     use serde_json::{json, Value};
     fn session(headers: &HeaderMap, mock: &SharedMock) -> Result<(), StatusCode> {
         let mut state = mock.lock().unwrap();
-        let ok =
-            headers.get(header::COOKIE).and_then(|v| v.to_str().ok()) == Some("cta_session=s3cret");
+        let ok = headers.get(header::COOKIE).and_then(|v| v.to_str().ok())
+            == Some("cn_cta_session=s3cret");
         if !ok || std::mem::take(&mut state.expire_session) {
             return Err(StatusCode::UNAUTHORIZED);
         }
@@ -2533,7 +2533,7 @@ async fn manager_mock(mock: SharedMock) -> String {
                 assert_eq!(body, json!({"username":"robot","password":"pw"}));
                 m.lock().unwrap().logins += 1;
                 (
-                    [(header::SET_COOKIE, "cta_session=s3cret; Path=/; HttpOnly")],
+                    [(header::SET_COOKIE, "cn_cta_session=s3cret; Path=/; Max-Age=604800; HttpOnly; SameSite=Strict")],
                     Json(json!({})),
                 )
             }),

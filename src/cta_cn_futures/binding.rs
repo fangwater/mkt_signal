@@ -16,8 +16,6 @@ use std::{
     time::Duration,
 };
 
-const SESSION_COOKIE: &str = "cta_session";
-
 /// The Manager binding one product needs.
 #[derive(Clone)]
 pub(super) struct Want {
@@ -266,19 +264,19 @@ impl Binder {
             "Manager login HTTP {}",
             response.status().as_u16()
         );
+        // The session cookie's name differs between Manager services
+        // (`cn_cta_session` natively): send back whatever pair it set.
         let session = response
             .headers()
             .get_all(reqwest::header::SET_COOKIE)
             .iter()
             .filter_map(|value| value.to_str().ok())
-            .find_map(|cookie| {
-                cookie
-                    .split(';')
-                    .next()?
-                    .trim()
-                    .strip_prefix(&format!("{SESSION_COOKIE}="))
-                    .map(str::to_owned)
+            .filter_map(|cookie| cookie.split(';').next().map(str::trim))
+            .find(|pair| {
+                pair.split_once('=')
+                    .is_some_and(|(_, value)| !value.is_empty())
             })
+            .map(str::to_owned)
             .context("Manager login returned no session")?;
         self.session = Some(session);
         Ok(())
@@ -295,7 +293,7 @@ impl Binder {
                 .request(method.clone(), format!("{}{path}", self.base))
                 .header(
                     reqwest::header::COOKIE,
-                    format!("{SESSION_COOKIE}={}", self.session.as_deref().unwrap_or("")),
+                    self.session.as_deref().unwrap_or_default(),
                 );
             if let Some(body) = body {
                 request = request.json(body);
