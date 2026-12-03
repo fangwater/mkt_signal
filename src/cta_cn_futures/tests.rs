@@ -843,6 +843,52 @@ async fn the_page_and_reads_are_open_but_every_write_needs_the_access_token() {
         .await
         .unwrap();
     assert_eq!(checked["valid"], true);
+    // Malformed requests say what is wrong and show a well-formed example.
+    for (body, detail) in [
+        ("{\"frequency\":{}}", "unknown field `frequency`"),
+        ("{\"frequencies\":", "EOF while parsing"),
+        (
+            "{\"frequencies\":{\"1h\":{\"enabled\":\"yes\",\"rules\":[]}}}",
+            "invalid type",
+        ),
+    ] {
+        let response = client
+            .post(format!("{url}/api/products/SN/factors"))
+            .bearer_auth(&token)
+            .body(body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 400, "{body}");
+        let reply: serde_json::Value = response.json().await.unwrap();
+        assert!(
+            reply["detail"].as_str().unwrap().contains(detail),
+            "{reply}"
+        );
+        assert_eq!(reply["endpoint"], "POST /api/products/:symbol/factors");
+        assert!(reply["expected"]["body"]["frequencies"]["1h"]["rules"].is_array());
+    }
+    let response = get("/api/recompute").await.unwrap();
+    assert_eq!(response.status(), 405);
+    let reply: serde_json::Value = response.json().await.unwrap();
+    assert_eq!(reply["error"], "use POST /api/recompute");
+    assert!(reply["expected"]["body"]["products"].is_array());
+    let response = get("/api/no-such-thing").await.unwrap();
+    assert_eq!(response.status(), 404);
+    let reply: serde_json::Value = response.json().await.unwrap();
+    assert!(reply["endpoints"]["POST /api/config"]["body"].is_object());
+    let endpoints: serde_json::Value = get("/api").await.unwrap().json().await.unwrap();
+    assert!(endpoints["POST /api/products/switch"]["body"]["products"].is_object());
+    let unauthorized: serde_json::Value = client
+        .post(format!("{url}/api/products/switch"))
+        .json(&serde_json::json!({"products":{}}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(unauthorized["hint"].as_str().unwrap().contains("Bearer"));
     server.abort();
 }
 

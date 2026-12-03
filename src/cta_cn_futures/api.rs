@@ -719,9 +719,10 @@ fn validated() -> Json<Value> {
 async fn replace(
     State(group): State<Group>,
     headers: HeaderMap,
-    Json(request): Json<ConfigRequest>,
+    body: axum::body::Bytes,
 ) -> ApiResult {
     let ip = admit(&group, &headers)?;
+    let request: ConfigRequest = parse(&body, "POST /api/config")?;
     let _write = group.writes.lock().await;
     let stored = group.stored();
     let mut violations = Vec::new();
@@ -809,9 +810,10 @@ async fn factors(
     State(group): State<Group>,
     UrlPath(symbol): UrlPath<String>,
     headers: HeaderMap,
-    Json(request): Json<FactorsRequest>,
+    body: axum::body::Bytes,
 ) -> ApiResult {
     let ip = admit(&group, &headers)?;
+    let request: FactorsRequest = parse(&body, "POST /api/products/:symbol/factors")?;
     let symbol = symbol.to_ascii_uppercase();
     let _write = group.writes.lock().await;
     let stored = group.stored();
@@ -868,9 +870,10 @@ async fn factors(
 async fn switch(
     State(group): State<Group>,
     headers: HeaderMap,
-    Json(request): Json<SwitchRequest>,
+    body: axum::body::Bytes,
 ) -> ApiResult {
     let ip = admit(&group, &headers)?;
+    let request: SwitchRequest = parse(&body, "POST /api/products/switch")?;
     let _write = group.writes.lock().await;
     let stored = group.stored();
     let mut violations = Vec::new();
@@ -910,10 +913,15 @@ async fn switch(
 async fn recompute(
     State(group): State<Group>,
     headers: HeaderMap,
-    body: Option<Json<RecomputeRequest>>,
+    body: axum::body::Bytes,
 ) -> ApiResult {
     admit(&group, &headers)?;
-    let request = body.map(|Json(request)| request).unwrap_or_default();
+    // An empty body recomputes every product.
+    let request: RecomputeRequest = if body.iter().all(u8::is_ascii_whitespace) {
+        RecomputeRequest::default()
+    } else {
+        parse(&body, "POST /api/recompute")?
+    };
     let mut violations = Vec::new();
     if let Some(products) = &request.products {
         group.check_products(products.iter(), &mut violations);
@@ -946,16 +954,110 @@ async fn recompute(
     Ok(Json(json!({ "products": results })))
 }
 
+/// Every endpoint with its method, purpose and a well-formed example; served
+/// at `GET /api` and attached to every malformed request's reply.
+fn endpoints() -> Value {
+    let hour = json!({"enabled":true,"lots_per_rule":1,"position_algorithm":"v2",
+        "rules":[{"factor":"baseline_075","sign":1,"NQ":"0.20/0.80"},
+                 {"factor":"baseline_075","sign":1,"NQ":"0.50/0.50","id":"baseline_075_breakout"}]});
+    json!({
+        "GET /api": {"purpose":"this endpoint list"},
+        "GET /api/config": {"purpose":"whole configuration, in the form POST /api/config takes"},
+        "POST /api/config": {"purpose":"overwrite the whole configuration; omitted products go off the roster, omitted frequencies are removed, a product new to the instance is created",
+            "body":{"products":{"RB":{"enabled":true,"aggregate":{"algorithm":"v3","lots":1},
+                "frequencies":{"1h":hour}}},"recompute":true,"dry_run":false}},
+        "GET /api/products": {"purpose":"products with their roster state and page paths"},
+        "GET /api/products/:symbol": {"purpose":"one product: every frequency resolved, product combination, fixed windows"},
+        "POST /api/products/:symbol/factors": {"purpose":"overwrite the listed frequencies (null removes one) and optionally the product combination; an unknown product is created off the roster",
+            "body":{"frequencies":{"1h":hour,"5min":null},"aggregate":{"algorithm":"v3","lots":2,
+                "combination":{"open_long":0.5,"open_short":-0.5,"close_long":-0.2,"close_short":0.2}},
+                "recompute":true,"dry_run":false}},
+        "POST /api/products/switch": {"purpose":"take products on (true) or off (false) the roster; off flattens to zero",
+            "body":{"products":{"FU":false,"V":true},"recompute":true,"dry_run":false}},
+        "POST /api/recompute": {"purpose":"re-decide the newest closed bar now; an empty body means every product and frequency",
+            "body":{"products":["RB"],"frequencies":["1h","5min"]}},
+        "GET /api/manager": {"purpose":"automatic Manager binding status"},
+        "POST /api/manager/sync": {"purpose":"bind Manager now (no body)"},
+        "authorization": "every POST needs Authorization: Bearer <contents of data/config-access-token>",
+    })
+}
+fn usage(endpoint: &str) -> Value {
+    endpoints()
+        .get(endpoint)
+        .cloned()
+        .unwrap_or_else(|| json!({}))
+}
+/// Decodes a request body, or answers 400 with the decoder's reason (field,
+/// line and column) and a well-formed example for the endpoint.
+fn parse<T: serde::de::DeserializeOwned>(
+    body: &[u8],
+    endpoint: &str,
+) -> std::result::Result<T, Failure> {
+    serde_json::from_slice(body).map_err(|error| {
+        (
+            StatusCode::BAD_REQUEST,
+            Json(
+                json!({"error":"malformed request body; nothing was changed",
+                "detail":error.to_string(),"endpoint":endpoint,"expected":usage(endpoint)}),
+            ),
+        )
+    })
+}
+fn method_not_allowed(endpoint: &'static str) -> impl Fn() -> std::future::Ready<Failure> + Clone {
+    move || {
+        std::future::ready((
+            StatusCode::METHOD_NOT_ALLOWED,
+            Json(
+                json!({"error":format!("use {endpoint}"),"endpoint":endpoint,"expected":usage(endpoint)}),
+            ),
+        ))
+    }
+}
+async fn unknown(uri: axum::http::Uri) -> Failure {
+    (
+        StatusCode::NOT_FOUND,
+        Json(json!({"error":format!("no endpoint {}", uri.path()),"endpoints":endpoints()})),
+    )
+}
+
 pub(super) fn router(group: Group) -> Router {
     Router::new()
-        .route("/api/config", get(read).post(replace))
-        .route("/api/products", get(index))
-        .route("/api/products/:symbol", get(product))
-        .route("/api/products/:symbol/factors", post(factors))
-        .route("/api/products/switch", post(switch))
-        .route("/api/recompute", post(recompute))
-        .route("/api/manager", get(manager))
-        .route("/api/manager/sync", post(manager_sync))
+        .route("/api", get(|| async { Json(endpoints()) }))
+        .route(
+            "/api/config",
+            get(read)
+                .post(replace)
+                .fallback(method_not_allowed("POST /api/config")),
+        )
+        .route(
+            "/api/products",
+            get(index).fallback(method_not_allowed("GET /api/products")),
+        )
+        .route(
+            "/api/products/:symbol",
+            get(product).fallback(method_not_allowed("GET /api/products/:symbol")),
+        )
+        .route(
+            "/api/products/:symbol/factors",
+            post(factors).fallback(method_not_allowed("POST /api/products/:symbol/factors")),
+        )
+        .route(
+            "/api/products/switch",
+            post(switch).fallback(method_not_allowed("POST /api/products/switch")),
+        )
+        .route(
+            "/api/recompute",
+            post(recompute).fallback(method_not_allowed("POST /api/recompute")),
+        )
+        .route(
+            "/api/manager",
+            get(manager).fallback(method_not_allowed("GET /api/manager")),
+        )
+        .route(
+            "/api/manager/sync",
+            post(manager_sync).fallback(method_not_allowed("POST /api/manager/sync")),
+        )
+        .route("/api/*rest", axum::routing::any(unknown))
         .layer(DefaultBodyLimit::max(1024 * 1024))
         .with_state(group)
 }

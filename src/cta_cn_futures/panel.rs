@@ -50,7 +50,10 @@ pub(super) fn check_token(
     {
         return Err((
             StatusCode::UNAUTHORIZED,
-            Json(json!({"error":"请使用配置面板的专用访问链接"})),
+            Json(
+                json!({"error":"缺少或错误的访问 token：请使用配置面板的专用访问链接",
+                "hint":"send Authorization: Bearer <contents of data/config-access-token>"}),
+            ),
         ));
     }
     Ok(())
