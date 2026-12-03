@@ -463,8 +463,17 @@ impl Config {
         let mut seen = std::collections::BTreeSet::new();
         for rule in &cfg.rules {
             ensure!(
-                rule.symbol == cfg.symbol && matches!(rule.sign, -1 | 1),
-                "rule symbol/sign mismatch"
+                rule.symbol == cfg.symbol,
+                "rule {} is for {}, not {}",
+                rule.key(),
+                rule.symbol,
+                cfg.symbol
+            );
+            ensure!(
+                matches!(rule.sign, -1 | 1),
+                "rule {} has sign {}; use -1 or 1",
+                rule.key(),
+                rule.sign
             );
             ensure!(
                 rule.id.as_ref().is_none_or(|id| !id.is_empty()

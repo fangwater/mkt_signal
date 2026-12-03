@@ -1,6 +1,6 @@
 # cta-cn_futures-01 操作手册
 
-本文说明国内期货 CTA 实例 `cta-cn_futures-01` 怎么操作：用面板或 HTTP 接口平仓、开关品种、改因子、调整品种合成、立即重算和新增品种。最后一部分是本次部署（含解除旧 v2 绑定）的步骤。
+本文说明国内期货 CTA 实例 `cta-cn_futures-01` 怎么操作：用命令行脚本 `scripts/cta_cn_futures_ctl.py` 或 HTTP 接口平仓、开关品种、改因子、调整品种合成、立即重算和新增品种。最后一部分是本次部署（含解除旧 v2 绑定）的步骤。
 
 - 部署目录：`~/cta-cn_futures-01`
 - PM2 进程：`cta-cn_futures-01`
@@ -40,7 +40,6 @@ T=$(cat ~/cta-cn_futures-01/data/config-access-token)
 curl -H "Authorization: Bearer $T" -H 'Content-Type: application/json' ...
 ```
 
-- **面板链接：** `http://127.0.0.1:19401/#access=<token>`，打开一次后 token 保存在浏览器里。品种页面是 `/products/<品种小写>/`。
 - **接口清单：** `GET /api` 返回全部接口、用途和请求示例。
 
 ## 3. 接口一览
@@ -63,7 +62,7 @@ curl -H "Authorization: Bearer $T" -H 'Content-Type: application/json' ...
 写接口的公共字段：
 
 - `recompute`：默认 `true`，写入后立即重算并推送；传 `false` 则只保存，等下一根 bar。
-- `dry_run`：默认 `false`；传 `true` 只做校验，什么都不改。面板的"校验"按钮用的就是它。
+- `dry_run`：默认 `false`；传 `true` 只做校验，什么都不改。
 
 ### 3.1 频段配置格式
 
@@ -99,105 +98,73 @@ curl -H "Authorization: Bearer $T" -H 'Content-Type: application/json' ...
 - `lots`：不填就取各频段配置里的最大手数，取值范围 1 到 100。
 - `combination`：作用于所有因子方向的平均值。高于 `open_long` 开多，低于 `open_short` 开空；持多时低于 `close_long` 平多，持空时高于 `close_short` 平空，先平再开。
 
-## 4. 常用操作
+## 4. 常用操作（命令行脚本）
 
-面板和接口两种方式都可以，效果完全相同。
+日常操作用 `scripts/cta_cn_futures_ctl.py`。它只用 Python 标准库，所有修改都通过上面的接口完成，不会直接改文件。
 
-### 4.1 平仓 / 下线品种
-
-- **面板：** 打开该品种页面，点"下线品种"，确认。
-- **接口：**
+- **默认值：** 连接 `127.0.0.1:19401`，读取 `~/cta-cn_futures-01/data/config-access-token`。可以用 `--url`、`--token-file` 或环境变量 `CN_CTA_URL`、`CN_CTA_TOKEN_FILE` 修改。
+- **确认：** 会改动仓位的命令执行前会要求确认；加 `-y` 跳过确认，非交互环境必须加 `-y`。
+- **只校验：** `--dry-run` 只校验，不做任何修改。
+- **只保存：** `--no-recompute` 只保存，不立即重算。
+- **原始返回：** `--json` 输出原始 JSON。
+- **出错时：** 打印问题清单、原因和正确示例，并以非 0 状态码退出。
 
 ```bash
-curl -X POST -H "Authorization: Bearer $T" -H 'Content-Type: application/json' \
-  127.0.0.1:19401/api/products/switch -d '{"products":{"FU":false}}'
+CTL="python3 ~/mkt_signal/scripts/cta_cn_futures_ctl.py"
 ```
 
-返回示例（`zeroed` 表示已按 0 清仓，旧 ledger 已归档）：
+| 操作 | 命令 |
+|---|---|
+| 品种列表与仓位 | `$CTL list` |
+| 单个品种配置 | `$CTL show AP` |
+| 状态与推送目标 | `$CTL status` / `$CTL status V` |
+| 平仓（下线） | `$CTL flatten FU` |
+| 上线 | `$CTL online FU` |
+| 改因子 | `$CTL factors RB 1h --rules rb_1h.json` |
+| 关闭或启用某频段 | `$CTL factors RB 5min --disable` / `--enable` |
+| 删除某频段 | `$CTL factors RB 5min --remove` |
+| 品种手数 | `$CTL aggregate AP --lots 2` / `--lots auto` |
+| 合成阈值 | `$CTL aggregate RB --open-long 0.6 --close-long -0.1` |
+| 合成方式 | `$CTL aggregate RB --algorithm per_frequency` / `v3` |
+| 立即重算 | `$CTL recompute` / `$CTL recompute RB V --freq 1h` |
+| 新增品种 | `$CTL add SC 1h --rules sc_1h.json`，确认后 `$CTL online SC` |
+| 导出整份配置 | `$CTL config get whole.json` |
+| 整份覆盖 | `$CTL config put whole.json`（会列出将被下线平仓的品种并要求确认） |
+| Manager 绑定 | `$CTL manager` / `$CTL manager --sync` |
+
+规则文件是 JSON 数组；传 `-` 表示从标准输入读取：
 
 ```json
-{"products":{
-  "FU":{"enabled":false,"strategy_group":"cn-futures-01-fu",
-        "frequencies":{"1min":{"enabled":true,"trading":false,"result":"zeroed","target":{"SHFE:fu2701":0}}},
-        "summary":{"algorithm":"v3","member":"cn-futures-01-fu-summary","lots":1,"direction":0,"target_lots":0,"contract":"fu2701"}},
-  "SN":{"enabled":true,"frequencies":{"1h":{"result":"unchanged","target":{"SHFE:sn2701":0},"trading":true,"enabled":true}}}},
- "manager":{"state":"ok","synced_us":1796280821878,"added":{},"retired":{}}}
+[{"factor":"baseline_075","sign":1,"NQ":"0.20/0.80"},
+ {"factor":"baseline_075","sign":1,"NQ":"0.50/0.50","id":"baseline_075_breakout"}]
 ```
 
-下线只平仓，因子配置保留。只想平掉某一个频段的话，把该频段设为关闭并保存（面板"策略开关 → 关闭"），或在接口里传 `"enabled": false`。
+输出示例：
 
-### 4.2 上线品种
+```
+$ $CTL flatten FU -y
+FU: 下线，品种仓位 0 手（fu2701，v3 1 手/方向）
+     1min: 已按 0 清仓，未交易，本频段目标（仅参考） SHFE:fu2701=0
 
-- **面板：** "上线品种"。
-- **接口：** `{"products":{"FU":true}}`。
+$ $CTL factors AP 5min --rules bad.json -y
+失败（HTTP 400）
+  invalid request; nothing was changed
+  - AP 5min: rule baseline_105 has sign 2; use -1 or 1
+```
 
-上线后从空仓开始，并立即按当前信号重算一次，所以信号要求开仓的话会直接开。
+几点说明：
 
-### 4.3 修改因子
+- **平仓：** `flatten` 让品种下线，所有频段按 0 平掉，因子配置保留。重新 `online` 时从空仓开始，并立即按当前信号建仓。
+- **改因子：** `factors` 只替换指定频段，其他频段不变；保存后立即重算并推送。在 v3 下，各频段自身的目标只作参考，实际推送的是品种仓位。
+- **新增品种：** `add` 会先确认主力合约服务认识该品种，再写配置、启动 worker，新品种处于下线状态；预热完成后 `online` 才开始交易。
+- **重算：** `recompute` 以最后一根已收盘 bar 为准，重复执行结果不变。还在预热的频段显示"预热中"。
 
-- **面板：** 进入品种页面，选择频段标签，修改因子 JSON 和参数后点"保存当前频段"。点"校验 JSON"只检查不保存。
-- **接口：**
+同样的操作也可以直接调用接口，见第 3 节和下面的 curl 示例：
 
 ```bash
+T=$(cat ~/cta-cn_futures-01/data/config-access-token)
 curl -X POST -H "Authorization: Bearer $T" -H 'Content-Type: application/json' \
-  127.0.0.1:19401/api/products/RB/factors -d '{
-  "frequencies": {
-    "1h":   {"enabled":true,"rules":[{"factor":"baseline_075","sign":1,"NQ":"0.20/0.80"}]},
-    "5min": null
-  }}'
-```
-
-请求里没列出的频段保持不变。返回中 `summary` 是品种仓位，也就是实际推送的目标；`frequencies` 下各频段的 `target` 是该频段单独计算的结果，只作参考。
-
-### 4.4 修改品种合成（手数、阈值、v3 / 按频段）
-
-- **面板：** 在"品种合成"区修改后点"保存品种合成"。手数留空表示自动。
-- **接口：**
-
-```bash
-curl -X POST -H "Authorization: Bearer $T" -H 'Content-Type: application/json' \
-  127.0.0.1:19401/api/products/AP/factors -d '{"frequencies":{},"aggregate":{"algorithm":"v3","lots":2}}'
-```
-
-### 4.5 立即重算
-
-- **面板：** "立即重算"。
-- **接口：**
-
-```bash
-curl -X POST -H "Authorization: Bearer $T" 127.0.0.1:19401/api/recompute                 # 全部
-curl -X POST -H "Authorization: Bearer $T" -H 'Content-Type: application/json' \
-  127.0.0.1:19401/api/recompute -d '{"products":["RB"],"frequencies":["1h"]}'
-```
-
-重算以最后一根已收盘 bar 为准，从该 bar 决策前的仓位重新算，所以重复调用结果不变。还在预热的频段返回 `warming`，未交易的频段返回 `disabled`。
-
-### 4.6 新增品种
-
-- **面板：** 点"添加品种"，输入品种代码（如 `SC`），页面会跳到新品种。
-- **接口：** 对本实例还没有的品种调用 `/factors`（以下线状态创建）或整份 `POST /api/config`（按请求里的 `enabled` 决定）：
-
-```bash
-curl -X POST -H "Authorization: Bearer $T" -H 'Content-Type: application/json' \
-  127.0.0.1:19401/api/products/SC/factors -d '{"frequencies":{"1h":{"enabled":true,"rules":[{"factor":"baseline_075","sign":1,"NQ":"关"}]}}}'
-```
-
-系统会：
-
-1. 确认品种代码有效，并确认主力合约服务能返回该品种；任何一项不通过都返回 400，什么都不改。
-2. 以主配置为模板，写出 `config/cta_cn_futures_01_<品种>.json`。如果已有同名文件，旧文件改名为 `.replaced-<时间>` 保留。
-3. 把新品种写入主配置的 `additional_products`。
-4. 启动 worker。新品种先拉 120 天历史预热，在此之前目标为 0；预热完成后自动决策。
-
-新品种配好因子后，再"上线品种"才会交易。上线后，自动绑定会在 Manager 里建组和成员、生成 token，并通知它推送。
-
-注意：Manager 每个账户最多 32 个组、128 个成员。目前已用 28 个组，部署 v3 后是 59 个成员。
-
-### 4.7 查看状态
-
-```bash
-curl -s 127.0.0.1:19401/products/rb/state | jq '{phase, summary, strategies, manager_publication}'
-curl -s 127.0.0.1:19401/api/manager
+  127.0.0.1:19401/api/products/switch -d '{"products":{"FU":false}}'
 ```
 
 ## 5. 错误返回
@@ -236,7 +203,7 @@ curl -s 127.0.0.1:19401/api/manager
 
 本次上线的内容：
 
-- 控制接口（面板也改用它）
+- 控制接口和命令行脚本
 - 没有信号的仓位按 0 处理
 - Manager 自动绑定和自动清理
 - 手动操作立即推送
@@ -300,7 +267,7 @@ pm2 logs cta-cn_futures-01 --lines 100
 2. `curl -s 127.0.0.1:19401/state | jq '.products | map_values(.summary.target_lots)'`：与推演一致，AP 为 2，V 为 1。
 3. Manager 页面：每个组都多了 `-summary` 成员并持有目标，旧的按频段成员目标为 0。
 4. Exec 持仓归属（Manager `GET /api/native/sources/sh_dev_chuangyuan01_ctp/netting` 里的 `exec_ledger`）：旧成员的持仓已经转到 `-summary`；只有 V 有 1 手真实卖出。
-5. 打开面板：确认品种列表、"品种合成"区，以及"立即重算"能正常使用。
+5. `$CTL list` 和 `$CTL status`：确认品种列表、在线状态和品种仓位。
 
 ### 6.6 解除旧 v2 成员绑定（本次手动）
 
