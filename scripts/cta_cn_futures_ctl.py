@@ -38,7 +38,7 @@
   manager [--sync]               Manager 自动绑定状态 / 立即对齐       否
   manual                        打印完整操作手册                    否
 
-常用示例（ctl 指 python3 ~/mkt_signal/scripts/cta_cn_futures_ctl.py）
+常用示例（ctl 指本脚本：交付目录里的 ./ctl，或 python3 cta_cn_futures_ctl.py）
   ctl list
   ctl show RB
   ctl roster V FU RB JM J HC SF SM FG ZN PB NI SN AO SS LC   # 只交易这些品种
@@ -93,7 +93,7 @@ MANUAL = """\
 cta-cn_futures-01 操作手册
 ==========================
 
-下文 ctl 指 `python3 ~/mkt_signal/scripts/cta_cn_futures_ctl.py`。
+下文 ctl 指本脚本：交付目录里的 `./ctl`（或 `python3 cta_cn_futures_ctl.py`）。
 实例：部署目录 ~/cta-cn_futures-01，PM2 进程 cta-cn_futures-01，接口 http://127.0.0.1:19401。
 
 
