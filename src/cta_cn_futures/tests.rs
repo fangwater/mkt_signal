@@ -2974,3 +2974,40 @@ fn v3_forms_one_product_position_from_every_frequency_and_its_lots() {
     three.aggregate.lots = Some(0);
     assert!(three.validate().is_err());
 }
+
+#[test]
+fn only_flat_unused_members_of_groups_still_in_use_are_cleaned_up() {
+    use super::binding::{retirable, wanted, Netting};
+    let mut configs: Vec<Config> =
+        super::configs(std::path::Path::new("config/cta_cn_futures_01.json"))
+            .unwrap()
+            .into_iter()
+            .map(|(_, cfg)| cfg)
+            .collect();
+    configs.retain(|cfg| matches!(cfg.symbol.as_str(), "RB" | "SA" | "SN"));
+    let stored: BTreeMap<_, _> = configs
+        .iter()
+        .map(|c| (c.symbol.clone(), c.clone()))
+        .collect();
+    let wants = wanted(&stored);
+    // RB: summary bound, old 1h flat; SA: summary bound, old 1h still held by Exec;
+    // SN: off the roster, so nothing is in use and its group stays whole.
+    let netting: Netting = serde_json::from_value(serde_json::json!({
+        "portfolio": {"revision": 9, "strategy_groups": {
+            "cn-futures-01-rb": {"members": ["cn-futures-01-rb-1h", "cn-futures-01-rb-summary"]},
+            "cn-futures-01-sa": {"members": ["cn-futures-01-sa-1h", "cn-futures-01-sa-summary"]},
+            "cn-futures-01": {"members": ["cn-futures-01-1h"]}},
+            "targets": {"cn-futures-01-rb-1h": {}, "cn-futures-01-sa-1h": {}}},
+        "exec_ledger": {"CZCE:SA701": {"cn-futures-01-sa-1h": 1}},
+        "stopped": []
+    }))
+    .unwrap();
+    let retire = retirable(&wants, &netting);
+    assert_eq!(
+        retire.into_iter().collect::<Vec<_>>(),
+        [(
+            "cn-futures-01-rb".to_owned(),
+            ["cn-futures-01-rb-1h".to_owned()].into()
+        )]
+    );
+}

@@ -169,10 +169,15 @@ impl Client {
         );
         // Manager owns the bindings: a strategy it retired is no longer published,
         // and Exec flattens what that strategy still holds.
+        // A flat member Manager no longer binds (cleaned up) is not worth a warning.
         let unbound: Vec<_> = desired
             .positions
-            .keys()
-            .filter(|name| !watermark.members.contains(*name))
+            .iter()
+            .filter(|(name, position)| {
+                !watermark.members.contains(*name)
+                    && position.targets.values().any(|&lots| lots != 0)
+            })
+            .map(|(name, _)| name)
             .collect();
         if !unbound.is_empty() {
             log::warn!(

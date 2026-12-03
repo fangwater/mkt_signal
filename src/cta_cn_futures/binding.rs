@@ -68,19 +68,63 @@ pub(super) fn wanted(stored: &BTreeMap<String, Config>) -> Vec<Want> {
 }
 
 #[derive(Deserialize)]
-struct Netting {
-    portfolio: Portfolio,
+pub(super) struct Netting {
+    pub portfolio: Portfolio,
+    /// Lots Exec attributes per contract and strategy.
+    #[serde(default)]
+    pub exec_ledger: BTreeMap<String, BTreeMap<String, i64>>,
+    #[serde(default)]
+    pub stopped: BTreeSet<String>,
 }
 #[derive(Deserialize)]
 pub(super) struct Portfolio {
     pub revision: i64,
     #[serde(default)]
     pub strategy_groups: BTreeMap<String, GroupRow>,
+    #[serde(default)]
+    pub targets: BTreeMap<String, BTreeMap<String, i64>>,
 }
 #[derive(Deserialize)]
 pub(super) struct GroupRow {
     #[serde(default)]
     pub members: BTreeSet<String>,
+}
+
+/// Members bound in Manager that nothing here uses any more (a frequency
+/// member after the switch to v3, a disabled frequency), once both Exec and
+/// Manager hold them flat. A group keeps at least one member in use, so an
+/// off-roster product's group (and its publish token) stays.
+pub(super) fn retirable(wanted: &[Want], netting: &Netting) -> BTreeMap<String, BTreeSet<String>> {
+    let held = |name: &str| {
+        netting
+            .exec_ledger
+            .values()
+            .any(|row| row.get(name).is_some_and(|&lots| lots != 0))
+            || netting
+                .portfolio
+                .targets
+                .get(name)
+                .is_some_and(|row| row.values().any(|&lots| lots != 0))
+    };
+    let mut retire = BTreeMap::new();
+    for want in wanted {
+        let Some(group) = netting.portfolio.strategy_groups.get(&want.group) else {
+            continue;
+        };
+        if !want.members.iter().any(|name| group.members.contains(name)) {
+            continue;
+        }
+        let idle: BTreeSet<_> = group
+            .members
+            .iter()
+            .filter(|name| !want.members.contains(*name) && !held(name))
+            .cloned()
+            .collect();
+        if !idle.is_empty() {
+            retire.insert(want.group.clone(), idle);
+        }
+    }
+    retire
 }
 
 /// One group's missing binding.
@@ -295,8 +339,8 @@ impl Binder {
             rebound,
         }
     }
-    async fn run(&mut self, wanted: &[Want], rebound: &mut BTreeSet<String>) -> Result<Value> {
-        let netting: Netting = serde_json::from_value(
+    async fn netting(&mut self) -> Result<Netting> {
+        serde_json::from_value(
             self.call(
                 Method::GET,
                 &format!("/native/sources/{}/netting", self.source_id),
@@ -304,7 +348,72 @@ impl Binder {
             )
             .await?,
         )
-        .context("decode Manager netting state")?;
+        .context("decode Manager netting state")
+    }
+    async fn run(&mut self, wanted: &[Want], rebound: &mut BTreeSet<String>) -> Result<Value> {
+        let added = self.add(wanted, rebound).await?;
+        let retired = self.retire(wanted, rebound).await?;
+        Ok(json!({"added":added,"retired":retired}))
+    }
+    /// Stops, then deletes, every bound member nothing uses any more once it
+    /// is flat; a later need binds it again (Manager admits deleted names).
+    async fn retire(&mut self, wanted: &[Want], rebound: &mut BTreeSet<String>) -> Result<Value> {
+        let netting = self.netting().await?;
+        let idle = retirable(wanted, &netting);
+        let mut revision = netting.portfolio.revision;
+        let mut retired = BTreeMap::new();
+        for (group, members) in idle {
+            let step = Step {
+                symbol: String::new(),
+                group: group.clone(),
+                missing: members.clone(),
+                mint: false,
+                token_env: String::new(),
+            };
+            ensure!(
+                self.in_scope(&step),
+                "group {group} is outside this instance's scope {}",
+                self.instance
+            );
+            let running: BTreeSet<_> = members.difference(&netting.stopped).cloned().collect();
+            let note = format!("automatic cleanup by {}", self.instance);
+            if !running.is_empty() {
+                let receipt = self
+                    .call(
+                        Method::POST,
+                        &format!("/native/sources/{}/netting/stop", self.source_id),
+                        Some(&json!({"event_id":format!("auto-stop-{group}-r{revision}"),
+                            "expected_revision":revision,"strategy_group":group,
+                            "members":running,"note":note})),
+                    )
+                    .await?;
+                revision = receipt["revision"]
+                    .as_i64()
+                    .context("Manager stop receipt lacks its revision")?;
+            }
+            let receipt = self
+                .call(
+                    Method::POST,
+                    &format!("/native/sources/{}/netting/retire", self.source_id),
+                    Some(
+                        &json!({"event_id":format!("auto-retire-{group}-r{revision}"),
+                        "expected_revision":revision,"strategy_group":group,
+                        "members":members,"note":note}),
+                    ),
+                )
+                .await?;
+            revision = receipt["revision"]
+                .as_i64()
+                .context("Manager retire receipt lacks its revision")?;
+            if let Some(want) = wanted.iter().find(|want| want.group == group) {
+                rebound.insert(want.symbol.clone());
+            }
+            retired.insert(group, json!(members));
+        }
+        Ok(json!(retired))
+    }
+    async fn add(&mut self, wanted: &[Want], rebound: &mut BTreeSet<String>) -> Result<Value> {
+        let netting = self.netting().await?;
         let steps = plan(wanted, &netting.portfolio, |want| self.has_token(want));
         if steps.is_empty() {
             return Ok(json!({}));
