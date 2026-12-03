@@ -111,7 +111,14 @@ let accountRisk=[],riskDirty=false,riskBusy=false;
 function message(text,error=false){$('message').textContent=text;$('message').className='status '+(error?'err':'ok');}
 function changed(){dirty=true;$('dirty').textContent='有未保存修改';}
 function hasChanges(){return dirty||groupsDirty||riskDirty;}
-function setBusy(value){busy=value;document.querySelector('main').setAttribute('aria-busy',String(value));for(const el of document.querySelectorAll('input,select,button,textarea'))el.disabled=value;if(!value){for(const button of $('frequency-tabs').children)button.disabled=!button.dataset.name;$('save').disabled=!draft;}for(const el of $('account-risk').querySelectorAll('input,button'))el.disabled=value||riskBusy;if(nativeMode){$('strategy-type').disabled=true;for(const id of ['strategy-group','symbol-group'])$(id).disabled=value||$(id).options.length<2;}}
+function setBusy(value){busy=value;document.querySelector('main').setAttribute('aria-busy',String(value));for(const el of document.querySelectorAll('input,select,button,textarea'))el.disabled=value;if(!value){for(const button of $('frequency-tabs').children)button.disabled=!button.dataset.name;$('save').disabled=!draft;}for(const el of $('account-risk').querySelectorAll('input,button'))el.disabled=value||riskBusy;if(nativeMode){$('strategy-type').disabled=true;for(const id of ['strategy-group','symbol-group'])$(id).disabled=value||$(id).options.length<2;nativeReadOnly();}}
+// Domestic futures pages only display: every change goes through scripts/cta_cn_futures_ctl.py.
+const nativeWriteButtons=['save','validate','format','recompute','product-switch','add-product','save-product'];
+function nativeReadOnly(){
+  for(const id of nativeWriteButtons){$(id).hidden=true;$(id).disabled=true;}
+  for(const el of document.querySelectorAll('#strategy-settings input,#strategy-settings select,#product-settings input,#product-settings select'))el.disabled=true;
+  $('factor-json').readOnly=true;$('factor-json').disabled=false;
+}
 // Native pages call the instance API at the instance root, whichever product page is open.
 async function api(path,options={},base=nativeMode?new URL(nativeBase,location.href):location.href.split('#')[0]){
   const url=new URL('api/'+path,base);url.searchParams.set('worker',selectedWorker);
@@ -304,7 +311,10 @@ function prepareNative(){
     changed();
   };
   $('enabled').parentElement.nextElementSibling.textContent='关闭后本频段按 0 仓位平掉持仓；重新启用从空仓开始。';
-  $('recompute').hidden=false;$('product-switch').hidden=false;$('add-product').hidden=false;$('product-settings').hidden=false;
+  $('product-settings').hidden=false;
+  const notice=document.createElement('p');notice.className='hint';notice.id='native-readonly-notice';
+  notice.textContent='只读展示：平仓、上线、改因子、改品种合成、重算和新增品种请使用 scripts/cta_cn_futures_ctl.py（见 docs/cta_cn_futures_01_operations.md）。';
+  $('strategy-settings').prepend(notice);
   $('spread-settings').hidden=true;
   $('factor-hint').textContent='每项填写「标的、nq、符号、因子」。同一公式配置多条规则时填写独立 id。符号为 -1 / 1，nq 填「0.50」「0.20/0.80」或「关闭」。';
 }
