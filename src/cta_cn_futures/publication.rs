@@ -75,6 +75,11 @@ pub fn publish_token(settings: &PublicationConfig, directory: &std::path::Path) 
         })
 }
 pub fn positions(engine: &Engine, extras: &Extras) -> Result<BTreeMap<String, StrategyPosition>> {
+    // v3 publishes the product position alone; members bound for single
+    // frequencies then target zero (Exec nets the move, trading nothing extra).
+    if extras.summary().enabled() {
+        return Ok(extras.summary().positions());
+    }
     let mut positions = engine.publication_positions()?;
     for (name, position) in extras.publication_positions()? {
         ensure!(

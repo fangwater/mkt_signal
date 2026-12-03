@@ -10,6 +10,7 @@ mod live;
 mod panel;
 mod publication;
 mod recovery;
+mod summary;
 #[cfg(test)]
 mod tests;
 
@@ -72,6 +73,54 @@ fn persist_hourly(cfg: &Config, engine: &engine::Engine) -> Result<()> {
         &engine.targets(),
     )
 }
+/// The first v3 product position continues what the frequencies hold.
+fn seed_summary(engine: &engine::Engine, extras: &mut extras::Extras) -> Result<()> {
+    if !extras.summary().enabled() || extras.summary().started() {
+        return Ok(());
+    }
+    let held: Vec<(i8, String)> = engine
+        .held_direction()
+        .map(|(direction, contract)| (direction, contract.to_owned()))
+        .into_iter()
+        .chain(extras.held_directions())
+        .collect();
+    let direction = held
+        .iter()
+        .map(|(direction, _)| i32::from(*direction))
+        .sum::<i32>()
+        .signum() as i8;
+    let contract = held
+        .iter()
+        .map(|(_, contract)| contract.as_str())
+        .find(|contract| !contract.is_empty())
+        .unwrap_or_default()
+        .to_owned();
+    let summary = extras.summary_mut();
+    summary.seed(direction, &contract, chrono::Utc::now().timestamp_millis());
+    summary.persist()
+}
+/// Evaluates the v3 product position; returns whether it moved.
+fn summarize(
+    cfg: &Config,
+    engine: &engine::Engine,
+    extras: &mut extras::Extras,
+    contract: &str,
+) -> Result<bool> {
+    if !extras.summary().enabled() {
+        return Ok(false);
+    }
+    let mean = summary::mean(engine, extras);
+    let summary = extras.summary_mut();
+    if !summary.decide(mean, contract, chrono::Utc::now().timestamp_millis()) {
+        return Ok(false);
+    }
+    summary.persist()?;
+    println!(
+        "{}",
+        json!({"type":"summary_decision","symbol":cfg.symbol,"mean":mean,"summary":summary.view()})
+    );
+    Ok(true)
+}
 /// No signal means no position: every frequency that does not trade (disabled,
 /// removed, or its product off the roster) is held flat. The replaced ledger is
 /// archived first. Returns the frequencies zeroed now.
@@ -92,6 +141,15 @@ fn settle(
     for (name, before) in extras.flatten_idle() {
         atomic(&archive.join(format!("{stamp}-{name}.json")), &before)?;
         zeroed.push(name);
+    }
+    if extras.summary().enabled() && summary::mean(engine, extras).is_none() {
+        if let Some(before) = extras
+            .summary_mut()
+            .flatten(chrono::Utc::now().timestamp_millis())
+        {
+            atomic(&archive.join(format!("{stamp}-summary.json")), &before)?;
+            zeroed.push("summary");
+        }
     }
     extras.persist()?;
     if !zeroed.is_empty() {
@@ -901,7 +959,8 @@ fn prepare_product(
 ) -> Result<(Worker, api::Handle, Report)> {
     std::fs::create_dir_all(cfg.state_directory())?;
     let engine = engine::Engine::new(&cfg, ledger(&cfg)?)?;
-    let extras = extras::Extras::new(&cfg)?;
+    let mut extras = extras::Extras::new(&cfg)?;
+    seed_summary(&engine, &mut extras)?;
     let positions = publication::positions(&engine, &extras)?;
     let publisher =
         publication::Publisher::start(&cfg, positions.clone()).map_err(|err| format!("{err:#}"));
@@ -1137,6 +1196,8 @@ async fn run_worker(worker: Worker) -> Result<()> {
                     for name in settle(&cfg, &mut engine, extras)? {
                         outcomes.insert(name.to_owned(), json!("zeroed"));
                     }
+                    seed_summary(&engine, extras)?;
+                    summarize(&cfg, &engine, extras, &current.contract)?;
                     let mut value = api::view(&cfg, &engine, extras, &outcomes);
                     if let Err(error) = &applied {
                         value["error"] = json!(format!("{error:#}"));
@@ -1170,6 +1231,7 @@ async fn run_worker(worker: Worker) -> Result<()> {
                     );
                     persist_hourly(&cfg, &engine)?;
                     extras.persist()?;
+                    summarize(&cfg, &engine, extras, &current.contract)?;
                     let _ = order
                         .reply
                         .send(api::view(&cfg, &engine, extras, &outcomes));
@@ -1191,6 +1253,7 @@ async fn run_worker(worker: Worker) -> Result<()> {
             saved_decision = Some((chrono::Utc::now().timestamp_millis(), current.trading_day));
         }
         let decision_before = engine.ledger.last_decision_ms;
+        let minute_before = stream.last_closed;
         let extra_before = stream
             .extras
             .as_ref()
@@ -1492,6 +1555,22 @@ async fn run_worker(worker: Worker) -> Result<()> {
             }
         }
         let ready = stream.ready() && health.error().is_none();
+        // v3: sampled on every live 1-minute close and whenever a frequency
+        // decides or an operator changes something.
+        let mut summary_decision = None;
+        let minute_closed = stream.last_closed != minute_before;
+        {
+            let extras = stream.extras.as_mut().context("missing frequency states")?;
+            let frequency_decided = engine.ledger.last_decision_ms != decision_before
+                || extras.last_live_decision() != extra_before;
+            if ((ready && (minute_closed || frequency_decided)) || saved_decision.is_some())
+                && summarize(&cfg, &engine, extras, &current.contract)?
+                && saved_decision.is_none()
+            {
+                summary_decision =
+                    Some((chrono::Utc::now().timestamp_millis(), current.trading_day));
+            }
+        }
         let extras = stream.extras.as_ref().context("missing frequency states")?;
         let positions = publication::positions(&engine, extras)?;
         let hour_decision = engine
@@ -1504,7 +1583,10 @@ async fn run_worker(worker: Worker) -> Result<()> {
         if let Ok(Some(publisher)) = &mut publisher {
             publisher.observe(
                 positions.clone(),
-                hour_decision.max(extra_decision).max(saved_decision),
+                hour_decision
+                    .max(extra_decision)
+                    .max(saved_decision)
+                    .max(summary_decision),
                 current.trading_day,
                 ready,
                 saved_decision.is_some(),
@@ -1522,6 +1604,11 @@ async fn run_worker(worker: Worker) -> Result<()> {
         frequencies["1h"] = json!({"enabled":cfg.enabled,"trading":cfg.trading(),"factor_ready":engine.ready(),"live_ready":ready && engine.ready(),
             "last_bar_end_ms":engine.last_end_ms,"rules":engine.latest,"positions":engine.targets()});
         report["frequencies"] = frequencies;
+        report["summary"] = json!(stream
+            .extras
+            .as_ref()
+            .filter(|extras| extras.summary().enabled())
+            .map(|extras| extras.summary().view()));
         report["phase"] = json!(stream.phase(
             loaded,
             market_context.as_ref(),

@@ -2620,10 +2620,22 @@ async fn binding_adds_only_what_trades_and_mints_tokens_only_where_none_exist() 
         state.revision = 7;
         state.groups.insert(
             "cn-futures-01-rb".into(),
-            ["cn-futures-01-rb-1h".to_owned()].into(),
+            ["cn-futures-01-rb-summary".to_owned()].into(),
         );
-        state.catalog.insert("cn-futures-01-rb-1h".into());
+        state.catalog.insert("cn-futures-01-rb-summary".into());
     }
+    // Per-frequency products still bind one member per trading frequency.
+    let mut per_frequency = stored.clone();
+    per_frequency.get_mut("SA").unwrap().aggregate.algorithm =
+        super::config::AggregateAlgorithm::PerFrequency;
+    let sa = wanted(&per_frequency)
+        .into_iter()
+        .find(|w| w.symbol == "SA")
+        .unwrap();
+    assert_eq!(
+        sa.members.into_iter().collect::<Vec<_>>(),
+        ["cn-futures-01-sa-1h"]
+    );
     let wants = wanted(&stored);
     let trading: Vec<_> = wants
         .iter()
@@ -2637,13 +2649,13 @@ async fn binding_adds_only_what_trades_and_mints_tokens_only_where_none_exist() 
     assert_eq!(outcome.rebound.into_iter().collect::<Vec<_>>(), ["SA"]);
     {
         let state = mock.lock().unwrap();
-        assert_eq!(state.created, ["cn-futures-01-sa-1h"]);
+        assert_eq!(state.created, ["cn-futures-01-sa-summary"]);
         assert_eq!(state.extensions.len(), 1);
         let extension = &state.extensions[0];
         assert_eq!(extension["strategy_group"], "cn-futures-01-sa");
         assert_eq!(
             extension["members"],
-            serde_json::json!(["cn-futures-01-sa-1h"])
+            serde_json::json!(["cn-futures-01-sa-summary"])
         );
         assert_eq!(extension["event_id"], "auto-bind-cn-futures-01-sa-r7");
         assert_eq!(state.minted, ["cn-futures-01-sa"], "RB keeps its token");
@@ -2865,4 +2877,100 @@ async fn a_new_product_is_validated_written_listed_and_started_without_a_restart
         .await
         .unwrap();
     assert_eq!(started.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn v3_forms_one_product_position_from_every_frequency_and_its_lots() {
+    use super::config::{AggregateAlgorithm, FrequencyConfig};
+    let (_dir, mut cfg, _) = live_fixture();
+    let minute_rules: Vec<_> = cfg.rules.iter().take(2).cloned().collect();
+    cfg.frequencies.insert(
+        "1min".into(),
+        FrequencyConfig {
+            enabled: true,
+            lots_per_rule: Some(2),
+            position_algorithm: cfg.position_algorithm,
+            entry: cfg.entry.clone(),
+            exits: cfg.exits.clone(),
+            combination: cfg.combination.clone(),
+            rules: minute_rules.clone(),
+        },
+    );
+    cfg.validate().unwrap();
+    assert!(cfg.summarizes(), "v3 is the default");
+    assert_eq!(
+        cfg.product_lots(),
+        2,
+        "largest configured lots (AP/LC style)"
+    );
+    // 1h: all 12 factors long; 1min: both factors short and holding short.
+    let hourly = Ledger {
+        contract: "sn2612".into(),
+        flags: cfg.rules.iter().map(|r| (r.key().to_owned(), 1)).collect(),
+        ..Ledger::default()
+    };
+    let minute = Ledger {
+        contract: "sn2612".into(),
+        flags: minute_rules
+            .iter()
+            .map(|r| (r.key().to_owned(), -1))
+            .collect(),
+        target_direction: Some(-1),
+        ..Ledger::default()
+    };
+    super::atomic(&cfg.state_directory().join("positions_1min.json"), &minute).unwrap();
+    let mut engine = Engine::new(&cfg, hourly).unwrap();
+    let mut extras = super::extras::Extras::new(&cfg).unwrap();
+    // Migration continues the frequencies' summed direction: long + short = flat.
+    super::seed_summary(&engine, &mut extras).unwrap();
+    assert!(extras.summary().started());
+    assert_eq!(extras.summary().direction(), 0);
+    let mean = super::summary::mean(&engine, &extras).unwrap();
+    assert!((mean - 10. / 14.).abs() < 1e-12);
+    assert!(super::summarize(&cfg, &engine, &mut extras, "sn2612").unwrap());
+    assert_eq!(extras.summary().target_lots(), 2);
+    // Unchanged factors: nothing moves, nothing is published again.
+    assert!(!super::summarize(&cfg, &engine, &mut extras, "sn2612").unwrap());
+    // One member for the product; the rolled-out contract targets zero.
+    assert!(super::summarize(&cfg, &engine, &mut extras, "sn2701").unwrap());
+    let published = super::publication::positions(&engine, &extras).unwrap();
+    assert_eq!(
+        published.keys().collect::<Vec<_>>(),
+        ["cn-futures-01-summary"]
+    );
+    assert_eq!(
+        published["cn-futures-01-summary"].targets,
+        BTreeMap::from([("SHFE:sn2612".to_owned(), 0), ("SHFE:sn2701".to_owned(), 2)])
+    );
+    // Every factor turns short: the long closes and a short opens.
+    engine.ledger.flags.values_mut().for_each(|flag| *flag = -1);
+    assert!(super::summarize(&cfg, &engine, &mut extras, "sn2701").unwrap());
+    assert_eq!(extras.summary().target_lots(), -2);
+    let saved: Ledger = serde_json::from_slice(
+        &std::fs::read(cfg.state_directory().join("positions_summary.json")).unwrap(),
+    )
+    .unwrap();
+    assert!(saved == extras.summary().ledger);
+    // Per-frequency mode publishes each frequency again.
+    let mut per_frequency = cfg.clone();
+    per_frequency.aggregate.algorithm = AggregateAlgorithm::PerFrequency;
+    extras.summary_mut().configure(&per_frequency);
+    let published = super::publication::positions(&engine, &extras).unwrap();
+    assert_eq!(
+        published.keys().collect::<Vec<_>>(),
+        ["cn-futures-01-1h", "cn-futures-01-1min"]
+    );
+    extras.summary_mut().configure(&cfg);
+    // Off the roster nothing trades: the product position goes to zero too.
+    engine.set_active(false);
+    extras.set_active(false);
+    let zeroed = super::settle(&cfg, &mut engine, &mut extras).unwrap();
+    assert!(zeroed.contains(&"summary"), "{zeroed:?}");
+    assert_eq!(extras.summary().target_lots(), 0);
+    // An explicit product lots setting overrides the frequencies'.
+    let mut three = cfg.clone();
+    three.aggregate.lots = Some(3);
+    assert_eq!(three.product_lots(), 3);
+    three.aggregate.lots = Some(0);
+    assert!(three.validate().is_err());
 }

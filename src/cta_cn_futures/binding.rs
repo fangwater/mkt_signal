@@ -36,7 +36,7 @@ pub(super) fn wanted(stored: &BTreeMap<String, Config>) -> Vec<Want> {
         let (Ok(group), Some(settings)) = (cfg.strategy_group(), cfg.publication_settings()) else {
             continue;
         };
-        let members = [
+        let trading: Vec<_> = [
             Interval::Hour,
             Interval::Minute,
             Interval::FiveMinutes,
@@ -44,8 +44,19 @@ pub(super) fn wanted(stored: &BTreeMap<String, Config>) -> Vec<Want> {
         ]
         .into_iter()
         .filter(|&interval| cfg.for_interval(interval).trading())
-        .map(|interval| format!("{group}-{}", interval.name()))
         .collect();
+        // v3 publishes one product member; otherwise one per frequency.
+        let members = if cfg.summarizes() {
+            (!trading.is_empty())
+                .then(|| format!("{group}-summary"))
+                .into_iter()
+                .collect()
+        } else {
+            trading
+                .into_iter()
+                .map(|interval| format!("{group}-{}", interval.name()))
+                .collect()
+        };
         wants.push(Want {
             symbol: cfg.symbol.clone(),
             group,

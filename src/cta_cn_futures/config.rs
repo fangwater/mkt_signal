@@ -42,12 +42,45 @@ pub struct Config {
     pub frequencies: BTreeMap<String, FrequencyConfig>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub additional_products: Vec<PathBuf>,
+    /// How the product's frequencies form its one position (v3 by default).
+    #[serde(default, skip_serializing_if = "Aggregate::is_default")]
+    pub aggregate: Aggregate,
     #[serde(skip)]
     product_runtime: Option<ProductRuntime>,
     /// Runtime roster membership (`publication.products` of the group): a
     /// product off the roster trades nothing and every target is zero.
     #[serde(skip, default = "enabled_by_default")]
     active: bool,
+}
+
+/// The product position. `v3` averages every trading frequency's per-factor
+/// positions, sampled on every 1-minute close, and holds one position
+/// of `lots` with the combination thresholds; `per_frequency` publishes each
+/// frequency on its own (the earlier behaviour).
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct Aggregate {
+    #[serde(default)]
+    pub algorithm: AggregateAlgorithm,
+    /// Lots of the product position; absent takes the largest lots the
+    /// product's frequencies configure (2 where the venue's minimum opening
+    /// order is 2, e.g. AP and LC).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lots: Option<i32>,
+    #[serde(default, skip_serializing_if = "CombinationConfig::is_default")]
+    pub combination: CombinationConfig,
+}
+impl Aggregate {
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum AggregateAlgorithm {
+    #[default]
+    V3,
+    PerFrequency,
 }
 
 #[derive(Clone)]
@@ -181,6 +214,20 @@ impl Config {
         } else {
             String::new()
         }
+    }
+    pub fn summarizes(&self) -> bool {
+        self.aggregate.algorithm == AggregateAlgorithm::V3
+    }
+    /// Lots of the v3 product position.
+    pub fn product_lots(&self) -> i32 {
+        self.aggregate.lots.unwrap_or_else(|| {
+            self.frequencies
+                .values()
+                .filter_map(|frequency| frequency.lots_per_rule)
+                .chain([self.lots_per_rule])
+                .max()
+                .unwrap_or(1)
+        })
     }
     /// Whether this frequency may hold a position: enabled and on the roster.
     pub fn trading(&self) -> bool {
@@ -464,6 +511,11 @@ impl Config {
             );
         }
         cfg.combination.validate()?;
+        cfg.aggregate.combination.validate()?;
+        ensure!(
+            (1..=100).contains(&cfg.product_lots()),
+            "product lots must be 1..100"
+        );
         ensure!(
             [
                 cfg.entry.factor_long_quantile,

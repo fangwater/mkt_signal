@@ -27,6 +27,8 @@ struct Slot {
 }
 pub struct Extras {
     slots: BTreeMap<Interval, Slot>,
+    /// The v3 product position, formed from every frequency's factors.
+    summary: super::summary::Summary,
 }
 impl Extras {
     pub(super) fn discard_partial_bars(&mut self) {
@@ -145,7 +147,31 @@ impl Extras {
                 },
             );
         }
-        Ok(Self { slots })
+        Ok(Self {
+            slots,
+            summary: super::summary::Summary::new(root)?,
+        })
+    }
+    pub fn summary(&self) -> &super::summary::Summary {
+        &self.summary
+    }
+    pub fn summary_mut(&mut self) -> &mut super::summary::Summary {
+        &mut self.summary
+    }
+    /// Per-factor positions of every trading minute frequency.
+    pub fn factor_positions(&self) -> Vec<i8> {
+        self.slots
+            .values()
+            .flat_map(|slot| slot.engine.factor_positions())
+            .collect()
+    }
+    /// Directions and contracts the trading minute frequencies hold.
+    pub fn held_directions(&self) -> Vec<(i8, String)> {
+        self.slots
+            .values()
+            .filter_map(|slot| slot.engine.held_direction())
+            .map(|(direction, contract)| (direction, contract.to_owned()))
+            .collect()
     }
     pub fn push(
         &mut self,
@@ -269,6 +295,7 @@ impl Extras {
         Ok(())
     }
     pub fn persist(&mut self) -> Result<()> {
+        self.summary.persist()?;
         for (interval, slot) in &mut self.slots {
             if slot.saved_decision_ms != slot.engine.ledger.last_decision_ms {
                 atomic(

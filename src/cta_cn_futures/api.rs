@@ -90,6 +90,9 @@ pub(super) struct ProductSpec {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exchange: Option<String>,
     pub enabled: bool,
+    /// How the frequencies form the product position (v3 when absent).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub aggregate: Option<super::config::Aggregate>,
     /// `null` (or omission, in a whole-configuration write) removes a frequency.
     pub frequencies: BTreeMap<String, Option<FrequencySpec>>,
 }
@@ -109,6 +112,9 @@ pub(super) struct ConfigRequest {
 #[serde(deny_unknown_fields)]
 pub(super) struct FactorsRequest {
     pub frequencies: BTreeMap<String, Option<FrequencySpec>>,
+    /// Replaces the product combination when present.
+    #[serde(default)]
+    pub aggregate: Option<super::config::Aggregate>,
     #[serde(default = "recompute_by_default")]
     pub recompute: bool,
     #[serde(default)]
@@ -198,6 +204,7 @@ pub(super) fn product_spec(cfg: &Config, active: bool) -> ProductSpec {
     ProductSpec {
         exchange: Some(cfg.exchange.clone()),
         enabled: active,
+        aggregate: (!cfg.aggregate.is_default()).then(|| cfg.aggregate.clone()),
         frequencies,
     }
 }
@@ -421,6 +428,8 @@ impl Group {
             "path": cfg.panel_path(),
             "configured": configured.frequencies.keys().collect::<Vec<_>>(),
             "frequencies": frequencies,
+            "aggregate": cfg.aggregate,
+            "product_lots": cfg.product_lots(),
             "window_parameters": panel::window_parameters(),
         }))
     }
@@ -741,7 +750,13 @@ async fn replace(
                 format!("{symbol} trades on {}", base.exchange),
             ));
         }
-        match build(base, &spec.frequencies, true) {
+        let built = build(base, &spec.frequencies, true).and_then(|mut next| {
+            next.aggregate = spec.aggregate.clone().unwrap_or_default();
+            next.validate()
+                .map(|()| next)
+                .map_err(|error| vec![violation(symbol, None, format!("{error:#}"))])
+        });
+        match built {
             Ok(next) if stored.contains_key(symbol) => {
                 configs.insert(symbol.clone(), next);
             }
@@ -812,7 +827,12 @@ async fn factors(
         return Err(rejected(violations));
     }
     let base = template.as_ref().unwrap_or_else(|| &stored[&symbol]);
-    let next = build(base, &request.frequencies, false).map_err(rejected)?;
+    let mut next = build(base, &request.frequencies, false).map_err(rejected)?;
+    if let Some(aggregate) = &request.aggregate {
+        next.aggregate = aggregate.clone();
+        next.validate()
+            .map_err(|error| rejected(vec![violation(&symbol, None, format!("{error:#}"))]))?;
+    }
     if request.dry_run {
         return Ok(validated());
     }
@@ -1041,6 +1061,7 @@ fn configure(
     for (interval, wanted, replacement) in minutes {
         extras.apply(interval, wanted, replacement)?;
     }
+    extras.summary_mut().configure(&next);
     *cfg = next;
     Ok(())
 }
@@ -1081,7 +1102,10 @@ pub(super) fn view(
     extras: &Extras,
     outcomes: &BTreeMap<String, Value>,
 ) -> Value {
-    let positions = super::publication::positions(engine, extras).unwrap_or_default();
+    // Each frequency's own target (what it would hold alone); under v3 the
+    // product position below is what is published.
+    let mut positions = engine.publication_positions().unwrap_or_default();
+    positions.extend(extras.publication_positions().unwrap_or_default());
     let group = cfg.strategy_group().unwrap_or_default();
     let mut frequencies = BTreeMap::new();
     for name in FREQUENCIES {
@@ -1105,5 +1129,9 @@ pub(super) fn view(
                 "target":target.unwrap_or(json!({}))}),
         );
     }
-    json!({"enabled":cfg.active(),"strategy_group":group,"frequencies":frequencies})
+    let mut view = json!({"enabled":cfg.active(),"strategy_group":group,"frequencies":frequencies});
+    if extras.summary().enabled() {
+        view["summary"] = extras.summary().view();
+    }
+    view
 }

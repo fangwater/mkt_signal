@@ -646,6 +646,27 @@ impl Engine {
     pub fn trading(&self) -> bool {
         self.cfg.trading()
     }
+    /// Per-factor positions of the configured rules (none when not trading),
+    /// for the v3 product position.
+    pub fn factor_positions(&self) -> Vec<i8> {
+        if !self.cfg.trading() {
+            return Vec::new();
+        }
+        self.cfg
+            .rules
+            .iter()
+            .map(|rule| *self.ledger.flags.get(rule.key()).unwrap_or(&0))
+            .collect()
+    }
+    /// Direction this frequency holds (its own combination), when trading.
+    pub fn held_direction(&self) -> Option<(i8, &str)> {
+        self.cfg.trading().then(|| {
+            (
+                self.ledger.target_lots().signum() as i8,
+                self.ledger.contract.as_str(),
+            )
+        })
+    }
     /// Whether the ledger holds anything a zero target would change.
     pub fn holds_position(&self) -> bool {
         self.ledger.target_lots() != 0 || self.ledger.flags.values().any(|&flag| flag != 0)
