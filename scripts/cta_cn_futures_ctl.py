@@ -1,28 +1,65 @@
 #!/usr/bin/env python3
-"""Operate a cta-cn_futures instance (cn-futures-01 by default) through its HTTP API.
+"""cta-cn_futures-01 操作脚本：平仓、上线、改因子、改品种合成、立即重算、新增品种。
 
-Every write goes to the worker's control API; nothing here edits files.
-Commands that move positions ask for confirmation unless -y is given;
---dry-run validates without changing anything.
+所有操作都通过 worker 的控制接口（默认 http://127.0.0.1:19401）完成，本脚本不直接改任何文件。
+只依赖 Python 3.9+ 标准库。完整说明见 docs/cta_cn_futures_01_operations.md。
 
-  list                                  products, roster state, product positions
-  show SYMBOL                           one product's frequencies and combination
-  status [SYMBOL]                       live state: phase, product position, published targets
-  roster SYMBOL...                      trade exactly these products: every other one goes off and to 0
-  flatten SYMBOL...                     take products off the roster: every position goes to 0
-  online SYMBOL...                      put products back on the roster (starts flat, then decides)
-  factors SYMBOL FREQ --rules FILE      replace one frequency's factor rules (and settings)
-  factors SYMBOL FREQ --remove          remove a frequency (its position goes to 0)
-  aggregate SYMBOL [--algorithm v3|per_frequency] [--lots N|auto] [--open-long X ...]
-  recompute [SYMBOL...] [--freq F ...]  re-decide the newest closed bar now
-  add SYMBOL [FREQ --rules FILE]        create a product new to the instance (off the roster)
-  config get [FILE]                     the whole configuration (the form `config put` takes)
-  config put FILE                       overwrite the whole configuration
-  manager [--sync]                      Manager binding status, or bind now
+前置条件
+  - worker（PM2 进程 cta-cn_futures-01）正在运行。
+  - 能读取访问 token：默认 ~/cta-cn_futures-01/data/config-access-token（只有查询类命令不需要）。
+  - 可用 --url / --token-file 或环境变量 CN_CTA_URL / CN_CTA_TOKEN_FILE 指向其他实例。
 
-Rules FILE (or - for stdin) is a JSON array, e.g.
+基本规则（执行前请先了解）
+  - v3（默认）：每个品种只有一个仓位。各因子按自己的频段计算，每根 1min bar 收盘时
+    对所有在交易频段的因子方向等权平均，按合成阈值决定方向，持有"品种手数"。
+  - 没有信号的仓位一律为 0：下线的品种、关闭或删除的频段，持仓按 0 平掉。
+  - 手动操作立即推送给 Manager；非交易时段提交的，Exec 在下一个开盘时执行
+    （有夜盘的品种 21:00，其余 9:00）。在开盘前再次修改，以最后一次为准。
+  - 会改动仓位的命令执行前会列出影响并要求确认；加 -y 跳过确认（非交互环境必须加）。
+  - --dry-run：只校验，不做任何修改。--no-recompute：只保存，不立即重算。
+
+命令一览                                                      是否可能触发交易
+  list                          品种列表、在线状态、品种仓位        否
+  show 品种                      单个品种的各频段因子与品种合成       否
+  status [品种]                  实时状态与推送给 Manager 的目标      否
+  roster 品种...                 只交易这些品种，其余全部下线平仓      是
+  flatten 品种...                下线并按 0 平仓（因子配置保留）       是
+  online 品种...                 上线（从空仓开始，按当前信号建仓）    是
+  factors 品种 频段 --rules 文件   替换该频段的因子规则并立即重算        是
+  factors 品种 频段 --disable|--enable|--remove   关闭 / 启用 / 删除频段   是
+                                （v3 下关闭或删除的频段因子不再参与平均，品种仓位随之重新评估）
+  aggregate 品种 [--lots N|auto] [--algorithm v3|per_frequency] [阈值...]   是
+  recompute [品种...] [--freq 频段]   立即重算最后一根已收盘 bar         是
+  add 品种 [频段 --rules 文件]     新增本实例没有的品种（下线状态）      否（上线后才交易）
+  config get [文件]              导出整份配置                       否
+  config put 文件                整份覆盖配置（缺少的品种会下线平仓）  是
+  manager [--sync]               Manager 自动绑定状态 / 立即对齐       否
+
+常用示例（ctl 指 python3 ~/mkt_signal/scripts/cta_cn_futures_ctl.py）
+  ctl list
+  ctl show RB
+  ctl roster V FU RB JM J HC SF SM FG ZN PB NI SN AO SS LC   # 只交易这些品种
+  ctl flatten FU                                           # FU 下线平仓
+  ctl online FU                                            # FU 重新上线
+  ctl factors RB 1h --rules rb_1h.json --dry-run           # 先校验
+  ctl factors RB 1h --rules rb_1h.json                     # 再保存并重算
+  ctl factors RB 5min --disable                            # 关闭 5min 频段（其因子不再参与平均）
+  ctl aggregate AP --lots 2                                # 品种手数 2 手
+  ctl aggregate RB --open-long 0.6 --close-long -0.1       # 调合成阈值
+  ctl recompute RB                                         # 立即重算 RB
+  ctl add SC 1h --rules sc_1h.json && ctl online SC        # 新增品种，预热后上线
+
+因子规则文件（--rules，传 - 表示从标准输入读取）是 JSON 数组：
   [{"factor":"baseline_075","sign":1,"NQ":"0.20/0.80"},
    {"factor":"baseline_075","sign":1,"NQ":"0.50/0.50","id":"baseline_075_breakout"}]
+  factor 因子名；sign 方向 1 或 -1；NQ 填 "关"、"0.50" 或 "0.20/0.80"；
+  同一个因子出现多次时，每条必须填不同的 id。
+
+输出与退出码
+  成功时打印每个品种的结果：品种仓位（实际推送的目标），以及各频段自身结果（仅参考）。
+  频段结果：已重算 / 已按 0 清仓 / 预热中（等下一根 bar）/ 未交易 / 未变化。
+  失败时打印问题清单、原因和该接口的正确示例，什么都不会被修改。
+  退出码：0 成功；1 请求被拒绝、部分品种失败或已取消；2 命令参数错误。
 """
 from __future__ import annotations
 
@@ -95,7 +132,10 @@ def report_error(error: ApiError) -> int:
     body = error.body
     print(f"失败（HTTP {error.status}）", file=sys.stderr)
     if not isinstance(body, dict):
-        print(body, file=sys.stderr)
+        if error.status == 404:
+            print("  品种或接口不存在（用 `list` 查看本实例的品种）", file=sys.stderr)
+        elif body:
+            print("  " + str(body), file=sys.stderr)
         return 1
     if body.get("error"):
         print("  " + str(body["error"]), file=sys.stderr)
@@ -320,6 +360,8 @@ def frequency_spec(client: Client, symbol: str, frequency: str, args) -> dict:
         spec["lots_per_rule"] = args.lots
     if args.algorithm:
         spec["position_algorithm"] = args.algorithm
+    if args.enable and args.disable:
+        sys.exit("--enable 和 --disable 不能同时使用")
     if not args.rules and not (args.enable or args.disable or args.lots or args.algorithm):
         sys.exit("没有要修改的内容：用 --rules / --enable / --disable / --lots / --algorithm")
     if args.rules and not args.disable:
@@ -347,6 +389,12 @@ def cmd_factors(client: Client, args) -> int:
 
 def cmd_aggregate(client: Client, args) -> int:
     symbol = args.symbol.upper()
+    if args.algorithm is None and args.lots is None and all(
+        getattr(args, key) is None for key in ("open_long", "open_short", "close_long", "close_short")
+    ):
+        sys.exit("没有要修改的内容：用 --algorithm / --lots / --open-long / --open-short / --close-long / --close-short")
+    if args.lots not in (None, "auto") and not args.lots.isdigit():
+        sys.exit("--lots 填正整数或 auto")
     detail = client.get(f"/api/products/{symbol}")
     aggregate = dict(detail.get("aggregate") or {})
     combination = dict(
@@ -389,6 +437,10 @@ def cmd_recompute(client: Client, args) -> int:
 
 def cmd_add(client: Client, args) -> int:
     symbol = args.symbol.upper()
+    existing = {row["symbol"] for row in client.get("/api/products")["products"]}
+    if symbol in existing:
+        print(f"{symbol} 已在本实例中；修改因子请用 `factors {symbol} 频段 --rules 文件`", file=sys.stderr)
+        return 1
     frequencies = {}
     if args.frequency:
         if args.frequency not in FREQUENCIES or not args.rules:
@@ -449,63 +501,122 @@ def cmd_manager(client: Client, args) -> int:
 
 def main() -> int:
     parser = argparse.ArgumentParser(
-        description=__doc__.split("\n\n")[0], epilog=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
+        prog="cta_cn_futures_ctl.py",
+        description="cta-cn_futures-01 操作脚本（详见下方说明，或 docs/cta_cn_futures_01_operations.md）",
+        epilog=__doc__,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
     )
-    parser.add_argument("--url", default=os.environ.get("CN_CTA_URL", DEFAULT_URL), help="instance API (default %(default)s)")
-    parser.add_argument("--token-file", type=Path, default=Path(os.environ.get("CN_CTA_TOKEN_FILE", DEFAULT_TOKEN)))
-    parser.add_argument("--json", action="store_true", help="print raw JSON replies")
-    sub = parser.add_subparsers(dest="command", required=True)
+    parser.add_argument(
+        "--url", default=os.environ.get("CN_CTA_URL", DEFAULT_URL), help="实例接口地址（默认 %(default)s）"
+    )
+    parser.add_argument(
+        "--token-file",
+        type=Path,
+        default=Path(os.environ.get("CN_CTA_TOKEN_FILE", DEFAULT_TOKEN)),
+        help="访问 token 文件（默认 %(default)s）",
+    )
+    parser.add_argument("--json", action="store_true", help="输出接口原始 JSON")
+    sub = parser.add_subparsers(dest="command", required=True, metavar="命令")
+
+    def command(name: str, text: str, examples: str):
+        p = sub.add_parser(
+            name, help=text, description=text, epilog="示例:\n" + examples,
+            formatter_class=argparse.RawDescriptionHelpFormatter,
+        )
+        # Also accepted after the command: `status RB --json`.
+        p.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="输出接口原始 JSON")
+        return p
 
     def writes(p, recompute=True):
-        p.add_argument("-y", "--yes", action="store_true", help="do not ask for confirmation")
-        p.add_argument("--dry-run", action="store_true", help="validate only; change nothing")
+        p.add_argument("-y", "--yes", action="store_true", help="不再询问确认（非交互环境必须加）")
+        p.add_argument("--dry-run", action="store_true", help="只校验，不做任何修改")
         if recompute:
-            p.add_argument("--no-recompute", action="store_true", help="save without re-deciding now")
+            p.add_argument("--no-recompute", action="store_true", help="只保存，不立即重算（等下一根 bar）")
 
-    sub.add_parser("list", help="products and positions")
-    p = sub.add_parser("show", help="one product's configuration")
-    p.add_argument("symbol")
-    p = sub.add_parser("status", help="live state")
-    p.add_argument("symbol", nargs="?")
-    p = sub.add_parser("roster", help="trade exactly these products; every other one goes off and to 0")
-    p.add_argument("symbols", nargs="+")
+    command("list", "品种列表、在线状态与品种仓位", "  ctl list")
+    p = command("show", "单个品种的各频段因子与品种合成", "  ctl show RB")
+    p.add_argument("symbol", metavar="品种")
+    p = command("status", "实时状态与推送给 Manager 的目标；不填品种显示全部", "  ctl status\n  ctl status V")
+    p.add_argument("symbol", nargs="?", metavar="品种")
+    p = command(
+        "roster",
+        "只交易列出的品种：未上线的上线（从空仓开始），其余全部下线并按 0 平仓",
+        "  ctl roster V FU RB --dry-run   # 先看会上线、下线哪些品种\n  ctl roster V FU RB",
+    )
+    p.add_argument("symbols", nargs="+", metavar="品种")
     writes(p)
-    for name, text in (("flatten", "take products off the roster; positions go to 0"), ("online", "put products on the roster")):
-        p = sub.add_parser(name, help=text)
-        p.add_argument("symbols", nargs="+")
-        writes(p)
-    p = sub.add_parser("factors", help="replace or remove one frequency")
-    p.add_argument("symbol")
-    p.add_argument("frequency")
-    p.add_argument("--rules", help="JSON array file of rules, or - for stdin")
-    p.add_argument("--remove", action="store_true", help="remove the frequency (position goes to 0)")
-    p.add_argument("--enable", action="store_true")
-    p.add_argument("--disable", action="store_true")
-    p.add_argument("--lots", type=int, help="lots_per_rule of this frequency (per_frequency mode)")
-    p.add_argument("--algorithm", choices=("v0", "v1", "v2"), help="position_algorithm of this frequency")
+    p = command("flatten", "下线并按 0 平掉全部持仓（因子配置保留，可随时 online）", "  ctl flatten FU\n  ctl flatten FU V -y")
+    p.add_argument("symbols", nargs="+", metavar="品种")
     writes(p)
-    p = sub.add_parser("aggregate", help="product combination (v3 / per_frequency, lots, thresholds)")
-    p.add_argument("symbol")
-    p.add_argument("--algorithm", choices=("v3", "per_frequency"))
-    p.add_argument("--lots", help="product lots, or auto")
-    for key in ("open_long", "open_short", "close_long", "close_short"):
-        p.add_argument("--" + key.replace("_", "-"), dest=key, type=float)
+    p = command("online", "上线：从空仓开始，并立即按当前信号建仓", "  ctl online FU")
+    p.add_argument("symbols", nargs="+", metavar="品种")
     writes(p)
-    p = sub.add_parser("recompute", help="re-decide the newest closed bar now")
-    p.add_argument("symbols", nargs="*")
-    p.add_argument("--freq", action="append", choices=FREQUENCIES)
-    p.add_argument("-y", "--yes", action="store_true")
-    p = sub.add_parser("add", help="create a product new to the instance (off the roster)")
-    p.add_argument("symbol")
-    p.add_argument("frequency", nargs="?")
-    p.add_argument("--rules")
-    p.add_argument("--dry-run", action="store_true")
-    p = sub.add_parser("config", help="whole configuration")
-    p.add_argument("action", choices=("get", "put"))
-    p.add_argument("file", nargs="?")
+    p = command(
+        "factors",
+        "修改一个频段：替换因子规则、关闭/启用或删除该频段；保存后立即重算并推送",
+        "  ctl factors RB 1h --rules rb_1h.json --dry-run\n  ctl factors RB 1h --rules rb_1h.json\n"
+        "  ctl factors RB 5min --disable\n  ctl factors RB 5min --remove\n"
+        "  cat rules.json | ctl factors RB 15min --rules -",
+    )
+    p.add_argument("symbol", metavar="品种")
+    p.add_argument("frequency", metavar="频段", help="1h / 1min / 5min / 15min")
+    p.add_argument("--rules", metavar="文件", help="因子规则 JSON 数组文件，- 表示从标准输入读取；给了规则即启用该频段")
+    p.add_argument(
+        "--remove", action="store_true",
+        help="删除该频段（规则不保留）；v3 下其因子不再参与品种仓位，按频段模式下该频段按 0 平仓",
+    )
+    p.add_argument("--enable", action="store_true", help="启用该频段")
+    p.add_argument(
+        "--disable", action="store_true",
+        help="关闭该频段（规则保留）；v3 下其因子不再参与品种仓位，按频段模式下该频段按 0 平仓",
+    )
+    p.add_argument("--lots", type=int, help="该频段的 lots_per_rule（仅按频段模式生效；v3 用品种手数）")
+    p.add_argument("--algorithm", choices=("v0", "v1", "v2"), help="该频段的 position_algorithm")
     writes(p)
-    p = sub.add_parser("manager", help="Manager binding status")
-    p.add_argument("--sync", action="store_true", help="bind now")
+    p = command(
+        "aggregate",
+        "修改品种合成：合成方式、品种手数、合成开平阈值（作用于全部因子方向的平均值）",
+        "  ctl aggregate AP --lots 2\n  ctl aggregate AP --lots auto     # 取各频段配置的最大手数\n"
+        "  ctl aggregate RB --open-long 0.6 --open-short -0.6\n  ctl aggregate RB --algorithm per_frequency",
+    )
+    p.add_argument("symbol", metavar="品种")
+    p.add_argument("--algorithm", choices=("v3", "per_frequency"), help="v3（默认，品种一个仓位）或 per_frequency（每个频段各自持仓）")
+    p.add_argument("--lots", help="品种手数（正整数），或 auto")
+    for key, text in (
+        ("open_long", "均值高于此值开多（默认 0.5）"),
+        ("open_short", "均值低于此值开空（默认 -0.5）"),
+        ("close_long", "持多且均值低于此值平多（默认 -0.2）"),
+        ("close_short", "持空且均值高于此值平空（默认 0.2）"),
+    ):
+        p.add_argument("--" + key.replace("_", "-"), dest=key, type=float, help=text)
+    writes(p)
+    p = command(
+        "recompute",
+        "立即重算最后一根已收盘 bar 并推送（重复执行结果不变）；不填品种表示全部",
+        "  ctl recompute RB\n  ctl recompute RB V --freq 1h\n  ctl recompute -y",
+    )
+    p.add_argument("symbols", nargs="*", metavar="品种")
+    p.add_argument("--freq", action="append", choices=FREQUENCIES, help="只重算这些频段，可重复")
+    p.add_argument("-y", "--yes", action="store_true", help="不再询问确认")
+    p = command(
+        "add",
+        "新增本实例没有的品种：写配置、启动并预热，处于下线状态；确认后用 online 上线",
+        "  ctl add SC 1h --rules sc_1h.json\n  ctl online SC",
+    )
+    p.add_argument("symbol", metavar="品种")
+    p.add_argument("frequency", nargs="?", metavar="频段")
+    p.add_argument("--rules", metavar="文件", help="该频段的因子规则 JSON 数组")
+    p.add_argument("--dry-run", action="store_true", help="只校验，不做任何修改")
+    p = command(
+        "config",
+        "导出 / 整份覆盖配置（put 时缺少的品种下线平仓、缺少的频段删除）",
+        "  ctl config get whole.json\n  ctl config put whole.json --dry-run\n  ctl config put whole.json",
+    )
+    p.add_argument("action", choices=("get", "put"), help="get 导出，put 覆盖")
+    p.add_argument("file", nargs="?", metavar="文件")
+    writes(p)
+    p = command("manager", "Manager 自动绑定状态；--sync 立即对齐", "  ctl manager\n  ctl manager --sync")
+    p.add_argument("--sync", action="store_true", help="立即对齐 Manager")
 
     args = parser.parse_args()
     client = Client(args.url, args.token_file)
