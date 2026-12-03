@@ -658,9 +658,9 @@ impl Engine {
             .map(|rule| *self.ledger.flags.get(rule.key()).unwrap_or(&0))
             .collect()
     }
-    /// The contract of this frequency's newest decision, when trading.
+    /// The contract of this frequency's newest live decision.
     pub fn decided_contract(&self) -> Option<(i64, &str)> {
-        (self.cfg.trading() && !self.ledger.contract.is_empty())
+        (!self.ledger.contract.is_empty())
             .then_some((self.ledger.last_decision_ms, self.ledger.contract.as_str()))
     }
     /// Direction this frequency holds (its own combination), when trading.

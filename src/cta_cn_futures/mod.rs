@@ -112,7 +112,8 @@ fn summarize(
     let mean = summary::mean(engine, extras);
     // The contract the frequencies last decided on: they decide only on live
     // bars, while the dominant row can lag a day after an off-session restart
-    // (it would roll the product back). Without any decision, the dominant.
+    // (it would roll the product back). Without any decision the product
+    // keeps its own contract, and only a product never formed takes the dominant.
     let decided = engine
         .decided_contract()
         .map(|(at, contract)| (at, contract.to_owned()))
@@ -120,9 +121,14 @@ fn summarize(
         .chain(extras.decided_contracts())
         .max_by_key(|(at, _)| *at)
         .map(|(_, contract)| contract);
-    let contract = decided.as_deref().unwrap_or(contract);
+    let held = extras.summary().ledger.contract.clone();
+    let contract = decided
+        .as_deref()
+        .or((!held.is_empty()).then_some(held.as_str()))
+        .unwrap_or(contract)
+        .to_owned();
     let summary = extras.summary_mut();
-    if !summary.decide(mean, contract, chrono::Utc::now().timestamp_millis()) {
+    if !summary.decide(mean, &contract, chrono::Utc::now().timestamp_millis()) {
         return Ok(false);
     }
     summary.persist()?;

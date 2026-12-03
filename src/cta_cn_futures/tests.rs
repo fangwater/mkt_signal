@@ -3030,6 +3030,9 @@ fn v3_forms_one_product_position_from_every_frequency_and_its_lots() {
     let zeroed = super::settle(&cfg, &mut engine, &mut extras).unwrap();
     assert!(zeroed.contains(&"summary"), "{zeroed:?}");
     assert_eq!(extras.summary().target_lots(), 0);
+    // Off the roster the product keeps its contract, whatever the dominant says.
+    super::summarize(&cfg, &engine, &mut extras, "sn2612").unwrap();
+    assert_eq!(extras.summary().ledger.contract, "sn2701");
     // An explicit product lots setting overrides the frequencies'.
     let mut three = cfg.clone();
     three.aggregate.lots = Some(3);
