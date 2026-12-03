@@ -661,7 +661,7 @@ impl Engine {
     /// The contract of this frequency's newest decision, when trading.
     pub fn decided_contract(&self) -> Option<(i64, &str)> {
         (self.cfg.trading() && !self.ledger.contract.is_empty())
-            .then(|| (self.ledger.last_decision_ms, self.ledger.contract.as_str()))
+            .then_some((self.ledger.last_decision_ms, self.ledger.contract.as_str()))
     }
     /// Direction this frequency holds (its own combination), when trading.
     pub fn held_direction(&self) -> Option<(i8, &str)> {
