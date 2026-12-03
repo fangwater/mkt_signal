@@ -1116,9 +1116,17 @@ fn configure(
         "product identity cannot change"
     );
     let same = |a: &Config, b: &Config| digest(a) == digest(b);
+    // What a frequency's factor engine depends on: the roster (held by the
+    // primary) and the product combination do not rebuild any engine.
+    let engine_view = |c: &Config, interval: Interval| {
+        let mut view = c.for_interval(interval);
+        view.publication = None;
+        view.aggregate = Default::default();
+        view
+    };
     let hourly = if same(
-        &next.for_interval(Interval::Hour),
-        &cfg.for_interval(Interval::Hour),
+        &engine_view(&next, Interval::Hour),
+        &engine_view(cfg, Interval::Hour),
     ) {
         None
     } else {
@@ -1127,7 +1135,7 @@ fn configure(
     let mut minutes = Vec::new();
     for interval in INTERVALS {
         let wanted = next.for_interval(interval);
-        if !same(&wanted, &cfg.for_interval(interval)) {
+        if !same(&engine_view(&next, interval), &engine_view(cfg, interval)) {
             let replacement = extras.prepare(interval, &wanted)?;
             minutes.push((interval, wanted, replacement));
         }

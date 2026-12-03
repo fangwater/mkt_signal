@@ -3062,3 +3062,52 @@ fn only_flat_unused_members_of_groups_still_in_use_are_cleaned_up() {
         )]
     );
 }
+
+#[test]
+fn a_roster_change_saves_while_the_primary_hourly_engine_still_warms() {
+    let (_dir, mut cfg, _) = live_fixture();
+    let repo: Config =
+        serde_json::from_str(include_str!("../../config/cta_cn_futures_01.json")).unwrap();
+    cfg.publication = repo.publication;
+    cfg.validate().unwrap();
+    let path = cfg.data_directory.join("config.json");
+    super::atomic(&path, &cfg).unwrap();
+    let audit = cfg.data_directory.join("audit");
+    // Fresh after a restart: no hourly history observed yet.
+    let mut engine = Engine::new(&cfg, Ledger::default()).unwrap();
+    assert!(!engine.ready());
+    let mut extras = super::extras::Extras::new(&cfg).unwrap();
+    let mut next = cfg.clone();
+    next.publication.as_mut().unwrap().products = Some(["RB".to_owned()].into());
+    super::api::apply(
+        next,
+        false,
+        None,
+        &path,
+        &mut cfg,
+        &mut engine,
+        &mut extras,
+        &audit,
+    )
+    .unwrap();
+    assert!(!cfg.active() && !engine.trading());
+    let saved = Config::load(&path).unwrap();
+    assert_eq!(
+        saved.publication.unwrap().products,
+        Some(["RB".to_owned()].into())
+    );
+    // Changing the factors themselves still needs them ready on history.
+    let mut factors = cfg.clone();
+    factors.rules.remove(0);
+    assert!(super::api::apply(
+        factors,
+        true,
+        None,
+        &path,
+        &mut cfg,
+        &mut engine,
+        &mut extras,
+        &audit
+    )
+    .is_err());
+}

@@ -8,6 +8,7 @@ Commands that move positions ask for confirmation unless -y is given;
   list                                  products, roster state, product positions
   show SYMBOL                           one product's frequencies and combination
   status [SYMBOL]                       live state: phase, product position, published targets
+  roster SYMBOL...                      trade exactly these products: every other one goes off and to 0
   flatten SYMBOL...                     take products off the roster: every position goes to 0
   online SYMBOL...                      put products back on the roster (starts flat, then decides)
   factors SYMBOL FREQ --rules FILE      replace one frequency's factor rules (and settings)
@@ -273,6 +274,36 @@ def cmd_switch(client: Client, args, enabled: bool) -> int:
     return print_products(reply, args.json, set(products))
 
 
+def cmd_roster(client: Client, args) -> int:
+    wanted = set(symbols(args.symbols))
+    products = {row["symbol"]: row["enabled"] for row in client.get("/api/products")["products"]}
+    unknown = sorted(wanted - set(products))
+    if unknown:
+        print(f"本实例没有这些品种: {', '.join(unknown)}（先用 `add` 创建）", file=sys.stderr)
+        return 1
+    turn_on = sorted(symbol for symbol in wanted if not products[symbol])
+    turn_off = sorted(symbol for symbol, on in products.items() if on and symbol not in wanted)
+    keep = sorted(symbol for symbol in wanted if products[symbol])
+    print(f"交易列表 {len(wanted)} 个: {', '.join(sorted(wanted))}")
+    print(f"  保持在线 {len(keep)} 个: {', '.join(keep) or '无'}")
+    print(f"  上线 {len(turn_on)} 个（从空仓开始建仓）: {', '.join(turn_on) or '无'}")
+    print(f"  下线并按 0 平仓 {len(turn_off)} 个: {', '.join(turn_off) or '无'}")
+    if not turn_on and not turn_off:
+        print("交易列表已经是这样，无需修改")
+        return 0
+    changes = {symbol: True for symbol in turn_on} | {symbol: False for symbol in turn_off}
+    if not args.dry_run:
+        confirm("按上面的列表执行，确认？", args.yes)
+    reply = client.post(
+        "/api/products/switch",
+        {"products": changes, "recompute": not args.no_recompute, "dry_run": args.dry_run},
+    )
+    if args.dry_run:
+        print("校验通过，未做任何修改")
+        return 0
+    return print_products(reply, args.json, set(changes))
+
+
 def frequency_spec(client: Client, symbol: str, frequency: str, args) -> dict:
     detail = client.get(f"/api/products/{symbol}")
     spec = dict(detail["frequencies"][frequency])
@@ -436,6 +467,9 @@ def main() -> int:
     p.add_argument("symbol")
     p = sub.add_parser("status", help="live state")
     p.add_argument("symbol", nargs="?")
+    p = sub.add_parser("roster", help="trade exactly these products; every other one goes off and to 0")
+    p.add_argument("symbols", nargs="+")
+    writes(p)
     for name, text in (("flatten", "take products off the roster; positions go to 0"), ("online", "put products on the roster")):
         p = sub.add_parser(name, help=text)
         p.add_argument("symbols", nargs="+")
@@ -479,6 +513,7 @@ def main() -> int:
         "list": cmd_list,
         "show": cmd_show,
         "status": cmd_status,
+        "roster": cmd_roster,
         "flatten": lambda c, a: cmd_switch(c, a, False),
         "online": lambda c, a: cmd_switch(c, a, True),
         "factors": cmd_factors,
