@@ -2982,8 +2982,15 @@ fn v3_forms_one_product_position_from_every_frequency_and_its_lots() {
     assert_eq!(extras.summary().target_lots(), 2);
     // Unchanged factors: nothing moves, nothing is published again.
     assert!(!super::summarize(&cfg, &engine, &mut extras, "sn2612").unwrap());
+    // A lagging dominant row (an off-session restart) never rolls it back:
+    // the product follows the contract its frequencies decided on.
+    assert!(!super::summarize(&cfg, &engine, &mut extras, "sn2611").unwrap());
+    assert_eq!(extras.summary().ledger.contract, "sn2612");
+    // A frequency deciding live on the next contract rolls the product.
+    engine.ledger.contract = "sn2701".into();
+    engine.ledger.last_decision_ms = 10;
     // One member for the product; the rolled-out contract targets zero.
-    assert!(super::summarize(&cfg, &engine, &mut extras, "sn2701").unwrap());
+    assert!(super::summarize(&cfg, &engine, &mut extras, "sn2612").unwrap());
     let published = super::publication::positions(&engine, &extras).unwrap();
     assert_eq!(
         published.keys().collect::<Vec<_>>(),

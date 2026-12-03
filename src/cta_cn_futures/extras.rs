@@ -165,6 +165,14 @@ impl Extras {
             .flat_map(|slot| slot.engine.factor_positions())
             .collect()
     }
+    /// (decision time, contract) of each trading minute frequency.
+    pub fn decided_contracts(&self) -> Vec<(i64, String)> {
+        self.slots
+            .values()
+            .filter_map(|slot| slot.engine.decided_contract())
+            .map(|(at, contract)| (at, contract.to_owned()))
+            .collect()
+    }
     /// Directions and contracts the trading minute frequencies hold.
     pub fn held_directions(&self) -> Vec<(i8, String)> {
         self.slots

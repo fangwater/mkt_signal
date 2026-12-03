@@ -106,6 +106,9 @@ impl Summary {
             }
             next.contract = contract.to_owned();
         }
+        // A contract held again is no longer a rolled-out one.
+        next.retired_contracts
+            .retain(|retired| retired != &next.contract);
         next.target_direction = Some(direction);
         if next == self.ledger {
             return false;
