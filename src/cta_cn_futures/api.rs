@@ -1,0 +1,936 @@
+//! The control API of one CTA instance (used by the page and by scripts): whole-configuration
+//! overwrite, per-product factors, the trading roster and on-demand recompute.
+//!
+//! Every write overwrites (no revision). A request is validated as a whole and
+//! rejected with every violation before anything is written; after that each
+//! product applies independently and reports its own outcome. Anything without
+//! a signal — a product off the roster, a disabled or removed frequency — is
+//! held flat, so its old position is closed by a zero target.
+use super::{
+    config::{Config, FrequencyConfig, Rule},
+    engine::{Engine, Recompute},
+    extras::{Extras, INTERVALS},
+    panel,
+};
+use crate::{
+    common::parameter_audit,
+    cta_factor_calc::config::Interval,
+    cta_perp::config::{CombinationConfig, EntryConfig, ExecutionConfig, PositionAlgorithm},
+};
+use anyhow::{ensure, Context, Result};
+use axum::{
+    extract::{DefaultBodyLimit, Path as UrlPath, State},
+    http::{HeaderMap, StatusCode},
+    routing::{get, post},
+    Json, Router,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::Path,
+    sync::{Arc, RwLock},
+    time::Duration,
+};
+use tokio::sync::{mpsc, oneshot};
+
+const FREQUENCIES: [&str; 4] = ["1h", "1min", "5min", "15min"];
+
+/// Work for one product worker, applied between its bars.
+pub(super) enum Command {
+    Apply(Box<Apply>),
+    Recompute(RecomputeOrder),
+    /// Manager bound something for this product: send its positions again.
+    Republish,
+}
+pub(super) struct Apply {
+    /// The complete stored configuration of the product (the primary's
+    /// carries the roster); `active` is its roster membership.
+    pub config: Config,
+    pub active: bool,
+    pub recompute: bool,
+    pub source_ip: Option<String>,
+    pub reply: oneshot::Sender<Value>,
+}
+pub(super) struct RecomputeOrder {
+    pub frequencies: Option<BTreeSet<String>>,
+    pub reply: oneshot::Sender<Value>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub(super) struct RuleSpec {
+    pub factor: String,
+    pub sign: i8,
+    #[serde(rename = "NQ")]
+    pub nq: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+}
+/// One frequency's factor configuration; omitted settings keep their value.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub(super) struct FrequencySpec {
+    pub enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lots_per_rule: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub position_algorithm: Option<PositionAlgorithm>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entry: Option<EntryConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exits: Option<ExecutionConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub combination: Option<CombinationConfig>,
+    pub rules: Vec<RuleSpec>,
+}
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct ProductSpec {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exchange: Option<String>,
+    pub enabled: bool,
+    /// `null` (or omission, in a whole-configuration write) removes a frequency.
+    pub frequencies: BTreeMap<String, Option<FrequencySpec>>,
+}
+fn recompute_by_default() -> bool {
+    true
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct ConfigRequest {
+    pub products: BTreeMap<String, ProductSpec>,
+    #[serde(default = "recompute_by_default")]
+    pub recompute: bool,
+    #[serde(default)]
+    pub dry_run: bool,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct FactorsRequest {
+    pub frequencies: BTreeMap<String, Option<FrequencySpec>>,
+    #[serde(default = "recompute_by_default")]
+    pub recompute: bool,
+    #[serde(default)]
+    pub dry_run: bool,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct SwitchRequest {
+    pub products: BTreeMap<String, bool>,
+    #[serde(default = "recompute_by_default")]
+    pub recompute: bool,
+    #[serde(default)]
+    pub dry_run: bool,
+}
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+pub(super) struct RecomputeRequest {
+    #[serde(default)]
+    pub products: Option<BTreeSet<String>>,
+    #[serde(default)]
+    pub frequencies: Option<BTreeSet<String>>,
+}
+
+#[derive(Debug, Serialize, PartialEq)]
+pub(super) struct Violation {
+    pub product: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub frequency: Option<String>,
+    pub reason: String,
+}
+fn violation(product: &str, frequency: Option<&str>, reason: impl Into<String>) -> Violation {
+    Violation {
+        product: product.into(),
+        frequency: frequency.map(str::to_owned),
+        reason: reason.into(),
+    }
+}
+
+/// Content digest of a stored configuration (runtime state excluded).
+fn digest(cfg: &Config) -> Option<String> {
+    use sha2::{Digest, Sha256};
+    serde_json::to_vec(cfg)
+        .ok()
+        .map(|bytes| hex::encode(Sha256::digest(bytes)))
+}
+fn interval_of(name: &str) -> Option<Interval> {
+    match name {
+        "1h" => Some(Interval::Hour),
+        "1min" => Some(Interval::Minute),
+        "5min" => Some(Interval::FiveMinutes),
+        "15min" => Some(Interval::FifteenMinutes),
+        _ => None,
+    }
+}
+
+fn spec_of(cfg: &Config) -> FrequencySpec {
+    FrequencySpec {
+        enabled: cfg.enabled,
+        lots_per_rule: Some(cfg.lots_per_rule),
+        position_algorithm: Some(cfg.position_algorithm),
+        entry: Some(cfg.entry.clone()),
+        exits: Some(cfg.exits.clone()),
+        combination: Some(cfg.combination.clone()),
+        rules: cfg
+            .rules
+            .iter()
+            .map(|rule| RuleSpec {
+                factor: rule.factor.clone(),
+                sign: rule.sign,
+                nq: rule.nq.clone(),
+                id: rule.id.clone(),
+            })
+            .collect(),
+    }
+}
+/// The stored configuration of one product, in request form.
+pub(super) fn product_spec(cfg: &Config, active: bool) -> ProductSpec {
+    let mut frequencies = BTreeMap::new();
+    if cfg.enabled || !cfg.rules.is_empty() {
+        frequencies.insert("1h".to_owned(), Some(spec_of(cfg)));
+    }
+    for name in cfg.frequencies.keys() {
+        if let Some(interval) = interval_of(name) {
+            frequencies.insert(name.clone(), Some(spec_of(&cfg.for_interval(interval))));
+        }
+    }
+    ProductSpec {
+        exchange: Some(cfg.exchange.clone()),
+        enabled: active,
+        frequencies,
+    }
+}
+
+/// Builds the next stored configuration of a product. With `whole`, every
+/// frequency the request omits is removed (no signal, so a zero target).
+pub(super) fn build(
+    base: &Config,
+    frequencies: &BTreeMap<String, Option<FrequencySpec>>,
+    whole: bool,
+) -> std::result::Result<Config, Vec<Violation>> {
+    let product = base.symbol.as_str();
+    let mut errors = Vec::new();
+    let mut next = base.clone();
+    if whole {
+        next.frequencies.clear();
+        if !frequencies.contains_key("1h") {
+            next.enabled = false;
+            next.rules.clear();
+        }
+    }
+    for (name, spec) in frequencies {
+        let Some(interval) = interval_of(name) else {
+            errors.push(violation(
+                product,
+                Some(name),
+                format!("unsupported frequency; use one of {FREQUENCIES:?}"),
+            ));
+            continue;
+        };
+        let rules = |spec: &FrequencySpec| -> Vec<Rule> {
+            spec.rules
+                .iter()
+                .map(|rule| Rule {
+                    symbol: base.symbol.clone(),
+                    factor: rule.factor.clone(),
+                    id: rule.id.clone(),
+                    sign: rule.sign,
+                    nq: rule.nq.clone(),
+                })
+                .collect()
+        };
+        let current = base.for_interval(interval);
+        match (interval, spec) {
+            (Interval::Hour, None) => {
+                next.enabled = false;
+                next.rules.clear();
+            }
+            (Interval::Hour, Some(spec)) => {
+                next.enabled = spec.enabled;
+                next.lots_per_rule = spec.lots_per_rule.unwrap_or(current.lots_per_rule);
+                next.position_algorithm = spec
+                    .position_algorithm
+                    .unwrap_or(current.position_algorithm);
+                next.entry = spec.entry.clone().unwrap_or(current.entry);
+                next.exits = spec.exits.clone().unwrap_or(current.exits);
+                next.combination = spec.combination.clone().unwrap_or(current.combination);
+                next.rules = rules(spec);
+            }
+            (_, None) => {
+                next.frequencies.remove(name);
+            }
+            (_, Some(spec)) => {
+                let kept_lots = base
+                    .frequencies
+                    .get(name)
+                    .and_then(|frequency| frequency.lots_per_rule);
+                next.frequencies.insert(
+                    name.clone(),
+                    FrequencyConfig {
+                        enabled: spec.enabled,
+                        lots_per_rule: spec.lots_per_rule.or(kept_lots),
+                        position_algorithm: spec
+                            .position_algorithm
+                            .unwrap_or(current.position_algorithm),
+                        entry: spec.entry.clone().unwrap_or(current.entry),
+                        exits: spec.exits.clone().unwrap_or(current.exits),
+                        combination: spec.combination.clone().unwrap_or(current.combination),
+                        rules: rules(spec),
+                    },
+                );
+            }
+        }
+    }
+    // Report each frequency on its own so every mistake is listed at once.
+    let mut frequency_errors = false;
+    for name in FREQUENCIES {
+        let interval = interval_of(name).expect("known frequency");
+        if let Err(error) = next.for_interval(interval).validate() {
+            frequency_errors = true;
+            errors.push(violation(product, Some(name), format!("{error:#}")));
+        }
+    }
+    if !frequency_errors {
+        if let Err(error) = next.validate() {
+            errors.push(violation(product, None, format!("{error:#}")));
+        }
+    }
+    if errors.is_empty() {
+        Ok(next)
+    } else {
+        Err(errors)
+    }
+}
+
+/// What every product of the instance should become.
+struct Plan {
+    configs: BTreeMap<String, Config>,
+    roster: BTreeSet<String>,
+    recompute: BTreeSet<String>,
+}
+
+#[derive(Clone)]
+pub(super) struct Handle {
+    pub tx: mpsc::Sender<Command>,
+    /// The worker's stored configuration, refreshed after every save.
+    pub stored: Arc<RwLock<Config>>,
+}
+#[derive(Clone)]
+pub(super) struct Group {
+    pub access_digest: [u8; 32],
+    pub primary: String,
+    pub products: Arc<BTreeMap<String, Handle>>,
+    pub writes: Arc<tokio::sync::Mutex<()>>,
+    /// Automatic Manager binding; `None` without a Manager login.
+    pub binder: Option<Arc<tokio::sync::Mutex<super::binding::Binder>>>,
+}
+
+type Failure = (StatusCode, Json<Value>);
+type ApiResult = std::result::Result<Json<Value>, Failure>;
+fn rejected(violations: Vec<Violation>) -> Failure {
+    (
+        StatusCode::BAD_REQUEST,
+        Json(json!({"error":"invalid request; nothing was changed","violations":violations})),
+    )
+}
+
+impl Group {
+    /// Brings Manager in line with the stored configurations and asks every
+    /// product whose binding changed to publish again.
+    pub(super) async fn bind(&self) -> Option<Value> {
+        let binder = self.binder.as_ref()?;
+        let wanted = super::binding::wanted(&self.stored());
+        let outcome = binder.lock().await.sync(&wanted).await;
+        for symbol in &outcome.rebound {
+            if let Some(handle) = self.products.get(symbol) {
+                let _ = handle.tx.send(Command::Republish).await;
+            }
+        }
+        Some(outcome.status)
+    }
+    fn stored(&self) -> BTreeMap<String, Config> {
+        self.products
+            .iter()
+            .map(|(symbol, handle)| {
+                (
+                    symbol.clone(),
+                    handle
+                        .stored
+                        .read()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .clone(),
+                )
+            })
+            .collect()
+    }
+    fn roster(&self, stored: &BTreeMap<String, Config>) -> BTreeSet<String> {
+        stored
+            .values()
+            .filter(|cfg| cfg.active())
+            .map(|cfg| cfg.symbol.clone())
+            .collect()
+    }
+    /// Products in navigation order (primary first) with roster state.
+    fn index(&self) -> Value {
+        let stored = self.stored();
+        let mut products: Vec<_> = stored.values().collect();
+        products.sort_by_key(|cfg| (cfg.symbol != self.primary, cfg.symbol.clone()));
+        json!({
+            "name": stored[&self.primary].name,
+            "products": products.iter().map(|cfg| json!({
+                "exchange": cfg.exchange, "symbol": cfg.symbol,
+                "path": cfg.panel_path(), "enabled": cfg.active(),
+            })).collect::<Vec<_>>(),
+        })
+    }
+    /// One product for the page: every frequency resolved (an unconfigured one
+    /// shows the defaults it would start from) plus the fixed windows.
+    fn detail(&self, symbol: &str) -> Option<Value> {
+        let cfg = self.stored().remove(symbol)?;
+        let configured = product_spec(&cfg, cfg.active());
+        let frequencies: BTreeMap<_, _> = FREQUENCIES
+            .iter()
+            .map(|name| {
+                let interval = interval_of(name).expect("known frequency");
+                (*name, spec_of(&cfg.for_interval(interval)))
+            })
+            .collect();
+        Some(json!({
+            "name": cfg.name, "exchange": cfg.exchange, "symbol": cfg.symbol,
+            "enabled": cfg.active(), "strategy_group": cfg.strategy_group().ok(),
+            "path": cfg.panel_path(),
+            "configured": configured.frequencies.keys().collect::<Vec<_>>(),
+            "frequencies": frequencies,
+            "window_parameters": panel::window_parameters(),
+        }))
+    }
+    fn configuration(&self) -> Value {
+        let stored = self.stored();
+        let products: BTreeMap<_, _> = stored
+            .iter()
+            .map(|(symbol, cfg)| (symbol.clone(), product_spec(cfg, cfg.active())))
+            .collect();
+        json!({ "products": products })
+    }
+    fn check_products<'a>(
+        &self,
+        products: impl Iterator<Item = &'a String>,
+        violations: &mut Vec<Violation>,
+    ) {
+        for product in products {
+            if product.is_empty() || !product.bytes().all(|b| b.is_ascii_uppercase()) {
+                violations.push(violation(
+                    product,
+                    None,
+                    "product must be upper-case letters",
+                ));
+            } else if !self.products.contains_key(product) {
+                violations.push(violation(
+                    product,
+                    None,
+                    "product is not configured in this instance",
+                ));
+            }
+        }
+    }
+    /// Sends every changed product its next configuration; the primary goes
+    /// first because its file carries the roster.
+    async fn commit(&self, plan: Plan, source_ip: Option<String>) -> Value {
+        let stored = self.stored();
+        let current_roster = self.roster(&stored);
+        let mut configs = plan.configs;
+        let roster_changed = current_roster != plan.roster;
+        if roster_changed {
+            let primary = configs
+                .entry(self.primary.clone())
+                .or_insert_with(|| stored[&self.primary].clone());
+            if let Some(publication) = primary.publication.as_mut() {
+                publication.products = Some(plan.roster.clone());
+            }
+        }
+        let mut order: Vec<String> = Vec::new();
+        for (symbol, cfg) in &stored {
+            let active = plan.roster.contains(symbol);
+            let changed = configs
+                .get(symbol)
+                .is_some_and(|next| digest(next) != digest(cfg));
+            if changed || active != cfg.active() || plan.recompute.contains(symbol) {
+                order.push(symbol.clone());
+            }
+        }
+        order.sort_by_key(|symbol| *symbol != self.primary);
+        let mut results = BTreeMap::new();
+        let mut roster_error = None;
+        for symbol in order {
+            // The roster lives in the primary's file: if it was not saved, no
+            // other product may act on it (a restart would undo the change).
+            if let Some(error) = &roster_error {
+                results.insert(
+                    symbol,
+                    json!({"error":format!("not applied: the roster could not be saved ({error})")}),
+                );
+                continue;
+            }
+            let handle = &self.products[&symbol];
+            let (reply, receive) = oneshot::channel();
+            let command = Command::Apply(Box::new(Apply {
+                config: configs
+                    .remove(&symbol)
+                    .unwrap_or_else(|| stored[&symbol].clone()),
+                active: plan.roster.contains(&symbol),
+                recompute: plan.recompute.contains(&symbol),
+                source_ip: source_ip.clone(),
+                reply,
+            }));
+            let result = deliver(handle, command, receive).await;
+            if roster_changed && symbol == self.primary {
+                roster_error = result.get("error").cloned();
+            }
+            results.insert(symbol, result);
+        }
+        let mut response = json!({ "products": results });
+        if let Some(status) = self.bind().await {
+            response["manager"] = status;
+        }
+        response
+    }
+}
+
+async fn deliver(handle: &Handle, command: Command, receive: oneshot::Receiver<Value>) -> Value {
+    if handle.tx.send(command).await.is_err() {
+        return json!({"error":"product worker stopped"});
+    }
+    match tokio::time::timeout(Duration::from_secs(120), receive).await {
+        Ok(Ok(value)) => value,
+        _ => json!({"error":"product result unavailable; read /api/config before retrying"}),
+    }
+}
+
+fn admit(group: &Group, headers: &HeaderMap) -> std::result::Result<Option<String>, Failure> {
+    panel::check_token(&group.access_digest, headers)?;
+    panel::same_origin(headers)
+        .map_err(|e| (StatusCode::FORBIDDEN, Json(json!({"error":e.to_string()}))))?;
+    Ok(headers
+        .get("x-real-ip")
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned))
+}
+
+async fn read(State(group): State<Group>) -> Json<Value> {
+    Json(group.configuration())
+}
+async fn index(State(group): State<Group>) -> Json<Value> {
+    Json(group.index())
+}
+async fn product(State(group): State<Group>, UrlPath(symbol): UrlPath<String>) -> ApiResult {
+    let symbol = symbol.to_ascii_uppercase();
+    group.detail(&symbol).map(Json).ok_or_else(|| {
+        rejected(vec![violation(
+            &symbol,
+            None,
+            "product is not configured in this instance",
+        )])
+    })
+}
+async fn manager(State(group): State<Group>) -> Json<Value> {
+    Json(match &group.binder {
+        Some(binder) => binder.lock().await.status(),
+        None => json!({"state":"disabled","reason":"no publication.manager_login configured"}),
+    })
+}
+async fn manager_sync(State(group): State<Group>, headers: HeaderMap) -> ApiResult {
+    admit(&group, &headers)?;
+    Ok(Json(group.bind().await.unwrap_or_else(
+        || json!({"state":"disabled","reason":"no publication.manager_login configured"}),
+    )))
+}
+/// Keeps Manager bound in the background: every five minutes, or 30 s after
+/// a failure.
+pub(super) async fn keep_bound(group: Group) {
+    loop {
+        let ok = group
+            .bind()
+            .await
+            .is_some_and(|status| status["state"] == "ok");
+        tokio::time::sleep(Duration::from_secs(if ok { 300 } else { 30 })).await;
+    }
+}
+fn validated() -> Json<Value> {
+    Json(json!({"dry_run": true, "valid": true}))
+}
+
+async fn replace(
+    State(group): State<Group>,
+    headers: HeaderMap,
+    Json(request): Json<ConfigRequest>,
+) -> ApiResult {
+    let ip = admit(&group, &headers)?;
+    let _write = group.writes.lock().await;
+    let stored = group.stored();
+    let mut violations = Vec::new();
+    group.check_products(request.products.keys(), &mut violations);
+    let mut configs = BTreeMap::new();
+    for (symbol, spec) in &request.products {
+        let Some(base) = stored.get(symbol) else {
+            continue;
+        };
+        if spec.exchange.as_ref().is_some_and(|e| *e != base.exchange) {
+            violations.push(violation(
+                symbol,
+                None,
+                format!("{symbol} trades on {}", base.exchange),
+            ));
+        }
+        match build(base, &spec.frequencies, true) {
+            Ok(next) => {
+                configs.insert(symbol.clone(), next);
+            }
+            Err(errors) => violations.extend(errors),
+        }
+    }
+    if group.products[&group.primary]
+        .stored
+        .read()
+        .unwrap_or_else(|p| p.into_inner())
+        .publication
+        .is_none()
+    {
+        violations.push(violation(
+            &group.primary,
+            None,
+            "the instance has no publication settings to hold its roster",
+        ));
+    }
+    if !violations.is_empty() {
+        return Err(rejected(violations));
+    }
+    if request.dry_run {
+        return Ok(validated());
+    }
+    let roster: BTreeSet<_> = request
+        .products
+        .iter()
+        .filter(|(_, spec)| spec.enabled)
+        .map(|(symbol, _)| symbol.clone())
+        .collect();
+    let recompute = if request.recompute {
+        roster.clone()
+    } else {
+        BTreeSet::new()
+    };
+    Ok(Json(
+        group
+            .commit(
+                Plan {
+                    configs,
+                    roster,
+                    recompute,
+                },
+                ip,
+            )
+            .await,
+    ))
+}
+
+async fn factors(
+    State(group): State<Group>,
+    UrlPath(symbol): UrlPath<String>,
+    headers: HeaderMap,
+    Json(request): Json<FactorsRequest>,
+) -> ApiResult {
+    let ip = admit(&group, &headers)?;
+    let symbol = symbol.to_ascii_uppercase();
+    let _write = group.writes.lock().await;
+    let stored = group.stored();
+    let mut violations = Vec::new();
+    group.check_products(std::iter::once(&symbol), &mut violations);
+    if !violations.is_empty() {
+        return Err(rejected(violations));
+    }
+    let next = build(&stored[&symbol], &request.frequencies, false).map_err(rejected)?;
+    if request.dry_run {
+        return Ok(validated());
+    }
+    let roster = group.roster(&stored);
+    let recompute = if request.recompute && roster.contains(&symbol) {
+        BTreeSet::from([symbol.clone()])
+    } else {
+        BTreeSet::new()
+    };
+    Ok(Json(
+        group
+            .commit(
+                Plan {
+                    configs: BTreeMap::from([(symbol, next)]),
+                    roster,
+                    recompute,
+                },
+                ip,
+            )
+            .await,
+    ))
+}
+
+async fn switch(
+    State(group): State<Group>,
+    headers: HeaderMap,
+    Json(request): Json<SwitchRequest>,
+) -> ApiResult {
+    let ip = admit(&group, &headers)?;
+    let _write = group.writes.lock().await;
+    let stored = group.stored();
+    let mut violations = Vec::new();
+    group.check_products(request.products.keys(), &mut violations);
+    if !violations.is_empty() {
+        return Err(rejected(violations));
+    }
+    if request.dry_run {
+        return Ok(validated());
+    }
+    let mut roster = group.roster(&stored);
+    let mut recompute = BTreeSet::new();
+    for (symbol, &enabled) in &request.products {
+        if enabled {
+            roster.insert(symbol.clone());
+            if request.recompute {
+                recompute.insert(symbol.clone());
+            }
+        } else {
+            roster.remove(symbol);
+        }
+    }
+    Ok(Json(
+        group
+            .commit(
+                Plan {
+                    configs: BTreeMap::new(),
+                    roster,
+                    recompute,
+                },
+                ip,
+            )
+            .await,
+    ))
+}
+
+async fn recompute(
+    State(group): State<Group>,
+    headers: HeaderMap,
+    body: Option<Json<RecomputeRequest>>,
+) -> ApiResult {
+    admit(&group, &headers)?;
+    let request = body.map(|Json(request)| request).unwrap_or_default();
+    let mut violations = Vec::new();
+    if let Some(products) = &request.products {
+        group.check_products(products.iter(), &mut violations);
+    }
+    for name in request.frequencies.iter().flatten() {
+        if interval_of(name).is_none() {
+            violations.push(violation("*", Some(name), "unsupported frequency"));
+        }
+    }
+    if !violations.is_empty() {
+        return Err(rejected(violations));
+    }
+    let _write = group.writes.lock().await;
+    let mut results = BTreeMap::new();
+    for (symbol, handle) in group.products.iter() {
+        if request
+            .products
+            .as_ref()
+            .is_some_and(|products| !products.contains(symbol))
+        {
+            continue;
+        }
+        let (reply, receive) = oneshot::channel();
+        let command = Command::Recompute(RecomputeOrder {
+            frequencies: request.frequencies.clone(),
+            reply,
+        });
+        results.insert(symbol.clone(), deliver(handle, command, receive).await);
+    }
+    Ok(Json(json!({ "products": results })))
+}
+
+pub(super) fn router(group: Group) -> Router {
+    Router::new()
+        .route("/api/config", get(read).post(replace))
+        .route("/api/products", get(index))
+        .route("/api/products/:symbol", get(product))
+        .route("/api/products/:symbol/factors", post(factors))
+        .route("/api/products/switch", post(switch))
+        .route("/api/recompute", post(recompute))
+        .route("/api/manager", get(manager))
+        .route("/api/manager/sync", post(manager_sync))
+        .layer(DefaultBodyLimit::max(1024 * 1024))
+        .with_state(group)
+}
+
+/// Applies a validated configuration and roster membership to a running
+/// product. Factor state is rebuilt only for frequencies whose settings
+/// changed; positions move only through `settle`/`recompute` afterwards.
+/// An additional product's roster membership follows the already written
+/// roster even when its own configuration cannot be applied.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn apply(
+    next: Config,
+    active: bool,
+    source_ip: Option<String>,
+    path: &Path,
+    cfg: &mut Config,
+    engine: &mut Engine,
+    extras: &mut Extras,
+    audit_root: &Path,
+) -> Result<()> {
+    let result = configure(
+        next, active, source_ip, path, cfg, engine, extras, audit_root,
+    );
+    // An additional product follows the roster the primary already saved; the
+    // primary's own membership changes only with its file.
+    if result.is_ok() || cfg.is_additional_product() {
+        cfg.set_active(active);
+        engine.set_active(active);
+        extras.set_active(active);
+    }
+    result
+}
+#[allow(clippy::too_many_arguments)]
+fn configure(
+    mut next: Config,
+    active: bool,
+    source_ip: Option<String>,
+    path: &Path,
+    cfg: &mut Config,
+    engine: &mut Engine,
+    extras: &mut Extras,
+    audit_root: &Path,
+) -> Result<()> {
+    next.set_active(active);
+    next.validate()?;
+    ensure!(
+        (
+            next.name.as_str(),
+            next.symbol.as_str(),
+            next.exchange.as_str()
+        ) == (
+            cfg.name.as_str(),
+            cfg.symbol.as_str(),
+            cfg.exchange.as_str()
+        ),
+        "product identity cannot change"
+    );
+    let same = |a: &Config, b: &Config| digest(a) == digest(b);
+    let hourly = if same(
+        &next.for_interval(Interval::Hour),
+        &cfg.for_interval(Interval::Hour),
+    ) {
+        None
+    } else {
+        Some(engine.reconfigure(&next)?)
+    };
+    let mut minutes = Vec::new();
+    for interval in INTERVALS {
+        let wanted = next.for_interval(interval);
+        if !same(&wanted, &cfg.for_interval(interval)) {
+            let replacement = extras.prepare(interval, &wanted)?;
+            minutes.push((interval, wanted, replacement));
+        }
+    }
+    if !same(&next, cfg) {
+        let metadata = parameter_audit::Metadata {
+            family: "cta_prep".into(),
+            environment: next.name.clone(),
+            source: "api".into(),
+            actor: None,
+            source_ip,
+            session_id: None,
+            request_path: Some("/api".into()),
+        };
+        let key = format!("{}/{}", next.name, next.symbol);
+        parameter_audit::apply(
+            audit_root,
+            metadata,
+            "cta",
+            || {
+                Ok(BTreeMap::from([(
+                    key.clone(),
+                    serde_json::to_value(product_spec(&Config::load(path)?, cfg.active()))?,
+                )]))
+            },
+            || parameter_audit::atomic(path, &next),
+        )
+        .context("write product configuration")?;
+    }
+    if let Some(replacement) = hourly {
+        *engine = replacement;
+    }
+    for (interval, wanted, replacement) in minutes {
+        extras.apply(interval, wanted, replacement)?;
+    }
+    *cfg = next;
+    Ok(())
+}
+
+/// Re-decides the newest closed bar of the selected frequencies now.
+pub(super) fn recompute_now(
+    engine: &mut Engine,
+    extras: &mut Extras,
+    trading_day: u32,
+    frequencies: Option<&BTreeSet<String>>,
+) -> BTreeMap<String, Value> {
+    let selected = |name: &str| frequencies.is_none_or(|set| set.contains(name));
+    let mut results = BTreeMap::new();
+    let outcome = |result: std::result::Result<Recompute, String>| match result {
+        Ok(result) => json!(result),
+        Err(error) => json!({ "error": error }),
+    };
+    if selected("1h") {
+        results.insert(
+            "1h".to_owned(),
+            outcome(
+                engine
+                    .recompute(trading_day)
+                    .map_err(|error| format!("{error:#}")),
+            ),
+        );
+    }
+    for (name, result) in extras.recompute(trading_day, selected) {
+        results.insert(name.to_owned(), outcome(result));
+    }
+    results
+}
+
+/// Per-frequency view of a product after a change.
+pub(super) fn view(
+    cfg: &Config,
+    engine: &Engine,
+    extras: &Extras,
+    outcomes: &BTreeMap<String, Value>,
+) -> Value {
+    let positions = super::publication::positions(engine, extras).unwrap_or_default();
+    let group = cfg.strategy_group().unwrap_or_default();
+    let mut frequencies = BTreeMap::new();
+    for name in FREQUENCIES {
+        let interval = interval_of(name).expect("known frequency");
+        let frequency = cfg.for_interval(interval);
+        let target = positions
+            .get(&format!("{group}-{name}"))
+            .map(|position| json!(position.targets));
+        if !frequency.enabled && frequency.rules.is_empty() && target.is_none() {
+            continue;
+        }
+        let trading = if interval == Interval::Hour {
+            engine.trading()
+        } else {
+            extras.trading(interval)
+        };
+        frequencies.insert(
+            name,
+            json!({"enabled":frequency.enabled,"trading":trading,
+                "result":outcomes.get(name).cloned().unwrap_or(json!("unchanged")),
+                "target":target.unwrap_or(json!({}))}),
+        );
+    }
+    json!({"enabled":cfg.active(),"strategy_group":group,"frequencies":frequencies})
+}

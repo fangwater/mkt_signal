@@ -225,7 +225,7 @@ pub fn recover(
         }
     }
     ensure!(
-        !cfg.enabled || engine.ready(),
+        !cfg.trading() || engine.ready(),
         "hourly formulas are not ready after gRPC/Redis catch-up"
     );
     extras.check_enabled_ready()?;

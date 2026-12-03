@@ -33,7 +33,7 @@
     <div class="field"><label for="strategy-type">策略类型</label><select id="strategy-type"><option value="cta-prep-binance-futures">Prep</option><option value="cta-factor-spread">Spread</option></select></div>
     <div class="field"><label for="strategy-group">策略组</label><select id="strategy-group"></select></div>
     <div class="field"><label for="symbol-group">券池（Symbol group）</label><select id="symbol-group"></select></div>
-    <div class="actions"><button id="reload" class="ghost" type="button">读取</button><button id="save" type="button">保存当前频段</button><span id="dirty"></span></div>
+    <div class="actions"><button id="reload" class="ghost" type="button">读取</button><button id="save" type="button">保存当前频段</button><button id="recompute" class="secondary" type="button" hidden>立即重算</button><button id="product-switch" class="secondary" type="button" hidden></button><span id="dirty"></span></div>
   </div>
 </header>
 <main aria-busy="true">
@@ -100,11 +100,12 @@ function message(text,error=false){$('message').textContent=text;$('message').cl
 function changed(){dirty=true;$('dirty').textContent='有未保存修改';}
 function hasChanges(){return dirty||groupsDirty||riskDirty;}
 function setBusy(value){busy=value;document.querySelector('main').setAttribute('aria-busy',String(value));for(const el of document.querySelectorAll('input,select,button,textarea'))el.disabled=value;if(!value){for(const button of $('frequency-tabs').children)button.disabled=!button.dataset.name;$('save').disabled=!draft;}for(const el of $('account-risk').querySelectorAll('input,button'))el.disabled=value||riskBusy;if(nativeMode){$('strategy-type').disabled=true;for(const id of ['strategy-group','symbol-group'])$(id).disabled=value||$(id).options.length<2;}}
-async function api(path,options={},base=location.href.split('#')[0]){
+// Native pages call the instance API at the instance root, whichever product page is open.
+async function api(path,options={},base=nativeMode?new URL(nativeBase,location.href):location.href.split('#')[0]){
   const url=new URL('api/'+path,base);url.searchParams.set('worker',selectedWorker);
   const access=nativeMode&&options.method==='POST'?localStorage.getItem(accessKey):null;
   const response=await fetch(url,{...options,headers:{'Content-Type':'application/json',...(access?{'Authorization':'Bearer '+access}:{}),...(options.headers||{})},credentials:'same-origin',cache:'no-store'});
-  const raw=await response.text();let result;try{result=JSON.parse(raw);}catch{throw Error('读取失败，请检查登录状态');}if(!response.ok)throw Error(result.error||result.message||raw);return result;
+  const raw=await response.text();let result;try{result=JSON.parse(raw);}catch{throw Error('读取失败，请检查登录状态');}if(!response.ok){const details=Array.isArray(result.violations)?result.violations.map(v=>v.product+(v.frequency?' '+v.frequency:'')+'：'+v.reason).join('；'):'';throw Error((result.error||result.message||raw)+(details?'。'+details:''));}return result;
 }
 function riskMessage(text,error=false){$('account-risk-message').textContent=text;$('account-risk-message').className='status '+(error?'err':'ok');}
 function renderAccountRisk(){
@@ -222,7 +223,7 @@ function renderTabs(){
   }
 }
 function renderCatalog(preferred){
-  if(nativeMode){showNative(catalog.frequency_configurations?.[nativeFrequency]||catalog.configuration);return;}
+  if(nativeMode){showNative(nativeDoc(nativeFrequency));return;}
   selectedWorker=catalog.worker;$('strategy-type').replaceChildren();for(const worker of catalog.workers||[catalog.worker])$('strategy-type').append(new Option(worker==='cta-factor-spread'?'Spread':'Prep',worker));$('strategy-type').value=selectedWorker;
   const groups=[...new Set(Object.values(catalog.plan.combinations).map(doc=>doc.strategy_group))].sort();$('strategy-group').replaceChildren();for(const group of groups)$('strategy-group').append(new Option(group,group));
   $('symbol-group').replaceChildren(new Option('all（未限定券池）',''));for(const group of Object.keys(catalog.plan.symbol_groups||{}))$('symbol-group').append(new Option(group,group));
@@ -232,7 +233,7 @@ function renderCatalog(preferred){
 }
 async function load(){
   if(busy&&catalog)return;if(hasChanges()&&!confirm('放弃未保存修改，重新读取？'))return;
-  setBusy(true);try{catalog=await api('config');renderCatalog(decodeURIComponent(location.hash.slice(1)));message('读取完成');}catch(error){if(catalog){selectedWorker=catalog.worker;$('strategy-type').value=selectedWorker;}message(error.message,true);}finally{setBusy(false);}
+  setBusy(true);try{catalog=nativeMode?await nativeLoad():await api('config');renderCatalog(decodeURIComponent(location.hash.slice(1)));message('读取完成');}catch(error){if(catalog){selectedWorker=catalog.worker;$('strategy-type').value=selectedWorker;}message(error.message,true);}finally{setBusy(false);}
   if(!nativeMode)await loadAccountRisk(true);
 }
 async function action(save){
@@ -279,7 +280,7 @@ function prepareNative(){
   $('strategy-type').replaceChildren(new Option('国内期货 Prep','cta-cn-futures'));$('strategy-group').replaceChildren(new Option('读取配置中…',''));
   $('symbol-group').previousElementSibling.textContent='品种';$('strategy-group').previousElementSibling.textContent='实例';
   $('strategy-settings').hidden=false;
-  $('strategy-settings').querySelector('.hint').textContent='v0 汇总逐因子方向，v1 根据因子等权均值判断方向并使用本频段统一 NQ，v2 先按各因子 NQ 得到逐因子仓位再等权平均、按组合阈值持仓。关闭策略会保留已发布目标。';
+  $('strategy-settings').querySelector('.hint').textContent='v0 汇总逐因子方向，v1 根据因子等权均值判断方向并使用本频段统一 NQ，v2 先按各因子 NQ 得到逐因子仓位再等权平均、按组合阈值持仓。关闭频段或下线品种时，持仓按 0 仓位平掉；保存后立即按新配置重算最后一根已收盘 bar。';
   const size=$('max-pos').parentElement,mode=$('native-position-algorithm').parentElement,lots=$('native-lots').parentElement;
   for(const cell of [size.previousElementSibling,size,size.nextElementSibling])cell.hidden=true;
   for(const cell of [mode.previousElementSibling,mode,mode.nextElementSibling,lots.previousElementSibling,lots,lots.nextElementSibling])cell.hidden=false;
@@ -290,14 +291,39 @@ function prepareNative(){
       :algorithm==='v1'?[.5,-.5,-.2,.2]:algorithm==='v2'?[.9,.1,.3,.7]:[.75,.25,.4,.6]);
     changed();
   };
-  $('enabled').parentElement.nextElementSibling.textContent='只控制本策略生成目标仓位。';
+  $('enabled').parentElement.nextElementSibling.textContent='关闭后本频段按 0 仓位平掉持仓；重新启用从空仓开始。';
+  $('recompute').hidden=false;$('product-switch').hidden=false;
   $('spread-settings').hidden=true;
   $('factor-hint').textContent='每项填写「标的、nq、符号、因子」。同一公式配置多条规则时填写独立 id。符号为 -1 / 1，nq 填「0.50」「0.20/0.80」或「关闭」。';
 }
+// One frequency of the loaded product, in the page's editing form.
+function nativeDoc(interval){
+  const spec=clone(catalog.frequencies[interval]);
+  return {...spec,name:catalog.name,exchange:catalog.exchange,symbol:catalog.symbol,interval,rules:spec.rules.map(rule=>({symbol:catalog.symbol,...rule}))};
+}
+let nativeFirstLoad=true;
+async function nativeLoad(){
+  const index=await api('products'),item=index.products.find(row=>row.path===nativePath)||index.products[0];
+  const detail=await api('products/'+item.symbol);
+  if(nativeFirstLoad&&!detail.configured.includes(nativeFrequency)&&detail.configured.length)nativeFrequency=detail.configured[0];
+  nativeFirstLoad=false;return detail;
+}
+function nativeSpec(doc){
+  return {enabled:doc.enabled,lots_per_rule:doc.lots_per_rule,position_algorithm:doc.position_algorithm,entry:doc.entry,exits:doc.exits,
+    ...(doc.combination?{combination:doc.combination}:{}),rules:doc.rules.map(({symbol,...rule})=>rule)};
+}
+function nativeOutcome(row,interval){
+  const f=row?.frequencies?.[interval];if(!f)return '无持仓';
+  const result=typeof f.result==='string'?f.result:(f.result?.error||JSON.stringify(f.result));
+  const names={recomputed:'已重算',zeroed:'已按 0 仓位清仓',warming:'因子预热中，等下一根 bar',disabled:'未交易',unchanged:'未变化'};
+  return (names[result]||result)+'，目标 '+(Object.entries(f.target||{}).map(([contract,lots])=>contract+'='+lots).join(', ')||'无');
+}
+function nativeSummary(row){return prepIntervals.filter(interval=>row?.frequencies?.[interval]).map(interval=>interval+' '+nativeOutcome(row,interval)).join('；')||'无持仓';}
 function showNative(doc){
   selectedWorker='cta-cn-futures';draft=clone(doc);dirty=false;groupsDirty=false;$('dirty').textContent='';
   const market=doc.exchange+' · '+doc.symbol;
-  nativeFrequency=doc.interval;$('current-frequency').textContent=market+' · '+doc.interval;
+  nativeFrequency=doc.interval;$('current-frequency').textContent=market+' · '+doc.interval+(catalog.enabled?'':' · 已下线');
+  $('product-switch').textContent=catalog.enabled?'下线品种':'上线品种';
   $('symbol-members').textContent='实际交割合约由主力 REST 选择。';
   $('enabled').value=String(doc.enabled);$('native-position-algorithm').value=doc.position_algorithm||'v0';$('native-lots').value=doc.lots_per_rule??1;
   nativeThresholds($('native-position-algorithm').value,[doc.entry.factor_long_quantile,doc.entry.factor_short_quantile,doc.exits.factor_exit_quantile_long,doc.exits.factor_exit_quantile_short]);
@@ -307,10 +333,10 @@ function showNative(doc){
   if(windows){const f=windows.factor,n=windows.nq;hint.textContent=`固定窗口（单位：根 ${doc.interval} bar）：因子公式窗口由各因子定义；z-score ${f.normalize_window} 根、至少 ${f.normalize_min_periods} 个有效值，先按均值 ±${f.clip_zscore}σ 截断并以样本标准差重算${doc.interval==='1h'?'，缺失 z-score 向前填充':''}；因子分位 ${f.rank_window} 根、至少 ${f.rank_min_periods} 个有效值，${windows.factor_rank_ties==='inclusive'?'等值全部计入':'等值取中点排名'}。NQ 以行情提供的 mid 为输入${doc.interval==='1h'?'，缺失时用 close':''}，仅限制新开仓；多侧变化为 (mid−${n.lookback} 根最低 mid) / 最低 mid，空侧变化为 (mid−${n.lookback} 根最高 mid) / 最高 mid；两侧各用最近 ${n.rank_window} 个有效变化值求分位，至少 ${n.rank_min_periods} 个，0.50 门限比较线性中位数；NQ 不做 z-score。`;}
   $('frequency-tabs').replaceChildren();
   for(const interval of prepIntervals){
-    const item=catalog.frequency_configurations?.[interval];if(!item)continue;
-    const button=document.createElement('button');button.type='button';button.dataset.name=item.name;
+    const item=nativeDoc(interval),configured=catalog.configured.includes(interval);
+    const button=document.createElement('button');button.type='button';button.dataset.name=interval;
     button.setAttribute('role','tab');button.setAttribute('aria-selected',String(interval===nativeFrequency));
-    button.textContent=interval+' · '+(item.rules.length?(item.enabled?'已启用':'已关闭'):'未配置');
+    button.textContent=interval+' · '+(configured&&item.rules.length?(item.enabled?'已启用':'已关闭'):'未配置');
     button.onclick=()=>{if(dirty&&!confirm('放弃未保存修改，切换频段？'))return;showNative(item);};
     $('frequency-tabs').append(button);
   }
@@ -326,7 +352,7 @@ async function loadNativeNav(doc){
   const [instances,products]=await Promise.all([nativeInstances(),nativeProducts(nativeBase).catch(error=>{message(error.message,true);return [{exchange:doc.exchange,symbol:doc.symbol,path:nativePath}];})]);
   $('strategy-group').replaceChildren(...(instances.length?instances.map(id=>new Option('cta-cn_futures-'+id,id)):[new Option(doc.name,'')]));
   if(currentInstance)$('strategy-group').value=currentInstance;
-  $('symbol-group').replaceChildren(...products.map(item=>new Option(item.exchange+' · '+item.symbol,item.path)));
+  $('symbol-group').replaceChildren(...products.map(item=>new Option(item.exchange+' · '+item.symbol+(item.enabled===false?'（已下线）':''),item.path)));
   $('symbol-group').value=nativePath;
 }
 function leaveNative(select,original,prompt){if(!dirty||confirm(prompt))return true;select.value=original;return false;}
@@ -343,10 +369,29 @@ function switchProduct(){
 }
 async function nativeAction(save){
   if(busy||!draft)return;setBusy(true);
-  try{const configuration=nativeCollect(),result=await api(save?'config':'preview',{method:'POST',body:JSON.stringify({configuration,expected_revision:catalog.revision})});
-    if(save){catalog=result;renderCatalog();message('已保存；手数变化时立即推送新目标，其余参数用于后续实时决策。');}
-    else{updateCount(configuration.rules);message('校验通过：'+configuration.rules.length+' 条规则；尚未保存。');}
+  try{const doc=nativeCollect(),symbol=catalog.symbol;
+    const result=await api('products/'+symbol+'/factors',{method:'POST',body:JSON.stringify({frequencies:{[doc.interval]:nativeSpec(doc)},dry_run:!save})});
+    if(save){const row=result.products?.[symbol];if(row?.error)throw Error(row.error);
+      catalog=await api('products/'+symbol);dirty=false;renderCatalog();
+      message('已保存 '+doc.interval+(catalog.enabled?'：'+nativeOutcome(row,doc.interval):'；品种已下线，目标为 0'));}
+    else{updateCount(doc.rules);message('校验通过：'+doc.rules.length+' 条规则；尚未保存。');}
   }catch(error){message(error.message,true);}finally{setBusy(false);}
+}
+async function nativeRecompute(){
+  if(busy||!catalog)return;if(dirty&&!confirm('有未保存修改；立即重算只使用已保存的配置，继续？'))return;setBusy(true);
+  try{const symbol=catalog.symbol,result=await api('recompute',{method:'POST',body:JSON.stringify({products:[symbol]})}),row=result.products?.[symbol];
+    if(row?.error)throw Error(row.error);message('已重算 '+symbol+'：'+nativeSummary(row));}
+  catch(error){message(error.message,true);}finally{setBusy(false);}
+}
+async function nativeSwitch(){
+  if(busy||!catalog)return;const symbol=catalog.symbol,next=!catalog.enabled;
+  if(!confirm(next?'上线 '+symbol+'：从空仓开始，立即按当前信号建仓。确认？':'下线 '+symbol+'：所有频段按 0 仓位平掉持仓。确认？'+(dirty?'\n未保存的修改将被丢弃。':'')))return;
+  setBusy(true);
+  try{const result=await api('products/switch',{method:'POST',body:JSON.stringify({products:{[symbol]:next}})}),row=result.products?.[symbol];
+    if(row?.error)throw Error(row.error);
+    catalog=await api('products/'+symbol);dirty=false;renderCatalog();await loadNativeNav(draft);
+    message((next?'已上线 ':'已下线 ')+symbol+'：'+nativeSummary(row));}
+  catch(error){message(error.message,true);}finally{setBusy(false);}
 }
 async function groupsAction(save){
   if(busy)return;if(dirty){message('请先保存当前规则，或重新读取后修改券池定义',true);return;}setBusy(true);
@@ -360,7 +405,7 @@ $('strategy-group').onchange=()=>{if(nativeMode){switchInstance();return;}if(dir
 $('symbol-group').onchange=()=>{if(nativeMode){switchProduct();return;}if(dirty&&!confirm('放弃未保存修改，切换券池？')){$('symbol-group').value=draft.symbol_group||'';return;}const next=scopeDoc(draft?.interval||'1min')||scopeDoc('1min');if(next){show(next);message(catalog.plan.combinations[next.name]?'':'新券池配置：填写规则后保存，策略默认为关闭');}else{$('symbol-group').value=draft?.symbol_group||'';message('当前策略组没有该券池配置',true);}};
 $('symbol-groups-json').addEventListener('input',()=>{groupsDirty=true;$('dirty').textContent='券池定义有未保存修改';});
 $('save-groups').onclick=()=>groupsAction(true);$('validate-groups').onclick=()=>groupsAction(false);
-$('reload').onclick=load;$('save').onclick=()=>action(true);$('validate').onclick=()=>action(false);
+$('reload').onclick=load;$('recompute').onclick=nativeRecompute;$('product-switch').onclick=nativeSwitch;$('save').onclick=()=>action(true);$('validate').onclick=()=>action(false);
 $('format').onclick=()=>{if(!draft||busy)return;try{const doc=clone(draft);if(nativeMode){doc.rules=nativeRules();$('factor-json').value=JSON.stringify(factorRows(doc),null,2);updateCount(doc.rules);}else{doc.factor_rules=parseRules();$('factor-json').value=JSON.stringify(factorRows(doc),null,2);updateCount(doc.factor_rules);}changed();message('JSON 已格式化，尚未保存');}catch(error){message(error.message,true);}};
 for(const id of ['factor-json','enabled','max-pos','native-lots',...comboFields,'entry-long','entry-short','exit-long','exit-short','spread-long','spread-short'])$(id).addEventListener('input',changed);
 window.addEventListener('hashchange',()=>{if(nativeMode||!catalog||busy)return;const requested=decodeURIComponent(location.hash.slice(1)),next=catalog.plan.combinations[requested];if(!next||next.name===draft?.name)return;if(dirty&&!confirm('放弃未保存修改，切换频段？')){const url=new URL(location.href);url.hash=draft.name;history.replaceState(null,'',url);return;}show(next);message('');});

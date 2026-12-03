@@ -625,7 +625,7 @@ fn repeated_formula_keeps_independent_signals_and_drops_removed_rules() {
         serde_json::from_str(include_str!("../../config/cta_cn_futures_01.json")).unwrap();
     let publication = cfg.publication.as_mut().unwrap();
     publication.enabled = true;
-    publication.products.clear();
+    publication.products = None;
     publication.retire_hourly_factor_members = false;
     cfg.rules.retain(|rule| rule.factor == "td_pr_012");
     cfg.validate().unwrap();
@@ -651,8 +651,7 @@ fn repeated_formula_keeps_independent_signals_and_drops_removed_rules() {
     assert_eq!(restored.publication_positions().unwrap().len(), 1);
 }
 #[test]
-fn saving_lots_per_rule_in_the_panel_changes_published_targets_at_once() {
-    use super::panel;
+fn saving_lots_per_rule_changes_published_targets_at_once() {
     use crate::cta_perp::config::PositionAlgorithm;
     let (_dir, mut cfg, _) = live_fixture();
     cfg.position_algorithm = PositionAlgorithm::V1;
@@ -660,132 +659,76 @@ fn saving_lots_per_rule_in_the_panel_changes_published_targets_at_once() {
     super::atomic(&path, &cfg).unwrap();
     let audit = cfg.data_directory.join("audit");
     let mut engine = warmed_engine(&cfg);
+    let mut extras = super::extras::Extras::new(&cfg).unwrap();
     engine.ledger.position_algorithm = PositionAlgorithm::V1;
     engine.ledger.target_direction = Some(-1);
     assert_eq!(engine.targets()["targets"][0]["target_lots"], -1);
-    // The panel JSON carries the field; omitting it keeps the current value.
-    let mut controls = panel::Controls::from(&cfg);
-    assert_eq!(controls.lots_per_rule, Some(1));
-    controls.lots_per_rule = None;
-    let save = |controls: &panel::Controls, cfg: &Config| panel::Save {
-        configuration: controls.clone(),
-        expected_revision: panel::revision(cfg).unwrap(),
-    };
-    let request = save(&controls, &cfg);
-    let (_, saved) = panel::apply(
-        request,
-        &Default::default(),
+    let mut spec = frequency_spec(&cfg, usize::MAX);
+    spec.lots_per_rule = Some(2);
+    let next = super::api::build(
+        &cfg,
+        &BTreeMap::from([("1h".to_owned(), Some(spec.clone()))]),
+        false,
+    )
+    .unwrap();
+    super::api::apply(
+        next,
         true,
+        None,
         &path,
         &mut cfg,
         &mut engine,
+        &mut extras,
         &audit,
     )
     .unwrap();
-    assert!(!saved, "an unchanged configuration is not a decision");
-    controls.lots_per_rule = Some(2);
-    let request = save(&controls, &cfg);
-    let (_, saved) = panel::apply(
-        request,
-        &Default::default(),
-        true,
-        &path,
-        &mut cfg,
-        &mut engine,
-        &audit,
-    )
-    .unwrap();
-    assert!(saved);
     assert_eq!(Config::load(&path).unwrap().lots_per_rule, 2);
     assert_eq!(engine.targets()["targets"][0]["target_lots"], -2);
-    controls.lots_per_rule = Some(0);
-    let request = save(&controls, &cfg);
-    assert!(panel::apply(
-        request,
-        &Default::default(),
-        true,
-        &path,
-        &mut cfg,
-        &mut engine,
-        &audit
+    spec.lots_per_rule = Some(0);
+    assert!(super::api::build(
+        &cfg,
+        &BTreeMap::from([("1h".to_owned(), Some(spec))]),
+        false
     )
     .is_err());
 }
 #[test]
-fn configuration_preview_save_conflicts_and_invalid_rules_preserve_the_ledger() {
-    use super::panel;
+fn configuration_writes_are_audited_and_never_move_the_ledger_by_themselves() {
     let (_dir, mut cfg, _) = live_fixture();
     let path = cfg.data_directory.join("config.json");
     super::atomic(&path, &cfg).unwrap();
     let audit = cfg.data_directory.join("audit");
     let mut engine = warmed_engine(&cfg);
+    let mut extras = super::extras::Extras::new(&cfg).unwrap();
     let factual = engine.targets();
-    let before = std::fs::read(&path).unwrap();
-    let revision = panel::revision(&cfg).unwrap();
-    let mut controls = panel::Controls::from(&cfg);
-    controls.entry.factor_long_quantile = 0.95;
-    controls.rules[0].nq = "关闭".into();
-    let request = || panel::Save {
-        configuration: controls.clone(),
-        expected_revision: revision.clone(),
-    };
-    panel::apply(
-        request(),
-        &Default::default(),
+    let mut spec = frequency_spec(&cfg, usize::MAX);
+    spec.entry.as_mut().unwrap().factor_long_quantile = 0.95;
+    spec.rules[0].nq = "关闭".into();
+    let next = super::api::build(
+        &cfg,
+        &BTreeMap::from([("1h".to_owned(), Some(spec))]),
         false,
-        &path,
-        &mut cfg,
-        &mut engine,
-        &audit,
     )
     .unwrap();
-    assert_eq!(std::fs::read(&path).unwrap(), before);
-    assert_eq!(engine.targets(), factual);
-    assert!(!audit.exists());
-    panel::apply(
-        request(),
-        &Default::default(),
-        true,
-        &path,
-        &mut cfg,
-        &mut engine,
-        &audit,
-    )
-    .unwrap();
+    for _ in 0..2 {
+        super::api::apply(
+            next.clone(),
+            true,
+            None,
+            &path,
+            &mut cfg,
+            &mut engine,
+            &mut extras,
+            &audit,
+        )
+        .unwrap();
+    }
     assert_eq!(
         Config::load(&path).unwrap().entry.factor_long_quantile,
         0.95
     );
     assert_eq!(engine.targets(), factual);
-    assert!(panel::apply(
-        request(),
-        &Default::default(),
-        true,
-        &path,
-        &mut cfg,
-        &mut engine,
-        &audit
-    )
-    .is_err());
-    let saved = std::fs::read(&path).unwrap();
-    let mut invalid = panel::Controls::from(&cfg);
-    invalid.rules[0].symbol = "RB".into();
-    let revision = panel::revision(&cfg).unwrap();
-    assert!(panel::apply(
-        panel::Save {
-            configuration: invalid,
-            expected_revision: revision
-        },
-        &Default::default(),
-        true,
-        &path,
-        &mut cfg,
-        &mut engine,
-        &audit
-    )
-    .is_err());
-    assert_eq!(std::fs::read(&path).unwrap(), saved);
-    assert_eq!(engine.targets(), factual);
+    // An unchanged write records nothing new.
     assert_eq!(
         crate::common::parameter_audit::read_batch(&audit, 0)
             .unwrap()
@@ -793,67 +736,111 @@ fn configuration_preview_save_conflicts_and_invalid_rules_preserve_the_ledger() 
             .len(),
         1
     );
+    // A configuration that cannot run is refused; file and ledger stay.
+    let saved = std::fs::read(&path).unwrap();
+    let mut invalid = cfg.clone();
+    invalid.rules[0].factor = "no_such_factor".into();
+    assert!(super::api::apply(
+        invalid,
+        true,
+        None,
+        &path,
+        &mut cfg,
+        &mut engine,
+        &mut extras,
+        &audit,
+    )
+    .is_err());
+    assert_eq!(std::fs::read(&path).unwrap(), saved);
+    assert_eq!(engine.targets(), factual);
 }
 #[tokio::test]
-async fn native_panel_reads_without_authorization_but_protects_configuration_writes() {
-    use super::panel;
+async fn the_page_and_reads_are_open_but_every_write_needs_the_access_token() {
+    use super::api::{Group, Handle};
+    use std::sync::{Arc, RwLock};
     let (_dir, cfg, _) = live_fixture();
-    let catalog = std::sync::Arc::new(std::sync::RwLock::new(panel::catalog(&cfg).unwrap()));
+    let digest = super::panel::access_digest(&cfg).unwrap();
+    let token = std::fs::read_to_string(cfg.data_directory.join("config-access-token")).unwrap();
     let (tx, _rx) = tokio::sync::mpsc::channel(8);
-    let app = panel::router(panel::access_digest(&cfg).unwrap(), catalog, tx);
+    let group = Group {
+        access_digest: digest,
+        primary: "SN".into(),
+        products: Arc::new(BTreeMap::from([(
+            "SN".to_owned(),
+            Handle {
+                tx,
+                stored: Arc::new(RwLock::new(cfg.clone())),
+            },
+        )])),
+        writes: Arc::default(),
+        binder: None,
+    };
+    let app = super::panel::router().merge(super::api::router(group));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     let client = reqwest::Client::new();
-    let page = client.get(&url).send().await.unwrap().text().await.unwrap();
+    let get = |path: &str| client.get(format!("{url}{path}")).send();
+    let page = get("/").await.unwrap().text().await.unwrap();
     assert!(page.contains("data-native-futures=\"true\""));
     assert!(page.contains("CTA 配置中心"));
+    let whole = get("/api/config").await.unwrap().text().await.unwrap();
+    assert!(!whole.contains("redis_endpoint"));
+    let whole: serde_json::Value = serde_json::from_str(&whole).unwrap();
     assert_eq!(
-        client
-            .get(format!("{url}/api/config"))
+        whole["products"]["SN"]["frequencies"]["1h"]["position_algorithm"],
+        "v0"
+    );
+    let index: serde_json::Value = get("/api/products").await.unwrap().json().await.unwrap();
+    assert_eq!(index["products"][0]["symbol"], "SN");
+    assert_eq!(index["products"][0]["path"], "");
+    let response = get("/api/products/sn").await.unwrap();
+    assert_eq!(response.status(), 200);
+    let detail: serde_json::Value = response.json().await.unwrap();
+    assert_eq!(detail["frequencies"].as_object().unwrap().len(), 4);
+    assert_eq!(detail["configured"], serde_json::json!(["1h"]));
+    assert!(detail["window_parameters"]["1h"]["factor"].is_object());
+    let writes = [
+        ("/api/config", serde_json::json!({"products":{}})),
+        (
+            "/api/products/SN/factors",
+            serde_json::json!({"frequencies":{}}),
+        ),
+        ("/api/products/switch", serde_json::json!({"products":{}})),
+        ("/api/recompute", serde_json::json!({})),
+    ];
+    for (path, body) in &writes {
+        let status = client
+            .post(format!("{url}{path}"))
+            .json(body)
             .send()
             .await
             .unwrap()
-            .status(),
-        200
-    );
-    let token = std::fs::read_to_string(cfg.data_directory.join("config-access-token")).unwrap();
-    let response: serde_json::Value = client
-        .get(format!("{url}/api/config"))
+            .status();
+        assert_eq!(status, 401, "{path}");
+    }
+    let status = client
+        .post(format!("{url}/api/products/SN/factors"))
+        .bearer_auth(&token)
+        .header("origin", "http://other.test")
+        .json(&writes[1].1)
+        .send()
+        .await
+        .unwrap()
+        .status();
+    assert_eq!(status, 403);
+    // The page's 校验 button validates exactly like a save and changes nothing.
+    let checked: serde_json::Value = client
+        .post(format!("{url}/api/products/SN/factors"))
+        .bearer_auth(&token)
+        .json(&serde_json::json!({"frequencies":{"1h":detail["frequencies"]["1h"]},"dry_run":true}))
         .send()
         .await
         .unwrap()
         .json()
         .await
         .unwrap();
-    assert_eq!(response["configuration"]["symbol"], "SN");
-    assert_eq!(response["configuration"]["position_algorithm"], "v0");
-    assert!(response["configuration"].get("redis_endpoint").is_none());
-    let request = serde_json::json!({"configuration":response["configuration"],"expected_revision":response["revision"]});
-    for path in ["/api/config", "/api/preview"] {
-        assert_eq!(
-            client
-                .post(format!("{url}{path}"))
-                .json(&request)
-                .send()
-                .await
-                .unwrap()
-                .status(),
-            401
-        );
-    }
-    assert_eq!(
-        client
-            .post(format!("{url}/api/preview"))
-            .bearer_auth(&token)
-            .header("origin", "http://other.test")
-            .json(&request)
-            .send()
-            .await
-            .unwrap()
-            .status(),
-        403
-    );
+    assert_eq!(checked["valid"], true);
     server.abort();
 }
 
@@ -1368,15 +1355,14 @@ fn ordinary_next_day_reuses_initialized_parameters_and_keeps_factor_windows() {
 
 #[test]
 fn displayed_windows_are_the_prep_parameters_at_each_frequency() {
-    let cfg = config();
-    let catalog = super::panel::catalog(&cfg).unwrap();
+    let windows = super::panel::window_parameters();
     for (name, norm, norm_min, rank, rank_min) in [
         ("1min", 1440, 1000, 2880, 1440),
         ("5min", 288, 200, 576, 288),
         ("15min", 96, 67, 192, 96),
         ("1h", 120, 60, 48, 24),
     ] {
-        let p = &catalog["window_parameters"][name];
+        let p = &windows[name];
         assert_eq!(p["factor"]["normalize_window"], norm);
         assert_eq!(p["factor"]["normalize_min_periods"], norm_min);
         assert_eq!(p["factor"]["rank_window"], rank);
@@ -1466,7 +1452,7 @@ fn extra_frequency_fault_does_not_stop_other_frequencies() {
 
 #[test]
 fn configured_minute_frequency_preheats_and_persists_its_own_targets() {
-    use super::panel::{self, Controls, Save};
+    use super::api::RuleSpec;
     use crate::cta_factor_calc::config::Interval;
     let (_dir, mut cfg, main) = live_fixture();
     let path = cfg.data_directory.join("config.json");
@@ -1478,6 +1464,7 @@ fn configured_minute_frequency_preheats_and_persists_its_own_targets() {
         ..Ledger::default()
     };
     super::atomic(&cfg.data_directory.join("positions.json"), &initial).unwrap();
+    let mut engine = Engine::new(&cfg, initial.clone()).unwrap();
     let mut extras = super::extras::Extras::new(&cfg).unwrap();
     let context = live_context();
     for i in 0..4500 {
@@ -1485,44 +1472,46 @@ fn configured_minute_frequency_preheats_and_persists_its_own_targets() {
             .push(minute(i), 1., &main, &context, None, false)
             .unwrap();
     }
-    let mut controls = Controls::from(&cfg.for_interval(Interval::Minute));
-    controls.rules = vec![cfg
+    let mut spec = frequency_spec(&cfg, 0);
+    let rule = cfg
         .rules
         .iter()
         .find(|r| r.factor == "baseline_076")
-        .unwrap()
-        .clone()];
-    controls.enabled = false;
-    let request = |cfg: &Config, controls: &Controls| Save {
-        configuration: controls.clone(),
-        expected_revision: panel::revision(cfg).unwrap(),
-    };
+        .unwrap();
+    spec.rules = vec![RuleSpec {
+        factor: rule.factor.clone(),
+        sign: rule.sign,
+        nq: rule.nq.clone(),
+        id: rule.id.clone(),
+    }];
+    spec.enabled = false;
     let audit = cfg.data_directory.join("audit");
-    panel::apply_extra(
-        request(&cfg, &controls),
-        &Default::default(),
-        true,
-        &path,
-        &mut cfg,
-        &mut extras,
-        &audit,
-    )
-    .unwrap();
-    assert_eq!(extras.views(false)["1min"]["factor_ready"], true);
+    let mut write = |cfg: &mut Config, spec: &super::api::FrequencySpec| {
+        let next = super::api::build(
+            cfg,
+            &BTreeMap::from([("1min".to_owned(), Some(spec.clone()))]),
+            false,
+        )
+        .unwrap();
+        super::api::apply(
+            next,
+            true,
+            None,
+            &path,
+            cfg,
+            &mut engine,
+            &mut extras,
+            &audit,
+        )
+        .unwrap();
+    };
+    write(&mut cfg, &spec);
     assert!(super::ledger(&cfg).unwrap() == initial);
     assert!(cfg.enabled);
     assert_eq!(cfg.rules.len(), 12);
-    controls.enabled = true;
-    panel::apply_extra(
-        request(&cfg, &controls),
-        &Default::default(),
-        true,
-        &path,
-        &mut cfg,
-        &mut extras,
-        &audit,
-    )
-    .unwrap();
+    spec.enabled = true;
+    write(&mut cfg, &spec);
+    assert_eq!(extras.views(false)["1min"]["factor_ready"], true);
     let end = chrono::Utc::now().timestamp_millis().div_euclid(60_000) * 60_000;
     let mut row = minute(4501);
     row.open_time_ms = end - 60_000;
@@ -1844,7 +1833,7 @@ fn catch_up_decides_the_newest_warm_up_bar_once_like_a_live_close() {
     let mut cfg: Config =
         serde_json::from_str(include_str!("../../config/cta_cn_futures_01.json")).unwrap();
     let publication = cfg.publication.as_mut().unwrap();
-    publication.products.clear();
+    publication.products = None;
     publication.retire_hourly_factor_members = false;
     cfg.rules.retain(|rule| rule.factor == "td_pr_012");
     cfg.validate().unwrap();
@@ -2092,16 +2081,570 @@ fn panel_paths_put_primary_at_root_and_products_under_lowercase_paths() {
 
 #[tokio::test]
 async fn mounted_product_panel_serves_its_page_with_and_without_trailing_slash() {
-    let (_dir, cfg, _) = live_fixture();
-    let catalog = std::sync::Arc::new(std::sync::RwLock::new(super::panel::catalog(&cfg).unwrap()));
-    let (tx, _rx) = tokio::sync::mpsc::channel(8);
-    let product = super::panel::router(super::panel::access_digest(&cfg).unwrap(), catalog, tx);
+    let product = axum::Router::new().route("/state", axum::routing::get(|| async { "{}" }));
     let app = super::panel::mount_product(axum::Router::new(), "/products/ag", product);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-    for path in ["/products/ag", "/products/ag/", "/products/ag/api/config"] {
+    for path in ["/products/ag", "/products/ag/", "/products/ag/state"] {
         let status = reqwest::get(format!("{url}{path}")).await.unwrap().status();
         assert_eq!(status, 200, "{path}");
     }
+}
+
+fn frequency_spec(cfg: &Config, rules: usize) -> super::api::FrequencySpec {
+    let mut spec = super::api::product_spec(cfg, true).frequencies["1h"]
+        .clone()
+        .unwrap();
+    spec.rules.truncate(rules);
+    spec
+}
+
+#[test]
+fn whole_configuration_overwrites_and_omitted_frequencies_lose_their_signal() {
+    use super::api::{build, FrequencySpec};
+    let cfg = config();
+    let five = frequency_spec(&cfg, 2);
+    let partial = build(
+        &cfg,
+        &BTreeMap::from([("5min".to_owned(), Some(five.clone()))]),
+        false,
+    )
+    .unwrap();
+    // A partial write keeps what it does not mention.
+    assert!(partial.enabled && partial.rules.len() == cfg.rules.len());
+    assert_eq!(partial.frequencies["5min"].rules.len(), 2);
+    let whole = build(
+        &partial,
+        &BTreeMap::from([("15min".to_owned(), Some(five.clone()))]),
+        true,
+    )
+    .unwrap();
+    assert!(!whole.enabled && whole.rules.is_empty());
+    assert_eq!(whole.frequencies.keys().collect::<Vec<_>>(), ["15min"]);
+    assert!(!whole
+        .for_interval(crate::cta_factor_calc::config::Interval::FiveMinutes)
+        .trading());
+    // `null` removes a frequency in a partial write too.
+    let removed = build(
+        &partial,
+        &BTreeMap::from([("5min".to_owned(), None)]),
+        false,
+    )
+    .unwrap();
+    assert!(removed.frequencies.is_empty() && removed.enabled);
+    // Every mistake is reported at once and nothing is built.
+    let mut bad = five.clone();
+    bad.rules[0].sign = 2;
+    let mut bad_nq: FrequencySpec = five.clone();
+    bad_nq.rules[0].nq = "0.2/abc".into();
+    let errors = build(
+        &cfg,
+        &BTreeMap::from([
+            ("5min".to_owned(), Some(bad)),
+            ("15min".to_owned(), Some(bad_nq)),
+            ("2h".to_owned(), Some(five)),
+        ]),
+        true,
+    )
+    .err()
+    .unwrap();
+    let frequencies: Vec<_> = errors
+        .iter()
+        .filter_map(|v| v.frequency.as_deref())
+        .collect();
+    assert_eq!(frequencies, ["2h", "5min", "15min"]);
+    let errors = build(
+        &cfg,
+        &BTreeMap::from([
+            ("5min".to_owned(), {
+                let mut spec = frequency_spec(&cfg, 2);
+                spec.rules[0].sign = 2;
+                Some(spec)
+            }),
+            ("15min".to_owned(), {
+                let mut spec = frequency_spec(&cfg, 2);
+                spec.rules[0].nq = "0.2/abc".into();
+                Some(spec)
+            }),
+        ]),
+        true,
+    )
+    .err()
+    .unwrap();
+    let frequencies: Vec<_> = errors
+        .iter()
+        .filter_map(|v| v.frequency.as_deref())
+        .collect();
+    assert_eq!(frequencies, ["5min", "15min"]);
+}
+
+#[test]
+fn a_frequency_without_signal_is_flattened_to_an_explicit_zero_and_archived() {
+    let (_dir, cfg, _) = live_fixture();
+    let mut engine = warmed_engine(&cfg);
+    let mut extras = super::extras::Extras::new(&cfg).unwrap();
+    assert_eq!(engine.targets()["targets"][0]["target_lots"], 1);
+    // Trading: nothing changes.
+    assert!(super::settle(&cfg, &mut engine, &mut extras)
+        .unwrap()
+        .is_empty());
+    engine.set_active(false);
+    assert_eq!(
+        super::settle(&cfg, &mut engine, &mut extras).unwrap(),
+        ["1h"]
+    );
+    let position = engine.publication_positions().unwrap();
+    assert_eq!(
+        position["cn-futures-01-1h"].targets,
+        BTreeMap::from([("SHFE:sn2612".to_owned(), 0)])
+    );
+    let saved: Ledger = serde_json::from_slice(
+        &std::fs::read(cfg.state_directory().join("positions.json")).unwrap(),
+    )
+    .unwrap();
+    assert!(saved == engine.ledger);
+    let archived: Vec<_> = std::fs::read_dir(cfg.state_directory().join("archive"))
+        .unwrap()
+        .collect();
+    assert_eq!(archived.len(), 1);
+    // Idempotent, and re-enabling starts flat instead of reviving the old position.
+    assert!(super::settle(&cfg, &mut engine, &mut extras)
+        .unwrap()
+        .is_empty());
+    engine.set_active(true);
+    assert_eq!(engine.targets()["targets"][0]["target_lots"], 0);
+}
+
+#[test]
+fn recompute_redecides_the_last_bar_as_if_the_new_factors_had_been_live() {
+    use crate::cta_perp::config::PositionAlgorithm;
+    let mut cfg = config();
+    cfg.position_algorithm = PositionAlgorithm::V2;
+    cfg.validate().unwrap();
+    let start = Ledger {
+        contract: "sn2612".into(),
+        position_algorithm: PositionAlgorithm::V2,
+        target_direction: Some(0),
+        ..Ledger::default()
+    };
+    let mut engine = Engine::new(&cfg, start.clone()).unwrap();
+    assert_eq!(
+        engine.recompute(20261117).unwrap(),
+        super::engine::Recompute::Warming
+    );
+    for i in 0..1000 {
+        engine.observe(&hour(i), "sn2612", 1., false).unwrap();
+    }
+    let before_live = engine.ledger.clone();
+    assert!(engine.observe(&hour(1000), "sn2612", 1., true).unwrap());
+    let decided = engine.ledger.clone();
+    // Repeating it is a no-op: it starts from the position before that bar.
+    for _ in 0..3 {
+        assert_eq!(
+            engine.recompute(20261117).unwrap(),
+            super::engine::Recompute::Recomputed
+        );
+        assert!(engine.ledger == decided);
+    }
+    // New factors: identical to an engine that had them live at that bar.
+    let mut flipped = cfg.clone();
+    for rule in &mut flipped.rules {
+        rule.sign = -rule.sign;
+    }
+    let mut next = engine.reconfigure(&flipped).unwrap();
+    assert!(next.ledger == decided, "configuration alone moves nothing");
+    next.recompute(20261117).unwrap();
+    let mut reference = Engine::new(&flipped, before_live).unwrap();
+    for i in 0..1000 {
+        reference.observe(&hour(i), "sn2612", 1., false).unwrap();
+    }
+    assert!(reference.observe(&hour(1000), "sn2612", 1., true).unwrap());
+    assert!(next.ledger.flags == reference.ledger.flags);
+    assert_eq!(
+        next.ledger.target_direction,
+        reference.ledger.target_direction
+    );
+    assert_eq!(next.ledger.last_decision_ms, hour(1000).end_ms);
+    // Persisted with its pre-decision snapshot; older files without it load.
+    let json = serde_json::to_string(&next.ledger).unwrap();
+    assert!(serde_json::from_str::<Ledger>(&json).unwrap() == next.ledger);
+    let mut legacy = next.ledger.clone();
+    legacy.previous = None;
+    let legacy_json = serde_json::to_string(&legacy).unwrap();
+    assert!(!legacy_json.contains("previous"));
+    serde_json::from_str::<Ledger>(&legacy_json).unwrap();
+    next.set_active(false);
+    assert_eq!(
+        next.recompute(20261117).unwrap(),
+        super::engine::Recompute::Disabled
+    );
+}
+
+#[tokio::test]
+async fn writes_validate_everything_first_and_send_the_roster_to_the_primary_first() {
+    use super::api::{Command, Group, Handle};
+    use sha2::Digest;
+    use std::sync::{Arc, Mutex, RwLock};
+    let configs = super::configs(std::path::Path::new("config/cta_cn_futures_01.json")).unwrap();
+    let primary = configs[0].1.symbol.clone();
+    let received = Arc::new(Mutex::new(Vec::new()));
+    let disk_full = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let mut handles = BTreeMap::new();
+    for (_, cfg) in configs {
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<Command>(8);
+        let stored = Arc::new(RwLock::new(cfg.clone()));
+        let (mirror, log, full) = (stored.clone(), received.clone(), disk_full.clone());
+        tokio::spawn(async move {
+            while let Some(command) = rx.recv().await {
+                if let Command::Apply(order) = command {
+                    if full.load(std::sync::atomic::Ordering::SeqCst) {
+                        let _ = order.reply.send(serde_json::json!({"error":"disk full"}));
+                        continue;
+                    }
+                    let mut next = order.config;
+                    next.set_active(order.active);
+                    log.lock().unwrap().push((
+                        next.symbol.clone(),
+                        order.active,
+                        order.recompute,
+                        next.publication.as_ref().and_then(|p| p.products.clone()),
+                    ));
+                    *mirror.write().unwrap() = next;
+                    let _ = order.reply.send(serde_json::json!({"ok":true}));
+                }
+            }
+        });
+        handles.insert(cfg.symbol.clone(), Handle { tx, stored });
+    }
+    let roster: Vec<_> = handles
+        .iter()
+        .filter(|(_, h)| h.stored.read().unwrap().active())
+        .map(|(s, _)| s.clone())
+        .collect();
+    assert_eq!(roster, ["RB", "SA"]);
+    let app = super::api::router(Group {
+        access_digest: sha2::Sha256::digest(b"secret").into(),
+        primary: primary.clone(),
+        products: Arc::new(handles),
+        writes: Arc::default(),
+        binder: None,
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/api", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let http = reqwest::Client::new();
+    let post = |path: &str, body: serde_json::Value| {
+        http.post(format!("{url}{path}"))
+            .bearer_auth("secret")
+            .json(&body)
+    };
+    let read: serde_json::Value = reqwest::get(format!("{url}/config"))
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(read["products"]["RB"]["enabled"], true);
+    assert_eq!(read["products"][&primary]["enabled"], false);
+    // Unauthenticated writes are refused.
+    let status = http
+        .post(format!("{url}/products/switch"))
+        .json(&serde_json::json!({"products":{"RB":false}}))
+        .send()
+        .await
+        .unwrap()
+        .status();
+    assert_eq!(status, 401);
+    // Invalid content anywhere rejects the whole request before any product moves.
+    let mut products = read["products"].clone();
+    products["ZZ"] = products["RB"].clone();
+    products["RB"]["frequencies"]["1h"]["rules"][0]["sign"] = serde_json::json!(3);
+    let response = post("/config", serde_json::json!({ "products": products }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 400);
+    let body: serde_json::Value = response.json().await.unwrap();
+    let rejected: Vec<_> = body["violations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v["product"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(rejected, ["ZZ", "RB"]);
+    assert!(received.lock().unwrap().is_empty());
+    // Switching RB off rewrites the primary's roster first, then RB.
+    let response = post(
+        "/products/switch",
+        serde_json::json!({"products":{"RB":false}}),
+    )
+    .send()
+    .await
+    .unwrap();
+    assert_eq!(response.status(), 200);
+    let log = std::mem::take(&mut *received.lock().unwrap());
+    assert_eq!(log.len(), 2);
+    assert_eq!(log[0].0, primary);
+    assert_eq!(
+        log[0].3,
+        Some(std::collections::BTreeSet::from(["SA".to_owned()]))
+    );
+    assert_eq!(
+        (log[1].0.as_str(), log[1].1, log[1].2),
+        ("RB", false, false)
+    );
+    // A whole configuration overwrites the roster: omitted products are off.
+    let only_sa = serde_json::json!({"products":{"SA": read["products"]["SA"].clone()}});
+    let response = post("/config", only_sa).send().await.unwrap();
+    assert_eq!(response.status(), 200);
+    let log = std::mem::take(&mut *received.lock().unwrap());
+    assert_eq!(log.len(), 1, "roster unchanged, only SA recomputes");
+    assert_eq!((log[0].0.as_str(), log[0].1, log[0].2), ("SA", true, true));
+    // A roster the primary cannot save moves no other product.
+    disk_full.store(true, std::sync::atomic::Ordering::SeqCst);
+    let body: serde_json::Value = post(
+        "/products/switch",
+        serde_json::json!({"products":{"RB":true}}),
+    )
+    .send()
+    .await
+    .unwrap()
+    .json()
+    .await
+    .unwrap();
+    assert_eq!(body["products"][&primary]["error"], "disk full");
+    assert!(body["products"]["RB"]["error"]
+        .as_str()
+        .unwrap()
+        .starts_with("not applied"));
+    assert!(received.lock().unwrap().is_empty());
+}
+
+#[derive(Default)]
+struct ManagerMock {
+    logins: usize,
+    expire_session: bool,
+    revision: i64,
+    groups: BTreeMap<String, std::collections::BTreeSet<String>>,
+    catalog: std::collections::BTreeSet<String>,
+    created: Vec<String>,
+    extensions: Vec<serde_json::Value>,
+    minted: Vec<String>,
+}
+type SharedMock = std::sync::Arc<std::sync::Mutex<ManagerMock>>;
+async fn manager_mock(mock: SharedMock) -> String {
+    use axum::{
+        extract::State,
+        http::{header, HeaderMap, StatusCode},
+        routing::{get, post},
+        Json, Router,
+    };
+    use serde_json::{json, Value};
+    fn session(headers: &HeaderMap, mock: &SharedMock) -> Result<(), StatusCode> {
+        let mut state = mock.lock().unwrap();
+        let ok =
+            headers.get(header::COOKIE).and_then(|v| v.to_str().ok()) == Some("cta_session=s3cret");
+        if !ok || std::mem::take(&mut state.expire_session) {
+            return Err(StatusCode::UNAUTHORIZED);
+        }
+        Ok(())
+    }
+    let app = Router::new()
+        .route(
+            "/api/auth/login",
+            post(|State(m): State<SharedMock>, Json(body): Json<Value>| async move {
+                assert_eq!(body, json!({"username":"robot","password":"pw"}));
+                m.lock().unwrap().logins += 1;
+                (
+                    [(header::SET_COOKIE, "cta_session=s3cret; Path=/; HttpOnly")],
+                    Json(json!({})),
+                )
+            }),
+        )
+        .route(
+            "/api/native/sources/native-account/netting",
+            get(|State(m): State<SharedMock>, headers: HeaderMap| async move {
+                session(&headers, &m)?;
+                let state = m.lock().unwrap();
+                let groups: BTreeMap<_, _> = state
+                    .groups
+                    .iter()
+                    .map(|(g, members)| (g.clone(), json!({"members":members,"decision_us":0})))
+                    .collect();
+                Ok::<_, StatusCode>(Json(
+                    json!({"portfolio":{"revision":state.revision,"strategy_groups":groups}}),
+                ))
+            }),
+        )
+        .route(
+            "/api/catalog/position-strategies",
+            get(|State(m): State<SharedMock>, headers: HeaderMap| async move {
+                session(&headers, &m)?;
+                let names: Vec<_> = m
+                    .lock()
+                    .unwrap()
+                    .catalog
+                    .iter()
+                    .map(|n| json!({"strategy_name":n,"targets":{}}))
+                    .collect();
+                Ok::<_, StatusCode>(Json(json!(names)))
+            })
+            .post(
+                |State(m): State<SharedMock>, headers: HeaderMap, Json(body): Json<Value>| async move {
+                    session(&headers, &m)?;
+                    let name = body["strategy_name"].as_str().unwrap().to_owned();
+                    let mut state = m.lock().unwrap();
+                    state.catalog.insert(name.clone());
+                    state.created.push(name);
+                    Ok::<_, StatusCode>(Json(json!({})))
+                },
+            ),
+        )
+        .route(
+            "/api/native/sources/native-account/netting/extend-scope",
+            post(
+                |State(m): State<SharedMock>, headers: HeaderMap, Json(body): Json<Value>| async move {
+                    session(&headers, &m)?;
+                    let mut state = m.lock().unwrap();
+                    assert_eq!(body["expected_revision"], state.revision);
+                    assert_eq!(body["contracts"], json!({}));
+                    for name in body["members"].as_array().unwrap() {
+                        assert!(state.catalog.contains(name.as_str().unwrap()));
+                    }
+                    let group = body["strategy_group"].as_str().unwrap().to_owned();
+                    state.groups.entry(group).or_default().extend(
+                        body["members"]
+                            .as_array()
+                            .unwrap()
+                            .iter()
+                            .map(|n| n.as_str().unwrap().to_owned()),
+                    );
+                    state.revision += 1;
+                    state.extensions.push(body);
+                    Ok::<_, StatusCode>(Json(json!({"revision":state.revision})))
+                },
+            ),
+        )
+        .route(
+            "/api/native/sources/native-account/netting/publish-token",
+            post(
+                |State(m): State<SharedMock>, headers: HeaderMap, Json(body): Json<Value>| async move {
+                    session(&headers, &m)?;
+                    let group = body["strategy_group"].as_str().unwrap().to_owned();
+                    let mut state = m.lock().unwrap();
+                    assert!(state.groups.contains_key(&group), "mint needs the group");
+                    state.minted.push(group.clone());
+                    Ok::<_, StatusCode>(Json(json!({"publish_token":format!("token-{group}")})))
+                },
+            ),
+        )
+        .with_state(mock);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/api", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    url
+}
+
+#[tokio::test]
+async fn binding_adds_only_what_trades_and_mints_tokens_only_where_none_exist() {
+    use super::binding::{wanted, Binder};
+    use std::os::unix::fs::PermissionsExt;
+    let mock = SharedMock::default();
+    let url = manager_mock(mock.clone()).await;
+    let dir = tempfile::tempdir().unwrap();
+    let login = dir.path().join("login.env");
+    std::fs::write(
+        &login,
+        "export CN_FUTURES_ADMIN_USERNAME=robot\nCN_FUTURES_ADMIN_PASSWORD='pw'\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&login, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let mut configs: Vec<Config> =
+        super::configs(std::path::Path::new("config/cta_cn_futures_01.json"))
+            .unwrap()
+            .into_iter()
+            .map(|(_, cfg)| cfg)
+            .collect();
+    let mut root = configs[0].clone();
+    root.data_directory = dir.path().into();
+    let publication = root.publication.as_mut().unwrap();
+    publication.manager_url = url;
+    publication.source_id = "native-account".into();
+    publication.manager_login = Some(login.clone());
+    publication.token_env = "CN_CTA_TEST_BIND_TOKEN".into();
+    for cfg in configs.iter_mut().skip(1) {
+        cfg.attach_to(&root);
+    }
+    configs[0] = root.clone();
+    let stored: BTreeMap<_, _> = configs
+        .iter()
+        .map(|c| (c.symbol.clone(), c.clone()))
+        .collect();
+    // RB already bound with a token on disk; SA trades but Manager has no group.
+    let tokens = root.token_directory();
+    std::fs::create_dir_all(&tokens).unwrap();
+    std::fs::write(tokens.join("CN_CTA_TEST_BIND_TOKEN_RB"), "existing").unwrap();
+    {
+        let mut state = mock.lock().unwrap();
+        state.revision = 7;
+        state.groups.insert(
+            "cn-futures-01-rb".into(),
+            ["cn-futures-01-rb-1h".to_owned()].into(),
+        );
+        state.catalog.insert("cn-futures-01-rb-1h".into());
+    }
+    let wants = wanted(&stored);
+    let trading: Vec<_> = wants
+        .iter()
+        .filter(|w| !w.members.is_empty())
+        .map(|w| w.symbol.as_str())
+        .collect();
+    assert_eq!(trading, ["RB", "SA"], "only the roster trades");
+    let mut binder = Binder::new(&root).unwrap().unwrap();
+    let outcome = binder.sync(&wants).await;
+    assert_eq!(outcome.status["state"], "ok", "{}", outcome.status);
+    assert_eq!(outcome.rebound.into_iter().collect::<Vec<_>>(), ["SA"]);
+    {
+        let state = mock.lock().unwrap();
+        assert_eq!(state.created, ["cn-futures-01-sa-1h"]);
+        assert_eq!(state.extensions.len(), 1);
+        let extension = &state.extensions[0];
+        assert_eq!(extension["strategy_group"], "cn-futures-01-sa");
+        assert_eq!(
+            extension["members"],
+            serde_json::json!(["cn-futures-01-sa-1h"])
+        );
+        assert_eq!(extension["event_id"], "auto-bind-cn-futures-01-sa-r7");
+        assert_eq!(state.minted, ["cn-futures-01-sa"], "RB keeps its token");
+        assert_eq!(state.logins, 1);
+    }
+    let minted = tokens.join("CN_CTA_TEST_BIND_TOKEN_SA");
+    assert_eq!(
+        std::fs::read_to_string(&minted).unwrap(),
+        "token-cn-futures-01-sa"
+    );
+    assert_eq!(
+        std::fs::metadata(&minted).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    // In line already: nothing more is written, and an expired session signs in again.
+    mock.lock().unwrap().expire_session = true;
+    let outcome = binder.sync(&wants).await;
+    assert_eq!(outcome.status["state"], "ok", "{}", outcome.status);
+    assert!(outcome.rebound.is_empty());
+    {
+        let state = mock.lock().unwrap();
+        assert_eq!(
+            (state.extensions.len(), state.minted.len(), state.logins),
+            (1, 1, 2)
+        );
+    }
+    // Groups outside this instance are never touched.
+    let mut foreign = wants.iter().find(|w| w.symbol == "SA").unwrap().clone();
+    foreign.group = "cn-futures-02-sa".into();
+    foreign.members = ["cn-futures-02-sa-1h".to_owned()].into();
+    let outcome = binder.sync(&[foreign]).await;
+    assert_eq!(outcome.status["state"], "error");
+    assert_eq!(mock.lock().unwrap().extensions.len(), 1);
 }

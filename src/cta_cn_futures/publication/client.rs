@@ -52,11 +52,17 @@ pub(super) struct Client {
 }
 
 impl Client {
-    pub fn new(settings: &PublicationConfig, group: String, path: PathBuf) -> Result<Self> {
-        let token = std::env::var(&settings.token_env).with_context(|| {
+    pub fn new(
+        settings: &PublicationConfig,
+        group: String,
+        path: PathBuf,
+        tokens: &std::path::Path,
+    ) -> Result<Self> {
+        let token = super::publish_token(settings, tokens).with_context(|| {
             format!(
-                "native publication token environment {} is required",
-                settings.token_env
+                "native publication token {} is required (environment or {})",
+                settings.token_env,
+                tokens.display()
             )
         })?;
         Self::with_token(settings, group, path, &token)
@@ -106,16 +112,6 @@ impl Client {
             outbox,
         })
     }
-    fn retired_hourly_member(&self, name: &str) -> bool {
-        self.settings.retire_hourly_factor_members
-            && name
-                .strip_prefix(&self.group)
-                .and_then(|name| name.strip_prefix('-'))
-                .and_then(|name| name.strip_suffix("-1h"))
-                .is_some_and(|id| {
-                    !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
-                })
-    }
     pub(super) fn check_pending_members<'a>(
         &self,
         members: impl Iterator<Item = &'a String>,
@@ -124,8 +120,9 @@ impl Client {
             let current: BTreeSet<_> = members.collect();
             ensure!(
                 current.iter().all(|name| pending.request.strategies.contains_key(*name))
+                    // Members without a local engine only ever carry zero targets.
                     && pending.request.strategies.iter().all(|(name, targets)| current.contains(name)
-                        || (self.retired_hourly_member(name) && targets.values().all(|&lots| lots == 0))),
+                        || targets.values().all(|&lots| lots == 0)),
                 "pending publication uses a different strategy roster; reconcile the original batch before changing the roster"
             );
         }
@@ -189,15 +186,9 @@ impl Client {
             .filter(|(name, _)| watermark.members.contains(*name))
             .collect();
         let current: BTreeSet<_> = positions.keys().map(|name| (*name).clone()).collect();
+        // No signal means no position: a bound member this worker does not
+        // produce (a removed frequency, an old per-factor member) targets zero.
         let retired = watermark.members.difference(&current);
-        let aggregate = format!("{}-1h", self.group);
-        ensure!(
-            current.is_subset(&watermark.members)
-                && (retired.clone().next().is_none()
-                    || (current.contains(&aggregate)
-                        && retired.clone().all(|name| self.retired_hourly_member(name)))),
-            "native Manager registered group roster differs from the complete published group"
-        );
         let mut strategies = BTreeMap::new();
         let mut signal_times = BTreeMap::new();
         // Manager admits any contract: each strategy sends its own targets, and a

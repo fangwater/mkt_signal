@@ -44,11 +44,16 @@ pub struct Config {
     pub additional_products: Vec<PathBuf>,
     #[serde(skip)]
     product_runtime: Option<ProductRuntime>,
+    /// Runtime roster membership (`publication.products` of the group): a
+    /// product off the roster trades nothing and every target is zero.
+    #[serde(skip, default = "enabled_by_default")]
+    active: bool,
 }
 
 #[derive(Clone)]
 struct ProductRuntime {
     state_directory: PathBuf,
+    token_directory: PathBuf,
     publication: Option<PublicationConfig>,
 }
 
@@ -76,15 +81,25 @@ pub struct PublicationConfig {
     #[serde(default)]
     pub include_trading_day: bool,
     pub per_factor_intervals: BTreeSet<String>,
+    /// Superseded: every bound member without a local engine now targets zero.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub retire_hourly_factor_members: bool,
-    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
-    pub products: BTreeSet<String>,
+    /// Trading roster. A configured product missing from it keeps publishing,
+    /// with every target at zero; absent means every configured product trades.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub products: Option<BTreeSet<String>>,
+    /// Manager account login (`KEY=value` lines with CN_FUTURES_ADMIN_USERNAME
+    /// and CN_FUTURES_ADMIN_PASSWORD) used to bind this instance's strategy
+    /// groups and members automatically; absent disables automatic binding.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manager_login: Option<PathBuf>,
 }
 
 impl PublicationConfig {
-    pub fn enabled_for(&self, product: &str) -> bool {
-        self.enabled && (self.products.is_empty() || self.products.contains(product))
+    pub fn trades(&self, product: &str) -> bool {
+        self.products
+            .as_ref()
+            .is_none_or(|products| products.contains(product))
     }
 }
 
@@ -167,6 +182,16 @@ impl Config {
             String::new()
         }
     }
+    /// Whether this frequency may hold a position: enabled and on the roster.
+    pub fn trading(&self) -> bool {
+        self.enabled && self.active
+    }
+    pub fn active(&self) -> bool {
+        self.active
+    }
+    pub fn set_active(&mut self, active: bool) {
+        self.active = active;
+    }
     pub fn is_additional_product(&self) -> bool {
         self.product_runtime.is_some()
     }
@@ -178,6 +203,7 @@ impl Config {
         });
         self.product_runtime = Some(ProductRuntime {
             state_directory: primary.data_directory.join("products").join(&self.symbol),
+            token_directory: primary.token_directory(),
             publication,
         });
     }
@@ -187,6 +213,14 @@ impl Config {
             .map_or(self.data_directory.as_path(), |product| {
                 product.state_directory.as_path()
             })
+    }
+    /// Publish tokens minted by automatic binding, one private file per token
+    /// environment name; shared by every product of the instance.
+    pub fn token_directory(&self) -> PathBuf {
+        self.product_runtime.as_ref().map_or_else(
+            || self.data_directory.join("manager-tokens"),
+            |product| product.token_directory.clone(),
+        )
     }
     pub fn publication_settings(&self) -> Option<&PublicationConfig> {
         if let Some(product) = &self.product_runtime {
@@ -355,7 +389,8 @@ impl Config {
                 seen.insert(rule.key().to_ascii_lowercase()),
                 "duplicate factor rule ID"
             );
-            rule.gates()?;
+            rule.gates()
+                .with_context(|| format!("rule {} has invalid NQ {:?}", rule.key(), rule.nq))?;
         }
         if !cfg.rules.is_empty() {
             crate::factor_pub::cn_features::FuturesFactorPlan::from_factor_names(

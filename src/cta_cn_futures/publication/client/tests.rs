@@ -94,7 +94,8 @@ fn settings(url: String) -> PublicationConfig {
         include_trading_day: true,
         per_factor_intervals: BTreeSet::from(["1h".into()]),
         retire_hourly_factor_members: false,
-        products: BTreeSet::new(),
+        products: None,
+        manager_login: None,
     }
 }
 
@@ -177,7 +178,6 @@ async fn aggregate_hourly_batch_zeroes_only_retired_members_and_retries_exactly(
     let (url, state, task) = server(&old, true).await;
     let mut settings = settings(url);
     settings.per_factor_intervals.clear();
-    settings.retire_hourly_factor_members = true;
     let temp = tempfile::tempdir().unwrap();
     let path = temp.path().join("outbox.json");
     let mut client = Client::with_token(
@@ -197,7 +197,11 @@ async fn aggregate_hourly_batch_zeroes_only_retired_members_and_retries_exactly(
         },
     )]);
     aggregate.signature = signature(&aggregate.positions).unwrap();
-    assert!(client.prepare(&aggregate).await.is_err());
+    // Not yet bound: its target is skipped and every bound member targets zero.
+    client.prepare(&aggregate).await.unwrap();
+    let pending = client.outbox.pending.take().unwrap();
+    assert!(!pending.request.strategies.contains_key(&active));
+    assert!(pending.request.strategies.values().all(BTreeMap::is_empty));
     state.lock().unwrap().members.insert(active.clone());
     client.prepare(&aggregate).await.unwrap();
     assert!(client.deliver().await.is_err());
@@ -235,12 +239,22 @@ async fn aggregate_hourly_batch_zeroes_only_retired_members_and_retries_exactly(
         .all(|name| rows[name].as_object().unwrap().is_empty()));
     state.members.insert("unrelated-manual".into());
     drop(state);
-    assert!(restarted.prepare(&aggregate).await.is_err());
+    // A bound member this worker has no signal for targets zero.
+    restarted.prepare(&aggregate).await.unwrap();
+    let rows = &restarted
+        .outbox
+        .pending
+        .as_ref()
+        .unwrap()
+        .request
+        .strategies;
+    assert!(rows["unrelated-manual"].is_empty());
+    assert_eq!(rows[&active]["SHFE:sn2612"], -1);
     task.abort();
 }
 
 #[tokio::test]
-async fn incomplete_group_and_outbox_identity_changes_are_rejected_without_publication() {
+async fn members_without_a_signal_target_zero_and_outbox_identity_changes_are_rejected() {
     let desired = desired();
     let (url, state, task) = server(&desired, false).await;
     let settings = settings(url);
@@ -254,8 +268,11 @@ async fn incomplete_group_and_outbox_identity_changes_are_rejected_without_publi
     )
     .unwrap();
     let mut incomplete = desired.clone();
-    incomplete.positions.pop_first();
-    assert!(client.prepare(&incomplete).await.is_err());
+    let (dropped, _) = incomplete.positions.pop_first().unwrap();
+    client.prepare(&incomplete).await.unwrap();
+    let pending = client.outbox.pending.take().unwrap();
+    assert!(pending.request.strategies[&dropped].is_empty());
+    assert_eq!(pending.request.strategies.len(), desired.positions.len());
     assert!(state.lock().unwrap().requests.is_empty());
     let mut extra = desired.clone();
     extra.positions.insert(

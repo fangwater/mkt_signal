@@ -69,7 +69,7 @@ fn instance_01_has_exactly_one_hourly_strategy_per_product() {
         assert_eq!(cfg.strategy_group().unwrap(), group_name);
         assert_eq!(cfg.publication_settings().unwrap().token_env, token);
         assert_eq!(
-            enabled_settings.enabled_for(&cfg.symbol),
+            enabled_settings.trades(&cfg.symbol),
             matches!(suffix.as_str(), "rb" | "sa")
         );
         use crate::cta_perp::config::PositionAlgorithm;
@@ -155,6 +155,7 @@ async fn products_publish_only_their_own_positions_on_independent_clocks() {
         let (tx, rx) = watch::channel(None);
         (
             Publisher {
+                epoch: 0,
                 positions,
                 latest: None,
                 tx,
@@ -217,4 +218,33 @@ fn unsafe_manager_urls_and_cross_environment_identities_are_rejected() {
     cfg = configuration();
     cfg.name = "cta-cn_futures-01-5min".into();
     assert!(cfg.validate().is_err());
+}
+
+#[tokio::test]
+async fn republish_sends_unchanged_positions_again_under_a_new_signature() {
+    let (tx, mut rx) = watch::channel(None);
+    let positions = BTreeMap::from([(
+        "cn-futures-01-rb-1h".to_owned(),
+        StrategyPosition {
+            decision_ms: 1,
+            targets: BTreeMap::from([("SHFE:rb2705".to_owned(), 1)]),
+        },
+    )]);
+    let mut publisher = Publisher {
+        epoch: 0,
+        positions: positions.clone(),
+        latest: None,
+        tx,
+        state: Arc::new(Mutex::new(Status::default())),
+        task: tokio::spawn(std::future::pending()),
+    };
+    let now = chrono::Utc::now().timestamp_millis();
+    publisher.republish(now, 20261203).unwrap();
+    publisher.observe(positions, None, 20261203, true).unwrap();
+    let sent = rx.borrow_and_update().clone().unwrap();
+    assert!(sent.live_ready && sent.trigger_us == now * 1000);
+    assert_eq!(
+        sent.signature,
+        format!("{}:1", signature(&sent.positions).unwrap())
+    );
 }

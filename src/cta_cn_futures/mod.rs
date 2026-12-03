@@ -1,4 +1,6 @@
 //! SDK-free native-futures Prep: historical warm-up, live inputs and absolute lot targets.
+mod api;
+mod binding;
 mod config;
 mod engine;
 mod extras;
@@ -59,6 +61,47 @@ fn ledger(cfg: &Config) -> Result<Ledger> {
     } else {
         Ok(Ledger::default())
     }
+}
+fn persist_hourly(cfg: &Config, engine: &engine::Engine) -> Result<()> {
+    atomic(
+        &cfg.state_directory().join("positions.json"),
+        &engine.ledger,
+    )?;
+    atomic(
+        &cfg.state_directory().join("targets.json"),
+        &engine.targets(),
+    )
+}
+/// No signal means no position: every frequency that does not trade (disabled,
+/// removed, or its product off the roster) is held flat. The replaced ledger is
+/// archived first. Returns the frequencies zeroed now.
+fn settle(
+    cfg: &Config,
+    engine: &mut engine::Engine,
+    extras: &mut extras::Extras,
+) -> Result<Vec<&'static str>> {
+    let stamp = chrono::Utc::now().format("%Y%m%dT%H%M%S%.3fZ").to_string();
+    let archive = cfg.state_directory().join("archive");
+    let mut zeroed = Vec::new();
+    let hourly = engine.ledger.clone();
+    if engine.flatten_if_idle().is_some() {
+        atomic(&archive.join(format!("{stamp}-1h.json")), &hourly)?;
+        persist_hourly(cfg, engine)?;
+        zeroed.push("1h");
+    }
+    for (name, before) in extras.flatten_idle() {
+        atomic(&archive.join(format!("{stamp}-{name}.json")), &before)?;
+        zeroed.push(name);
+    }
+    extras.persist()?;
+    if !zeroed.is_empty() {
+        println!(
+            "{}",
+            json!({"type":"no_signal_zeroed","symbol":cfg.symbol,"frequencies":zeroed,
+                "archive":archive.display().to_string()})
+        );
+    }
+    Ok(zeroed)
 }
 fn status(
     cfg: &Config,
@@ -125,7 +168,7 @@ async fn preflight(cfg: &Config, main: &history::Dominant, ledger: Ledger) -> Re
         &mut hours,
         &mut extras,
     )?;
-    if cfg.enabled && !engine.ready() {
+    if cfg.trading() && !engine.ready() {
         let unready: Vec<_> = engine
             .latest
             .iter()
@@ -713,9 +756,15 @@ fn configs(path: &Path) -> Result<Vec<(PathBuf, Config)>> {
     }
     if let Some(publication) = &primary.publication {
         ensure!(
-            publication.products.is_subset(&products),
+            publication
+                .products
+                .as_ref()
+                .is_none_or(|roster| roster.is_subset(&products)),
             "Manager publication references an unconfigured product"
         );
+        for (_, cfg) in &mut configs {
+            cfg.set_active(publication.trades(&cfg.symbol));
+        }
     }
     Ok(configs)
 }
@@ -726,11 +775,16 @@ pub async fn run() -> Result<()> {
     if args.check {
         for (_, cfg) in &configs {
             println!(
-                "{} {}/{}: {} hourly rules",
+                "{} {}/{}: {} hourly rules{}",
                 cfg.name,
                 cfg.exchange,
                 cfg.symbol,
-                cfg.rules.len()
+                cfg.rules.len(),
+                if cfg.active() {
+                    ""
+                } else {
+                    " (off the roster: every target is zero)"
+                }
             );
         }
         return Ok(());
@@ -772,7 +826,7 @@ pub async fn run() -> Result<()> {
         live::capture(root.redis_endpoint, configs.iter().map(|(_, cfg)| cfg))?;
     let mut workers = Vec::new();
     let access_digest = panel::access_digest(&root)?;
-    let mut product_index = Vec::new();
+    let mut handles = BTreeMap::new();
     for ((path, cfg), rx) in configs.into_iter().zip(inputs) {
         std::fs::create_dir_all(cfg.state_directory())?;
         let engine = engine::Engine::new(&cfg, ledger(&cfg)?)?;
@@ -791,18 +845,23 @@ pub async fn run() -> Result<()> {
             "strategies":positions,"live_ready":false,"factor_ready":false,"positions":engine.targets(),"factor_signals":engine.factor_signals(),
             "manager_publication": publication_status(&cfg, &publisher)})));
         reports.insert(cfg.symbol.clone(), state.clone());
-        let catalog = Arc::new(RwLock::new(panel::catalog(&cfg)?));
         let (config_tx, config_rx) = tokio::sync::mpsc::channel(8);
-        let router = panel::router(access_digest, catalog.clone(), config_tx);
+        let stored = Arc::new(RwLock::new(cfg.clone()));
+        handles.insert(
+            cfg.symbol.clone(),
+            api::Handle {
+                tx: config_tx,
+                stored: stored.clone(),
+            },
+        );
         let panel_path = cfg.panel_path();
-        product_index.push(json!({"exchange":cfg.exchange,"symbol":cfg.symbol,"path":panel_path}));
         if cfg.is_additional_product() {
             let read = state.clone();
             let positions = state.clone();
             app = panel::mount_product(
                 app,
                 &format!("/{}", panel_path.trim_end_matches('/')),
-                router
+                Router::new()
                     .route(
                         "/state",
                         get(move || async move { Json(read_report(&read)) }),
@@ -813,7 +872,7 @@ pub async fn run() -> Result<()> {
                     ),
             );
         } else {
-            app = app.merge(router);
+            app = app.merge(panel::router());
         }
         let worker = Worker {
             cfg,
@@ -822,13 +881,25 @@ pub async fn run() -> Result<()> {
             engine,
             extras,
             state,
-            catalog,
+            stored,
             config_rx,
             publisher,
             venue_clocks: venue_clocks.clone(),
         };
         workers.push(worker);
     }
+    let group = api::Group {
+        access_digest,
+        primary: root.symbol.clone(),
+        products: Arc::new(handles),
+        writes: Arc::default(),
+        binder: binding::Binder::new(&root)?
+            .map(|binder| Arc::new(tokio::sync::Mutex::new(binder))),
+    };
+    if group.binder.is_some() {
+        tokio::spawn(api::keep_bound(group.clone()));
+    }
+    let app = app.merge(api::router(group));
     for worker in workers {
         tasks.spawn(run_worker(worker));
     }
@@ -837,9 +908,7 @@ pub async fn run() -> Result<()> {
         .context("missing primary CTA state")?;
     let read = primary.clone();
     let read_products = reports.clone();
-    let index = Json(json!({"name":root.name,"products":product_index}));
     let app = app
-        .route("/api/products", get(move || async move { index.clone() }))
         .route(
             "/state",
             get(move || async move { Json(group_report(&read, &read_products)) }),
@@ -864,8 +933,8 @@ struct Worker {
     engine: engine::Engine,
     extras: extras::Extras,
     state: Report,
-    catalog: Report,
-    config_rx: tokio::sync::mpsc::Receiver<panel::Mutation>,
+    stored: Arc<RwLock<Config>>,
+    config_rx: tokio::sync::mpsc::Receiver<api::Command>,
     publisher: std::result::Result<Option<publication::Publisher>, String>,
     venue_clocks: Arc<live::VenueClocks>,
 }
@@ -893,11 +962,13 @@ async fn run_worker(worker: Worker) -> Result<()> {
         mut engine,
         extras,
         state,
-        catalog,
+        stored,
         mut config_rx,
         mut publisher,
         venue_clocks,
     } = worker;
+    // A change decided while the feed is not live is pushed once it is.
+    let mut push_deferred = false;
     let mut current = history::dominant(&cfg)
         .await
         .with_context(|| format!("load dominant for {}/{}", cfg.exchange, cfg.symbol))?;
@@ -944,20 +1015,92 @@ async fn run_worker(worker: Worker) -> Result<()> {
         // changed targets are pushed at once instead of at the next bar.
         let mut saved_decision = None;
         while let Ok(command) = config_rx.try_recv() {
-            let saved = panel::process(
-                command,
-                &path,
-                &mut cfg,
-                &mut engine,
-                stream
-                    .extras
-                    .as_mut()
-                    .context("missing minute frequency states")?,
-                &catalog,
-            );
-            if saved {
-                saved_decision = Some((chrono::Utc::now().timestamp_millis(), current.trading_day));
+            let extras = stream
+                .extras
+                .as_mut()
+                .context("missing minute frequency states")?;
+            match command {
+                api::Command::Apply(order) => {
+                    let api::Apply {
+                        config,
+                        active,
+                        recompute,
+                        source_ip,
+                        reply,
+                    } = *order;
+                    let applied = crate::common::parameter_audit::default_root().and_then(|root| {
+                        api::apply(
+                            config,
+                            active,
+                            source_ip,
+                            &path,
+                            &mut cfg,
+                            &mut engine,
+                            extras,
+                            &root,
+                        )
+                    });
+                    let mut outcomes = BTreeMap::new();
+                    if applied.is_ok() && recompute {
+                        outcomes =
+                            api::recompute_now(&mut engine, extras, current.trading_day, None);
+                        persist_hourly(&cfg, &engine)?;
+                    }
+                    for name in settle(&cfg, &mut engine, extras)? {
+                        outcomes.insert(name.to_owned(), json!("zeroed"));
+                    }
+                    let mut value = api::view(&cfg, &engine, extras, &outcomes);
+                    if let Err(error) = &applied {
+                        value["error"] = json!(format!("{error:#}"));
+                    }
+                    let _ = reply.send(value);
+                }
+                api::Command::Republish => {
+                    let now = chrono::Utc::now().timestamp_millis();
+                    match &mut publisher {
+                        Ok(Some(publisher)) => publisher.republish(now, current.trading_day)?,
+                        // A token minted by binding lets a stopped publisher start.
+                        _ => {
+                            let positions = publication::positions(&engine, extras)?;
+                            publisher = publication::Publisher::start(&cfg, positions)
+                                .map_err(|err| format!("{err:#}"));
+                            if let Err(error) = &publisher {
+                                eprintln!(
+                                    "Manager publication unavailable for {}/{}: {error}",
+                                    cfg.exchange, cfg.symbol
+                                );
+                            }
+                        }
+                    }
+                }
+                api::Command::Recompute(order) => {
+                    let outcomes = api::recompute_now(
+                        &mut engine,
+                        extras,
+                        current.trading_day,
+                        order.frequencies.as_ref(),
+                    );
+                    persist_hourly(&cfg, &engine)?;
+                    extras.persist()?;
+                    let _ = order
+                        .reply
+                        .send(api::view(&cfg, &engine, extras, &outcomes));
+                }
             }
+            *stored.write().unwrap_or_else(|p| p.into_inner()) = cfg.clone();
+            saved_decision = Some((chrono::Utc::now().timestamp_millis(), current.trading_day));
+        }
+        if !settle(
+            &cfg,
+            &mut engine,
+            stream
+                .extras
+                .as_mut()
+                .context("missing minute frequency states")?,
+        )?
+        .is_empty()
+        {
+            saved_decision = Some((chrono::Utc::now().timestamp_millis(), current.trading_day));
         }
         let decision_before = engine.ledger.last_decision_ms;
         let extra_before = stream
@@ -1270,6 +1413,16 @@ async fn run_worker(worker: Worker) -> Result<()> {
         let extra_decision = extras
             .last_live_decision()
             .filter(|decision| Some(*decision) != extra_before);
+        if saved_decision.is_some() && !ready {
+            push_deferred = true;
+        } else if ready && push_deferred {
+            push_deferred = false;
+            let now = (chrono::Utc::now().timestamp_millis(), current.trading_day);
+            saved_decision = Some(now);
+            if let Ok(Some(publisher)) = &mut publisher {
+                publisher.refresh(now.0, now.1)?;
+            }
+        }
         if let Ok(Some(publisher)) = &mut publisher {
             publisher.observe(
                 positions.clone(),
@@ -1287,7 +1440,7 @@ async fn run_worker(worker: Worker) -> Result<()> {
             .as_ref()
             .context("missing minute frequency states")?
             .views(ready);
-        frequencies["1h"] = json!({"enabled":cfg.enabled,"factor_ready":engine.ready(),"live_ready":ready && engine.ready(),
+        frequencies["1h"] = json!({"enabled":cfg.enabled,"trading":cfg.trading(),"factor_ready":engine.ready(),"live_ready":ready && engine.ready(),
             "last_bar_end_ms":engine.last_end_ms,"rules":engine.latest,"positions":engine.targets()});
         report["frequencies"] = frequencies;
         report["phase"] = json!(stream.phase(

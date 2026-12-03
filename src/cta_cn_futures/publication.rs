@@ -3,7 +3,11 @@ mod client;
 #[cfg(test)]
 mod tests;
 
-use super::{config::Config, engine::Engine, extras::Extras};
+use super::{
+    config::{Config, PublicationConfig},
+    engine::Engine,
+    extras::Extras,
+};
 use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -39,6 +43,8 @@ struct Status {
 }
 
 pub struct Publisher {
+    /// Bumped by `republish` so an unchanged position is sent again.
+    epoch: u64,
     positions: BTreeMap<String, StrategyPosition>,
     latest: Option<Desired>,
     tx: watch::Sender<Option<Desired>>,
@@ -51,6 +57,19 @@ impl Drop for Publisher {
     }
 }
 
+/// A group's publish token: the environment first, else the private file that
+/// automatic binding wrote when it minted the token.
+pub fn publish_token(settings: &PublicationConfig, directory: &std::path::Path) -> Option<String> {
+    std::env::var(&settings.token_env)
+        .ok()
+        .filter(|token| !token.is_empty())
+        .or_else(|| {
+            std::fs::read_to_string(directory.join(&settings.token_env))
+                .ok()
+                .map(|token| token.trim().to_owned())
+                .filter(|token| !token.is_empty())
+        })
+}
 pub fn positions(engine: &Engine, extras: &Extras) -> Result<BTreeMap<String, StrategyPosition>> {
     let mut positions = engine.publication_positions()?;
     for (name, position) in extras.publication_positions()? {
@@ -69,10 +88,7 @@ impl Publisher {
         cfg: &Config,
         positions: BTreeMap<String, StrategyPosition>,
     ) -> Result<Option<Self>> {
-        let Some(settings) = cfg
-            .publication_settings()
-            .filter(|p| p.enabled_for(&cfg.symbol))
-        else {
+        let Some(settings) = cfg.publication_settings().filter(|p| p.enabled) else {
             return Ok(None);
         };
         let group = cfg.strategy_group()?;
@@ -80,6 +96,7 @@ impl Publisher {
             settings,
             group.clone(),
             cfg.state_directory().join("manager_publication.json"),
+            &cfg.token_directory(),
         )?;
         if !cfg.additional_products.is_empty() || cfg.is_additional_product() {
             client.check_pending_members(positions.keys())?;
@@ -92,6 +109,7 @@ impl Publisher {
         let (tx, rx) = watch::channel(None);
         let task = tokio::spawn(client.run(rx, state.clone()));
         Ok(Some(Self {
+            epoch: 0,
             positions,
             latest: None,
             tx,
@@ -133,6 +151,32 @@ impl Publisher {
         if let Some(latest) = &mut self.latest {
             latest.live_ready = live_ready && latest.trading_day == Some(active_trading_day);
             self.tx.send_replace(Some(latest.clone()));
+        }
+        Ok(())
+    }
+    /// Sends the current positions again, e.g. after Manager bound a member
+    /// whose targets an earlier batch had to skip.
+    pub fn republish(&mut self, trigger_ms: i64, trading_day: u32) -> Result<()> {
+        self.epoch += 1;
+        self.latest = Some(Desired {
+            signature: format!("{}:{}", signature(&self.positions)?, self.epoch),
+            positions: self.positions.clone(),
+            trigger_us: trigger_ms
+                .checked_mul(1000)
+                .context("native decision time overflow")?,
+            trading_day: Some(trading_day),
+            live_ready: false,
+        });
+        Ok(())
+    }
+    /// Re-stamps the pending decision when it could not be sent while the
+    /// feed was not live, so it goes out fresh once it is.
+    pub fn refresh(&mut self, trigger_ms: i64, trading_day: u32) -> Result<()> {
+        if let Some(latest) = &mut self.latest {
+            latest.trigger_us = trigger_ms
+                .checked_mul(1000)
+                .context("native decision time overflow")?;
+            latest.trading_day = Some(trading_day);
         }
         Ok(())
     }

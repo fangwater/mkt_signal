@@ -2,7 +2,7 @@
 use super::{
     atomic,
     config::Config,
-    engine::{Bars, Engine, Ledger},
+    engine::{Bars, Engine, Ledger, Recompute},
     history::Dominant,
     live::Context,
 };
@@ -46,6 +46,55 @@ impl Extras {
             }
         }
         Ok(decided)
+    }
+    pub(super) fn set_active(&mut self, active: bool) {
+        for slot in self.slots.values_mut() {
+            slot.config.set_active(active);
+            slot.engine.set_active(active);
+        }
+    }
+    /// Zeroes every frequency that no longer trades; returns the replaced ledgers.
+    pub(super) fn flatten_idle(&mut self) -> Vec<(&'static str, Ledger)> {
+        let mut flattened = Vec::new();
+        for (interval, slot) in &mut self.slots {
+            if let Some(before) = slot.engine.flatten_if_idle() {
+                slot.saved_decision_ms = i64::MIN;
+                flattened.push((interval.name(), before));
+            }
+        }
+        flattened
+    }
+    /// Re-decides the newest closed bar of each selected frequency now.
+    pub(super) fn recompute(
+        &mut self,
+        trading_day: u32,
+        selected: impl Fn(&str) -> bool,
+    ) -> BTreeMap<&'static str, Result<Recompute, String>> {
+        let mut results = BTreeMap::new();
+        for (interval, slot) in &mut self.slots {
+            if !selected(interval.name()) {
+                continue;
+            }
+            let result = if !slot.config.trading() {
+                Ok(Recompute::Disabled)
+            } else if let Some(error) = &slot.error {
+                Err(format!("frequency data needs repair: {error}"))
+            } else {
+                slot.engine
+                    .recompute(trading_day)
+                    .map_err(|error| format!("{error:#}"))
+            };
+            if matches!(result, Ok(Recompute::Recomputed)) {
+                slot.saved_decision_ms = i64::MIN;
+            }
+            results.insert(interval.name(), result);
+        }
+        results
+    }
+    pub(super) fn trading(&self, interval: Interval) -> bool {
+        self.slots
+            .get(&interval)
+            .is_some_and(|slot| slot.config.trading())
     }
     pub(super) fn last_live_decision(&self) -> Option<(i64, u32)> {
         self.slots
@@ -174,7 +223,7 @@ impl Extras {
     }
     pub fn check_enabled_ready(&self) -> Result<()> {
         for (interval, slot) in &self.slots {
-            if !slot.config.enabled {
+            if !slot.config.trading() {
                 continue;
             }
             ensure!(
@@ -199,7 +248,7 @@ impl Extras {
             .get(&interval)
             .ok_or_else(|| anyhow::anyhow!("unknown minute frequency"))?;
         ensure!(
-            !next.enabled || slot.error.is_none(),
+            !next.trading() || slot.error.is_none(),
             "frequency data needs repair before configuration: {}",
             slot.error.as_deref().unwrap_or("")
         );
@@ -243,7 +292,7 @@ impl Extras {
     }
     pub fn views(&self, live_ready: bool) -> Value {
         self.slots.iter().map(|(interval, slot)| (interval.name(), json!({
-            "enabled":slot.config.enabled, "factor_ready":slot.error.is_none() && slot.engine.ready(),
+            "enabled":slot.config.enabled, "trading":slot.config.trading(), "factor_ready":slot.error.is_none() && slot.engine.ready(),
             "live_ready":live_ready && slot.error.is_none() && slot.engine.ready(), "last_bar_end_ms":slot.engine.last_end_ms,
             "error":slot.error,
             "rules":slot.engine.latest, "positions":slot.engine.targets(),

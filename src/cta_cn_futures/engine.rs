@@ -280,6 +280,10 @@ pub struct Ledger {
     pub position_algorithm: PositionAlgorithm,
     #[serde(default)]
     pub target_direction: Option<i8>,
+    /// The ledger as it stood before the decision at `last_decision_ms`, so a
+    /// recompute of that bar starts from the same position and is idempotent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous: Option<Box<Ledger>>,
 }
 fn one_lot() -> i32 {
     1
@@ -294,6 +298,7 @@ impl Default for Ledger {
             retired_contracts: Vec::new(),
             position_algorithm: PositionAlgorithm::V0,
             target_direction: None,
+            previous: None,
         }
     }
 }
@@ -348,6 +353,18 @@ pub struct Engine {
     /// Inputs of the newest fully ready bar that did not decide (warm-up or
     /// stale); `catch_up` decides it once if nothing newer has.
     undecided: Option<Undecided>,
+    /// Inputs of the newest decidable bar, decided or not, for `recompute`.
+    last_bar: Option<Undecided>,
+}
+/// Outcome of re-deciding the newest closed bar on demand.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Recompute {
+    /// Not trading (disabled or off the roster): the target is zero.
+    Disabled,
+    /// No closed bar with ready factors yet.
+    Warming,
+    Recomputed,
 }
 #[derive(Clone)]
 struct Undecided {
@@ -396,7 +413,7 @@ impl Engine {
                 linear_nq: true,
                 entry: cfg.entry.clone(),
                 execution: cfg.exits.clone(),
-                enabled: cfg.enabled,
+                enabled: cfg.trading(),
                 max_pos_u: 1.,
                 symbol_overrides: BTreeMap::new(),
                 factor_rules: Vec::new(),
@@ -418,6 +435,7 @@ impl Engine {
             hours: 0,
             observations: VecDeque::new(),
             undecided: None,
+            last_bar: None,
         })
     }
     pub fn reconfigure(&self, cfg: &Config) -> Result<Self> {
@@ -426,7 +444,7 @@ impl Engine {
             next.observe(hour, contract, *multiple, false)?;
         }
         ensure!(
-            next.ready() || (!cfg.enabled && (cfg.rules.is_empty() || cfg.interval != "1h")),
+            next.ready() || (!cfg.trading() && (cfg.rules.is_empty() || cfg.interval != "1h")),
             "changed factors are not ready on the factual hourly history"
         );
         ensure!(
@@ -539,13 +557,19 @@ impl Engine {
         };
         // Preheat never advances a position or decision clock.
         let publish =
-            self.cfg.enabled && live && decidable && hour.end_ms > self.ledger.last_decision_ms;
+            self.cfg.trading() && live && decidable && hour.end_ms > self.ledger.last_decision_ms;
+        self.last_bar = decidable.then(|| Undecided {
+            points: points.clone(),
+            nq: nq.clone(),
+            end_ms: hour.end_ms,
+            contract: contract.into(),
+        });
         if publish {
             self.commit(&points, &nq, hour.end_ms, contract)?;
             self.last_decision_day = Some(hour.trading_day);
             self.undecided = None;
         } else {
-            self.undecided = (self.cfg.enabled && decidable).then(|| Undecided {
+            self.undecided = (self.cfg.trading() && decidable).then(|| Undecided {
                 points: points.clone(),
                 nq: nq.clone(),
                 end_ms: hour.end_ms,
@@ -588,6 +612,9 @@ impl Engine {
         contract: &str,
     ) -> Result<()> {
         let (direction, flags) = self.decide(points, nq, end_ms)?;
+        let mut previous = self.ledger.clone();
+        previous.previous = None;
+        self.ledger.previous = Some(Box::new(previous));
         if self.ledger.contract != contract {
             if !self.ledger.contract.is_empty()
                 && !self
@@ -608,6 +635,69 @@ impl Engine {
         self.ledger.last_decision_ms = end_ms;
         Ok(())
     }
+    /// Applies roster membership without rebuilding factor state.
+    pub fn set_active(&mut self, active: bool) {
+        self.cfg.set_active(active);
+        self.signal.enabled = self.cfg.trading();
+        if !self.cfg.trading() {
+            self.undecided = None;
+        }
+    }
+    pub fn trading(&self) -> bool {
+        self.cfg.trading()
+    }
+    /// Whether the ledger holds anything a zero target would change.
+    pub fn holds_position(&self) -> bool {
+        self.ledger.target_lots() != 0 || self.ledger.flags.values().any(|&flag| flag != 0)
+    }
+    /// No signal means no position: a frequency that does not trade is held
+    /// flat (contract identities kept, so each one publishes an explicit zero).
+    /// Returns the replaced ledger when it held a position.
+    pub fn flatten_if_idle(&mut self) -> Option<Ledger> {
+        if self.cfg.trading() || !self.holds_position() {
+            return None;
+        }
+        let before = self.ledger.clone();
+        self.ledger.flags.clear();
+        self.ledger.target_direction = Some(0);
+        self.ledger.previous = None;
+        self.refresh_latest_flags();
+        Some(before)
+    }
+    /// Re-decides the newest closed bar with the current configuration, from
+    /// the position held before that bar's decision, so repeating it is a no-op.
+    pub fn recompute(&mut self, trading_day: u32) -> Result<Recompute> {
+        if !self.cfg.trading() {
+            return Ok(Recompute::Disabled);
+        }
+        let Some(bar) = self
+            .last_bar
+            .clone()
+            .filter(|bar| bar.end_ms == self.last_end_ms)
+        else {
+            return Ok(Recompute::Warming);
+        };
+        let base = match &self.ledger.previous {
+            Some(previous) if self.ledger.last_decision_ms == bar.end_ms => (**previous).clone(),
+            _ => self.ledger.clone(),
+        };
+        let current = std::mem::replace(&mut self.ledger, base);
+        if let Err(error) = self.commit(&bar.points, &bar.nq, bar.end_ms, &bar.contract) {
+            self.ledger = current;
+            return Err(error);
+        }
+        self.last_decision_day = Some(trading_day);
+        self.undecided = None;
+        self.refresh_latest_flags();
+        Ok(Recompute::Recomputed)
+    }
+    fn refresh_latest_flags(&mut self) {
+        for state in &mut self.latest {
+            let key = state.id.as_deref().unwrap_or(&state.factor);
+            state.flag = *self.ledger.flags.get(key).unwrap_or(&0);
+            state.target_lots = i32::from(state.flag);
+        }
+    }
     /// Decides the newest closed bar once when it never decided live, e.g. the
     /// session's final bar loaded during a warm-up after the close. A process
     /// running through that close would have published the same standing
@@ -618,7 +708,7 @@ impl Engine {
         let Some(bar) = self.undecided.take() else {
             return Ok(None);
         };
-        if !self.cfg.enabled
+        if !self.cfg.trading()
             || bar.end_ms != self.last_end_ms
             || bar.end_ms <= self.ledger.last_decision_ms
         {
@@ -626,11 +716,7 @@ impl Engine {
         }
         self.commit(&bar.points, &bar.nq, bar.end_ms, &bar.contract)?;
         self.last_decision_day = Some(trading_day);
-        for state in &mut self.latest {
-            let key = state.id.as_deref().unwrap_or(&state.factor);
-            state.flag = *self.ledger.flags.get(key).unwrap_or(&0);
-            state.target_lots = i32::from(state.flag);
-        }
+        self.refresh_latest_flags();
         Ok(Some(bar.end_ms))
     }
     fn decide(
