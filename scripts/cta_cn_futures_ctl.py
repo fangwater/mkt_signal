@@ -6,7 +6,9 @@
 
 前置条件
   - worker（PM2 进程 cta-cn_futures-01）正在运行。
-  - 能读取访问 token：默认 ~/cta-cn_futures-01/data/config-access-token（只有查询类命令不需要）。
+  - 访问 token：交付版本已内置在脚本里，可直接使用；仓库版本不含 token，
+    会读 ~/cta-cn_futures-01/data/config-access-token（查询类命令不需要 token）。
+  - 接口地址已写死为 http://127.0.0.1:19401（只监听本机），所以要在部署 worker 的机器上运行。
   - 可用 --url / --token-file 或环境变量 CN_CTA_URL / CN_CTA_TOKEN_FILE 指向其他实例。
 
 基本规则（执行前请先了解）
@@ -74,6 +76,10 @@ from pathlib import Path
 
 DEFAULT_URL = "http://127.0.0.1:19401"
 DEFAULT_TOKEN = Path.home() / "cta-cn_futures-01" / "data" / "config-access-token"
+# A delivered copy may carry the instance's access token here so it works
+# as is; the copy in the repository keeps it empty (never commit the token).
+# An explicit --token-file or CN_CTA_TOKEN_FILE still takes precedence.
+EMBEDDED_TOKEN = ""
 FREQUENCIES = ("1h", "1min", "5min", "15min")
 RESULTS = {
     "recomputed": "已重算",
@@ -245,11 +251,14 @@ class ApiError(Exception):
 
 
 class Client:
-    def __init__(self, url: str, token_file: Path):
+    def __init__(self, url: str, token_file: Path, explicit_file: bool = False):
         self.url = url.rstrip("/")
         self.token_file = token_file
+        self.explicit_file = explicit_file
 
     def _token(self) -> str:
+        if EMBEDDED_TOKEN and not self.explicit_file:
+            return EMBEDDED_TOKEN
         try:
             return self.token_file.read_text().strip()
         except OSError as error:
@@ -671,8 +680,8 @@ def main() -> int:
     parser.add_argument(
         "--token-file",
         type=Path,
-        default=Path(os.environ.get("CN_CTA_TOKEN_FILE", DEFAULT_TOKEN)),
-        help="访问 token 文件（默认 %(default)s）",
+        default=None,
+        help=f"访问 token 文件（默认使用脚本内置 token；未内置时读 {DEFAULT_TOKEN}）",
     )
     parser.add_argument("--json", action="store_true", help="输出接口原始 JSON")
     sub = parser.add_subparsers(dest="command", required=True, metavar="命令")
@@ -779,7 +788,9 @@ def main() -> int:
     command("manual", "打印完整操作手册", "  ctl manual | less")
 
     args = parser.parse_args()
-    client = Client(args.url, args.token_file)
+    explicit = args.token_file is not None or "CN_CTA_TOKEN_FILE" in os.environ
+    token_file = args.token_file or Path(os.environ.get("CN_CTA_TOKEN_FILE", DEFAULT_TOKEN))
+    client = Client(args.url, token_file, explicit)
     handlers = {
         "list": cmd_list,
         "show": cmd_show,
