@@ -2348,6 +2348,11 @@ fn recompute_redecides_the_last_bar_as_if_the_new_factors_had_been_live() {
     let legacy_json = serde_json::to_string(&legacy).unwrap();
     assert!(!legacy_json.contains("previous"));
     serde_json::from_str::<Ledger>(&legacy_json).unwrap();
+    // The bar's contract can lag after a restart: a recompute keeps the held one.
+    next.ledger.contract = "sn2701".into();
+    next.recompute(20261117).unwrap();
+    assert_eq!(next.ledger.contract, "sn2701");
+    assert!(!next.ledger.retired_contracts.contains(&"sn2701".to_owned()));
     next.set_active(false);
     assert_eq!(
         next.recompute(20261117).unwrap(),

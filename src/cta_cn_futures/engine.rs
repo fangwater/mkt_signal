@@ -707,8 +707,16 @@ impl Engine {
             Some(previous) if self.ledger.last_decision_ms == bar.end_ms => (**previous).clone(),
             _ => self.ledger.clone(),
         };
+        // A recompute never rolls: contracts move only on live decisions. The
+        // bar's own contract can lag (history loaded after an off-session
+        // restart uses the previous day's dominant row).
+        let contract = if self.ledger.contract.is_empty() {
+            bar.contract.clone()
+        } else {
+            self.ledger.contract.clone()
+        };
         let current = std::mem::replace(&mut self.ledger, base);
-        if let Err(error) = self.commit(&bar.points, &bar.nq, bar.end_ms, &bar.contract) {
+        if let Err(error) = self.commit(&bar.points, &bar.nq, bar.end_ms, &contract) {
             self.ledger = current;
             return Err(error);
         }
