@@ -1,6 +1,12 @@
 # Binance / OKX 月度大小单阈值发布
 
-最后更新：2026-11-12 06:26 UTC（Binance Futures 51币、OKX 19币，2026-10→2026-11）
+最后更新：2026-12-04 10:17 UTC（Binance USD-M 51 币切换至 2026-12）
+
+2026-12-04 10:17 UTC，JP 以 Binance USD-M 完整 2026-11 成交重算 51 币的
+P50/P90。各币含 720 个非空 UTC 小时，合计 905,464,704 笔。`rollover` 预演后
+原子发布，保留原币种集合和因子计划。CSV SHA-256 为
+`3707885121fbe079ff077df381b059ca87012a09c1eb38a8301b30a17698d1ac`。
+JP 写前备份和发布回执位于 `~/cta-prep-binance-futures/run/prep03-preflight-20261204/cutover/`。
 
 2026-11-12，为Spread02补齐AAVE、AVAX、BCH、ETH、FIL、LINK、LTC、TRX、UNI、XRP
 十个OKX USDT永续的2026-11阈值。2026-10每币31日/744小时均完整，
@@ -144,7 +150,7 @@ RX01–04 的环境独立因子表不由此工具修改。
 通过 `REDIS_HOST/PORT/DB/USERNAME/PASSWORD` 设置连接，凭据不进入命令行。
 
 ```bash
-# 首次清理旧值，或换月：须包含现货/合约相同币种集合。
+# 整批替换币种集合，须包含匹配的 Binance 现货、合约清单。
 python3 scripts/publish_binance_order_size_thresholds.py \
   --csv /path/to/thresholds.csv --mode replace --report /path/to/dry_run.json
 
@@ -152,6 +158,10 @@ python3 scripts/publish_binance_order_size_thresholds.py \
 python3 scripts/publish_binance_order_size_thresholds.py \
   --csv /path/to/thresholds.csv --mode replace --execute \
   --backup /path/to/before.json --report /path/to/applied.json
+
+# 按市场保留现有币种集合并切到下一个应用月。
+python3 scripts/publish_binance_order_size_thresholds.py \
+  --csv /path/to/next_month.csv --mode rollover --report /path/to/rollover_dry_run.json
 
 # 同月缺项补充：可仅包含新增币种或单一市场；先预演，再加 execute/backup。
 python3 scripts/publish_binance_order_size_thresholds.py \
@@ -161,6 +171,10 @@ python3 scripts/publish_binance_order_size_thresholds.py \
 `backfill` 为默认模式，要求线上记录的样本月、应用月与输入一致，允许重复
 输入相同值，拒绝覆盖已有不同值。应用月必须为当前 UTC 月；每组必须具有
 完整自然月小时数、正有限 P50/P90，重复 market/symbol 或混合月份拒绝。
+
+`rollover` 可单独换月一个市场。输入须覆盖该市场原有全部币种，数量单位一致，
+样本月与线上原应用月相同。相同数据可重复执行，当前月阈值变更仍按纠正流程处理。
+附带的因子计划保持原值。执行时同样需要 `--execute` 和新的 `--backup` 路径。
 
 纠正本工具自身的错误发布使用 `--mode correct --correct-from /path/to/previous_backup.json`。
 必须提供上次实际执行的完整写前/目标备份，且当前全部受管 Hash 与其目标完全一致，

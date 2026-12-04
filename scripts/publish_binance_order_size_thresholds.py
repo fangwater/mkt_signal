@@ -86,6 +86,17 @@ def build_replacement(tables, provenance, before, mode):
         main = redis_key(venue, "amount_thresholds")
         current = before[main]["values"]
         merged = dict(incoming)
+        if mode == "rollover":
+            meta = before[main + ":meta"]["values"]
+            if not current or current.keys() != incoming.keys():
+                raise ValueError(f"{main}: rollover must cover exactly the published symbols")
+            if meta.get("unit") != UNITS[venue]:
+                raise ValueError(f"{main}: rollover cannot change the quantity unit")
+            if meta.get("apply_month") == provenance["apply_month"]:
+                if meta.get("source_month") != provenance["source_month"] or current != incoming:
+                    raise ValueError(f"{main}: rollover cannot change an already published month")
+            elif meta.get("apply_month") != provenance["source_month"]:
+                raise ValueError(f"{main}: rollover must advance the published month by one")
         if mode in ("backfill", "correct"):
             meta = before[main + ":meta"]["values"]
             if current and any(meta.get(k) != provenance[k] for k in ("source_month", "apply_month")):
@@ -110,7 +121,7 @@ def build_replacement(tables, provenance, before, mode):
         for family in ("factor_plan", "factor_plan_1m"):
             plan_key = redis_key(venue, family)
             current_plan = before[plan_key]["values"]
-            after[plan_key] = (dict(current_plan) if mode in ("backfill", "correct") else
+            after[plan_key] = (dict(current_plan) if mode != "replace" else
                                {s: v for s, v in current_plan.items() if s in merged})
     return after
 
@@ -176,6 +187,8 @@ def publish(client, tables, provenance, mode, execute, backup, correction_from=N
             os.fsync(handle.fileno())
         pipe.multi()
         for key, value in after.items():
+            if before[key]["values"] == value:
+                continue
             pipe.delete(key)
             if value:
                 pipe.hset(key, mapping=value)
@@ -191,7 +204,7 @@ def publish(client, tables, provenance, mode, execute, backup, correction_from=N
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--csv", type=Path, required=True)
-    parser.add_argument("--mode", choices=("replace", "backfill", "correct"), default="backfill")
+    parser.add_argument("--mode", choices=("replace", "backfill", "correct", "rollover"), default="backfill")
     parser.add_argument("--correct-from", type=Path, help="Exact before/after backup of the publication being corrected")
     parser.add_argument("--execute", action="store_true")
     parser.add_argument("--backup", type=Path)

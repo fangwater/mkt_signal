@@ -201,6 +201,39 @@ class RedisTransactionTests(unittest.TestCase):
         self.assertEqual(self.client.hgetall(plan),untouched)
         self.assertEqual(publish.snapshot(self.client,publish.managed_keys(["binance-futures"])),other)
 
+    def test_rollover_updates_one_market_without_changing_its_symbol_set_or_plans(self):
+        self.client.hset(self.main + ":meta", mapping={
+            "source_month": "2026-08", "apply_month": "2026-09", "unit": "USDT",
+        })
+        current = self.client.hgetall(self.main)
+        incoming = {name: self.tables["binance-futures"]["BTCUSDT"] for name in current}
+        tables = {"binance-futures": incoming}
+        keys = publish.managed_keys(tables)
+        before = publish.snapshot(self.client, keys)
+        spot_keys = publish.managed_keys(["binance-margin"])
+        spot_before = publish.snapshot(self.client, spot_keys)
+
+        with self.assertRaisesRegex(ValueError, "exactly the published symbols"):
+            publish.publish(self.client, self.tables, self.meta, "rollover", False, None)
+        with self.assertRaisesRegex(ValueError, "advance the published month by one"):
+            publish.publish(self.client, tables, dict(self.meta, source_month="2026-10", apply_month="2026-11"),
+                            "rollover", False, None)
+        publish.publish(self.client, tables, self.meta, "rollover", False, None)
+        self.assertEqual(publish.snapshot(self.client, keys), before)
+
+        report = publish.publish(self.client, tables, self.meta, "rollover", True, self.root / "rollover.json")
+        self.assertTrue(report["verified"])
+        self.assertEqual(self.client.hgetall(self.main), incoming)
+        self.assertEqual(self.client.hget(self.main + ":meta", "apply_month"), "2026-10")
+        for family in ("factor-plan", "factor-plan-1m"):
+            key = f"binance-futures:{family}"
+            self.assertEqual(self.client.hgetall(key), before[key]["values"])
+        self.assertEqual(publish.snapshot(self.client, spot_keys), spot_before)
+        publish.publish(self.client, tables, self.meta, "rollover", False, None)
+        incoming["BTCUSDT"] = current["BTCUSDT"]
+        with self.assertRaisesRegex(ValueError, "already published month"):
+            publish.publish(self.client, tables, self.meta, "rollover", False, None)
+
     def owned_okex(self):
         main="okex-futures:amount-thresholds"
         original={s:publish.encode({"medium_notional_threshold":10,"large_notional_threshold":100})
