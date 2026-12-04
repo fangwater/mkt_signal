@@ -12,6 +12,7 @@
 确认下架后的名单清理另按 `DELIST_PRUNE_INTERVAL_SECS`（默认 600 秒）定时执行，不再只
 依赖启动、NAV 变化和每日 00:00 UTC 目录刷新。已到下架时间、两腿均低于 1U 的币对因此
 在约 10 分钟内移出平仓类名单（此前最长约一天）。仍有仓位的币对照旧保留并记日志。
+14:01 UTC 发布 `arbmm 20d49b36`：SHA-256 `accd9188b880530a…`，PID 387542→581115，CPU28；环境配置新增 `DELIST_PRUNE_INTERVAL_SECS=600`。回退：`run/delist_prune_interval_20261204T140127Z/before/`。
 13:44 UTC 发布 `arbmm 66188527`：二进制 SHA-256 `95bc956fb77d5f51…`，PID 387542，CPU28，
 启动参数不再含任何 SG 项，分批收口参数不变，重启后扫描正常、无告警。线上
 `config/delist_risk_server.env` 删除 SG 注释及 `unset DELIST_SG_*`／`DELIST_SG_REDIS_SSH_HOST`
