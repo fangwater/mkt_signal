@@ -123,6 +123,12 @@ pub struct FlattenExecutionAudit {
     pub hedge_usdt: f64,
     pub position_usdt: f64,
     pub manual_threshold_usdt: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub chunk_index: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub chunk_usdt: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub chunk_capped: Option<bool>,
     pub command: Value,
     pub status: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -135,6 +141,29 @@ pub struct FlattenExecutionAudit {
     pub error: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub notification_status: Option<String>,
+}
+
+/// Latest automatic run for one delisting, used to resume progressive flattening.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FlattenChunkProgress {
+    pub chunk_index: Option<i32>,
+    pub status: String,
+    pub chunk_capped: Option<bool>,
+}
+
+impl FlattenChunkProgress {
+    /// The next chunk to run, or `None` when the run finished, failed or is in flight.
+    pub fn next_chunk(progress: Option<&Self>) -> Option<i32> {
+        match progress {
+            None => Some(0),
+            Some(Self {
+                chunk_index: Some(index),
+                status,
+                chunk_capped: Some(true),
+            }) if status == "success" => Some(index.saturating_add(1)),
+            Some(_) => None,
+        }
+    }
 }
 
 pub struct FlattenMonitorItem {
@@ -434,6 +463,12 @@ impl DelistStore {
                     );
                     ALTER TABLE delist_flatten_audit
                         ADD COLUMN IF NOT EXISTS monitor_pending BOOLEAN NOT NULL DEFAULT FALSE;
+                    ALTER TABLE delist_flatten_audit
+                        ADD COLUMN IF NOT EXISTS chunk_index INTEGER;
+                    ALTER TABLE delist_flatten_audit
+                        ADD COLUMN IF NOT EXISTS chunk_usdt DOUBLE PRECISION;
+                    ALTER TABLE delist_flatten_audit
+                        ADD COLUMN IF NOT EXISTS chunk_capped BOOLEAN;
                     CREATE INDEX IF NOT EXISTS delist_flatten_audit_requested_idx
                         ON delist_flatten_audit (requested_ms DESC);
                     CREATE TABLE IF NOT EXISTS exchange_symbol_snapshot_runs (
@@ -936,9 +971,13 @@ impl DelistStore {
         open_usdt: f64,
         hedge_usdt: f64,
         position_usdt: f64,
-        manual_threshold_usdt: f64,
+        chunk: Option<(i32, f64)>,
         command: Value,
     ) -> Result<Option<i64>> {
+        // The size threshold that once split auto/manual flattening is retired.
+        let manual_threshold_usdt = 0.0_f64;
+        let chunk_index = chunk.map(|(index, _)| index);
+        let chunk_usdt = chunk.map(|(_, usdt)| usdt);
         let requested_ms = chrono::Utc::now().timestamp_millis();
         let dedup_key = dedup_key.to_string();
         let trigger = trigger.to_string();
@@ -954,10 +993,10 @@ impl DelistStore {
                         requested_ms, dedup_key, trigger, account_slug, exchange,
                         symbol, delist_utc, deadline_ms, snapshot_ms, open_usdt,
                         hedge_usdt, position_usdt, manual_threshold_usdt, command,
-                        status, monitor_pending
+                        status, monitor_pending, chunk_index, chunk_usdt
                     ) VALUES (
                         $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12,
-                        $13, $14, 'running', TRUE
+                        $13, $14, 'running', TRUE, $15, $16
                     )
                     ON CONFLICT (dedup_key) DO NOTHING
                     RETURNING id
@@ -977,6 +1016,8 @@ impl DelistStore {
                         &position_usdt,
                         &manual_threshold_usdt,
                         &command,
+                        &chunk_index,
+                        &chunk_usdt,
                     ],
                 )
                 .await
@@ -995,6 +1036,7 @@ impl DelistStore {
         stdout: Option<&str>,
         stderr: Option<&str>,
         error: Option<&str>,
+        chunk_capped: Option<bool>,
     ) -> Result<()> {
         let completed_ms = chrono::Utc::now().timestamp_millis();
         let status = status.to_string();
@@ -1008,7 +1050,7 @@ impl DelistStore {
                     WITH finished AS (
                         UPDATE delist_flatten_audit
                         SET completed_ms = $2, status = $3, exit_code = $4,
-                            stdout = $5, stderr = $6, error = $7,
+                            stdout = $5, stderr = $6, error = $7, chunk_capped = $8,
                             monitor_pending = monitor_pending AND $3 <> 'success'
                         WHERE id = $1
                         RETURNING account_slug, symbol
@@ -1029,6 +1071,7 @@ impl DelistStore {
                         &stdout,
                         &stderr,
                         &error,
+                        &chunk_capped,
                     ],
                 )
                 .await
@@ -1048,7 +1091,8 @@ impl DelistStore {
                            account_slug, exchange, symbol, delist_utc, deadline_ms,
                            snapshot_ms, open_usdt, hedge_usdt, position_usdt,
                            manual_threshold_usdt, command, status, exit_code,
-                           stdout, stderr, error, notification_status
+                           stdout, stderr, error, notification_status,
+                           chunk_index, chunk_usdt, chunk_capped
                     FROM delist_flatten_audit
                     ORDER BY id DESC
                     LIMIT $1
@@ -1075,6 +1119,9 @@ impl DelistStore {
                     hedge_usdt: row.get(12),
                     position_usdt: row.get(13),
                     manual_threshold_usdt: row.get(14),
+                    chunk_index: row.get(22),
+                    chunk_usdt: row.get(23),
+                    chunk_capped: row.get(24),
                     command: row.get(15),
                     status: row.get(16),
                     exit_code: row.get(17),
@@ -1085,6 +1132,41 @@ impl DelistStore {
                 })
                 .collect();
             Ok((client, out))
+        })
+        .await
+    }
+
+    pub async fn latest_auto_flatten_progress(
+        &self,
+        account_slug: &str,
+        symbol: &str,
+        deadline_ms: i64,
+    ) -> Result<Option<FlattenChunkProgress>> {
+        let account_slug = account_slug.to_string();
+        let symbol = symbol.to_string();
+        self.run(move |client| async move {
+            let row = client
+                .query_opt(
+                    r#"
+                    SELECT chunk_index, status, chunk_capped
+                    FROM delist_flatten_audit
+                    WHERE trigger = 'auto' AND account_slug = $1 AND symbol = $2
+                      AND deadline_ms = $3
+                    ORDER BY id DESC
+                    LIMIT 1
+                    "#,
+                    &[&account_slug, &symbol, &deadline_ms],
+                )
+                .await
+                .context("query delist flatten progress failed")?;
+            Ok((
+                client,
+                row.map(|row| FlattenChunkProgress {
+                    chunk_index: row.get(0),
+                    status: row.get(1),
+                    chunk_capped: row.get(2),
+                }),
+            ))
         })
         .await
     }
@@ -1330,6 +1412,28 @@ fn sanitize_url(url: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn progressive_flatten_resumes_only_after_a_capped_success() {
+        let progress =
+            |index: Option<i32>, status: &str, capped: Option<bool>| FlattenChunkProgress {
+                chunk_index: index,
+                status: status.to_string(),
+                chunk_capped: capped,
+            };
+        assert_eq!(FlattenChunkProgress::next_chunk(None), Some(0));
+        let capped = progress(Some(4), "success", Some(true));
+        assert_eq!(FlattenChunkProgress::next_chunk(Some(&capped)), Some(5));
+        for done in [
+            progress(Some(4), "success", Some(false)),
+            progress(Some(4), "failed", Some(true)),
+            progress(Some(4), "running", None),
+            // Single-run audits from before progressive flattening.
+            progress(None, "success", None),
+        ] {
+            assert_eq!(FlattenChunkProgress::next_chunk(Some(&done)), None);
+        }
+    }
 
     #[test]
     fn latest_analysis_is_selected_per_exchange_including_failed_attempts() {

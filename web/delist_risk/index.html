@@ -567,8 +567,12 @@
         let state = item.disposition === 'manual' ? '需人工清仓' : '等待自动清仓';
         if (item.disposition === 'arb_close') state = '下架策略平仓';
         let action = item.disposition === 'manual';
+        const batch = Number.isInteger(audit.chunk_index) ? `第${audit.chunk_index + 1}批` : '';
         if (audit.status === 'running' || audit.status === 'notifying') {
-          state = audit.status === 'running' ? '清仓执行中' : '正在推送告警';
+          state = audit.status === 'running' ? `清仓执行中${batch ? `（${batch}）` : ''}` : '正在推送告警';
+          action = false;
+        } else if (audit.status === 'success' && audit.chunk_capped) {
+          state = `分批taker清仓中（已完成${batch}）`;
           action = false;
         } else if (audit.status === 'success') {
           state = '收口脚本已完成';

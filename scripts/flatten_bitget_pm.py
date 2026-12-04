@@ -27,6 +27,9 @@ Usage:
   python3 scripts/flatten_bitget_pm.py --symbol BTCUSDT
   python3 scripts/flatten_bitget_pm.py --symbols BTCUSDT,ETHUSDT
   python3 scripts/flatten_bitget_pm.py --symbols BTCUSDT --mode clear --execute
+  python3 scripts/flatten_bitget_pm.py --symbols BTCUSDT --mode clear --max-notional-usdt 200 --execute
+
+Last stdout line (plan reached): FLATTEN_CHUNK {json}; capped=true means run another chunk.
 """
 
 from __future__ import annotations
@@ -94,6 +97,8 @@ class SymbolPlan:
     buyback_skip_reason: Optional[str]
     selldown_amt: Decimal
     selldown_skip_reason: Optional[str]
+    capped: bool = False                 # any leg reduced by --max-notional-usdt
+    cap_note: Optional[str] = None
 
 
 @dataclass
@@ -401,6 +406,47 @@ def fetch_spot_marks(symbols: List[str]) -> Dict[str, Decimal]:
     return marks
 
 
+def _public_first_row(url: str) -> Optional[Dict[str, Any]]:
+    status, body = http_request(url, timeout=15)
+    if not (200 <= status < 300):
+        return None
+    try:
+        parsed = json.loads(body)
+    except json.JSONDecodeError:
+        return None
+    if str(parsed.get("code", "")) not in ("0", "00000"):
+        return None
+    data = parsed.get("data")
+    if isinstance(data, list):
+        data = data[0] if data else None
+    return data if isinstance(data, dict) else None
+
+
+def fetch_reference_price(symbol: str) -> Decimal:
+    """Fresh public reference price: spot last price, else futures mark price.
+
+    Exits non-zero if no finite positive price is available.
+    """
+    q = urllib.parse.quote(symbol)
+    candidates: List[Tuple[str, Any]] = []
+    row = _public_first_row(f"{BITGET_BASE}/api/v2/spot/market/tickers?symbol={q}")
+    if row is not None:
+        candidates.append(("spot lastPr", row.get("lastPr")))
+    row = _public_first_row(
+        f"{BITGET_BASE}/api/v2/mix/market/ticker?symbol={q}&productType=USDT-FUTURES"
+    )
+    if row is not None:
+        candidates.append(("futures markPrice", row.get("markPrice")))
+    for _label, raw in candidates:
+        price = decimal_or(raw)
+        if price.is_finite() and price > 0:
+            return price
+    sys.exit(
+        f"[ERROR] no finite positive reference price for {symbol} "
+        f"(tried spot last, futures mark: {candidates})"
+    )
+
+
 def fetch_assets(api_key, api_secret, passphrase) -> Dict[str, Tuple[Decimal, Decimal, Decimal]]:
     status, body = bitget_private(
         "GET", "/api/v3/account/assets", api_key, api_secret, passphrase,
@@ -625,6 +671,64 @@ def plan_symbol(state: SymbolState, mode: str) -> SymbolPlan:
     )
 
 
+def cap_leg(amount: Decimal, cap: Decimal, step: Decimal, minimum: Decimal) -> Decimal:
+    """Cap one order amount: floor(cap) to step, raise to `minimum` if below,
+    but never exceed the uncapped `amount`."""
+    capped = floor_to_step(cap, step)
+    if capped < minimum:
+        capped = minimum
+    capped = min(capped, amount)
+    # A remainder too small to be ordered later is taken in this chunk instead.
+    if amount - capped < max(minimum, step):
+        return amount
+    return capped
+
+
+def apply_notional_cap(plan: SymbolPlan, max_notional_usdt: Decimal, ref_price: Decimal) -> SymbolPlan:
+    """Limit every order-placing leg to ~max_notional_usdt (cap_base = max/ref_price).
+
+    Only legs that would actually place an order are touched, so dust skips are
+    preserved. Bitget USDT-FUTURES qty is already in base coin (no contract size).
+    """
+    spec = plan.state.spec
+    mark = plan.state.mark_price
+    cap_base = max_notional_usdt / ref_price
+    notes: List[str] = []
+
+    if plan.futures_qty > 0 and plan.futures_side and not plan.futures_skip_reason:
+        new_qty = cap_leg(plan.futures_qty, cap_base, spec.futures_qty_step, spec.futures_min_qty)
+        if new_qty < plan.futures_qty:
+            notes.append(f"futures {format_decimal(plan.futures_qty)}->{format_decimal(new_qty)}")
+            plan.futures_qty = new_qty
+            plan.capped = True
+
+    if plan.buyback_amt > 0 and not plan.buyback_skip_reason and mark > 0:
+        # Market BUY qty is quote coin: convert the base cap at the same price
+        # the uncapped buyback used.
+        new_amt = cap_leg(plan.buyback_amt, cap_base * mark, spec.spot_quote_step, spec.spot_min_amount)
+        if new_amt < plan.buyback_amt:
+            notes.append(f"buyback_quote {format_decimal(plan.buyback_amt)}->{format_decimal(new_amt)}")
+            plan.buyback_amt = new_amt
+            plan.capped = True
+
+    if plan.selldown_amt > 0 and not plan.selldown_skip_reason and mark > 0:
+        min_base = spec.spot_min_qty
+        if spec.spot_min_amount > 0:
+            min_base = max(min_base, ceil_to_step(spec.spot_min_amount / mark, spec.spot_qty_step))
+        new_amt = cap_leg(plan.selldown_amt, cap_base, spec.spot_qty_step, min_base)
+        if new_amt < plan.selldown_amt:
+            notes.append(f"selldown {format_decimal(plan.selldown_amt)}->{format_decimal(new_amt)}")
+            plan.selldown_amt = new_amt
+            plan.capped = True
+
+    plan.cap_note = (
+        f"max_notional={format_decimal(max_notional_usdt)} ref_price={format_decimal(ref_price)} "
+        f"cap_base={format_decimal(floor_to_step(cap_base, Decimal("0.00000001")))} "
+        + (f"capped[{', '.join(notes)}]" if notes else "uncapped")
+    )
+    return plan
+
+
 # -------------------- printing --------------------
 
 
@@ -649,6 +753,8 @@ def print_plan(env_name, mode, plans: List[SymbolPlan], execute: bool) -> None:
             notes.append(f"selldown_skip: {p.selldown_skip_reason}")
         if mode != "clear" and s.borrowed > 0:
             notes.append(f"borrowed={format_decimal(s.borrowed)} (metadata; SpotNet already includes it)")
+        if p.cap_note:
+            notes.append(f"cap: {p.cap_note}")
         print(
             f"{s.spec.symbol:<12} {s.spec.asset:<6} "
             f"{format_decimal(s.free):>14} "
@@ -699,6 +805,28 @@ def print_report(env_name, mode, results: List[SymbolResult]) -> int:
         )
     print("-" * len(header))
     return failures
+
+
+def print_chunk_line(
+    max_notional_usdt: Optional[Decimal],
+    plans: List[SymbolPlan],
+    ref_prices: Dict[str, Decimal],
+) -> None:
+    """Machine-readable last stdout line for the delist_risk_server chunk loop."""
+    symbols_out: Dict[str, Dict[str, Any]] = {}
+    for p in plans:
+        sym = p.state.spec.symbol
+        price = ref_prices.get(sym)
+        symbols_out[sym] = {
+            "price": float(price) if price is not None else None,
+            "capped": bool(p.capped),
+        }
+    payload = {
+        "max_notional_usdt": float(max_notional_usdt) if max_notional_usdt is not None else None,
+        "capped": any(v["capped"] for v in symbols_out.values()),
+        "symbols": symbols_out,
+    }
+    print("FLATTEN_CHUNK " + json.dumps(payload, separators=(",", ":")), flush=True)
 
 
 # -------------------- execution --------------------
@@ -799,7 +927,23 @@ def parse_args() -> argparse.Namespace:
                         help="Comma/space-separated symbol list (BTCUSDT,...); USDT-quoted only")
     parser.add_argument("--mode", choices=["align", "clear"], default="align")
     parser.add_argument("--execute", action="store_true")
-    return parser.parse_args()
+    parser.add_argument("--max-notional-usdt", type=parse_positive_decimal, default=None,
+                        help="clear mode only: cap each order to ~this USDT notional "
+                             "(progressive chunks; see FLATTEN_CHUNK last stdout line)")
+    args = parser.parse_args()
+    if args.max_notional_usdt is not None and args.mode != "clear":
+        parser.error("--max-notional-usdt is only allowed with --mode clear")
+    return args
+
+
+def parse_positive_decimal(raw: str) -> Decimal:
+    try:
+        value = Decimal(str(raw))
+    except (InvalidOperation, ValueError):
+        raise argparse.ArgumentTypeError(f"invalid decimal: {raw!r}")
+    if not value.is_finite() or value <= 0:
+        raise argparse.ArgumentTypeError(f"must be a finite value > 0, got {raw!r}")
+    return value
 
 
 def main() -> None:
@@ -813,6 +957,10 @@ def main() -> None:
     marks = fetch_spot_marks(symbols)
     balances = fetch_assets(api_key, api_secret, passphrase)
     positions = fetch_positions(symbols, api_key, api_secret, passphrase)
+    max_notional = args.max_notional_usdt
+    ref_prices: Dict[str, Decimal] = {}
+    if max_notional is not None:
+        ref_prices = {sym: fetch_reference_price(sym) for sym in symbols}
 
     plans: List[SymbolPlan] = []
     for sym in symbols:
@@ -823,11 +971,15 @@ def main() -> None:
             spec=spec, free=free, borrowed=borrowed, interest=interest,
             futures_position=pos, mark_price=marks.get(sym, ZERO),
         )
-        plans.append(plan_symbol(state, args.mode))
+        plan = plan_symbol(state, args.mode)
+        if max_notional is not None:
+            plan = apply_notional_cap(plan, max_notional, ref_prices[sym])
+        plans.append(plan)
 
     print_plan(env_name, args.mode, plans, args.execute)
     if not args.execute:
         print("\nDry-run. Pass --execute to actually run.")
+        print_chunk_line(max_notional, plans, ref_prices)
         return
 
     print("\n" + "=" * 60)
@@ -855,6 +1007,7 @@ def main() -> None:
             r.selldown = execute_selldown(p, api_key, api_secret, passphrase)
 
     failures = print_report(env_name, args.mode, list(results_by_symbol.values()))
+    print_chunk_line(max_notional, plans, ref_prices)
     if failures:
         sys.exit(1)
 

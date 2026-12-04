@@ -21,9 +21,17 @@ Behavior:
   - Binds all Bybit HTTP requests to local_ips[0] from ./trade_engine.toml.
   - Dry-run by default; --execute required.
 
+Progressive chunks (clear mode only):
+  --max-notional-usdt N caps every order (linear close, spot buyback, spot
+  selldown) at N USDT worth of base asset, priced from a fresh public ticker.
+  The last stdout line is always `FLATTEN_CHUNK {json}` once planning ran, so
+  a caller can decide whether another chunk is needed (capped=true).
+
 Usage:
   python3 scripts/flatten_bybit_pm.py --symbols BTCUSDT,ETHUSDT
   python3 scripts/flatten_bybit_pm.py --symbols BTCUSDT --mode clear --execute
+  python3 scripts/flatten_bybit_pm.py --symbols BTCUSDT --mode clear --execute \
+      --max-notional-usdt 200
 """
 
 from __future__ import annotations
@@ -71,6 +79,8 @@ class SymbolSpec:
     spot_min_qty: Decimal
     linear_qty_step: Decimal
     linear_min_qty: Decimal
+    spot_min_notional: Decimal = ZERO     # spot lotSizeFilter.minOrderAmt (USDT)
+    linear_min_notional: Decimal = ZERO   # linear lotSizeFilter.minNotionalValue (USDT)
 
 
 @dataclass
@@ -97,6 +107,11 @@ class SymbolPlan:
     buyback_skip_reason: Optional[str]
     selldown_amt: Decimal
     selldown_skip_reason: Optional[str]
+    cap_price: Optional[Decimal] = None   # reference price used for --max-notional-usdt
+    cap_base: Optional[Decimal] = None    # max_notional_usdt / cap_price
+    capped: bool = False                  # any leg reduced by the cap
+    buyback_capped: bool = False
+    cap_notes: List[str] = field(default_factory=list)
 
 
 @dataclass
@@ -380,20 +395,67 @@ def fetch_specs(symbols: List[str]) -> Dict[str, SymbolSpec]:
             spot_min_qty=decimal_or(sp_lot.get("minOrderQty"), "0"),
             linear_qty_step=decimal_or(ln_lot.get("qtyStep"), "1"),
             linear_min_qty=decimal_or(ln_lot.get("minOrderQty"), "0"),
+            spot_min_notional=decimal_or(sp_lot.get("minOrderAmt"), "0"),
+            linear_min_notional=decimal_or(ln_lot.get("minNotionalValue"), "0"),
         )
     return out
 
 
+def _ticker_price(category: str, sym: str, key: str) -> Optional[Decimal]:
+    status, body = http_request(
+        f"{BYBIT_BASE}/v5/market/tickers?category={category}&symbol={sym}",
+        timeout=15,
+    )
+    if not (200 <= status < 300):
+        sys.stderr.write(f"[WARN] tickers {category} {sym} status={status} body={body}\n")
+        return None
+    try:
+        parsed = json.loads(body)
+    except json.JSONDecodeError:
+        sys.stderr.write(f"[WARN] tickers {category} {sym}: non-json body={body}\n")
+        return None
+    if parsed.get("retCode") != 0:
+        sys.stderr.write(f"[WARN] tickers {category} {sym}: {body}\n")
+        return None
+    rows = parsed.get("result", {}).get("list", []) or []
+    if not rows:
+        return None
+    price = decimal_or(rows[0].get(key), "0")
+    if not price.is_finite() or price <= 0:
+        return None
+    return price
+
+
+def fetch_reference_price(sym: str) -> Decimal:
+    """Public price for notional capping: spot lastPrice, else linear markPrice."""
+    price = _ticker_price("spot", sym, "lastPrice")
+    if price is None:
+        price = _ticker_price("linear", sym, "markPrice")
+    if price is None or not price.is_finite() or price <= 0:
+        sys.exit(f"[ERROR] no finite positive reference price for {sym} (spot lastPrice / linear markPrice)")
+    return price
+
+
 def fetch_wallet(api_key, api_secret) -> Dict[str, Tuple[Decimal, Decimal, Decimal]]:
+    try:
+        return fetch_wallet_or_raise(api_key, api_secret)
+    except RuntimeError as exc:
+        sys.exit(f"[ERROR] {exc}")
+
+
+def fetch_wallet_or_raise(api_key, api_secret) -> Dict[str, Tuple[Decimal, Decimal, Decimal]]:
     status, body = bybit_private(
         "GET", "/v5/account/wallet-balance", api_key, api_secret,
         query={"accountType": "UNIFIED"},
     )
     if not (200 <= status < 300):
-        sys.exit(f"[ERROR] wallet-balance status={status} body={body}")
-    parsed = json.loads(body)
+        raise RuntimeError(f"wallet-balance status={status} body={body}")
+    try:
+        parsed = json.loads(body)
+    except json.JSONDecodeError as exc:
+        raise RuntimeError(f"wallet-balance non-json body={body}") from exc
     if parsed.get("retCode") != 0:
-        sys.exit(f"[ERROR] wallet-balance: {body}")
+        raise RuntimeError(f"wallet-balance: {body}")
     out: Dict[str, Tuple[Decimal, Decimal, Decimal]] = {}
     for account in parsed.get("result", {}).get("list", []) or []:
         for c in account.get("coin", []) or []:
@@ -524,6 +586,79 @@ def plan_symbol(state: SymbolState, mode: str) -> SymbolPlan:
     )
 
 
+def cap_leg_qty(amount: Decimal, cap_base: Decimal, step: Decimal, min_qty: Decimal,
+                min_notional: Decimal, price: Decimal) -> Tuple[Decimal, bool]:
+    """Cap one order to cap_base (rounded down to step); never below the leg's
+    minimum order size, never above the uncapped amount. Returns (qty, capped)."""
+    if amount <= 0:
+        return amount, False
+    capped_qty = floor_to_step(cap_base, step)
+    min_base = min_qty
+    if min_notional > 0:
+        min_base = max(min_base, min_notional / price)
+    min_base = ceil_to_step(min_base, step)
+    if capped_qty < min_base:
+        capped_qty = min_base
+    # A remainder too small to be ordered later is taken in this chunk instead.
+    if capped_qty >= amount or amount - capped_qty < min_base:
+        return amount, False
+    return capped_qty, True
+
+
+def apply_notional_cap(plan: SymbolPlan, max_notional: Decimal, price: Decimal) -> SymbolPlan:
+    """Cap every order-placing leg to max_notional USDT worth of base asset.
+    Repay (from existing balance) is not an order and is never capped."""
+    spec = plan.state.spec
+    cap_base = max_notional / price
+    plan.cap_price = price
+    plan.cap_base = cap_base
+
+    def leg(label, amount, step, min_qty, min_notional):
+        qty, capped = cap_leg_qty(amount, cap_base, step, min_qty, min_notional, price)
+        if capped:
+            plan.capped = True
+            plan.cap_notes.append(
+                f"{label} {format_decimal(amount)}->{format_decimal(qty)}"
+            )
+        return qty, capped
+
+    if plan.linear_side and not plan.linear_skip_reason:
+        plan.linear_qty, _ = leg(
+            "linear", plan.linear_qty, spec.linear_qty_step,
+            spec.linear_min_qty, spec.linear_min_notional,
+        )
+    if not plan.buyback_skip_reason:
+        plan.buyback_amt, plan.buyback_capped = leg(
+            "buyback", plan.buyback_amt, spec.spot_qty_step,
+            spec.spot_min_qty, spec.spot_min_notional,
+        )
+    if not plan.selldown_skip_reason:
+        plan.selldown_amt, _ = leg(
+            "selldown", plan.selldown_amt, spec.spot_qty_step,
+            spec.spot_min_qty, spec.spot_min_notional,
+        )
+    return plan
+
+
+def flatten_chunk_line(max_notional: Optional[Decimal], plans: List[SymbolPlan]) -> str:
+    payload = {
+        "max_notional_usdt": float(max_notional) if max_notional is not None else None,
+        "capped": any(p.capped for p in plans),
+        "symbols": {
+            p.state.spec.symbol: {
+                "price": float(p.cap_price) if p.cap_price is not None else None,
+                "capped": p.capped,
+            }
+            for p in plans
+        },
+    }
+    return "FLATTEN_CHUNK " + json.dumps(payload, separators=(",", ":"))
+
+
+def emit_flatten_chunk(max_notional: Optional[Decimal], plans: List[SymbolPlan]) -> None:
+    print(flatten_chunk_line(max_notional, plans), flush=True)
+
+
 # -------------------- printing --------------------
 
 
@@ -548,6 +683,16 @@ def print_plan(env_name, mode, plans: List[SymbolPlan], execute: bool) -> None:
             notes.append(f"selldown_skip: {p.selldown_skip_reason}")
         if mode != "clear" and p.borrow_after > 0:
             notes.append(f"leftover_borrow={format_decimal(p.borrow_after)}")
+        if p.cap_base is not None:
+            cap_note = (
+                f"cap: price={format_decimal(p.cap_price)} "
+                f"cap_base={format_decimal(p.cap_base.quantize(Decimal('1e-8'), rounding=ROUND_DOWN))}"
+            )
+            if p.cap_notes:
+                cap_note += " capped " + ", ".join(p.cap_notes)
+            else:
+                cap_note += " (not binding)"
+            notes.append(cap_note)
         print(
             f"{s.spec.symbol:<12} {s.spec.asset:<6} "
             f"{format_decimal(s.free):>14} "
@@ -701,6 +846,16 @@ def execute_selldown(plan: SymbolPlan, api_key, api_secret) -> PhaseOutcome:
 # -------------------- main --------------------
 
 
+def _decimal_arg(text: str) -> Decimal:
+    try:
+        value = Decimal(text)
+    except (InvalidOperation, ValueError):
+        raise argparse.ArgumentTypeError(f"invalid decimal: {text!r}")
+    if not value.is_finite():
+        raise argparse.ArgumentTypeError(f"must be finite: {text!r}")
+    return value
+
+
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description="Flatten Bybit UTA positions (repay + linear close + buyback/selldown)",
@@ -710,7 +865,53 @@ def parse_args() -> argparse.Namespace:
                         help="Comma-separated symbol list (BTCUSDT,...); USDT-quoted only")
     parser.add_argument("--mode", choices=["align", "clear"], default="align")
     parser.add_argument("--execute", action="store_true")
-    return parser.parse_args()
+    parser.add_argument("--max-notional-usdt", type=_decimal_arg, default=None,
+                        help="clear mode only: cap each order at this USDT notional "
+                             "(progressive chunks); price from public ticker")
+    args = parser.parse_args()
+    if args.max_notional_usdt is not None:
+        if args.max_notional_usdt <= 0:
+            parser.error("--max-notional-usdt must be > 0")
+        if args.mode != "clear":
+            parser.error("--max-notional-usdt is only allowed with --mode clear")
+    return args
+
+
+def execute_capped_buyback_and_repay(r: SymbolResult, api_key, api_secret) -> None:
+    """Capped buyback only covers part of the borrow: measure what was actually
+    bought (wallet delta, net of fees) and only repay if something is repayable."""
+    p = r.plan
+    asset = p.state.spec.asset
+    try:
+        pre = fetch_wallet_or_raise(api_key, api_secret)
+    except RuntimeError as exc:
+        r.buyback = PhaseOutcome(ok=False, err=f"pre-buyback wallet fetch failed: {exc}"[:200])
+        return
+    pre_wallet = pre.get(asset, (ZERO, ZERO, ZERO))[0]
+    r.buyback = execute_buyback(p, api_key, api_secret)
+    if not r.buyback.ok:
+        return
+    time.sleep(1.0)
+    try:
+        post = fetch_wallet_or_raise(api_key, api_secret)
+    except RuntimeError as exc:
+        r.post_buyback_repay = PhaseOutcome(
+            ok=False, err=f"post-buyback wallet fetch failed: {exc}"[:200],
+        )
+        return
+    post_wallet, post_borrow, _ = post.get(asset, (ZERO, ZERO, ZERO))
+    bought = post_wallet - pre_wallet
+    repayable = min(bought, post_borrow)
+    print(
+        f"  [capped] {asset} wallet {format_decimal(pre_wallet)}->{format_decimal(post_wallet)} "
+        f"bought_net={format_decimal(bought)} borrow={format_decimal(post_borrow)} "
+        f"repayable={format_decimal(max(repayable, ZERO))}"
+    )
+    if repayable <= 0:
+        print(f"  [skip] post-buyback repay {asset}: nothing repayable yet")
+        return
+    # no-convert-repay takes no amount: it repays at most what is available.
+    r.post_buyback_repay = submit_no_convert_repay(api_key, api_secret, asset)
 
 
 def main() -> None:
@@ -727,6 +928,10 @@ def main() -> None:
     )
 
     specs = fetch_specs(symbols)
+    prices: Dict[str, Decimal] = {}
+    if args.max_notional_usdt is not None:
+        for sym in symbols:
+            prices[sym] = fetch_reference_price(sym)
     balances = fetch_wallet(api_key, api_secret)
     positions = fetch_linear_positions(symbols, api_key, api_secret)
 
@@ -739,11 +944,15 @@ def main() -> None:
             spec=spec, free=free, borrowed=borrowed, interest=interest,
             linear_position=pos,
         )
-        plans.append(plan_symbol(state, args.mode))
+        plan = plan_symbol(state, args.mode)
+        if args.max_notional_usdt is not None:
+            apply_notional_cap(plan, args.max_notional_usdt, prices[sym])
+        plans.append(plan)
 
     print_plan(env_name, args.mode, plans, args.execute)
     if not args.execute:
         print("\nDry-run. Pass --execute to actually run.")
+        emit_flatten_chunk(args.max_notional_usdt, plans)
         return
 
     print("\n" + "=" * 60)
@@ -768,6 +977,9 @@ def main() -> None:
         print("\n--- Phase B: spot buyback + explicit post-buyback no-convert-repay ---")
         for p in plans:
             r = results_by_symbol[p.state.spec.symbol]
+            if p.buyback_capped:
+                execute_capped_buyback_and_repay(r, api_key, api_secret)
+                continue
             r.buyback = execute_buyback(p, api_key, api_secret)
             # Per memory: buyback updates walletBalance but borrowAmount/LTV/IM stay
             # unless we explicitly call no-convert-repay.
@@ -782,6 +994,7 @@ def main() -> None:
             r.selldown = execute_selldown(p, api_key, api_secret)
 
     failures = print_report(env_name, args.mode, list(results_by_symbol.values()))
+    emit_flatten_chunk(args.max_notional_usdt, plans)
     if failures:
         sys.exit(1)
 

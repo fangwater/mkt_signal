@@ -46,7 +46,7 @@ use mkt_signal::common::delist_dump::{
     POSITION_REMOVAL_THRESHOLD_USDT,
 };
 use mkt_signal::common::delist_flatten::{
-    audit_dedup_key, delist_deadline_in_window, flatten_candidates, FlattenCandidate,
+    audit_dedup_key, delist_deadline_in_window, flatten_candidates, FlattenCandidate, FlattenChunk,
     FlattenExecutor, FlattenRunOutput,
 };
 use mkt_signal::common::delist_prune::{
@@ -59,7 +59,9 @@ use mkt_signal::common::delist_risk::{
 };
 use mkt_signal::common::delist_schedule::{provider_for_venue, DelistScheduleQuery};
 use mkt_signal::common::delist_snapshot::SnapshotClient;
-use mkt_signal::common::delist_store::{DelistStore, FlattenExecutionAudit, StatusBook};
+use mkt_signal::common::delist_store::{
+    DelistStore, FlattenChunkProgress, FlattenExecutionAudit, StatusBook,
+};
 use mkt_signal::common::exchange_info::{fetch_listing_index, ListingIndex};
 use mkt_signal::common::gate_announcement::{
     fetch_market_snapshot, parse_ws_text, ping_frame, subscribe_frame, ANN_WS_URL,
@@ -208,13 +210,21 @@ struct Args {
     #[arg(long)]
     fr_notify_send_check: bool,
 
-    /// Clear small FR positions during the final delist window.
+    /// Clear FR positions in taker chunks during the final delist window.
     #[arg(long)]
     auto_flatten_position_risk: bool,
 
-    /// Maximum larger-leg notional for automatic script flattening.
-    #[arg(long, default_value_t = 1_000.0)]
-    flatten_manual_threshold_usdt: f64,
+    /// Approximate per-leg USDT notional of one automatic taker flatten chunk.
+    #[arg(long, default_value_t = 200.0)]
+    flatten_chunk_usdt: f64,
+
+    /// Pause between automatic taker flatten chunks.
+    #[arg(long, default_value_t = 30)]
+    flatten_chunk_interval_secs: u64,
+
+    /// Retired size split; accepted so existing launch commands still start.
+    #[arg(long, hide = true)]
+    flatten_manual_threshold_usdt: Option<f64>,
 
     /// Parent directory containing account deployment directories.
     #[arg(long, default_value = "/home/ubuntu")]
@@ -357,10 +367,10 @@ struct AppState {
     delist_dump_lease_secs: u64,
     position_risk_threshold_usdt: f64,
     position_snapshot_max_age_ms: i64,
-    flatten_manual_threshold_usdt: f64,
+    flatten_chunk_usdt: f64,
+    flatten_chunk_interval: Duration,
     flatten_executor: FlattenExecutor,
     flatten_inflight: Arc<AsyncMutex<BTreeSet<String>>>,
-    auto_flatten_worker: Arc<AsyncMutex<()>>,
     notification_client: Option<LocalNotificationClient>,
     flatten_api_token: Option<String>,
     snapshots: SnapshotClient,
@@ -523,9 +533,14 @@ async fn main() -> Result<()> {
     } else {
         info!("sg redis disabled (no --sg-redis / DELIST_SG_REDIS_URL)");
     }
-    if !args.flatten_manual_threshold_usdt.is_finite() || args.flatten_manual_threshold_usdt <= 0.0
-    {
-        anyhow::bail!("--flatten-manual-threshold-usdt must be finite and positive");
+    if !args.flatten_chunk_usdt.is_finite() || args.flatten_chunk_usdt <= 0.0 {
+        anyhow::bail!("--flatten-chunk-usdt must be finite and positive");
+    }
+    if let Some(threshold) = args.flatten_manual_threshold_usdt {
+        warn!(
+            "--flatten-manual-threshold-usdt={threshold} is retired and ignored; every final-window position flattens in {}U taker chunks",
+            args.flatten_chunk_usdt
+        );
     }
     let notification_client = match LocalNotificationClient::from_env() {
         Ok(client) => Some(client),
@@ -598,14 +613,14 @@ async fn main() -> Result<()> {
         position_risk_threshold_usdt: args.position_risk_threshold_usdt,
         position_snapshot_max_age_ms: (args.position_snapshot_max_age_secs as i64)
             .saturating_mul(1_000),
-        flatten_manual_threshold_usdt: args.flatten_manual_threshold_usdt,
+        flatten_chunk_usdt: args.flatten_chunk_usdt,
+        flatten_chunk_interval: Duration::from_secs(args.flatten_chunk_interval_secs),
         flatten_executor: FlattenExecutor::new(
             args.flatten_env_root.clone(),
             Duration::from_secs(args.flatten_timeout_secs.max(1)),
         )
         .with_sg_ssh_host(args.sg_flatten_ssh_host.clone())?,
         flatten_inflight: Arc::new(AsyncMutex::new(BTreeSet::new())),
-        auto_flatten_worker: Arc::new(AsyncMutex::new(())),
         notification_client,
         flatten_api_token,
         snapshots,
@@ -1187,7 +1202,7 @@ async fn main() -> Result<()> {
 
     let addr: SocketAddr = args.bind.parse().context("invalid --bind")?;
     info!(
-        "delist_risk_server listening at http://{addr} official={}s listings={}s announcements={}s nav_strategies={}s auto_remove_redis={} auto_dump_position_risk={} auto_flatten_position_risk={} position_scan={}s dump_threshold={}U flatten_window={}h manual_threshold={}U data_persistence={}s",
+        "delist_risk_server listening at http://{addr} official={}s listings={}s announcements={}s nav_strategies={}s auto_remove_redis={} auto_dump_position_risk={} auto_flatten_position_risk={} position_scan={}s dump_threshold={}U flatten_window={}h flatten_chunk={}U/{}s data_persistence={}s",
         args.official_interval_secs,
         args.listing_interval_secs,
         args.announcement_interval_secs,
@@ -1198,7 +1213,8 @@ async fn main() -> Result<()> {
         args.position_risk_interval_secs,
         args.position_risk_threshold_usdt,
         FLATTEN_WINDOW_MS / 3_600_000,
-        args.flatten_manual_threshold_usdt,
+        args.flatten_chunk_usdt,
+        args.flatten_chunk_interval_secs,
         args.data_persistence_secs,
     );
     axum::serve(
@@ -1778,7 +1794,8 @@ async fn query_flatten_candidates(State(state): State<AppState>) -> Response {
         "auto_flatten_position_risk": state.auto_flatten_position_risk,
         "window_ms": DELIST_DUMP_WINDOW_MS,
         "flatten_window_ms": FLATTEN_WINDOW_MS,
-        "manual_threshold_usdt": state.flatten_manual_threshold_usdt,
+        "flatten_chunk_usdt": state.flatten_chunk_usdt,
+        "flatten_chunk_interval_secs": state.flatten_chunk_interval.as_secs(),
         "position_closed_threshold_usdt": POSITION_CLOSED_THRESHOLD_USDT,
         "snapshot_errors": snapshot_errors,
         "dump_errors": dump_errors,
@@ -1962,8 +1979,16 @@ async fn manual_flatten(
             candidate.deadline_ms,
             Utc::now().timestamp_micros()
         );
-        execute_flatten_with_audit(&state, store, &candidate, &positioned, "manual", &dedup_key)
-            .await
+        execute_flatten_with_audit(
+            &state,
+            store,
+            &candidate,
+            &positioned,
+            "manual",
+            &dedup_key,
+            None,
+        )
+        .await
     }
     .await;
     state.flatten_inflight.lock().await.remove(&inflight_key);
@@ -2697,7 +2722,6 @@ async fn collect_flatten_candidates(
         &positioned,
         Utc::now().timestamp_millis(),
         DELIST_DUMP_WINDOW_MS,
-        state.flatten_manual_threshold_usdt,
     );
     Ok((candidates, snapshot_errors, positioned))
 }
@@ -2748,12 +2772,7 @@ async fn run_position_risk_scan(state: &AppState) {
     errors.extend(snapshot_errors);
     let now = Utc::now();
     let now_us = now.timestamp_micros();
-    let flatten = flatten_candidates(
-        &positioned,
-        now.timestamp_millis(),
-        DELIST_DUMP_WINDOW_MS,
-        state.flatten_manual_threshold_usdt,
-    );
+    let flatten = flatten_candidates(&positioned, now.timestamp_millis(), DELIST_DUMP_WINDOW_MS);
     let final_window: BTreeMap<_, _> = flatten
         .iter()
         .map(|candidate| {
@@ -2826,22 +2845,18 @@ async fn run_position_risk_scan(state: &AppState) {
             ready_to_flatten.push(((*final_candidate).clone(), candidate));
         }
     }
-    if !ready_to_flatten.is_empty() {
+    // Each delisting flattens in its own chunk loop; the in-flight set keeps
+    // later scans from starting a second loop for the same account and symbol.
+    for (candidate, positioned) in ready_to_flatten {
         let state = state.clone();
         let store = store.clone();
         tokio::spawn(async move {
-            let Ok(_guard) = state.auto_flatten_worker.try_lock() else {
-                return;
-            };
-            for (candidate, positioned) in ready_to_flatten {
-                if let Err(err) =
-                    auto_flatten_candidate(&state, &store, &candidate, &positioned).await
-                {
-                    warn!(
-                        "FR delist flatten account={} symbol={}: {err:#}",
-                        candidate.account_slug, candidate.symbol
-                    );
-                }
+            if let Err(err) = auto_flatten_candidate(&state, &store, &candidate, &positioned).await
+            {
+                warn!(
+                    "FR delist flatten account={} symbol={}: {err:#}",
+                    candidate.account_slug, candidate.symbol
+                );
             }
         });
     }
@@ -2883,9 +2898,21 @@ async fn script_flatten_requested(
 ) -> Result<bool> {
     let now_ms = Utc::now().timestamp_millis();
     let age_ms = now_ms.saturating_sub(positioned.snapshot_ms);
-    if !(1..=FLATTEN_WINDOW_MS).contains(&candidate.deadline_ms.saturating_sub(now_ms))
-        || age_ms.unsigned_abs() > state.position_snapshot_max_age_ms.max(0) as u64
-    {
+    if age_ms.unsigned_abs() > state.position_snapshot_max_age_ms.max(0) as u64 {
+        return Ok(false);
+    }
+    script_flatten_still_requested(state, candidate, positioned).await
+}
+
+/// The Redis request and deadline window, without the snapshot freshness that
+/// only gates the first chunk: every chunk script reads live exchange balances.
+async fn script_flatten_still_requested(
+    state: &AppState,
+    candidate: &FlattenCandidate,
+    positioned: &PositionDumpCandidate,
+) -> Result<bool> {
+    let now_ms = Utc::now().timestamp_millis();
+    if !(1..=FLATTEN_WINDOW_MS).contains(&candidate.deadline_ms.saturating_sub(now_ms)) {
         return Ok(false);
     }
     delist_script_requested(
@@ -2926,21 +2953,64 @@ async fn auto_flatten_candidate(
             return Ok(());
         }
     }
-    let result = async {
-        let dedup_key = audit_dedup_key(candidate, "auto");
-        match execute_flatten_with_audit(state, store, candidate, positioned, "auto", &dedup_key)
-            .await?
-        {
-            Some((_audit_id, output)) if !output.success => {
-                anyhow::bail!("automatic flatten script failed")
-            }
-            Some(_) => Ok(()),
-            None => Ok(()),
-        }
-    }
-    .await;
+    let result = run_flatten_chunks(state, store, candidate, positioned).await;
     state.flatten_inflight.lock().await.remove(&inflight_key);
     result
+}
+
+/// Progressive taker flatten: bounded chunks until the script reports that
+/// nothing was capped, a chunk fails, or the request/deadline lapses.
+async fn run_flatten_chunks(
+    state: &AppState,
+    store: &DelistStore,
+    candidate: &FlattenCandidate,
+    positioned: &PositionDumpCandidate,
+) -> Result<()> {
+    let progress = store
+        .latest_auto_flatten_progress(
+            &candidate.account_slug,
+            &candidate.symbol,
+            candidate.deadline_ms,
+        )
+        .await?;
+    let Some(mut index) = FlattenChunkProgress::next_chunk(progress.as_ref()) else {
+        return Ok(());
+    };
+    loop {
+        if index > 0 && !script_flatten_still_requested(state, candidate, positioned).await? {
+            info!(
+                "delist flatten chunks stopped account={} symbol={} next_chunk={index}: request or deadline lapsed",
+                candidate.account_slug, candidate.symbol
+            );
+            return Ok(());
+        }
+        let chunk = FlattenChunk {
+            index,
+            max_notional_usdt: state.flatten_chunk_usdt,
+        };
+        let dedup_key = format!("{}:chunk{index}", audit_dedup_key(candidate, "auto"));
+        let Some((_audit_id, output)) = execute_flatten_with_audit(
+            state,
+            store,
+            candidate,
+            positioned,
+            "auto",
+            &dedup_key,
+            Some(chunk),
+        )
+        .await?
+        else {
+            return Ok(());
+        };
+        if !output.success {
+            anyhow::bail!("automatic flatten chunk {index} failed");
+        }
+        if output.chunk_capped != Some(true) {
+            return Ok(());
+        }
+        index = index.saturating_add(1);
+        time::sleep(state.flatten_chunk_interval).await;
+    }
 }
 
 async fn execute_flatten_with_audit(
@@ -2950,12 +3020,19 @@ async fn execute_flatten_with_audit(
     positioned: &PositionDumpCandidate,
     trigger: &str,
     dedup_key: &str,
+    chunk: Option<FlattenChunk>,
 ) -> Result<Option<(i64, FlattenRunOutput)>> {
-    if !script_flatten_requested(state, candidate, positioned).await? {
+    let requested = if chunk.is_some_and(|chunk| chunk.index > 0) {
+        script_flatten_still_requested(state, candidate, positioned).await?
+    } else {
+        script_flatten_requested(state, candidate, positioned).await?
+    };
+    if !requested {
         anyhow::bail!("delist script flatten request is no longer current");
     }
     let account = current_flatten_account(state, candidate).await?;
-    let command = serde_json::to_value(state.flatten_executor.command(candidate, &account)?)?;
+    let command =
+        serde_json::to_value(state.flatten_executor.command(candidate, &account, chunk)?)?;
     let claimed = store
         .claim_flatten_execution(
             dedup_key,
@@ -2969,7 +3046,7 @@ async fn execute_flatten_with_audit(
             candidate.open_usdt,
             candidate.hedge_usdt,
             candidate.position_usdt,
-            candidate.manual_threshold_usdt,
+            chunk.map(|chunk| (chunk.index, chunk.max_notional_usdt)),
             command,
         )
         .await;
@@ -2979,31 +3056,56 @@ async fn execute_flatten_with_audit(
     if Utc::now().timestamp_millis() >= candidate.deadline_ms {
         let message = "delist deadline elapsed before script start";
         store
-            .finish_flatten_execution(audit_id, "failed", None, None, None, Some(message))
+            .finish_flatten_execution(audit_id, "failed", None, None, None, Some(message), None)
             .await?;
         anyhow::bail!("{message}");
     }
+    let chunk_label = chunk
+        .map(|chunk| format!(" chunk={} cap={}U", chunk.index, chunk.max_notional_usdt))
+        .unwrap_or_default();
     info!(
-        "delist flatten started audit_id={} trigger={} account={} symbol={} position={}U",
-        audit_id, trigger, candidate.account_slug, candidate.symbol, candidate.position_usdt
+        "delist flatten started audit_id={} trigger={} account={} symbol={} position={}U{}",
+        audit_id,
+        trigger,
+        candidate.account_slug,
+        candidate.symbol,
+        candidate.position_usdt,
+        chunk_label
     );
-    let output = match state.flatten_executor.run(candidate, &account).await {
+    let mut output = match state.flatten_executor.run(candidate, &account, chunk).await {
         Ok(output) => output,
         Err(err) => {
             let message = format!("{err:#}");
             store
-                .finish_flatten_execution(audit_id, "failed", None, None, None, Some(&message))
+                .finish_flatten_execution(
+                    audit_id,
+                    "failed",
+                    None,
+                    None,
+                    None,
+                    Some(&message),
+                    None,
+                )
                 .await?;
             return Err(err);
         }
     };
+    // A chunk that cannot say whether position remains must not end the run quietly.
+    let missing_report = chunk.is_some() && output.success && output.chunk_capped.is_none();
+    if missing_report {
+        output.success = false;
+    }
     let status = if output.success { "success" } else { "failed" };
     let error = (!output.success).then(|| {
-        format!(
-            "flatten script exited with code {:?}: {}",
-            output.exit_code,
-            output.stderr.lines().next().unwrap_or("no stderr")
-        )
+        if missing_report {
+            "flatten chunk script printed no FLATTEN_CHUNK report".to_string()
+        } else {
+            format!(
+                "flatten script exited with code {:?}: {}",
+                output.exit_code,
+                output.stderr.lines().next().unwrap_or("no stderr")
+            )
+        }
     });
     store
         .finish_flatten_execution(
@@ -3013,21 +3115,47 @@ async fn execute_flatten_with_audit(
             Some(&output.stdout),
             Some(&output.stderr),
             error.as_deref(),
+            output.chunk_capped,
         )
         .await?;
     info!(
-        "delist flatten finished audit_id={} trigger={} account={} symbol={} status={}",
-        audit_id, trigger, candidate.account_slug, candidate.symbol, status
+        "delist flatten finished audit_id={} trigger={} account={} symbol={} status={}{} capped={:?}",
+        audit_id,
+        trigger,
+        candidate.account_slug,
+        candidate.symbol,
+        status,
+        chunk_label,
+        output.chunk_capped
     );
-    fr_event(
-        state,
-        "operation",
-        format!(
-            "[操作日志] 下架清仓脚本执行结果\n{} {} | 触发方式 {} | 脚本状态 {} | 审计 {}",
-            candidate.account_slug, candidate.symbol, trigger, status, audit_id
-        ),
-    )
-    .await;
+    // Intermediate chunks only log; the operation log reports the first chunk,
+    // the final chunk and any failure.
+    let intermediate = output.success
+        && output.chunk_capped == Some(true)
+        && chunk.is_some_and(|chunk| chunk.index > 0);
+    if !intermediate {
+        let progress = match chunk {
+            Some(chunk) if output.success && output.chunk_capped == Some(true) => format!(
+                " | 分批taker平仓开始，每批约{}U，间隔{}秒",
+                chunk.max_notional_usdt,
+                state.flatten_chunk_interval.as_secs()
+            ),
+            Some(chunk) if output.success => {
+                format!(" | 第{}批，分批taker平仓完成", chunk.index + 1)
+            }
+            Some(chunk) => format!(" | 第{}批失败，分批平仓停止", chunk.index + 1),
+            None => String::new(),
+        };
+        fr_event(
+            state,
+            "operation",
+            format!(
+                "[操作日志] 下架清仓脚本执行结果\n{} {} | 触发方式 {} | 脚本状态 {} | 审计 {}{}",
+                candidate.account_slug, candidate.symbol, trigger, status, audit_id, progress
+            ),
+        )
+        .await;
+    }
     Ok(Some((audit_id, output)))
 }
 
@@ -4161,10 +4289,10 @@ mod tests {
             delist_dump_lease_secs: 180,
             position_risk_threshold_usdt: 50.0,
             position_snapshot_max_age_ms: 120_000,
-            flatten_manual_threshold_usdt: 1000.0,
+            flatten_chunk_usdt: 200.0,
+            flatten_chunk_interval: Duration::from_secs(30),
             flatten_executor: FlattenExecutor::new(dir.clone(), Duration::from_secs(1)),
             flatten_inflight: Arc::new(AsyncMutex::new(BTreeSet::new())),
-            auto_flatten_worker: Arc::new(AsyncMutex::new(())),
             notification_client: None,
             flatten_api_token: None,
             snapshots: SnapshotClient::from_urls(BTreeMap::new()).unwrap(),

@@ -1,6 +1,11 @@
 # Delist Risk Server
 
-最后更新：2026-11-21 08:27 UTC（单腿下架平仓后自动移出名单）
+最后更新：2026-12-04（代码已改、尚未发布：最后 12 小时不分仓位大小，按每腿约 200U、
+间隔 30 秒分批 taker 收口；JP 上的 Bybit 改为本机执行清仓脚本）
+
+2026-12-04，gate_fr_arb02 PUNDIX 退市残仓（25,059 个现货，约 1,763U）按操作员要求用
+taker 卖出并移出 dump／UniMMR 平仓名单，Redis 原值备份在
+`~/gate_fr_arb02/run/pundix_cleanup_20261204/`。原因见“下架前 12 小时脚本收口”。
 
 2026-11-21 08:26 UTC，JP 发布 `arbmm 1b47ee26` 的 Delist。原自动移出要求账户所有 venue 的
 目录都已下架，FR／intra 账户只下架一条腿时（gate BGSC 合约下架、现货仍交易；bybit BILL
@@ -629,7 +634,7 @@ market-data and CTA processes retained their PIDs and affinities. Loopback and g
 The board includes a permanent, read-only FR exposure section. `/exposures`
 returns the cached report under the same login protection. Account discovery
 uses the current NAV catalog's `funding_rate` entries, including Gate arb04 and
-SG Bybit; directional CTA/Exec targets do not enter this check.
+Bybit (on JP since 2026-11-11); directional CTA/Exec targets do not enter this check.
 
 The default `/delist/` page is the FR daily board and initially selects funding-rate
 accounts. Its other filters retain access to intra-exchange and market-making
@@ -656,10 +661,11 @@ transport inventory; NAV remains the source of truth for active account coverage
 The same client serves exposure checks, positioned-delist scans, manual flatten
 prechecks and flat-position verification before Redis removal.
 
-JP accounts use their existing Viz listeners. SG Bybit uses the managed SSH
-forward `127.0.0.1:24141 -> sg:127.0.0.1:20141`, configured with
-`DELIST_SG_VIZ_TUNNEL_PORT=24141` and `DELIST_SG_VIZ_REMOTE_PORT=20141`; the
-existing Redis and web forwards remain available. No Viz port is opened publicly.
+All FR accounts, including Bybit since its 2026-11-11 move to JP, use their
+existing local Viz listeners (`bybit_fr_arb01` → `127.0.0.1:20141`). The former
+SG Bybit path used the managed SSH forward `127.0.0.1:24141 -> sg:127.0.0.1:20141`
+(`DELIST_SG_VIZ_TUNNEL_PORT=24141`, `DELIST_SG_VIZ_REMOTE_PORT=20141`); it is
+retained only as historical configuration. No Viz port is opened publicly.
 Browser entry points retain their Nginx/Delist session and per-account permissions.
 
 Set `DELIST_SNAPSHOT_TARGETS` (CLI `--snapshot-targets`) to override the mapping
@@ -1593,15 +1599,38 @@ both leg notionals, applied threshold, Redis key changes, and result.
 ### 下架前 12 小时脚本收口
 
 `DELIST_AUTO_FLATTEN_POSITION_RISK=1` 时，距下架 12 小时以内且两腿绝对
-名义金额的较大值在 1 至 1,000 USDT 之间（含边界），Delist 在名单中标记该币对
-进入脚本收口，并直接执行账户原有的 `--mode clear --execute` 脚本做 taker-taker。
+名义金额的较大值不低于 1 USDT（不设上限），Delist 在名单中标记该币对进入脚本
+收口，并以分批 taker 方式执行账户原有的
+`--mode clear --max-notional-usdt <N> --execute` 脚本。每批脚本重新读取交易所
+实时余额和持仓，每条腿的下单量上限约 N USDT（`DELIST_FLATTEN_CHUNK_USDT`，
+默认 200），按最新参考价换算并按交易所步长取整；剩余量小到无法再下单时并入
+本批。脚本最后一行输出 `FLATTEN_CHUNK {json}`，`capped=true` 表示仍有剩余，
+Delist 间隔 `DELIST_FLATTEN_CHUNK_INTERVAL_SECS`（默认 30 秒）后执行下一批，
+直到某批未被截断、某批失败、名单标记撤销或到达下架时间。缺少该行视为失败。
 `trade_signal` 读到标记后停止发该币对的新平仓信号，已发订单沿用原来的生命周期。
-超过 1,000 USDT 的仓位继续走策略平仓，达到门槛后由脚本收口。
 
-脚本的执行结果写入 PostgreSQL。脚本执行失败、超时或结果未写入时，monitor
-每分钟告警一次。同一账户和标的后续收口成功后结束告警，余额尾量仍在看板上显示。
-收口是否成功以交易所对应脚本的执行结果为准。失败的脚本不会自动重跑。
-`POST /flatten` 允许对已标记脚本收口的币对人工补做，仍须通过账户、标的、快照和操作口令校验。
+脚本在账户自己的目录中执行：JP 上的 Binance、Bitget、Gate 和 Bybit 均直接运行
+`<env>/scripts/flatten_<exchange>_pm.py`。Bybit FR 于 2026-11-11 迁到 JP
+（`bybit_fr_arb01` 的交易链、Redis 与 Viz 均在本机），但执行器此前只允许经
+`DELIST_SG_FLATTEN_SSH_HOST` 在 SG 执行 Bybit，而线上未配置该项，迁移后 Bybit
+的自动收口实际不可用；2026-12-04 改为 JP 本机执行。核对审计表，迁移后没有
+Bybit 收口请求，此缺口未被触发。SG SSH 路径保留为历史兼容。
+
+2026-12-04 起取消 1,000 USDT 的人工门槛。此前超过门槛的仓位只能继续挂单平仓，
+gate_fr_arb02 PUNDIX（约 2,354U）在流动性极差的现货上只成交 7,495 个，
+剩余 25,059 个现货在合约被交易所结算后成为裸多头。
+
+每一批的执行结果单独写入 PostgreSQL（`chunk_index`、`chunk_usdt`、
+`chunk_capped`）。服务重启后从最后一个已完成且被截断的批次继续；最后一批
+未截断、失败或仍在执行时不会自动续跑。脚本执行失败、超时或结果未写入时，
+monitor 每分钟告警一次。同一账户和标的后续收口成功后结束告警，余额尾量仍在
+看板上显示。收口是否成功以交易所对应脚本的执行结果为准。失败的批次不会自动重跑。
+操作日志只推送首批、最后一批和失败批次。
+`POST /flatten` 允许对已标记脚本收口的币对人工补做（一次性整笔 taker，不分批），
+仍须通过账户、标的、快照和操作口令校验；分批进行中时返回冲突。
+
+Gate 的回补买入改为带 2% 保护价的 IOC 限价单：Gate 现货市价买单按计价币数量
+下单，原脚本按基础币数量下市价买单会买错金额。
 
 `GET /flatten-candidates` 显示 24 小时窗口内有仓位的标的和最近执行审计。
 `position_statuses` 同时读取普通 dump 和下架 dump 名单。
@@ -2235,7 +2264,7 @@ Environment (see `config/delist_risk_server.env.example`):
 | `DELIST_SG_REDIS_URL` | Optional SG Redis over a local SSH tunnel; disabled in JP |
 | `DELIST_SG_REDIS_SSH_HOST` | SG SSH target; JP explicitly sets it empty |
 | `DELIST_SG_WEB_TUNNEL_PORT` | Optional SG web forward; disabled in JP |
-| `DELIST_SG_FLATTEN_SSH_HOST` | Optional SG Bybit FR flatten target; disabled in JP |
+| `DELIST_SG_FLATTEN_SSH_HOST` | Historical SG Bybit FR flatten target; unset since Bybit FR moved to JP on 2026-11-11, where it flattens with its local script |
 | `DELIST_ANNOUNCEMENT_INTERVAL_SECS` | default `86400` |
 | `DELIST_OFFICIAL_INTERVAL_SECS` | default `86400` |
 | `DELIST_LISTING_INTERVAL_SECS` | default `86400`; a separate catalog fetch runs at `00:00 UTC` |
@@ -2243,8 +2272,9 @@ Environment (see `config/delist_risk_server.env.example`):
 | `DELIST_NAV_STRATEGY_INTERVAL_SECS` | NAV account refresh interval, default `60` |
 | `DELIST_UNIMMR_LIST_INTERVAL_SECS` | FR `unimmr_close_symbols` empty-list watch, default `60` |
 | `DELIST_AUTO_REMOVE_REDIS` | `1` enables audited confirmed-delisting removal; default `0` |
-| `DELIST_AUTO_FLATTEN_POSITION_RISK` | `1` enables script flattening in the final 12 hours; default `0` |
-| `DELIST_FLATTEN_MANUAL_THRESHOLD_USDT` | maximum larger-leg notional for automatic script flattening, default `1000` |
+| `DELIST_AUTO_FLATTEN_POSITION_RISK` | `1` enables chunked taker script flattening in the final 12 hours; default `0` |
+| `DELIST_FLATTEN_CHUNK_USDT` | approximate per-leg USDT notional of one automatic flatten chunk, default `200` |
+| `DELIST_FLATTEN_CHUNK_INTERVAL_SECS` | pause between automatic flatten chunks, default `30` |
 | `DELIST_FLATTEN_ENV_ROOT` | account deployment parent, default `/home/ubuntu` |
 | `DELIST_FLATTEN_TIMEOUT_SECS` | one script timeout, default `300` |
 | `DELIST_FLATTEN_API_TOKEN` | required Bearer token for the manual page action |

@@ -56,6 +56,8 @@ PAPI_MARGIN_ORDER_PATH = "/papi/v1/margin/order"
 PAPI_ASSET_COLLECTION_PATH = "/papi/v1/asset-collection"
 SAPI_DUST_PATH = "/sapi/v1/asset/dust"
 FAPI_EXCHANGE_INFO_URL = f"{BINANCE_FAPI_BASE}/fapi/v1/exchangeInfo"
+SPOT_TICKER_PRICE_URL = f"{BINANCE_SAPI_BASE}/api/v3/ticker/price"
+FAPI_PREMIUM_INDEX_URL = f"{BINANCE_FAPI_BASE}/fapi/v1/premiumIndex"
 
 ENV_DIR_PATTERN = re.compile(r"^binance_fr_")
 ZERO = Decimal("0")
@@ -99,6 +101,11 @@ class SymbolPlan:
     selldown_skip_reason: Optional[str]
     dust_amt: Decimal
     dust_skip_reason: Optional[str]
+    # --max-notional-usdt chunking (None/False when the flag is absent)
+    ref_price: Optional[Decimal] = None
+    cap_base: Optional[Decimal] = None
+    capped: bool = False
+    cap_notes: List[str] = field(default_factory=list)
 
 
 @dataclass
@@ -380,6 +387,38 @@ def fetch_specs(symbols: List[str]) -> Dict[str, SymbolSpec]:
     return out
 
 
+def _try_public_price(url: str, key: str) -> Optional[Decimal]:
+    status, body = http_request(url)
+    if not (200 <= status < 300):
+        return None
+    try:
+        data = json.loads(body)
+    except json.JSONDecodeError:
+        return None
+    if not isinstance(data, dict):
+        return None
+    price = decimal_or(data.get(key))
+    if not price.is_finite() or price <= 0:
+        return None
+    return price
+
+
+def fetch_reference_price(symbol: str) -> Decimal:
+    """Fresh public reference price: spot last price, else UM mark price.
+
+    The spot lookup uses the same symbol string as the UM contract, so the
+    price unit always matches the UM/margin quantity unit (e.g. 1000PEPEUSDT
+    has no spot pair and falls through to the UM mark price per 1000PEPE).
+    """
+    query = urllib.parse.urlencode({"symbol": symbol})
+    price = _try_public_price(f"{SPOT_TICKER_PRICE_URL}?{query}", "price")
+    if price is None:
+        price = _try_public_price(f"{FAPI_PREMIUM_INDEX_URL}?{query}", "markPrice")
+    if price is None:
+        sys.exit(f"[ERROR] no valid reference price (spot ticker / UM mark) for {symbol}")
+    return price
+
+
 # -------------------- planning --------------------
 
 
@@ -493,6 +532,56 @@ def plan_symbol(state: SymbolState, mode: str) -> SymbolPlan:
     )
 
 
+def cap_leg_qty(qty: Decimal, cap_base: Decimal, spec: SymbolSpec, price: Decimal) -> Decimal:
+    """Cap one order quantity (base units) to cap_base, floored to step.
+
+    If the floored cap falls below the leg minimum (minQty, minNotional at the
+    reference price, one step), the minimum is used instead — never more than
+    the uncapped qty. qty <= 0 (skipped/dust legs) passes through unchanged.
+    """
+    if qty <= 0 or qty <= cap_base:
+        return qty
+    capped = floor_to_step(cap_base, spec.step_size)
+    leg_min = max(spec.min_qty, spec.step_size, ZERO)
+    if spec.min_notional > 0:
+        leg_min = max(leg_min, ceil_to_step(spec.min_notional / price, spec.step_size))
+    if capped < leg_min:
+        capped = leg_min
+    capped = min(capped, qty)
+    # A remainder too small to be ordered later is taken in this chunk instead.
+    if qty - capped < leg_min:
+        return qty
+    return capped
+
+
+def apply_notional_cap(plan: SymbolPlan, max_notional_usdt: Decimal, price: Decimal) -> SymbolPlan:
+    """Limit every order-placing leg to ~max_notional_usdt (clear mode only).
+
+    UM USDT-M quantities are base units (contract size 1), and the margin
+    buyback/selldown are base units too, so one cap_base applies to all legs.
+    Phase R repay (from existing balance) is not capped. Buyback uses
+    AUTO_BORROW_REPAY, so the exchange repays exactly the bought amount net of
+    fees (capped at the liability); there is no separate repay after it.
+    When any leg is capped the remaining balance is not dust yet, so Phase D
+    (asset-collection + dust->BNB) is deferred to the final, uncapped chunk.
+    """
+    spec = plan.state.spec
+    cap_base = max_notional_usdt / price
+    plan.ref_price = price
+    plan.cap_base = cap_base
+    for label, attr in (("um", "um_qty"), ("buyback", "buyback_amt"), ("selldown", "selldown_amt")):
+        qty = getattr(plan, attr)
+        new_qty = cap_leg_qty(qty, cap_base, spec, price)
+        if new_qty < qty:
+            setattr(plan, attr, new_qty)
+            plan.capped = True
+            plan.cap_notes.append(f"{label} {format_decimal(qty)}->{format_decimal(new_qty)}")
+    if plan.capped and plan.dust_amt > 0:
+        plan.dust_amt = ZERO
+        plan.dust_skip_reason = "deferred: capped chunk, remaining balance is not dust yet"
+    return plan
+
+
 # -------------------- printing --------------------
 
 
@@ -519,6 +608,13 @@ def print_plan(env_name: str, mode: str, plans: List[SymbolPlan], execute: bool)
             notes_parts.append(f"dust_skip: {p.dust_skip_reason}")
         if mode != "clear" and p.borrow_after > 0:
             notes_parts.append(f"leftover_borrow={format_decimal(p.borrow_after)}")
+        if p.cap_base is not None and p.ref_price is not None:
+            cap_desc = ", ".join(p.cap_notes) if p.cap_notes else "no leg reduced"
+            notes_parts.append(
+                f"cap: price={format_decimal(p.ref_price)} "
+                f"cap_base={format_decimal(p.cap_base.quantize(Decimal('1e-8'), rounding=ROUND_DOWN))} "
+                f"capped={str(p.capped).lower()} ({cap_desc})"
+            )
         notes = "; ".join(notes_parts)
         print(
             f"{s.spec.symbol:<12} {s.spec.asset:<6} "
@@ -577,6 +673,22 @@ def print_report(env_name: str, mode: str, results: List[SymbolResult]) -> int:
         )
     print("-" * len(header))
     return failures
+
+
+def print_flatten_chunk(max_notional_usdt: Optional[Decimal], plans: List[SymbolPlan]) -> None:
+    """Machine-readable chunk status; must be the very last stdout line."""
+    payload = {
+        "max_notional_usdt": float(max_notional_usdt) if max_notional_usdt is not None else None,
+        "capped": any(p.capped for p in plans),
+        "symbols": {
+            p.state.spec.symbol: {
+                "price": float(p.ref_price) if p.ref_price is not None else None,
+                "capped": p.capped,
+            }
+            for p in plans
+        },
+    }
+    print("FLATTEN_CHUNK " + json.dumps(payload, separators=(",", ":")), flush=True)
 
 
 # -------------------- execution --------------------
@@ -797,6 +909,16 @@ def execute_dust_batch(
 # -------------------- main --------------------
 
 
+def positive_decimal(raw: str) -> Decimal:
+    try:
+        value = Decimal(raw)
+    except (InvalidOperation, ValueError):
+        raise argparse.ArgumentTypeError(f"invalid decimal: {raw!r}")
+    if not value.is_finite() or value <= 0:
+        raise argparse.ArgumentTypeError(f"must be a finite number > 0, got {raw!r}")
+    return value
+
+
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description="Flatten Binance PM positions (repay + UM close + optional dust→BNB)",
@@ -818,7 +940,16 @@ def parse_args() -> argparse.Namespace:
         action="store_true",
         help="Actually submit requests; default is dry-run",
     )
-    return parser.parse_args()
+    parser.add_argument(
+        "--max-notional-usdt",
+        type=positive_decimal,
+        default=None,
+        help="clear mode only: cap each order leg to ~this USDT notional (progressive chunks)",
+    )
+    args = parser.parse_args()
+    if args.max_notional_usdt is not None and args.mode != "clear":
+        parser.error("--max-notional-usdt is only allowed with --mode clear")
+    return args
 
 
 def main() -> None:
@@ -832,6 +963,11 @@ def main() -> None:
     missing = [s for s in symbols if s not in specs]
     if missing:
         sys.exit(f"[ERROR] symbols not in fapi exchangeInfo: {missing}")
+
+    ref_prices: Dict[str, Decimal] = {}
+    if args.max_notional_usdt is not None:
+        for sym in symbols:
+            ref_prices[sym] = fetch_reference_price(sym)
 
     balances = fetch_balance(api_key, api_secret)
     positions = fetch_um_positions(symbols, api_key, api_secret)
@@ -848,12 +984,18 @@ def main() -> None:
             margin_interest=interest,
             um_position=pos,
         )
-        plans.append(plan_symbol(state, args.mode))
+        plan = plan_symbol(state, args.mode)
+        if args.max_notional_usdt is not None:
+            apply_notional_cap(plan, args.max_notional_usdt, ref_prices[sym])
+        plans.append(plan)
 
+    if args.max_notional_usdt is not None:
+        print(f"[info] max_notional_usdt={format_decimal(args.max_notional_usdt)} (chunked)")
     print_plan(env_name, args.mode, plans, args.execute)
 
     if not args.execute:
         print("\nDry-run. Pass --execute to actually run.")
+        print_flatten_chunk(args.max_notional_usdt, plans)
         return
 
     print("\n" + "=" * 60)
@@ -903,6 +1045,7 @@ def main() -> None:
         execute_dust_batch(plans, results_by_symbol, api_key, api_secret)
 
     failures = print_report(env_name, args.mode, list(results_by_symbol.values()))
+    print_flatten_chunk(args.max_notional_usdt, plans)
     if failures:
         sys.exit(1)
 

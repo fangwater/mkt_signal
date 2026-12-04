@@ -7,8 +7,10 @@ Four-phase pipeline per symbol (no dust convert):
   Phase R — explicit /unified/loans repay (per repo memory; order-level auto_repay
             does not retire historical borrow)
   Phase U — USDT futures MARKET align/close
-  Phase B — clear-mode only — spot BUY (account=unified) with auto_repay=true,
-            THEN explicit /unified/loans repay (still required per memory)
+  Phase B — clear-mode only — spot IOC limit BUY (account=unified) with
+            auto_repay=true, THEN explicit /unified/loans repay (still required
+            per memory). Gate market buys are sized in quote currency, so the
+            base-sized buyback uses an IOC limit with a protection price.
   Phase S — clear-mode only — spot SELL for USDT (available/free excess case)
 
 Modes:
@@ -20,10 +22,14 @@ Behavior:
   - CWD basename must match ^gate_fr_ or ^gate-intra-.
   - Auto-sources ./env.sh; GATE_API_KEY/SECRET — env.sh always wins.
   - Dry-run by default; --execute required.
+  - --max-notional-usdt N (clear mode only) caps every order this run at about
+    N USDT per leg. The last stdout line is always `FLATTEN_CHUNK {json}`;
+    `capped=true` means more position remains for a later run.
 
 Usage:
   python3 scripts/flatten_gate_pm.py --symbols BTCUSDT,ETHUSDT
   python3 scripts/flatten_gate_pm.py --symbols BTCUSDT --mode clear --execute
+  python3 scripts/flatten_gate_pm.py --symbols BTCUSDT --mode clear --max-notional-usdt 200 --execute
 """
 
 from __future__ import annotations
@@ -52,6 +58,8 @@ ENV_DIR_PATTERN = re.compile(r"^(gate_fr_|gate[-_]intra[-_])")
 AUTHORITATIVE_KEYS = ("GATE_API_KEY", "GATE_API_SECRET")
 ZERO = Decimal("0")
 GATE_SIZE_DECIMAL_HEADERS = {"X-Gate-Size-Decimal": "1"}
+# IOC buyback protection above the best ask; unfilled remainder is cancelled.
+BUYBACK_PROTECTION_RATIO = Decimal("0.02")
 
 
 @dataclass
@@ -63,6 +71,7 @@ class SymbolSpec:
     futures_contract_available: bool
     spot_amount_step: Decimal
     spot_min_base_amount: Decimal
+    spot_price_step: Decimal
     futures_contract_size: Decimal  # quanto_multiplier
     futures_step_contracts: Decimal
     futures_min_contracts: Decimal
@@ -93,6 +102,9 @@ class SymbolPlan:
     buyback_skip_reason: Optional[str]
     selldown_amt: Decimal
     selldown_skip_reason: Optional[str]
+    reference_price: Optional[Decimal] = None
+    buyback_limit_price: Optional[Decimal] = None
+    capped: bool = False
 
 
 @dataclass
@@ -321,6 +333,8 @@ def fetch_specs(symbols: List[str], *, allow_missing_futures: bool = False) -> D
         # Gate spot: amount_precision is base-asset decimal places. step = 10^-precision.
         amount_prec = int(decimal_or(sp.get("amount_precision"), "0"))
         spot_step = Decimal(10) ** -amount_prec if amount_prec > 0 else Decimal("1")
+        price_prec = int(decimal_or(sp.get("precision"), "0"))
+        price_step = Decimal(10) ** -price_prec if price_prec > 0 else Decimal("1")
         futures_min_contracts = decimal_or(fu.get("order_size_min"), "0") if fu else ZERO
         futures_step_contracts = decimal_or(fu.get("order_size_step"), "0") if fu else Decimal("1")
         if fu and futures_step_contracts <= 0 and parse_bool(fu.get("enable_decimal")) and ZERO < futures_min_contracts < Decimal("1"):
@@ -335,6 +349,7 @@ def fetch_specs(symbols: List[str], *, allow_missing_futures: bool = False) -> D
             futures_contract_available=fu is not None,
             spot_amount_step=spot_step,
             spot_min_base_amount=decimal_or(sp.get("min_base_amount"), "0"),
+            spot_price_step=price_step,
             futures_contract_size=decimal_or(fu.get("quanto_multiplier"), "1") if fu else Decimal("1"),
             futures_step_contracts=futures_step_contracts,
             futures_min_contracts=futures_min_contracts,
@@ -399,6 +414,90 @@ def fetch_futures_positions(specs: List[SymbolSpec], api_key, api_secret) -> Dic
         else:
             out[contract] = ZERO
     return out
+
+
+def fetch_reference_prices(specs: List[SymbolSpec]) -> Dict[str, Tuple[Decimal, Decimal]]:
+    """Public (reference, best_ask) per symbol: spot last, else futures mark."""
+    out: Dict[str, Tuple[Decimal, Decimal]] = {}
+    for spec in specs:
+        status, body = http_request(
+            f"{GATE_HOST}{GATE_PREFIX}/spot/tickers?currency_pair={spec.spot_pair}", timeout=15
+        )
+        ticker: Dict[str, Any] = {}
+        if 200 <= status < 300:
+            data = json.loads(body)
+            if isinstance(data, list) and data:
+                ticker = data[0]
+        last = decimal_or(ticker.get("last"), "0")
+        ask = decimal_or(ticker.get("lowest_ask"), "0")
+        if last <= 0 and spec.futures_contract_available:
+            status, body = http_request(
+                f"{GATE_HOST}{GATE_PREFIX}/futures/usdt/tickers?contract={spec.futures_contract}",
+                timeout=15,
+            )
+            if 200 <= status < 300:
+                data = json.loads(body)
+                if isinstance(data, list) and data:
+                    last = decimal_or(data[0].get("mark_price"), "0")
+        if not last.is_finite() or last <= 0:
+            sys.exit(f"[ERROR] no reference price for {spec.symbol}")
+        out[spec.symbol] = (last, ask if ask.is_finite() and ask > 0 else last)
+    return out
+
+
+def capped_amount(amount: Decimal, cap: Decimal, step: Decimal, minimum: Decimal) -> Decimal:
+    """Cap an order amount, rounding down but never below the venue minimum.
+
+    A remainder too small to be ordered later is taken in this chunk instead.
+    """
+    if amount <= cap:
+        return amount
+    capped = min(amount, max(floor_to_step(cap, step), minimum, step if step > 0 else ZERO))
+    if amount - capped < max(minimum, step if step > 0 else ZERO):
+        return amount
+    return capped
+
+
+def apply_chunk_cap(plan: SymbolPlan, max_notional_usdt: Decimal) -> None:
+    spec = plan.state.spec
+    price = plan.reference_price
+    if price is None or price <= 0:
+        sys.exit(f"[ERROR] chunk cap needs a reference price for {spec.symbol}")
+    cap_base = max_notional_usdt / price
+    if plan.futures_contracts > 0 and spec.futures_contract_size > 0:
+        capped = capped_amount(
+            plan.futures_contracts,
+            cap_base / spec.futures_contract_size,
+            spec.futures_step_contracts,
+            spec.futures_min_contracts,
+        )
+        plan.capped |= capped < plan.futures_contracts
+        plan.futures_contracts = capped
+    if plan.buyback_amt > 0:
+        capped = capped_amount(plan.buyback_amt, cap_base, spec.spot_amount_step, spec.spot_min_base_amount)
+        plan.capped |= capped < plan.buyback_amt
+        plan.buyback_amt = capped
+    if plan.selldown_amt > 0:
+        capped = capped_amount(plan.selldown_amt, cap_base, spec.spot_amount_step, spec.spot_min_base_amount)
+        plan.capped |= capped < plan.selldown_amt
+        plan.selldown_amt = capped
+
+
+def print_chunk_line(plans: List[SymbolPlan], max_notional_usdt: Optional[Decimal]) -> None:
+    payload = {
+        "max_notional_usdt": float(max_notional_usdt) if max_notional_usdt is not None else None,
+        "capped": any(p.capped for p in plans),
+        "symbols": {
+            p.state.spec.symbol: {
+                "price": float(p.reference_price)
+                if max_notional_usdt is not None and p.reference_price is not None
+                else None,
+                "capped": p.capped,
+            }
+            for p in plans
+        },
+    }
+    print("FLATTEN_CHUNK " + json.dumps(payload, separators=(",", ":")), flush=True)
 
 
 # -------------------- planning --------------------
@@ -518,6 +617,8 @@ def print_plan(env_name, mode, plans: List[SymbolPlan], execute: bool) -> None:
             notes.append(f"selldown_skip: {p.selldown_skip_reason}")
         if mode != "clear" and p.borrow_after > 0:
             notes.append(f"leftover_borrow={format_decimal(p.borrow_after)}")
+        if p.capped:
+            notes.append(f"chunk_capped@{format_decimal(p.reference_price)}")
         print(
             f"{s.spec.symbol:<12} {s.spec.asset:<6} "
             f"{format_decimal(s.available):>14} "
@@ -579,16 +680,16 @@ def print_report(env_name, mode, results: List[SymbolResult]) -> int:
 
 
 def submit_unified_repay(
-    api_key, api_secret, currency: str, amount: Decimal, *, idx: int
+    api_key, api_secret, currency: str, amount: Decimal, *, idx: int, repaid_all: bool = True
 ) -> PhaseOutcome:
     body = {
         "currency": currency,
         "amount": format_decimal(amount),
         "type": "repay",
-        "repaid_all": True,
+        "repaid_all": repaid_all,
         "text": f"t-repay{int(time.time() * 1000)}{idx:02d}",
     }
-    print(f"\n[repay] {currency} amount={format_decimal(amount)} repaid_all=true")
+    print(f"\n[repay] {currency} amount={format_decimal(amount)} repaid_all={str(repaid_all).lower()}")
     status, body_resp = gate_private("POST", "/unified/loans", api_key, api_secret, body=body)
     ok = 200 <= status < 300
     print(f"  [{'OK' if ok else 'ERR'}] status={status}")
@@ -637,17 +738,21 @@ def execute_buyback(plan: SymbolPlan, api_key, api_secret) -> PhaseOutcome:
         return PhaseOutcome(ok=None)
     pair = plan.state.spec.spot_pair
     amt = format_decimal(plan.buyback_amt)
+    if plan.buyback_limit_price is None or plan.buyback_limit_price <= 0:
+        return PhaseOutcome(ok=False, err="buyback protection price unavailable")
+    price = format_decimal(plan.buyback_limit_price)
     body = {
         "text": f"t-frbuy-{int(time.time() * 1000)}",
         "currency_pair": pair,
-        "type": "market",
+        "type": "limit",
         "side": "buy",
         "amount": amt,
+        "price": price,
         "time_in_force": "ioc",
         "account": "unified",
         "auto_repay": True,
     }
-    print(f"\n[buyback] {pair} buy amount={amt} (base) auto_repay=true")
+    print(f"\n[buyback] {pair} buy amount={amt} (base) ioc_limit={price} auto_repay=true")
     status, body_resp = gate_private("POST", "/spot/orders", api_key, api_secret, body=body)
     ok = 200 <= status < 300
     print(f"  [{'OK' if ok else 'ERR'}] status={status}")
@@ -689,7 +794,15 @@ def parse_args() -> argparse.Namespace:
                         help="Comma-separated symbol list (BTCUSDT,ETHUSDT); USDT-quoted only")
     parser.add_argument("--mode", choices=["align", "clear"], default="align")
     parser.add_argument("--execute", action="store_true")
-    return parser.parse_args()
+    parser.add_argument("--max-notional-usdt", type=Decimal, default=None,
+                        help="clear mode only: cap each leg's order this run at about N USDT")
+    args = parser.parse_args()
+    if args.max_notional_usdt is not None:
+        if not args.max_notional_usdt.is_finite() or args.max_notional_usdt <= 0:
+            parser.error("--max-notional-usdt must be > 0")
+        if args.mode != "clear":
+            parser.error("--max-notional-usdt requires --mode clear")
+    return args
 
 
 def main() -> None:
@@ -714,9 +827,22 @@ def main() -> None:
         )
         plans.append(plan_symbol(state, args.mode))
 
+    if args.mode == "clear":
+        prices = fetch_reference_prices([specs[sym] for sym in symbols])
+        for p in plans:
+            reference, ask = prices[p.state.spec.symbol]
+            p.reference_price = reference
+            if args.max_notional_usdt is not None:
+                apply_chunk_cap(p, args.max_notional_usdt)
+            if p.buyback_amt > 0:
+                p.buyback_limit_price = ceil_to_step(
+                    max(ask, reference) * (1 + BUYBACK_PROTECTION_RATIO), p.state.spec.spot_price_step
+                )
+
     print_plan(env_name, args.mode, plans, args.execute)
     if not args.execute:
         print("\nDry-run. Pass --execute to actually run.")
+        print_chunk_line(plans, args.max_notional_usdt)
         return
 
     print("\n" + "=" * 60)
@@ -745,6 +871,19 @@ def main() -> None:
             # Per repo memory: order-level auto_repay only covers own-order borrow;
             # historical borrow must be cleared with an explicit /unified/loans call.
             if r.buyback.ok and p.buyback_amt > 0:
+                if p.capped:
+                    # A capped (or partially filled IOC) buyback cannot cover the
+                    # whole loan; repay only what the account now holds.
+                    available, _, borrowed, _ = fetch_unified_balance(api_key, api_secret).get(
+                        p.state.spec.asset, (ZERO, ZERO, ZERO, ZERO)
+                    )
+                    target = min(available, borrowed)
+                    if target > 0:
+                        r.post_buyback_repay = submit_unified_repay(
+                            api_key, api_secret, p.state.spec.asset, target,
+                            idx=idx + 1000, repaid_all=False,
+                        )
+                    continue
                 # Repay full remaining borrow_after + interest
                 target = p.borrow_after + p.state.interest
                 if target > 0:
@@ -758,6 +897,7 @@ def main() -> None:
             r.selldown = execute_selldown(p, api_key, api_secret)
 
     failures = print_report(env_name, args.mode, list(results_by_symbol.values()))
+    print_chunk_line(plans, args.max_notional_usdt)
     if failures:
         sys.exit(1)
 
