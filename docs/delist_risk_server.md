@@ -8,6 +8,11 @@
 审计日志读取。NAV 中 host 为 `sg` 的账户现按不支持的主机处理（不读 Redis、不执行脚本）。
 所有账户（含 2026-11-11 迁来的 Bybit FR）均在 JP 本机读取 Redis、Viz 与执行清仓脚本。
 下方带日期的历史记录保留原文，其中的 SG 描述仅为当时状态。
+13:44 UTC 发布 `arbmm 66188527`：二进制 SHA-256 `95bc956fb77d5f51…`，PID 387542，CPU28，
+启动参数不再含任何 SG 项，分批收口参数不变，重启后扫描正常、无告警。线上
+`config/delist_risk_server.env` 删除 SG 注释及 `unset DELIST_SG_*`／`DELIST_SG_REDIS_SSH_HOST`
+设置，`env.sh` 注释同步。回退：`~/delist_risk_server/run/delist_remove_sg_20261204T134423Z/before/`。
+历史 SG 参数备份 `data/redis_backups/sg/`（最后写入 11-11）未删除。
 
 
 2026-12-04 13:14 UTC，JP 发布 `arbmm 617fa8b3` 的 Delist（含 `e790eae2` 单腿下架清理修复）。
