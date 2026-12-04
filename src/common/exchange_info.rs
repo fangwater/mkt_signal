@@ -51,6 +51,15 @@ impl ListingIndex {
             && self.books.get(venue).is_some_and(|book| !book.is_empty())
     }
 
+    pub(crate) fn has_delisted_status(&self, venue: &str, normalized_symbol: &str) -> bool {
+        self.has_venue(venue)
+            && self
+                .books
+                .get(venue)
+                .and_then(|book| book.get(normalized_symbol))
+                .is_some_and(|row| row.status.eq_ignore_ascii_case("delisted"))
+    }
+
     pub fn snapshot_rows(&self) -> Vec<ListingSnapshotRow> {
         self.books
             .iter()
@@ -264,11 +273,11 @@ pub async fn fetch_listing_index(client: &Client) -> (ListingIndex, Vec<(String,
         ),
         (
             "gate_futures_exchange_info",
-            fetch_gate_futures(client, &mut index, now_ms).await,
+            fetch_gate_futures(client, &mut index).await,
         ),
         (
             "gate_coin_futures_exchange_info",
-            fetch_gate_coin_futures(client, &mut index, now_ms).await,
+            fetch_gate_coin_futures(client, &mut index).await,
         ),
         (
             "bybit_spot_exchange_info",
@@ -583,8 +592,7 @@ async fn fetch_gate_spot(client: &Client, index: &mut ListingIndex, now_ms: i64)
     Ok(())
 }
 
-async fn fetch_gate_futures(client: &Client, index: &mut ListingIndex, now_ms: i64) -> Result<()> {
-    let _ = now_ms;
+async fn fetch_gate_futures(client: &Client, index: &mut ListingIndex) -> Result<()> {
     let body = get_text(
         client,
         "https://api.gateio.ws/api/v4/futures/usdt/contracts",
@@ -597,21 +605,12 @@ async fn fetch_gate_futures(client: &Client, index: &mut ListingIndex, now_ms: i
         bail!("Gate USDT futures returned an empty catalog");
     }
     for contract in contracts {
-        index.insert(
-            "gate-futures",
-            &contract.name,
-            row(&contract.status, contract.in_delisting),
-        );
+        index.insert("gate-futures", &contract.name, contract.listing_row());
     }
     Ok(())
 }
 
-async fn fetch_gate_coin_futures(
-    client: &Client,
-    index: &mut ListingIndex,
-    now_ms: i64,
-) -> Result<()> {
-    let _ = now_ms;
+async fn fetch_gate_coin_futures(client: &Client, index: &mut ListingIndex) -> Result<()> {
     let body = get_text(
         client,
         "https://api.gateio.ws/api/v4/futures/btc/contracts",
@@ -624,11 +623,7 @@ async fn fetch_gate_coin_futures(
         bail!("Gate BTC futures returned an empty catalog");
     }
     for contract in contracts {
-        index.insert(
-            "gate-coin-futures",
-            &contract.name,
-            row(&contract.status, contract.in_delisting),
-        );
+        index.insert("gate-coin-futures", &contract.name, contract.listing_row());
     }
     Ok(())
 }
@@ -729,9 +724,44 @@ struct GateFutures {
     in_delisting: bool,
 }
 
+impl GateFutures {
+    fn listing_row(&self) -> ListingRow {
+        // Gate can keep in_delisting=true after the contract reaches delisted.
+        let pending = self.in_delisting && !self.status.eq_ignore_ascii_case("delisted");
+        row(&self.status, pending)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gate_futures_terminal_status_takes_precedence_over_in_delisting() {
+        let contracts: Vec<GateFutures> = serde_json::from_value(serde_json::json!([
+            {"name":"CHR_USDT","status":"delisted","in_delisting":true},
+            {"name":"PTB_USDT","status":"delisting","in_delisting":true}
+        ]))
+        .unwrap();
+        let venue = "gate-futures";
+        let mut index = ListingIndex::default();
+        for contract in contracts {
+            index.insert(venue, &contract.name, contract.listing_row());
+        }
+        assert_eq!(
+            index.listing_for(venue, &["CHRUSDT".into()], &[]),
+            "delisted"
+        );
+        assert!(index.has_delisted_status(venue, "CHRUSDT"));
+        assert_eq!(
+            index.listing_for(venue, &["PTBUSDT".into()], &[]),
+            "pending"
+        );
+        assert!(!index.has_delisted_status(venue, "PTBUSDT"));
+        assert!(!index.has_delisted_status(venue, "MISSINGUSDT"));
+        index.merge_refresh(ListingIndex::default());
+        assert!(!index.has_delisted_status(venue, "CHRUSDT"));
+    }
 
     #[test]
     fn okx_catalog_market_mapping_status_and_failed_refresh() {

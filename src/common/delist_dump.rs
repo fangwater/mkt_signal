@@ -82,6 +82,7 @@ struct PositionRow {
     snapshot_ms: i64,
     open_usdt: f64,
     hedge_usdt: f64,
+    has_unpriced_position: bool,
 }
 
 pub async fn position_dump_candidates(
@@ -181,6 +182,7 @@ pub async fn position_dump_candidates(
                 snapshot_ms,
                 open_usdt: 0.0,
                 hedge_usdt: 0.0,
+                has_unpriced_position: false,
             });
             let impacted_position_usdt = actionable.iter().fold(0.0_f64, |max, event| {
                 let value = if event.venue.ends_with("-margin") {
@@ -239,7 +241,9 @@ pub async fn snapshot_symbol_is_flat(
     let Some(position) = positions.get(&symbol) else {
         return Ok(true);
     };
-    Ok(position.open_usdt.abs() < threshold_usdt && position.hedge_usdt.abs() < threshold_usdt)
+    Ok(!position.has_unpriced_position
+        && position.open_usdt.abs() < threshold_usdt
+        && position.hedge_usdt.abs() < threshold_usdt)
 }
 
 fn meets_position_threshold(position_usdt: f64, threshold_usdt: f64) -> bool {
@@ -315,12 +319,22 @@ fn positions_from_snapshot(
         if !open_usdt.is_finite() || !hedge_usdt.is_finite() {
             continue;
         }
+        let has_unpriced_position = [("open_qty", open_usdt), ("hedge_qty", hedge_usdt)]
+            .into_iter()
+            .any(|(key, usdt)| {
+                usdt == 0.0
+                    && row
+                        .get(key)
+                        .and_then(Value::as_f64)
+                        .is_some_and(|qty| qty != 0.0)
+            });
         positions.insert(
             format!("{asset}USDT"),
             PositionRow {
                 snapshot_ms,
                 open_usdt,
                 hedge_usdt,
+                has_unpriced_position,
             },
         );
     }
@@ -680,7 +694,10 @@ mod tests {
         let app = Router::new().route("/snapshot", get(move || async move {
             Json(serde_json::json!({"entries": [
                 {"namespace":"bybit_fr_arb01", "channel":"pre_trade_exposure",
-                    "entry":{"ts_ms":now_ms,"rows":[{"asset":"HFT","open_usdt":75.0,"hedge_usdt":-80.0}]}},
+                    "entry":{"ts_ms":now_ms,"rows":[
+                        {"asset":"HFT","open_usdt":75.0,"hedge_usdt":-80.0},
+                        {"asset":"UNPRICED","open_qty":1000.0,"open_usdt":0.0,"hedge_qty":0.0,"hedge_usdt":0.0}
+                    ]}},
                 {"namespace":"bybit_fr_stale", "channel":"pre_trade_exposure",
                     "entry":{"ts_ms":now_ms-300_000,"rows":[]}},
                 {"namespace":"bybit_fr_pending", "channel":"pre_trade_risk", "entry":{}}
@@ -756,6 +773,20 @@ mod tests {
             .any(|e| e.contains("pre_trade_exposure missing")));
         assert!(
             !snapshot_symbol_is_flat(&snapshots, "bybit_fr_arb01", "HFTUSDT", 120_000, 1.0)
+                .await
+                .unwrap()
+        );
+        assert!(!snapshot_symbol_is_flat(
+            &snapshots,
+            "bybit_fr_arb01",
+            "UNPRICEDUSDT",
+            120_000,
+            1.0
+        )
+        .await
+        .unwrap());
+        assert!(
+            snapshot_symbol_is_flat(&snapshots, "bybit_fr_arb01", "ABSENTUSDT", 120_000, 1.0)
                 .await
                 .unwrap()
         );

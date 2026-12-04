@@ -3451,8 +3451,8 @@ async fn prune_candidate(
                 .finish_redis_removal(audit_id, "success", None)
                 .await?;
             let scope = match candidate.scope {
-                RemovalScope::AllLists => "各腿均已下架，移出全部名单",
-                RemovalScope::CloseOnly => "单腿已下架，移出平仓名单",
+                RemovalScope::AllLists => "已确认下架，移出开仓及平仓名单",
+                RemovalScope::CloseOnly => "单腿下架，移出平仓名单",
             };
             fr_event(state, "operation", format!("[操作日志] 确认下架后移出策略名单\n{} {} | 审计 {}\n{scope}；该币对仓位已通过现有清空校验；已更新Redis名单。", candidate.account_slug, candidate.symbol, audit_id)).await;
             info!(

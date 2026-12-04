@@ -15,12 +15,10 @@ use crate::common::exchange_info::ListingIndex;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RemovalScope {
-    /// Every account venue's catalog dropped the symbol: remove it everywhere.
+    /// All venues are inactive, or a single leg's delist is confirmed by the exchange.
     AllLists,
-    /// Only one leg is gone (catalog removal, or a margin-only delist that a
-    /// spot catalog never shows). The pair can no longer be arbitraged, but a
-    /// catalog gap must not stop live trading, so a symbol still in any trade
-    /// list is retained; otherwise it leaves the close-only lists.
+    /// Single-leg evidence from a catalog gap or an uncorroborated notice.
+    /// Only remove close-only entries once the symbol has left the trade lists.
     CloseOnly,
 }
 
@@ -82,10 +80,9 @@ fn supports_removal(spec: &AccountSpec) -> bool {
         || (spec.kind == "funding_rate" && spec.exchange == "bybit")
 }
 
-/// Symbols whose delist is confirmed for an account. `risk` must include past
-/// events (`include_past`): a `delist` that has taken effect on one of the
-/// account's venues confirms that leg even when the venue's catalog still lists
-/// the symbol (Bybit margin delists, where the spot pair keeps trading).
+/// Symbols eligible for cleanup after a venue delist. `risk` must include past
+/// events (`include_past`) so a catalog gap can be checked against an effective
+/// delist notice for the same market.
 /// Position flatness is checked by the caller before any removal.
 pub fn confirmed_removal_candidates(
     accounts: &[AccountSpec],
@@ -102,7 +99,8 @@ pub fn confirmed_removal_candidates(
             continue;
         };
         let (keys, venues) = redis_keys(spec);
-        let effective_delists: BTreeSet<String> = risk
+        let mut effective_delists: BTreeMap<&str, BTreeSet<String>> = BTreeMap::new();
+        let effective_events = risk
             .exchanges
             .get(&spec.exchange)
             .into_iter()
@@ -111,22 +109,40 @@ pub fn confirmed_removal_candidates(
                 event.action == "delist"
                     && matches!(event.status.as_str(), "due" | "past")
                     && venues.contains(&event.venue)
-            })
-            .flat_map(|event| matched_symbols(event, symbols))
-            .collect();
+            });
+        for event in effective_events {
+            effective_delists
+                .entry(&event.venue)
+                .or_default()
+                .extend(matched_symbols(event, symbols));
+        }
         for symbol in symbols {
-            let catalog: Vec<String> = venues
+            let catalog: Vec<_> = venues
                 .iter()
-                .map(|venue| listings.listing_for(venue, std::slice::from_ref(symbol), &[]))
+                .map(|venue| {
+                    let listing = listings.listing_for(venue, std::slice::from_ref(symbol), &[]);
+                    (venue.as_str(), listing)
+                })
                 .collect();
             // An unavailable or expired catalog confirms nothing.
-            if catalog.iter().any(|listing| listing == "unknown") {
+            if catalog.iter().any(|(_, listing)| listing == "unknown") {
                 continue;
             }
-            let scope = if catalog.iter().all(|listing| listing == "delisted") {
+            let effective_on = |venue| {
+                effective_delists
+                    .get(venue)
+                    .is_some_and(|symbols| symbols.contains(symbol))
+            };
+            let confirmed_leg = catalog.iter().any(|(venue, listing)| {
+                listing == "delisted"
+                    && (listings.has_delisted_status(venue, symbol) || effective_on(*venue))
+            });
+            let scope = if confirmed_leg || catalog.iter().all(|(_, listing)| listing == "delisted")
+            {
                 RemovalScope::AllLists
-            } else if catalog.iter().any(|listing| listing == "delisted")
-                || effective_delists.contains(symbol)
+            } else if catalog
+                .iter()
+                .any(|(venue, listing)| listing == "delisted" || effective_on(*venue))
             {
                 RemovalScope::CloseOnly
             } else {
@@ -422,6 +438,56 @@ mod tests {
             candidates[0].venues,
             vec!["binance-margin", "binance-futures"]
         );
+    }
+
+    #[test]
+    fn effective_gate_futures_delist_clears_open_and_close_lists() {
+        let account = AccountSpec {
+            slug: "gate_fr_arb02".into(),
+            exchange: "gate".into(),
+            kind: "funding_rate".into(),
+            ..binance_intra_account()
+        };
+        let universes =
+            BTreeMap::from([(account.slug.clone(), Ok(BTreeSet::from(["CHRUSDT".into()])))]);
+        let mut listings = ListingIndex::default();
+        listings.insert_test("gate-margin", "CHRUSDT");
+        listings.insert_test("gate-futures", "BTCUSDT");
+        let accounts = [account];
+        let find =
+            |events| confirmed_removal_candidates(&accounts, &listings, &risk(events), &universes);
+
+        for events in [
+            vec![],
+            vec![("gate-futures", "delist", "upcoming", "CHR")],
+            vec![("gate-futures", "disable_open", "due", "CHR")],
+            vec![("gate-margin", "delist", "due", "CHR")],
+        ] {
+            let candidates = find(events);
+            assert_eq!(candidates.len(), 1);
+            assert_eq!(candidates[0].scope, RemovalScope::CloseOnly);
+        }
+
+        let candidates = find(vec![("gate-futures", "delist", "due", "CHR")]);
+        assert_eq!(candidates.len(), 1);
+        let candidate = &candidates[0];
+        assert_eq!(candidate.scope, RemovalScope::AllLists);
+        let rows = candidate.redis_keys.iter().map(|key| {
+            let raw = if key.contains(":fr_delist_dump_symbols:") {
+                r#"{"CHRUSDT":{},"BTCUSDT":{}}"#
+            } else {
+                r#"["CHRUSDT","BTCUSDT"]"#
+            };
+            (key, Some(raw.into()))
+        });
+        let RemovalPreparation::Plan(plan) = plan_removal(candidate, rows).unwrap() else {
+            panic!("confirmed delist should clear the symbol from all lists");
+        };
+        assert_eq!(plan.changes.len(), 6);
+        for mutation in plan.mutations {
+            assert!(mutation.replacement.contains("BTCUSDT"));
+            assert!(!mutation.replacement.contains("CHRUSDT"));
+        }
     }
 
     #[test]

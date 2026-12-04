@@ -1537,14 +1537,17 @@ repeat. Findings remain visible in `/accounts` and `/status` (source
 
 ### `GET /removal-candidates`
 
-Returns the Redis symbols eligible for automatic removal. A symbol is eligible
-only when every venue used by that account is `delisted` in one complete,
-successful Binance/Bitget/Gate/Bybit catalog refresh and a fresh account snapshot
-shows both FR legs below 1 USDT. A missing margin or futures leg keeps the
-symbol in dump while another account venue remains listed. Market-making
-accounts use their futures venue. Bybit automatic removal applies only to
-funding-rate accounts; Bybit intra/MM and CTA maps are excluded. The audit `venues`
-field records every venue that confirmed the removal.
+Returns Redis removal candidates from the current catalogs and delist notices.
+The automatic scan requires a complete, successful Binance/Bitget/Gate/Bybit
+catalog refresh and a fresh account snapshot with both legs below 1 USDT.
+A nonzero position with a zero valuation blocks removal.
+It removes a symbol from all lists when every account venue is delisted, or
+when one venue reports an explicit `delisted` status or has both a catalog
+delist and an effective delist notice for that same venue. For a single-leg
+catalog gap or an uncorroborated effective notice, the scan clears only the
+close lists after the symbol has left both open lists. Market-making accounts
+use their futures venue. Bybit automatic removal applies only to funding-rate
+accounts. The audit `venues` field records the account's market scope.
 
 ### `GET /removals`
 
