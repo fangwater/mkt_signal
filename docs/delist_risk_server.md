@@ -1,7 +1,19 @@
 # Delist Risk Server
 
-最后更新：2026-12-04（代码已改、尚未发布：最后 12 小时不分仓位大小，按每腿约 200U、
-间隔 30 秒分批 taker 收口；JP 上的 Bybit 改为本机执行清仓脚本）
+最后更新：2026-12-04 13:14 UTC（最后 12 小时分批 taker 收口；JP Bybit 本机收口）
+
+2026-12-04 13:14 UTC，JP 发布 `arbmm 617fa8b3` 的 Delist（含 `e790eae2` 单腿下架清理修复）。
+最后 12 小时内不再按 1,000U 分流：凡两腿较大值 ≥1U 的下架币对，都以每腿约 200U、间隔
+30 秒的 taker 分批收口（`DELIST_FLATTEN_CHUNK_USDT=200`、
+`DELIST_FLATTEN_CHUNK_INTERVAL_SECS=30`，已写入环境配置并移除旧门槛项）。二进制 SHA-256
+`ebdaa24842d14a84…`，新进程 PID 46945，CPU28；启动日志 `flatten_window=12h
+flatten_chunk=200U/30s`，审计表已增加 `chunk_index`/`chunk_usdt`/`chunk_capped`，
+发布时 `final_window=0`，没有中断进行中的收口。同时更新 14 个账户自己交易所的清仓脚本
+（binance_fr_arb01–04、bitget_fr_arb01–03、gate_fr_arb01–05、bybit_fr_arb01–02），
+发布前在各交易所真实账户 dry-run 核对了分批数量与 `FLATTEN_CHUNK` 输出，未下单。
+回退：`~/delist_risk_server/run/delist_chunk_flatten_20261204T131420Z/before/`
+（原二进制、启动脚本、页面、环境配置、pm2 描述与日志）及各账户
+`run/flatten_chunk_20261204/`（原脚本）。
 
 2026-12-04，gate_fr_arb02 PUNDIX 退市残仓（25,059 个现货，约 1,763U）按操作员要求用
 taker 卖出并移出 dump／UniMMR 平仓名单，Redis 原值备份在
