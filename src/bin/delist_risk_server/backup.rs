@@ -11,10 +11,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
-use std::process::Stdio;
 use std::time::Duration;
-use tokio::io::AsyncReadExt;
-use tokio::process::Command;
 
 pub enum Outcome {
     Created(PathBuf),
@@ -308,7 +305,6 @@ pub async fn backup_today(
     account: &AccountSpec,
     keep: usize,
     env_root: &Path,
-    sg_ssh_host: &str,
     preserve_for_upload: bool,
 ) -> Result<Outcome> {
     backup_snapshot(
@@ -318,7 +314,6 @@ pub async fn backup_today(
         account,
         keep,
         env_root,
-        sg_ssh_host,
         preserve_for_upload,
         false,
     )
@@ -332,7 +327,6 @@ pub async fn backup_manual(
     account: &AccountSpec,
     keep: usize,
     env_root: &Path,
-    sg_ssh_host: &str,
     preserve_for_upload: bool,
 ) -> Result<Outcome> {
     backup_snapshot(
@@ -342,7 +336,6 @@ pub async fn backup_manual(
         account,
         keep,
         env_root,
-        sg_ssh_host,
         preserve_for_upload,
         true,
     )
@@ -377,11 +370,10 @@ async fn backup_snapshot(
     account: &AccountSpec,
     keep: usize,
     env_root: &Path,
-    sg_ssh_host: &str,
     preserve_for_upload: bool,
     manual: bool,
 ) -> Result<Outcome> {
-    if !matches!(site, "jp" | "sg") || keep == 0 {
+    if site != "jp" || keep == 0 {
         bail!("invalid backup site or retention");
     }
     let keys = config_keys(account)?;
@@ -414,11 +406,7 @@ async fn backup_snapshot(
         tokio::time::timeout(Duration::from_secs(20), capture(site, url, account, &keys))
             .await
             .context("parameter Redis backup timed out")??;
-    let files = match site {
-        "jp" => capture_local_files(&env_root.join(&account.slug))?,
-        "sg" => capture_sg_files(sg_ssh_host, &account.slug).await?,
-        _ => unreachable!(),
-    };
+    let files = capture_local_files(&env_root.join(&account.slug))?;
     manifest.files = files
         .iter()
         .map(|file| FileEntry {
@@ -729,97 +717,6 @@ fn check_file_limits(files: &[CapturedFile]) -> Result<()> {
     Ok(())
 }
 
-async fn capture_sg_files(host: &str, env: &str) -> Result<Vec<CapturedFile>> {
-    if host.is_empty()
-        || host.starts_with('-')
-        || !host
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_' | b'@' | b':'))
-    {
-        bail!("invalid SG backup SSH host");
-    }
-    // env is validated by config_keys before interpolation; no config content is passed in argv.
-    let remote = format!("set -eu; cd \"$HOME/{env}\"; set -- env.sh; for f in trade_engine.toml 'trade engine.toml'; do if [ -f \"$f\" ] || [ -L \"$f\" ]; then set -- \"$@\" \"$f\"; fi; done; [ \"$#\" -gt 1 ]; [ -d config ]; exec tar --exclude='*.[bB][aA][kK]' --exclude='*.[bB][aA][kK].*' --exclude='*.[bB][kK]' --exclude='*.[bB][kK].*' --exclude='*.[bB][aA][cC][kK][uU][pP]' --exclude='*.[bB][aA][cC][kK][uU][pP].*' -cf - \"$@\" config");
-    let mut child = Command::new("ssh")
-        .args([
-            "-o",
-            "BatchMode=yes",
-            "-o",
-            "ConnectTimeout=10",
-            host,
-            &remote,
-        ])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .kill_on_drop(true)
-        .spawn()
-        .context("start SG configuration read")?;
-    let stdout = child
-        .stdout
-        .take()
-        .context("SG configuration stream unavailable")?;
-    let result = tokio::time::timeout(Duration::from_secs(60), async {
-        let mut data = Vec::new();
-        stdout
-            .take(MAX_ENV_SIZE + 4 * 1024 * 1024 + 1)
-            .read_to_end(&mut data)
-            .await?;
-        if data.len() as u64 > MAX_ENV_SIZE + 4 * 1024 * 1024 {
-            bail!("SG configuration stream exceeds backup limit");
-        }
-        let status = child
-            .wait()
-            .await
-            .context("wait for SG configuration read")?;
-        if !status.success() {
-            bail!("SG configuration read failed ({status})");
-        }
-        parse_remote_tar(&data)
-    })
-    .await
-    .context("SG configuration read timed out")?;
-    result
-}
-
-fn parse_remote_tar(data: &[u8]) -> Result<Vec<CapturedFile>> {
-    let mut tar = tar::Archive::new(data);
-    let mut files = Vec::new();
-    for entry in tar.entries().context("parse SG configuration stream")? {
-        let mut entry = entry?;
-        let kind = entry.header().entry_type();
-        let path = entry.path()?.into_owned();
-        if is_backup_path(&path) {
-            continue;
-        }
-        if kind.is_dir() {
-            continue;
-        }
-        if !kind.is_file() || entry.size() > MAX_FILE_SIZE {
-            bail!("SG configuration contains a symlink, unsupported file type, or oversized file");
-        }
-        let name = path
-            .to_str()
-            .context("SG configuration path is not UTF-8")?
-            .to_string();
-        if !valid_file_path(&name) {
-            bail!("invalid SG configuration file path");
-        }
-        let mode = entry.header().mode()? & 0o777;
-        let mut bytes = Vec::new();
-        entry.read_to_end(&mut bytes)?;
-        files.push(CapturedFile {
-            path: name,
-            mode,
-            bytes,
-        });
-        check_file_limits(&files)?;
-    }
-    files.sort_by(|a, b| a.path.cmp(&b.path));
-    check_files(&files)?;
-    Ok(files)
-}
-
 fn append(tar: &mut tar::Builder<GzEncoder<File>>, name: &str, bytes: &[u8]) -> Result<()> {
     let mut header = tar::Header::new_gnu();
     header.set_size(bytes.len() as u64);
@@ -952,7 +849,7 @@ pub fn archive_paths(root: &Path, site: &str, account: &AccountSpec) -> Result<V
     } else {
         config_keys(account)?;
     }
-    if !matches!(site, "jp" | "sg") {
+    if site != "jp" {
         bail!("invalid backup site");
     }
     let dir = root.join(site).join(&account.slug);
@@ -1172,7 +1069,7 @@ mod tests {
                 .unwrap();
         }
         let backups = root.join("backups");
-        let path = match backup_today(&backups, "jp", &url, &spec, 30, &env_root, "sg", false)
+        let path = match backup_today(&backups, "jp", &url, &spec, 30, &env_root, false)
             .await
             .unwrap()
         {
@@ -1233,13 +1130,13 @@ mod tests {
             .unwrap();
         assert_eq!(restored, "17");
         assert!(matches!(
-            backup_today(&backups, "jp", &url, &spec, 30, &env_root, "sg", false)
+            backup_today(&backups, "jp", &url, &spec, 30, &env_root, false)
                 .await
                 .unwrap(),
             Outcome::AlreadyExists
         ));
         assert!(matches!(
-            backup_manual(&backups, "jp", &url, &spec, 30, &env_root, "sg", false)
+            backup_manual(&backups, "jp", &url, &spec, 30, &env_root, false)
                 .await
                 .unwrap(),
             Outcome::Created(_)
@@ -1250,7 +1147,7 @@ mod tests {
             .await
             .unwrap();
         assert!(
-            backup_manual(&backups, "jp", &url, &spec, 30, &env_root, "sg", false)
+            backup_manual(&backups, "jp", &url, &spec, 30, &env_root, false)
                 .await
                 .is_err()
         );
@@ -1342,21 +1239,20 @@ mod tests {
             .await
             .unwrap();
         let backups = root.join("backups");
-        let first_path = match backup_today(&backups, "jp", &url, &first, 1, &env_root, "sg", false)
+        let first_path = match backup_today(&backups, "jp", &url, &first, 1, &env_root, false)
             .await
             .unwrap()
         {
             Outcome::Created(path) => path,
             Outcome::AlreadyExists => panic!("first archive already exists"),
         };
-        let second_path =
-            match backup_today(&backups, "jp", &url, &second, 1, &env_root, "sg", false)
-                .await
-                .unwrap()
-            {
-                Outcome::Created(path) => path,
-                Outcome::AlreadyExists => panic!("second archive already exists"),
-            };
+        let second_path = match backup_today(&backups, "jp", &url, &second, 1, &env_root, false)
+            .await
+            .unwrap()
+        {
+            Outcome::Created(path) => path,
+            Outcome::AlreadyExists => panic!("second archive already exists"),
+        };
         assert_ne!(first_path, second_path);
         assert_eq!(
             fs::metadata(&first_path).unwrap().permissions().mode() & 0o777,
@@ -1517,7 +1413,7 @@ mod tests {
             );
             fs::copy(&first_path, &prior).unwrap();
             assert!(matches!(
-                backup_today(&backups, "jp", &url, &first, 1, &env_root, "sg", true)
+                backup_today(&backups, "jp", &url, &first, 1, &env_root, true)
                     .await
                     .unwrap(),
                 Outcome::AlreadyExists
@@ -1564,14 +1460,13 @@ mod tests {
                 "ACCOUNT=updated\n",
             )
             .unwrap();
-            let manual =
-                match backup_manual(&backups, "jp", &url, &first, 30, &env_root, "sg", true)
-                    .await
-                    .unwrap()
-                {
-                    Outcome::Created(path) => path,
-                    Outcome::AlreadyExists => panic!("manual archive must be a new version"),
-                };
+            let manual = match backup_manual(&backups, "jp", &url, &first, 30, &env_root, true)
+                .await
+                .unwrap()
+            {
+                Outcome::Created(path) => path,
+                Outcome::AlreadyExists => panic!("manual archive must be a new version"),
+            };
             assert_ne!(manual, first_path);
             validate_for_account(&manual, "jp", &first).unwrap();
             let mut tar = tar::Archive::new(GzDecoder::new(File::open(&manual).unwrap()));
@@ -1612,7 +1507,7 @@ mod tests {
         }
         fs::write(&prior, b"old").unwrap();
         assert!(matches!(
-            backup_today(&backups, "jp", &url, &first, 1, &env_root, "sg", false)
+            backup_today(&backups, "jp", &url, &first, 1, &env_root, false)
                 .await
                 .unwrap(),
             Outcome::AlreadyExists
@@ -1647,7 +1542,7 @@ mod tests {
             .await
             .unwrap();
         assert!(
-            backup_today(&backups, "jp", &url, &third, 1, &env_root, "sg", false)
+            backup_today(&backups, "jp", &url, &third, 1, &env_root, false)
                 .await
                 .is_err()
         );
@@ -1660,47 +1555,12 @@ mod tests {
         assert!(capture_local_files(&env_root.join(&second.slug)).is_err());
         fs::write(&first_path, b"corrupted").unwrap();
         assert!(
-            backup_today(&backups, "jp", &url, &first, 1, &env_root, "sg", false)
+            backup_today(&backups, "jp", &url, &first, 1, &env_root, false)
                 .await
                 .is_err()
         );
         drop(restore);
         drop(server);
         fs::remove_dir_all(root).unwrap();
-    }
-
-    #[test]
-    fn sg_tar_accepts_complete_files_and_rejects_links() {
-        fn tar_stream(link: bool) -> Vec<u8> {
-            let mut builder = tar::Builder::new(Vec::new());
-            for (name, bytes) in [
-                ("env.sh", b"ENV=1\n".as_slice()),
-                ("trade_engine.toml", b"x=1\n".as_slice()),
-                ("config/viz.toml", b"port=1\n".as_slice()),
-                ("config/viz.toml.bak.20261101", b"old\n".as_slice()),
-            ] {
-                let mut h = tar::Header::new_gnu();
-                h.set_size(bytes.len() as u64);
-                h.set_mode(0o600);
-                h.set_cksum();
-                builder.append_data(&mut h, name, bytes).unwrap();
-            }
-            if link {
-                let mut h = tar::Header::new_gnu();
-                h.set_entry_type(tar::EntryType::Symlink);
-                h.set_size(0);
-                h.set_mode(0o777);
-                h.set_link_name("/etc/passwd").unwrap();
-                h.set_cksum();
-                builder.append_data(&mut h, "config/link", &[][..]).unwrap();
-            }
-            builder.into_inner().unwrap()
-        }
-        let files = parse_remote_tar(&tar_stream(false)).unwrap();
-        assert_eq!(files.len(), 3);
-        assert!(files
-            .iter()
-            .any(|f| f.path == "config/viz.toml" && f.bytes == b"port=1\n"));
-        assert!(parse_remote_tar(&tar_stream(true)).is_err());
     }
 }

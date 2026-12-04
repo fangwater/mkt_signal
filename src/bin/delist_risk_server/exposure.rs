@@ -770,7 +770,6 @@ pub async fn collect(
     specs: &[AccountSpec],
     settings: &Settings,
     jp_redis: &str,
-    sg_redis: Option<&str>,
 ) -> Vec<(String, Result<Sample>)> {
     let specs: Vec<_> = specs
         .iter()
@@ -785,7 +784,6 @@ pub async fn collect(
                 }
                 let url = match spec.site {
                     RedisSite::Jp => Some(jp_redis),
-                    RedisSite::Sg => sg_redis,
                     RedisSite::Unsupported => None,
                 };
                 let (snapshot, params) =
@@ -1718,7 +1716,7 @@ mod tests {
         cta.kind = "cta".into();
         let specs = vec![
             spec("gate_fr_arb04", RedisSite::Jp),
-            spec("bybit_fr_arb01", RedisSite::Sg),
+            spec("bybit_fr_arb01", RedisSite::Jp),
             spec("broken", RedisSite::Jp),
             spec("unsupported", RedisSite::Unsupported),
             cta,
@@ -1730,14 +1728,7 @@ mod tests {
                 .collect(),
         )
         .unwrap();
-        let results = collect(
-            &snapshots,
-            &specs,
-            &settings(),
-            "redis://127.0.0.1:1/0",
-            None,
-        )
-        .await;
+        let results = collect(&snapshots, &specs, &settings(), "redis://127.0.0.1:1/0").await;
         assert_eq!(results.len(), 4);
         assert_eq!(results.iter().filter(|(_, r)| r.is_ok()).count(), 2);
         let mut m = Monitor::new(settings());

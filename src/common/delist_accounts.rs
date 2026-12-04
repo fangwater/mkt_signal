@@ -26,7 +26,7 @@ const QUOTES: [&str; 7] = ["USDT", "USDC", "BUSD", "FDUSD", "BTC", "ETH", "BNB"]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RedisSite {
     Jp,
-    Sg,
+    /// Any other NAV host; the SG deployment was retired on 2026-12-04.
     Unsupported,
 }
 
@@ -106,16 +106,6 @@ pub struct AccountRiskView {
     pub config_url: Option<String>,
 }
 
-/// Public front base for SG-hosted envs; JP envs stay origin-relative.
-const SG_LINK_BASE: &str = "http://47.131.162.78:4191";
-
-fn link_base(site: RedisSite) -> &'static str {
-    match site {
-        RedisSite::Sg => SG_LINK_BASE,
-        _ => "",
-    }
-}
-
 fn kind_ns(kind: &str) -> Option<&'static str> {
     match kind {
         "funding_rate" => Some("fr"),
@@ -127,10 +117,10 @@ fn kind_ns(kind: &str) -> Option<&'static str> {
 }
 
 /// Entry points for one account env. The NAV `config_url` is authoritative
-/// (handles SG absolute URLs and nonstandard consoles like the CTA manager);
-/// when it is missing the standard `/{ns}/<env>` layout is derived.
+/// (handles nonstandard consoles like the CTA manager); when it is missing the
+/// standard origin-relative `/{ns}/<env>` layout is derived.
 pub fn env_urls(spec: &AccountSpec) -> (Option<String>, Option<String>) {
-    let base = link_base(spec.site);
+    let base = "";
     let mut config = (!spec.config_url.is_empty()).then(|| spec.config_url.clone());
     let mut viz = config
         .as_deref()
@@ -328,7 +318,6 @@ pub async fn fetch_nav_accounts(
         let host = strategy.host.trim().to_ascii_lowercase();
         let site = match host.as_str() {
             "local" | "jp" | "jp-meta-elvpn" => RedisSite::Jp,
-            "sg" => RedisSite::Sg,
             _ => RedisSite::Unsupported,
         };
         let exchange = match strategy.exchange.trim().to_ascii_lowercase().as_str() {
@@ -517,7 +506,6 @@ pub fn build_account_views_for_venues(
             .unwrap_or_else(|| redis_keys(spec).1);
         let host = match spec.site {
             RedisSite::Jp => "jp",
-            RedisSite::Sg => "sg",
             RedisSite::Unsupported => spec.host.as_str(),
         };
         let (redis_ok, redis_error, universe) = match universes.get(&spec.slug) {
@@ -671,28 +659,18 @@ pub async fn mget_strings(url: &str, keys: &[String]) -> Result<Vec<Option<Strin
 pub async fn load_universes(
     accounts: &[AccountSpec],
     jp_url: &str,
-    sg_url: Option<&str>,
 ) -> BTreeMap<String, Result<BTreeSet<String>, String>> {
     let mut jp_keys = Vec::new();
-    let mut sg_keys = Vec::new();
     let mut owners: Vec<(String, RedisSite, Vec<String>)> = Vec::new();
     for spec in accounts {
         let (keys, _venues) = redis_keys(spec);
-        match spec.site {
-            RedisSite::Jp => jp_keys.extend(keys.iter().cloned()),
-            RedisSite::Sg => sg_keys.extend(keys.iter().cloned()),
-            RedisSite::Unsupported => {}
+        if spec.site == RedisSite::Jp {
+            jp_keys.extend(keys.iter().cloned());
         }
         owners.push((spec.slug.clone(), spec.site, keys));
     }
     let jp = mget_strings(jp_url, &jp_keys).await;
-    let sg = match sg_url {
-        Some(url) if !url.trim().is_empty() => mget_strings(url, &sg_keys).await,
-        _ if sg_keys.is_empty() => Ok(Vec::new()),
-        _ => Err(anyhow::anyhow!("sg redis not configured")),
-    };
     let jp_map = to_map(&jp_keys, jp);
-    let sg_map = to_map(&sg_keys, sg);
     let mut out = BTreeMap::new();
     for (slug, site, keys) in owners {
         if keys.is_empty() {
@@ -701,7 +679,6 @@ pub async fn load_universes(
         }
         let source = match site {
             RedisSite::Jp => &jp_map,
-            RedisSite::Sg => &sg_map,
             RedisSite::Unsupported => {
                 out.insert(
                     slug,
@@ -745,34 +722,23 @@ pub async fn load_fr_symbol_list(
     accounts: &[AccountSpec],
     list: &str,
     jp_url: &str,
-    sg_url: Option<&str>,
 ) -> BTreeMap<String, Result<FrSymbolListState, String>> {
     let mut jp_keys = Vec::new();
-    let mut sg_keys = Vec::new();
     let mut owners: Vec<(String, RedisSite, String)> = Vec::new();
     for spec in accounts.iter().filter(|spec| spec.kind == "funding_rate") {
         let suffix = format!("{}-margin_{}-futures", spec.exchange, spec.exchange);
         let key = format!("{}:fr_{list}:{suffix}", spec.slug);
-        match spec.site {
-            RedisSite::Jp => jp_keys.push(key.clone()),
-            RedisSite::Sg => sg_keys.push(key.clone()),
-            RedisSite::Unsupported => {}
+        if spec.site == RedisSite::Jp {
+            jp_keys.push(key.clone());
         }
         owners.push((spec.slug.clone(), spec.site, key));
     }
     let jp = mget_strings(jp_url, &jp_keys).await;
-    let sg = match sg_url {
-        Some(url) if !url.trim().is_empty() => mget_strings(url, &sg_keys).await,
-        _ if sg_keys.is_empty() => Ok(Vec::new()),
-        _ => Err(anyhow::anyhow!("sg redis not configured")),
-    };
     let jp_map = to_map(&jp_keys, jp);
-    let sg_map = to_map(&sg_keys, sg);
     let mut out = BTreeMap::new();
     for (slug, site, key) in owners {
         let source = match site {
             RedisSite::Jp => &jp_map,
-            RedisSite::Sg => &sg_map,
             RedisSite::Unsupported => {
                 out.insert(
                     slug,
@@ -800,15 +766,13 @@ pub async fn load_fr_symbol_list(
 pub async fn load_fr_dump_symbols(
     accounts: &[AccountSpec],
     jp_url: &str,
-    sg_url: Option<&str>,
 ) -> BTreeMap<String, Result<BTreeSet<String>, String>> {
     let (ordinary, mut delist) = tokio::join!(
-        load_fr_symbol_list(accounts, "dump_symbols", jp_url, sg_url),
+        load_fr_symbol_list(accounts, "dump_symbols", jp_url),
         load_fr_symbol_list(
             accounts,
             signal_common::delist_close::DELIST_DUMP_LIST,
-            jp_url,
-            sg_url
+            jp_url
         ),
     );
     ordinary
@@ -1079,8 +1043,8 @@ mod tests {
             alias: "Bybit".into(),
             exchange: "bybit".into(),
             kind: "intra_exchange".into(),
-            host: "sg".into(),
-            site: RedisSite::Sg,
+            host: "local".into(),
+            site: RedisSite::Jp,
             config_url: String::new(),
         };
         let universe = BTreeMap::from([(
@@ -1255,7 +1219,8 @@ mod tests {
         assert_eq!(accounts[0].site, RedisSite::Jp);
         assert_eq!(accounts[1].alias, "OKX MM");
         assert_eq!(accounts[1].exchange, "okex");
-        assert_eq!(accounts[1].site, RedisSite::Sg);
+        // SG was retired; its hosts no longer map to a Redis site.
+        assert_eq!(accounts[1].site, RedisSite::Unsupported);
     }
 
     #[tokio::test]

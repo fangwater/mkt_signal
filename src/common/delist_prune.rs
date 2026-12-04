@@ -153,7 +153,6 @@ pub fn confirmed_removal_candidates(
                 exchange: spec.exchange.to_string(),
                 redis_site: match spec.site {
                     RedisSite::Jp => "jp",
-                    RedisSite::Sg => "sg",
                     RedisSite::Unsupported => continue,
                 }
                 .to_string(),
@@ -583,7 +582,7 @@ mod tests {
         account.slug = "bybit_fr_arb01".into();
         account.exchange = "bybit".into();
         account.kind = "funding_rate".into();
-        account.site = RedisSite::Sg;
+        account.site = RedisSite::Jp;
         let universes =
             BTreeMap::from([(account.slug.clone(), Ok(BTreeSet::from(["HEIUSDT".into()])))]);
         let mut listings = ListingIndex::default();
@@ -599,7 +598,7 @@ mod tests {
             confirmed_removal_candidates(&[account.clone()], &listings, &none, &universes);
         assert_eq!(candidates.len(), 1);
         assert_eq!(candidates[0].scope, RemovalScope::AllLists);
-        assert_eq!(candidates[0].redis_site, "sg");
+        assert_eq!(candidates[0].redis_site, "jp");
         assert_eq!(candidates[0].redis_keys.len(), 6);
         assert!(candidates[0]
             .redis_keys

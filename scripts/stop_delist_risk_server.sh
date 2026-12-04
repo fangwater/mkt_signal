@@ -17,9 +17,7 @@ if [[ -f "$CFG_FILE" ]]; then
 fi
 
 APP_NAME="${PM2_NAME:-delist_risk_server}"
-SG_TUNNEL_NAME="${DELIST_SG_REDIS_TUNNEL_NAME:-delist_sg_redis_tunnel}"
 
 echo "[INFO] stopping delist_risk_server app=${APP_NAME} namespace=${NAMESPACE}"
 npx pm2 delete "$APP_NAME" --namespace "$NAMESPACE" >/dev/null 2>&1 || true
-npx pm2 delete "$SG_TUNNEL_NAME" --namespace "$NAMESPACE" >/dev/null 2>&1 || true
 echo "[INFO] stopped"

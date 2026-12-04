@@ -105,7 +105,7 @@ pub async fn position_dump_candidates(
                     spec.exchange.as_str(),
                     "binance" | "bitget" | "gate" | "bybit"
                 )
-                && matches!(spec.site, RedisSite::Jp | RedisSite::Sg)
+                && spec.site == RedisSite::Jp
         })
         .filter_map(|spec| {
             let bucket = risk.exchanges.get(&spec.exchange)?;
@@ -202,7 +202,6 @@ pub async fn position_dump_candidates(
                 exchange: spec.exchange.to_string(),
                 redis_site: match spec.site {
                     RedisSite::Jp => "jp",
-                    RedisSite::Sg => "sg",
                     RedisSite::Unsupported => continue,
                 }
                 .to_string(),
@@ -742,8 +741,8 @@ mod tests {
                 alias: slug.into(),
                 exchange: "bybit".into(),
                 kind: "funding_rate".into(),
-                host: "sg".into(),
-                site: RedisSite::Sg,
+                host: "local".into(),
+                site: RedisSite::Jp,
                 config_url: String::new(),
             });
         let snapshots = SnapshotClient::from_urls(
@@ -764,7 +763,7 @@ mod tests {
         .await;
         assert_eq!(candidates.len(), 1);
         assert_eq!(candidates[0].account_slug, "bybit_fr_arb01");
-        assert_eq!(candidates[0].redis_site, "sg");
+        assert_eq!(candidates[0].redis_site, "jp");
         assert_eq!(candidates[0].impacted_position_usdt, 75.0);
         assert_eq!(errors.len(), 2);
         assert!(errors.iter().any(|e| e.contains("stale position snapshot")));

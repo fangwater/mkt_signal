@@ -234,10 +234,6 @@ struct Args {
     #[arg(long, default_value_t = 300)]
     flatten_timeout_secs: u64,
 
-    /// SSH alias used to run SG Bybit FR flatten in its own environment.
-    #[arg(long)]
-    sg_flatten_ssh_host: Option<String>,
-
     /// Explicit per-environment loopback Viz snapshot targets.
     #[arg(long, default_value = "config/delist_snapshot_targets.toml")]
     snapshot_targets: PathBuf,
@@ -282,10 +278,6 @@ struct Args {
     #[arg(long)]
     redis: Option<String>,
 
-    /// Optional Redis for sg-hosted books. Falls back to DELIST_SG_REDIS_URL.
-    #[arg(long)]
-    sg_redis: Option<String>,
-
     /// Directory for daily FR configuration archives.
     #[arg(long, default_value = "data/redis_backups")]
     redis_backup_dir: PathBuf,
@@ -297,10 +289,6 @@ struct Args {
     /// Parent directory containing JP FR environments.
     #[arg(long, default_value = "/home/ubuntu")]
     redis_backup_env_root: PathBuf,
-
-    /// SSH host for reading SG FR environment configuration.
-    #[arg(long, default_value = "sg")]
-    redis_backup_sg_ssh_host: String,
 
     /// Environment owning the shared cta-prep-binance-futures configuration.
     /// Defaults to <redis-backup-env-root>/cta-prep-binance-futures.
@@ -360,7 +348,6 @@ struct AppState {
     web_dir: PathBuf,
     default_days: i64,
     jp_redis: String,
-    sg_redis: Option<String>,
     auto_remove_redis: bool,
     auto_dump_position_risk: bool,
     auto_flatten_position_risk: bool,
@@ -391,7 +378,6 @@ struct ManualBackupSettings {
     mm_dir: PathBuf,
     cta_dir: PathBuf,
     env_root: PathBuf,
-    sg_ssh_host: String,
     keep: usize,
     fr_cos: Option<upload::UploadConfig>,
     mm_cos: Option<upload::UploadConfig>,
@@ -520,18 +506,8 @@ async fn main() -> Result<()> {
         .or_else(|| std::env::var("DELIST_REDIS_URL").ok())
         .filter(|url| !url.trim().is_empty())
         .unwrap_or_else(|| "redis://127.0.0.1:6379/0".to_string());
-    let sg_redis = args
-        .sg_redis
-        .clone()
-        .or_else(|| std::env::var("DELIST_SG_REDIS_URL").ok())
-        .filter(|url| !url.trim().is_empty());
     if args.redis_backup_keep == 0 {
         anyhow::bail!("--redis-backup-keep must be positive");
-    }
-    if sg_redis.is_some() {
-        info!("sg redis enabled for bybit books");
-    } else {
-        info!("sg redis disabled (no --sg-redis / DELIST_SG_REDIS_URL)");
     }
     if !args.flatten_chunk_usdt.is_finite() || args.flatten_chunk_usdt <= 0.0 {
         anyhow::bail!("--flatten-chunk-usdt must be finite and positive");
@@ -605,7 +581,6 @@ async fn main() -> Result<()> {
         web_dir: args.web_dir.clone(),
         default_days: args.days,
         jp_redis,
-        sg_redis,
         auto_remove_redis: args.auto_remove_redis,
         auto_dump_position_risk: args.auto_dump_position_risk,
         auto_flatten_position_risk: args.auto_flatten_position_risk,
@@ -618,8 +593,7 @@ async fn main() -> Result<()> {
         flatten_executor: FlattenExecutor::new(
             args.flatten_env_root.clone(),
             Duration::from_secs(args.flatten_timeout_secs.max(1)),
-        )
-        .with_sg_ssh_host(args.sg_flatten_ssh_host.clone())?,
+        ),
         flatten_inflight: Arc::new(AsyncMutex::new(BTreeSet::new())),
         notification_client,
         flatten_api_token,
@@ -654,7 +628,6 @@ async fn main() -> Result<()> {
             mm_dir: args.mm_backup_dir.clone(),
             cta_dir: args.cta_backup_dir.clone(),
             env_root: args.redis_backup_env_root.clone(),
-            sg_ssh_host: args.redis_backup_sg_ssh_host.clone(),
             keep: args.redis_backup_keep,
             fr_cos: args
                 .redis_backup_cos_target
@@ -688,7 +661,6 @@ async fn main() -> Result<()> {
         let backup_state = state.clone();
         let backup_dir = args.redis_backup_dir.clone();
         let env_root = args.redis_backup_env_root.clone();
-        let sg_ssh_host = args.redis_backup_sg_ssh_host.clone();
         let keep = args.redis_backup_keep;
         let cos = args
             .redis_backup_cos_target
@@ -751,9 +723,6 @@ async fn main() -> Result<()> {
                         mkt_signal::common::delist_accounts::RedisSite::Jp => {
                             Some(("jp", backup_state.jp_redis.as_str()))
                         }
-                        mkt_signal::common::delist_accounts::RedisSite::Sg => {
-                            backup_state.sg_redis.as_deref().map(|url| ("sg", url))
-                        }
                         mkt_signal::common::delist_accounts::RedisSite::Unsupported => None,
                     };
                     if completed.get(&id) != Some(&today) {
@@ -765,7 +734,6 @@ async fn main() -> Result<()> {
                                 account,
                                 keep,
                                 &env_root,
-                                &sg_ssh_host,
                                 cos.is_some(),
                             )
                             .await
@@ -1077,7 +1045,6 @@ async fn main() -> Result<()> {
     if let Some(notifications) = state.fr_notifications.clone() {
         tokio::spawn(notifications.run());
         tokio::spawn(parameter_changes::run(state.clone(), "jp"));
-        tokio::spawn(parameter_changes::run(state.clone(), "sg"));
     }
     if state.store.is_some() && state.notification_client.is_some() {
         let state = state.clone();
@@ -1106,7 +1073,6 @@ async fn main() -> Result<()> {
                 &specs,
                 &exposure_state.exposure_settings,
                 &exposure_state.jp_redis,
-                exposure_state.sg_redis.as_deref(),
             )
             .await;
             let current = exposure_catalog_current(&exposure_state).await;
@@ -1309,13 +1275,8 @@ async fn query_accounts(
     drop(book);
     let account_specs = state.accounts.read().await.clone();
     let (universes, unimmr_lists) = tokio::join!(
-        load_universes(&account_specs, &state.jp_redis, state.sg_redis.as_deref()),
-        load_fr_symbol_list(
-            &account_specs,
-            "unimmr_close_symbols",
-            &state.jp_redis,
-            state.sg_redis.as_deref()
-        )
+        load_universes(&account_specs, &state.jp_redis),
+        load_fr_symbol_list(&account_specs, "unimmr_close_symbols", &state.jp_redis)
     );
     let mut accounts = build_account_views(&account_specs, &risk, &listings, &universes);
     for account in &mut accounts {
@@ -1331,13 +1292,6 @@ async fn query_accounts(
         accounts
             .iter()
             .filter(|account| account.host == "jp")
-            .all(|account| account.redis_ok),
-    );
-    redis.insert(
-        "sg".to_string(),
-        accounts
-            .iter()
-            .filter(|account| account.host == "sg")
             .all(|account| account.redis_ok),
     );
     Json(AccountRiskResponse {
@@ -1405,9 +1359,6 @@ async fn manual_backup(
                 mkt_signal::common::delist_accounts::RedisSite::Jp => {
                     ("jp", Some(state.jp_redis.as_str()))
                 }
-                mkt_signal::common::delist_accounts::RedisSite::Sg => {
-                    ("sg", state.sg_redis.as_deref())
-                }
                 mkt_signal::common::delist_accounts::RedisSite::Unsupported => ("", None),
             };
             let Some(redis) = redis else {
@@ -1451,7 +1402,6 @@ async fn manual_backup(
                 &account,
                 state.backups.keep,
                 &state.backups.env_root,
-                &state.backups.sg_ssh_host,
                 true,
             )
             .await;
@@ -1611,7 +1561,7 @@ async fn manual_backup(
 async fn query_removal_candidates(State(state): State<AppState>) -> impl IntoResponse {
     let listings = state.listings.read().await.clone();
     let accounts = state.accounts.read().await.clone();
-    let universes = load_universes(&accounts, &state.jp_redis, state.sg_redis.as_deref()).await;
+    let universes = load_universes(&accounts, &state.jp_redis).await;
     let redis_errors = removal_universe_errors(&accounts, &universes);
     let risk = removal_events(&state).await;
     let candidates = confirmed_removal_candidates(&accounts, &listings, &risk, &universes);
@@ -1728,7 +1678,7 @@ async fn query_flatten_candidates(State(state): State<AppState>) -> Response {
     let accounts = state.accounts.read().await.clone();
     let (collected, dump_symbols) = tokio::join!(
         collect_flatten_candidates(&state, &accounts),
-        load_fr_dump_symbols(&accounts, &state.jp_redis, state.sg_redis.as_deref())
+        load_fr_dump_symbols(&accounts, &state.jp_redis)
     );
     let (items, snapshot_errors, positioned) = match collected {
         Ok(result) => result,
@@ -2743,13 +2693,7 @@ async fn run_position_risk_scan(state: &AppState) {
         return;
     }
     let accounts = state.accounts.read().await.clone();
-    let lists = load_fr_symbol_list(
-        &accounts,
-        "dump_symbols",
-        &state.jp_redis,
-        state.sg_redis.as_deref(),
-    )
-    .await;
+    let lists = load_fr_symbol_list(&accounts, "dump_symbols", &state.jp_redis).await;
     let mut errors = Vec::new();
     let ordinary_dump = lists
         .into_iter()
@@ -2883,10 +2827,6 @@ fn position_redis_url<'a>(
 ) -> Result<&'a str> {
     match candidate.redis_site.as_str() {
         "jp" => Ok(&state.jp_redis),
-        "sg" => state
-            .sg_redis
-            .as_deref()
-            .context("SG Redis is not configured"),
         site => anyhow::bail!("unsupported Redis site {site}"),
     }
 }
@@ -3251,13 +3191,7 @@ async fn run_unimmr_list_scan(state: &AppState, watch: &mut UnimmrListWatch) {
     {
         return;
     }
-    let lists = load_fr_symbol_list(
-        &accounts,
-        "unimmr_close_symbols",
-        &state.jp_redis,
-        state.sg_redis.as_deref(),
-    )
-    .await;
+    let lists = load_fr_symbol_list(&accounts, "unimmr_close_symbols", &state.jp_redis).await;
 
     let now = Instant::now();
     if let Some(notifier) = &state.fr_notifications {
@@ -3492,7 +3426,7 @@ async fn prune_confirmed_delists(state: &AppState) -> Result<usize> {
         .context("postgres is required before Redis auto-removal")?;
     let listings = state.listings.read().await.clone();
     let accounts = state.accounts.read().await.clone();
-    let universes = load_universes(&accounts, &state.jp_redis, state.sg_redis.as_deref()).await;
+    let universes = load_universes(&accounts, &state.jp_redis).await;
     let universe_errors = removal_universe_errors(&accounts, &universes);
     if !universe_errors.is_empty() {
         anyhow::bail!("Redis universe load failed: {}", universe_errors.join("; "));
@@ -3539,10 +3473,6 @@ async fn prune_candidate(
     }
     let redis_url = match candidate.redis_site.as_str() {
         "jp" => state.jp_redis.as_str(),
-        "sg" => state
-            .sg_redis
-            .as_deref()
-            .context("SG Redis is not configured")?,
         site => anyhow::bail!("unsupported Redis site {site}"),
     };
     let plan = match prepare_redis_removal(redis_url, candidate).await? {
@@ -4282,7 +4212,6 @@ mod tests {
             web_dir: dir.clone(),
             default_days: 30,
             jp_redis: String::new(),
-            sg_redis: None,
             auto_remove_redis: false,
             auto_dump_position_risk: false,
             auto_flatten_position_risk: false,
@@ -4313,7 +4242,6 @@ mod tests {
                 mm_dir: dir.clone(),
                 cta_dir: dir.clone(),
                 env_root: dir.clone(),
-                sg_ssh_host: "sg".into(),
                 keep: 30,
                 fr_cos: None,
                 mm_cos: None,

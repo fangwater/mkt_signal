@@ -86,31 +86,11 @@ fn chunk_capped(stdout: &str) -> Option<bool> {
 pub struct FlattenExecutor {
     env_root: PathBuf,
     timeout: Duration,
-    sg_ssh_host: Option<String>,
 }
 
 impl FlattenExecutor {
     pub fn new(env_root: PathBuf, timeout: Duration) -> Self {
-        Self {
-            env_root,
-            timeout,
-            sg_ssh_host: None,
-        }
-    }
-
-    pub fn with_sg_ssh_host(mut self, host: Option<String>) -> Result<Self> {
-        if let Some(host) = &host {
-            if host.is_empty()
-                || host.starts_with('-')
-                || !host
-                    .bytes()
-                    .all(|ch| ch.is_ascii_alphanumeric() || b".-_@".contains(&ch))
-            {
-                bail!("invalid SG flatten SSH host");
-            }
-        }
-        self.sg_ssh_host = host;
-        Ok(self)
+        Self { env_root, timeout }
     }
 
     pub fn maximum_wait(&self) -> Duration {
@@ -125,16 +105,14 @@ impl FlattenExecutor {
     ) -> Result<FlattenRunOutput> {
         let display = self.command(candidate, account, chunk)?;
         let mut command = Command::new(&display[0]);
-        if account.site == RedisSite::Jp {
-            let (cwd, script, _) = self.command_parts(candidate, account, chunk)?;
-            if !cwd.is_dir() {
-                bail!("flatten account directory is missing: {}", cwd.display());
-            }
-            if !script.is_file() {
-                bail!("flatten script is missing: {}", script.display());
-            }
-            command.current_dir(cwd);
+        let (cwd, script, _) = self.command_parts(candidate, account, chunk)?;
+        if !cwd.is_dir() {
+            bail!("flatten account directory is missing: {}", cwd.display());
         }
+        if !script.is_file() {
+            bail!("flatten script is missing: {}", script.display());
+        }
+        command.current_dir(cwd);
         command
             .args(&display[1..])
             .env_remove("BINANCE_API_KEY")
@@ -150,14 +128,7 @@ impl FlattenExecutor {
             .env("PYTHONUNBUFFERED", "1")
             .kill_on_drop(true);
 
-        // The remote timeout also terminates the Python process if SSH disconnects.
-        // Allow SSH connection setup and timeout's TERM/KILL grace locally.
-        let wait = if account.site == RedisSite::Sg {
-            self.maximum_wait()
-        } else {
-            self.timeout
-        };
-        let output = time::timeout(wait, command.output())
+        let output = time::timeout(self.timeout, command.output())
             .await
             .with_context(|| {
                 format!(
@@ -189,34 +160,7 @@ impl FlattenExecutor {
         account: &AccountSpec,
         chunk: Option<FlattenChunk>,
     ) -> Result<Vec<String>> {
-        let (cwd, script, args) = self.command_parts(candidate, account, chunk)?;
-        if account.site == RedisSite::Sg {
-            let host = self
-                .sg_ssh_host
-                .as_ref()
-                .context("SG flatten SSH host is not configured")?;
-            let remote = format!(
-                "cd -- {} && exec timeout --signal=TERM --kill-after=5s {}s python3 {} {}",
-                shell_quote(&cwd.to_string_lossy()),
-                self.timeout.as_secs().max(1),
-                shell_quote(&script.to_string_lossy()),
-                args.iter()
-                    .map(|arg| shell_quote(arg))
-                    .collect::<Vec<_>>()
-                    .join(" ")
-            );
-            return Ok(vec![
-                "ssh".into(),
-                "-T".into(),
-                "-o".into(),
-                "BatchMode=yes".into(),
-                "-o".into(),
-                "ConnectTimeout=10".into(),
-                "--".into(),
-                host.clone(),
-                remote,
-            ]);
-        }
+        let (_cwd, script, args) = self.command_parts(candidate, account, chunk)?;
         let mut display = vec!["python3".to_string(), script.display().to_string()];
         display.extend(args);
         Ok(display)
@@ -239,7 +183,7 @@ impl FlattenExecutor {
                 .all(|ch| ch.is_ascii_alphanumeric() || b"_-".contains(&ch))
             || !matches!(
                 (spec.site, spec.exchange.as_str()),
-                (RedisSite::Jp, "binance" | "bitget" | "gate" | "bybit") | (RedisSite::Sg, "bybit")
+                (RedisSite::Jp, "binance" | "bitget" | "gate" | "bybit")
             )
         {
             bail!("flatten account/exchange is not supported");
@@ -264,10 +208,6 @@ impl FlattenExecutor {
         args.push("--execute".to_string());
         Ok((cwd, script, args))
     }
-}
-
-fn shell_quote(value: &str) -> String {
-    format!("'{}'", value.replace('\'', "'\"'\"'"))
 }
 
 pub fn flatten_candidates(
@@ -500,7 +440,7 @@ mod tests {
     }
 
     #[test]
-    fn bybit_runs_locally_on_jp_or_through_bounded_sg_ssh() {
+    fn bybit_runs_its_local_jp_script() {
         let mut candidate = flatten_candidates(
             &[positioned(500.0, "2026-10-23T09:00:00Z")],
             DateTime::parse_from_rfc3339("2026-10-23T08:00:00Z")
@@ -516,41 +456,11 @@ mod tests {
             alias: "Bybit".into(),
             exchange: "bybit".into(),
             kind: "funding_rate".into(),
-            host: "sg".into(),
-            site: RedisSite::Sg,
+            host: "local".into(),
+            site: RedisSite::Jp,
             config_url: String::new(),
         };
         let executor = FlattenExecutor::new("/home/ubuntu".into(), Duration::from_secs(300));
-        assert!(executor
-            .command(&candidate, &account, None)
-            .unwrap_err()
-            .to_string()
-            .contains("not configured"));
-        assert!(executor
-            .clone()
-            .with_sg_ssh_host(Some("sg;false".into()))
-            .is_err());
-        let executor = executor.with_sg_ssh_host(Some("sg".into())).unwrap();
-        let command = executor.command(&candidate, &account, None).unwrap();
-        assert_eq!(command[0], "ssh");
-        assert_eq!(command[7], "sg");
-        assert_eq!(command[8], "cd -- '/home/ubuntu/bybit_fr_arb01' && exec timeout --signal=TERM --kill-after=5s 300s python3 '/home/ubuntu/bybit_fr_arb01/scripts/flatten_bybit_pm.py' '--symbols' 'TSLAXUSDT' '--mode' 'clear' '--execute'");
-        let chunked = executor
-            .command(
-                &candidate,
-                &account,
-                Some(FlattenChunk {
-                    index: 0,
-                    max_notional_usdt: 200.0,
-                }),
-            )
-            .unwrap();
-        assert!(chunked[8].ends_with("'--max-notional-usdt' '200' '--execute'"));
-        account.kind = "intra_exchange".into();
-        assert!(executor.command(&candidate, &account, None).is_err());
-        account.kind = "funding_rate".into();
-        // Bybit FR moved to JP on 2026-11-11 and runs its own local script.
-        account.site = RedisSite::Jp;
         let local = executor.command(&candidate, &account, None).unwrap();
         assert_eq!(
             local,
@@ -564,6 +474,24 @@ mod tests {
                 "--execute"
             ]
         );
+        let chunked = executor
+            .command(
+                &candidate,
+                &account,
+                Some(FlattenChunk {
+                    index: 0,
+                    max_notional_usdt: 200.0,
+                }),
+            )
+            .unwrap();
+        assert_eq!(
+            chunked[chunked.len() - 3..],
+            ["--max-notional-usdt", "200", "--execute"]
+        );
+        account.kind = "intra_exchange".into();
+        assert!(executor.command(&candidate, &account, None).is_err());
+        account.kind = "funding_rate".into();
+        // Hosts other than JP, including the retired SG, are never executed.
         account.site = RedisSite::Unsupported;
         assert!(executor.command(&candidate, &account, None).is_err());
         account.site = RedisSite::Jp;
@@ -572,7 +500,6 @@ mod tests {
         assert!(executor.command(&candidate, &account, None).is_err());
         account.exchange = "bybit".into();
         candidate.exchange = "bybit".into();
-        account.site = RedisSite::Sg;
         account.slug = "bybit_fr_../../other".into();
         candidate.account_slug = account.slug.clone();
         assert!(executor.command(&candidate, &account, None).is_err());

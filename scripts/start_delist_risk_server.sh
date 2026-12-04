@@ -65,8 +65,6 @@ APP_COMMAND=("${CPU_PREFIX[@]}" "$BIN_PATH")
 BIND="${DELIST_BIND:-127.0.0.1:8787}"
 PORT="${BIND##*:}"
 APP_NAME="${PM2_NAME:-delist_risk_server}"
-SG_TUNNEL_NAME="${DELIST_SG_REDIS_TUNNEL_NAME:-delist_sg_redis_tunnel}"
-SG_TUNNEL_PORT="${DELIST_SG_REDIS_TUNNEL_PORT:-16379}"
 BOOK_PATH="${BASE_DIR}/data/delist_risk.json"
 mkdir -p "${BASE_DIR}/data"
 
@@ -125,7 +123,6 @@ ARGS=(
   --redis-backup-dir "${DELIST_REDIS_BACKUP_DIR:-${BASE_DIR}/data/redis_backups}"
   --redis-backup-keep "${DELIST_REDIS_BACKUP_KEEP:-30}"
   --redis-backup-env-root "${DELIST_REDIS_BACKUP_ENV_ROOT:-${BASE_DIR}/..}"
-  --redis-backup-sg-ssh-host "${DELIST_SG_REDIS_SSH_HOST-sg}"
   --cta-backup-dir "${DELIST_CTA_BACKUP_DIR:-${BASE_DIR}/data/cta_backups}"
   --mm-backup-dir "${DELIST_MM_BACKUP_DIR:-${BASE_DIR}/data/mm_backups}"
   --cta-factor-env "${DELIST_CTA_FACTOR_ENV:-${DELIST_REDIS_BACKUP_ENV_ROOT:-${BASE_DIR}/..}/cta-prep-binance-futures}"
@@ -148,70 +145,7 @@ fi
 if [[ -n "${DELIST_REDIS_URL:-}" ]]; then
   ARGS+=(--redis "${DELIST_REDIS_URL}")
 fi
-if [[ -n "${DELIST_SG_FLATTEN_SSH_HOST:-}" ]]; then
-  ARGS+=(--sg-flatten-ssh-host "${DELIST_SG_FLATTEN_SSH_HOST}")
-fi
-if [[ -n "${DELIST_SG_REDIS_URL:-}" ]]; then
-  if [[ "${DELIST_SG_REDIS_URL}" != "redis://127.0.0.1:${SG_TUNNEL_PORT}/0" ]]; then
-    echo "[ERROR] DELIST_SG_REDIS_URL must use redis://127.0.0.1:${SG_TUNNEL_PORT}/0" >&2
-    echo "[ERROR] keep the SG Redis listener private and use the managed SSH tunnel" >&2
-    exit 1
-  fi
-  SG_SSH_HOST="${DELIST_SG_REDIS_SSH_HOST:-sg}"
-  SSH_BIN="$(command -v ssh || true)"
-  if [[ -z "$SSH_BIN" ]]; then
-    echo "[ERROR] ssh is required for the SG Redis tunnel" >&2
-    exit 1
-  fi
-  # PM2 --namespace selects the whole namespace: delete the old app before
-  # creating its tunnel, or the later app cleanup deletes the new tunnel too.
-  stop_existing_app
-  npx pm2 delete "$SG_TUNNEL_NAME" --namespace "$NAMESPACE" >/dev/null 2>&1 || true
-  SG_FORWARDS=(-L "127.0.0.1:${SG_TUNNEL_PORT}:127.0.0.1:6379")
-  if [[ -n "${DELIST_SG_WEB_TUNNEL_PORT:-}" ]]; then
-    if [[ ! "$DELIST_SG_WEB_TUNNEL_PORT" =~ ^[0-9]+$ ]] || (( DELIST_SG_WEB_TUNNEL_PORT < 1024 || DELIST_SG_WEB_TUNNEL_PORT > 65535 )); then
-      echo "[ERROR] invalid DELIST_SG_WEB_TUNNEL_PORT" >&2
-      exit 1
-    fi
-    SG_FORWARDS+=(-L "127.0.0.1:${DELIST_SG_WEB_TUNNEL_PORT}:127.0.0.1:4191")
-  fi
-  if [[ -n "${DELIST_SG_VIZ_TUNNEL_PORT:-}" ]]; then
-    SG_VIZ_REMOTE_PORT="${DELIST_SG_VIZ_REMOTE_PORT:-20141}"
-    for viz_port in "$DELIST_SG_VIZ_TUNNEL_PORT" "$SG_VIZ_REMOTE_PORT"; do
-      if [[ ! "$viz_port" =~ ^[0-9]+$ ]] || (( viz_port < 1024 || viz_port > 65535 )); then
-        echo "[ERROR] invalid SG Viz tunnel port" >&2
-        exit 1
-      fi
-    done
-    SG_FORWARDS+=(-L "127.0.0.1:${DELIST_SG_VIZ_TUNNEL_PORT}:127.0.0.1:${SG_VIZ_REMOTE_PORT}")
-  fi
-  SG_COMMAND=("${CPU_PREFIX[@]}" "$SSH_BIN")
-  npx pm2 start "${SG_COMMAND[0]}" --name "$SG_TUNNEL_NAME" --namespace "$NAMESPACE" --interpreter none -- \
-    "${SG_COMMAND[@]:1}" \
-    -NT \
-    -o BatchMode=yes \
-    -o ExitOnForwardFailure=yes \
-    -o ServerAliveInterval=30 \
-    -o ServerAliveCountMax=3 \
-    "${SG_FORWARDS[@]}" \
-    "$SG_SSH_HOST"
-  tunnel_ready=0
-  for _ in {1..10}; do
-    if (echo > "/dev/tcp/127.0.0.1/${SG_TUNNEL_PORT}") >/dev/null 2>&1; then
-      tunnel_ready=1
-      break
-    fi
-    sleep 1
-  done
-  if [[ "$tunnel_ready" -ne 1 ]]; then
-    echo "[ERROR] SG Redis SSH tunnel did not listen on 127.0.0.1:${SG_TUNNEL_PORT}" >&2
-    exit 1
-  fi
-  echo "[INFO] SG Redis tunnel ready: 127.0.0.1:${SG_TUNNEL_PORT} -> ${SG_SSH_HOST}:127.0.0.1:6379"
-  ARGS+=(--sg-redis "${DELIST_SG_REDIS_URL}")
-else
-  stop_existing_app
-fi
+stop_existing_app
 if [[ "${DELIST_SKIP_LLM:-0}" == "1" ]]; then
   ARGS+=(--skip-llm)
 fi

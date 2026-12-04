@@ -8,12 +8,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
-    process::Stdio,
     time::Duration,
-};
-use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
-    process::Command,
 };
 
 #[derive(Clone, Default, Serialize, Deserialize)]
@@ -348,61 +343,9 @@ fn validate(event: &Event, accounts: &[AccountSpec], exec_keys: &BTreeSet<String
     }
     Ok(())
 }
-async fn journal(site: &str, host: &str, cursor: u64) -> Result<Batch> {
-    if site == "jp" {
-        let root = audit::default_root()?;
-        return tokio::task::spawn_blocking(move || audit::read_batch(&root, cursor)).await?;
-    }
-    ensure!(
-        !host.is_empty()
-            && !host.starts_with('-')
-            && host
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b'@')),
-        "invalid audit SSH host"
-    );
-    let mut child = Command::new("ssh")
-        .args([
-            "-T",
-            "-o",
-            "BatchMode=yes",
-            "-o",
-            "ConnectTimeout=5",
-            host,
-            "python3",
-            "-",
-            "--read",
-            &cursor.to_string(),
-        ])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .kill_on_drop(true)
-        .spawn()?;
-    let mut input = child.stdin.take().context("audit SSH stdin unavailable")?;
-    let writer = tokio::spawn(async move {
-        input
-            .write_all(include_bytes!("../../../scripts/parameter_audit.py"))
-            .await
-    });
-    let mut output = Vec::new();
-    child
-        .stdout
-        .take()
-        .context("audit SSH stdout unavailable")?
-        .take(33 * 1024 * 1024)
-        .read_to_end(&mut output)
-        .await?;
-    writer.await??;
-    ensure!(
-        child.wait().await?.success() && output.len() <= 32 * 1024 * 1024,
-        "remote parameter journal unavailable"
-    );
-    let value: Value = serde_json::from_slice(&output)?;
-    if value["busy"] == true {
-        return Err(audit::Busy.into());
-    }
-    Ok(serde_json::from_value(value)?)
+async fn journal(cursor: u64) -> Result<Batch> {
+    let root = audit::default_root()?;
+    tokio::task::spawn_blocking(move || audit::read_batch(&root, cursor)).await?
 }
 async fn snapshot(
     state: &super::AppState,
@@ -411,11 +354,7 @@ async fn snapshot(
     exec_keys: &BTreeSet<String>,
 ) -> Result<BTreeMap<String, Watched>> {
     let mut current = BTreeMap::new();
-    let url = if site == "jp" {
-        state.jp_redis.as_str()
-    } else {
-        state.sg_redis.as_deref().context("SG Redis unavailable")?
-    };
+    let url = state.jp_redis.as_str();
     let mut conn = if accounts.is_empty() && exec_keys.is_empty() {
         None
     } else {
@@ -557,24 +496,12 @@ async fn collect(state: &super::AppState, site: &str) -> Result<bool> {
     let accounts: Vec<_> = all
         .into_iter()
         .filter(|a| {
-            matches!(a.kind.as_str(), "funding_rate" | "market_making")
-                && if site == "jp" {
-                    a.site == RedisSite::Jp
-                } else {
-                    a.site == RedisSite::Sg
-                }
+            matches!(a.kind.as_str(), "funding_rate" | "market_making") && a.site == RedisSite::Jp
         })
         .collect();
-    if site == "sg" && accounts.is_empty() {
-        return Ok(false);
-    }
     let cursor = notifier.parameter_cursor(site).await;
-    let exec_keys = if site == "jp" {
-        exec_risk_keys(&state.backups.env_root)?
-    } else {
-        BTreeSet::new()
-    };
-    let mut batch = journal(site, &state.backups.sg_ssh_host, cursor).await?;
+    let exec_keys = exec_risk_keys(&state.backups.env_root)?;
+    let mut batch = journal(cursor).await?;
     for record in &mut batch.records {
         validate(&record.event, &accounts, &exec_keys)?;
         for change in record.event.objects.values_mut() {
@@ -589,7 +516,7 @@ async fn collect(state: &super::AppState, site: &str) -> Result<bool> {
             return Err(error).context("read-only parameter comparison unavailable");
         }
     };
-    let after = journal(site, &state.backups.sg_ssh_host, batch.watermark).await;
+    let after = journal(batch.watermark).await;
     let stable = matches!(&after,Ok(b) if b.watermark==batch.watermark && b.complete);
     if let Err(error) = after {
         if !error.is::<audit::Busy>() {
@@ -602,7 +529,7 @@ async fn collect(state: &super::AppState, site: &str) -> Result<bool> {
     Ok(true)
 }
 pub async fn run(state: super::AppState, site: &'static str) {
-    let mut interval = tokio::time::interval(Duration::from_secs(if site == "jp" { 2 } else { 5 }));
+    let mut interval = tokio::time::interval(Duration::from_secs(2));
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut busy_since: Option<std::time::Instant> = None;
     loop {

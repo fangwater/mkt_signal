@@ -592,7 +592,7 @@ impl Notifications {
         snapshot: Option<BTreeMap<String, super::parameter_changes::Watched>>,
     ) -> Result<()> {
         use std::os::unix::fs::DirBuilderExt;
-        ensure!(matches!(site, "jp" | "sg"), "invalid audit site");
+        ensure!(site == "jp", "invalid audit site");
         let mut current = self.book.lock().await;
         let mut next = current.clone();
         let history = next.parameters.ingest(site, batch, snapshot)?;
@@ -640,7 +640,7 @@ impl Notifications {
         site: &str,
         id: u64,
     ) -> Result<super::parameter_changes::History> {
-        ensure!(matches!(site, "jp" | "sg"), "invalid audit site");
+        ensure!(site == "jp", "invalid audit site");
         let path = self
             .path
             .parent()

@@ -1,6 +1,14 @@
 # Delist Risk Server
 
-最后更新：2026-12-04 13:14 UTC（最后 12 小时分批 taker 收口；JP Bybit 本机收口）
+最后更新：2026-12-04（停用 SG：删除 Delist 的 SG Redis／隧道／清仓／备份／参数审计路径）
+
+2026-12-04，SG 主机停用，Delist 删除全部 SG 路径：`RedisSite::Sg` 与 SG 公网链接、
+`--sg-redis`／`DELIST_SG_REDIS_URL` 及启动脚本创建的 SG Redis／Web／Viz SSH 隧道、
+`--sg-flatten-ssh-host` 远程清仓、`--redis-backup-sg-ssh-host` 远程配置备份、SG 参数
+审计日志读取。NAV 中 host 为 `sg` 的账户现按不支持的主机处理（不读 Redis、不执行脚本）。
+所有账户（含 2026-11-11 迁来的 Bybit FR）均在 JP 本机读取 Redis、Viz 与执行清仓脚本。
+下方带日期的历史记录保留原文，其中的 SG 描述仅为当时状态。
+
 
 2026-12-04 13:14 UTC，JP 发布 `arbmm 617fa8b3` 的 Delist（含 `e790eae2` 单腿下架清理修复）。
 最后 12 小时内不再按 1,000U 分流：凡两腿较大值 ≥1U 的下架币对，都以每腿约 200U、间隔
@@ -674,10 +682,8 @@ The same client serves exposure checks, positioned-delist scans, manual flatten
 prechecks and flat-position verification before Redis removal.
 
 All FR accounts, including Bybit since its 2026-11-11 move to JP, use their
-existing local Viz listeners (`bybit_fr_arb01` → `127.0.0.1:20141`). The former
-SG Bybit path used the managed SSH forward `127.0.0.1:24141 -> sg:127.0.0.1:20141`
-(`DELIST_SG_VIZ_TUNNEL_PORT=24141`, `DELIST_SG_VIZ_REMOTE_PORT=20141`); it is
-retained only as historical configuration. No Viz port is opened publicly.
+existing local Viz listeners (`bybit_fr_arb01` → `127.0.0.1:20141`). No Viz port
+is opened publicly.
 Browser entry points retain their Nginx/Delist session and per-account permissions.
 
 Set `DELIST_SNAPSHOT_TARGETS` (CLI `--snapshot-targets`) to override the mapping
@@ -1626,7 +1632,7 @@ Delist 间隔 `DELIST_FLATTEN_CHUNK_INTERVAL_SECS`（默认 30 秒）后执行�
 （`bybit_fr_arb01` 的交易链、Redis 与 Viz 均在本机），但执行器此前只允许经
 `DELIST_SG_FLATTEN_SSH_HOST` 在 SG 执行 Bybit，而线上未配置该项，迁移后 Bybit
 的自动收口实际不可用；2026-12-04 改为 JP 本机执行。核对审计表，迁移后没有
-Bybit 收口请求，此缺口未被触发。SG SSH 路径保留为历史兼容。
+Bybit 收口请求，此缺口未被触发。只有 JP 主机的账户会执行脚本。
 
 2026-12-04 起取消 1,000 USDT 的人工门槛。此前超过门槛的仓位只能继续挂单平仓，
 gate_fr_arb02 PUNDIX（约 2,354U）在流动性极差的现货上只成交 7,495 个，
@@ -1739,14 +1745,12 @@ the previous binary is `run/delist-before-retention-20261102`. After restart,
 retention reported success for all ten FR environments.
 
 The server reads the current NAV catalog and creates one daily archive per
-`funding_rate` environment on JP or SG. Each archive contains the selected
+`funding_rate` environment on JP. Each archive contains the selected
 Redis configuration, the environment's `env.sh`, `trade_engine.toml` (or
 `trade engine.toml`), and regular files under its `config/` directory, excluding
 historical `.bak`, `.bk`, and `.backup` files and their dated variants.
-It reads JP files locally and SG files through the SSH host configured by
-`DELIST_SG_REDIS_SSH_HOST` (default `sg`). It uses the configured JP Redis and
-the existing SG Redis tunnel, and takes each environment's selected keys in a
-single read-only Redis transaction. No Redis replication or restore command is
+It reads environment files locally, uses the configured JP Redis, and takes
+each environment's selected keys in a single read-only Redis transaction. No Redis replication or restore command is
 used. On startup it backs up the current UTC day if needed; it checks again
 every five minutes, including after a failed attempt or NAV outage. A fresh
 NAV catalog is required; unsupported hosts, unavailable Redis or SSH access,
@@ -1827,8 +1831,8 @@ failing retain the factual changes. Interrupted records are reconciled by
 observing current values or the next journalled before-value; no old value is
 written back.
 
-Delist consumes the JP journal every two seconds and the SG journal over its
-existing SSH alias every five seconds. Cursors, the current comparison baseline
+Delist consumes the JP journal every two seconds (the SG journal reader was
+removed with the SG host on 2026-12-04). Cursors, the current comparison baseline
 and DingTalk outbox commit together in the private notification state. Delivery
 retries use the existing robot and backoff; restarts resume pending work.
 Initial comparison baselines are silent. Long-lived lock contention or collection
@@ -1912,7 +1916,7 @@ parameter-backup task. The MM process may be stopped: capture depends on the
 current NAV catalog, Redis and environment files. `DELIST_MM_BACKUP_DIR`
 (default `data/mm_backups`) and `DELIST_MM_BACKUP_COS_TARGET` configure an
 independent local root and cloud prefix. Retention, private rclone config,
-environment roots and SG SSH access reuse the existing backup settings.
+and environment roots reuse the existing backup settings.
 
 Each MM archive preserves these exact current keys and their presence/TTL:
 
@@ -2270,13 +2274,9 @@ Environment (see `config/delist_risk_server.env.example`):
 | Variable | Purpose |
 | --- | --- |
 | `DELIST_BIND` | default `127.0.0.1:8787` |
-| `DELIST_CORE` | Optional CPU list for Delist, its SG tunnel and child collectors; JP uses `28` with Redis. Unset inherits affinity. |
+| `DELIST_CORE` | Optional CPU list for Delist and its child collectors; JP uses `28` with Redis. Unset inherits affinity. |
 | `DELIST_PG_URL` | `postgres://delist_risk:...@127.0.0.1:5432/delist_risk` |
 | `DELIST_REDIS_URL` | JP Redis, default `redis://127.0.0.1:6379/0` |
-| `DELIST_SG_REDIS_URL` | Optional SG Redis over a local SSH tunnel; disabled in JP |
-| `DELIST_SG_REDIS_SSH_HOST` | SG SSH target; JP explicitly sets it empty |
-| `DELIST_SG_WEB_TUNNEL_PORT` | Optional SG web forward; disabled in JP |
-| `DELIST_SG_FLATTEN_SSH_HOST` | Historical SG Bybit FR flatten target; unset since Bybit FR moved to JP on 2026-11-11, where it flattens with its local script |
 | `DELIST_ANNOUNCEMENT_INTERVAL_SECS` | default `86400` |
 | `DELIST_OFFICIAL_INTERVAL_SECS` | default `86400` |
 | `DELIST_LISTING_INTERVAL_SECS` | default `86400`; a separate catalog fetch runs at `00:00 UTC` |
@@ -2294,33 +2294,6 @@ Environment (see `config/delist_risk_server.env.example`):
 | `DELIST_LLM_API_URL` / `DELIST_LLM_API_KEY` / `DELIST_LLM_MODEL` | OpenAI Responses compatible |
 | `DELIST_LLM_BACKUP_*` | optional backup endpoint |
 | `BINANCE_API_KEY` / `BINANCE_API_SECRET` | optional SAPI snapshots |
-
-### SG Bybit universe (historical configuration)
-
-This configuration was retired on 2026-11-11; current Bybit FR runs on JP.
-When using an SG deployment in the future, its Redis must stay loopback-only; do not expose port 6379
-or point `DELIST_SG_REDIS_URL` at a public IP. On the JP delist host, add the
-following to the environment-local `config/delist_risk_server.env` and restart
-the service:
-
-```text
-DELIST_SG_REDIS_URL=redis://127.0.0.1:16379/0
-DELIST_SG_REDIS_SSH_HOST=sg
-DELIST_SG_REDIS_TUNNEL_PORT=16379
-DELIST_SG_WEB_TUNNEL_PORT=14191
-DELIST_SG_FLATTEN_SSH_HOST=sg
-```
-
-`start_delist_risk_server.sh` removes the previous app before creating the
-tunnel: PM2 `--namespace` deletion also selects other processes in that
-namespace, so app cleanup after tunnel creation would immediately delete the
-new tunnel. The script owns a PM2 SSH tunnel from JP loopback port
-`16379` to SG loopback port `6379`. The SSH connection uses the existing `sg`
-control-plane target; the source data remains on SG and is never exposed to the
-public network. The optional web forward exposes SG 4191 only on JP loopback
-14191; authenticated JP FR routes use it for Config, Viz, websocket and snapshot
-traffic. Bind SG backend ports to loopback and restrict SG FR gateway locations
-to loopback so the JP authorization gate cannot be bypassed.
 
 ## Local run
 
