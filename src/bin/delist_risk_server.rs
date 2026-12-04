@@ -258,6 +258,11 @@ struct Args {
     #[arg(long, default_value_t = 60)]
     nav_strategy_interval_secs: u64,
 
+    /// Interval of the confirmed-delist list cleanup, so flattened symbols leave
+    /// the close lists soon after their delist time instead of at the next catalog refresh.
+    #[arg(long, default_value_t = 600)]
+    delist_prune_interval_secs: u64,
+
     /// Announcement poll interval. Default 24h.
     #[arg(long, default_value_t = 86_400)]
     announcement_interval_secs: u64,
@@ -1032,6 +1037,7 @@ async fn main() -> Result<()> {
         position_risk_interval_secs: args.position_risk_interval_secs,
         unimmr_list_interval_secs: args.unimmr_list_interval_secs,
         nav_strategy_interval_secs: args.nav_strategy_interval_secs,
+        delist_prune_interval_secs: args.delist_prune_interval_secs,
         days: args.days,
         llm_max: args.llm_max,
         force_llm_ids: args.force_llm_ids.clone(),
@@ -2003,6 +2009,7 @@ struct RefreshArgs {
     position_risk_interval_secs: u64,
     unimmr_list_interval_secs: u64,
     nav_strategy_interval_secs: u64,
+    delist_prune_interval_secs: u64,
     days: i64,
     llm_max: usize,
     force_llm_ids: Option<String>,
@@ -2330,6 +2337,10 @@ async fn run_refresh(state: AppState, args: RefreshArgs) -> Result<()> {
         time::interval(Duration::from_secs(args.nav_strategy_interval_secs.max(10)));
     nav_strategies.set_missed_tick_behavior(time::MissedTickBehavior::Delay);
     nav_strategies.tick().await;
+    let mut delist_prune =
+        time::interval(Duration::from_secs(args.delist_prune_interval_secs.max(60)));
+    delist_prune.set_missed_tick_behavior(time::MissedTickBehavior::Delay);
+    delist_prune.tick().await;
     let daily_snapshot = time::sleep(duration_until_next_utc_midnight(Utc::now()));
     tokio::pin!(daily_snapshot);
 
@@ -2349,6 +2360,9 @@ async fn run_refresh(state: AppState, args: RefreshArgs) -> Result<()> {
             }
             _ = position_risk.tick(), if state.store.is_some() => {
                 run_position_risk_scan(&state).await;
+            }
+            _ = delist_prune.tick(), if state.auto_remove_redis => {
+                run_confirmed_delist_prune(&state).await;
             }
             _ = unimmr_list.tick() => {
                 run_unimmr_list_scan(&state, &mut unimmr_watch).await;

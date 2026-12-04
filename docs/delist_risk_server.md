@@ -8,6 +8,10 @@
 审计日志读取。NAV 中 host 为 `sg` 的账户现按不支持的主机处理（不读 Redis、不执行脚本）。
 所有账户（含 2026-11-11 迁来的 Bybit FR）均在 JP 本机读取 Redis、Viz 与执行清仓脚本。
 下方带日期的历史记录保留原文，其中的 SG 描述仅为当时状态。
+
+确认下架后的名单清理另按 `DELIST_PRUNE_INTERVAL_SECS`（默认 600 秒）定时执行，不再只
+依赖启动、NAV 变化和每日 00:00 UTC 目录刷新。已到下架时间、两腿均低于 1U 的币对因此
+在约 10 分钟内移出平仓类名单（此前最长约一天）。仍有仓位的币对照旧保留并记日志。
 13:44 UTC 发布 `arbmm 66188527`：二进制 SHA-256 `95bc956fb77d5f51…`，PID 387542，CPU28，
 启动参数不再含任何 SG 项，分批收口参数不变，重启后扫描正常、无告警。线上
 `config/delist_risk_server.env` 删除 SG 注释及 `unset DELIST_SG_*`／`DELIST_SG_REDIS_SSH_HOST`
@@ -2287,6 +2291,7 @@ Environment (see `config/delist_risk_server.env.example`):
 | `DELIST_LISTING_INTERVAL_SECS` | default `86400`; a separate catalog fetch runs at `00:00 UTC` |
 | `DELIST_NAV_STRATEGIES_URL` | NAV account source, default `http://127.0.0.1:4191/nav-api/strategies` |
 | `DELIST_NAV_STRATEGY_INTERVAL_SECS` | NAV account refresh interval, default `60` |
+| `DELIST_PRUNE_INTERVAL_SECS` | confirmed-delist close-list cleanup interval, default `600`; also runs at startup, NAV changes and catalog refresh |
 | `DELIST_UNIMMR_LIST_INTERVAL_SECS` | FR `unimmr_close_symbols` empty-list watch, default `60` |
 | `DELIST_AUTO_REMOVE_REDIS` | `1` enables audited confirmed-delisting removal; default `0` |
 | `DELIST_AUTO_FLATTEN_POSITION_RISK` | `1` enables chunked taker script flattening in the final 12 hours; default `0` |

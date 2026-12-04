@@ -115,6 +115,7 @@ ARGS=(
   --exposure-hard-limit-factor "${DELIST_EXPOSURE_HARD_LIMIT_FACTOR:-1.5}"
   --nav-strategies-url "${DELIST_NAV_STRATEGIES_URL:-http://127.0.0.1:4191/nav-api/strategies}"
   --nav-strategy-interval-secs "${DELIST_NAV_STRATEGY_INTERVAL_SECS:-60}"
+  --delist-prune-interval-secs "${DELIST_PRUNE_INTERVAL_SECS:-600}"
   --flatten-chunk-usdt "${DELIST_FLATTEN_CHUNK_USDT:-200}"
   --flatten-chunk-interval-secs "${DELIST_FLATTEN_CHUNK_INTERVAL_SECS:-30}"
   --flatten-env-root "${DELIST_FLATTEN_ENV_ROOT:-/home/ubuntu}"
