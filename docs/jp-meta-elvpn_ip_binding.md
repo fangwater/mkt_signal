@@ -1,6 +1,11 @@
 # jp-meta-elvpn IP 绑定
 
-最后更新于 2026-11-27 07:14 UTC。**分配、改写 `trade_engine.toml local_ips`、新开或下线任何用独立 source IP 的环境时，请同步更新本文件。**
+最后更新于 2026-12-04 09:23 UTC。**分配、改写 `trade_engine.toml local_ips`、新开或下线任何用独立 source IP 的环境时，请同步更新本文件。**
+
+2026-12-04 09:23 UTC，JP 冷部署 `binance_exec_lgq_rx02_27`，将
+`trade_engine.toml local_ips` 设为旧 RX02 RapidX 账户使用的共享交易地址
+`["172.31.35.228"]`。绑定该地址的 RapidX 签名只读请求成功，返回匹配的
+Binance 账户，源策略路由为 `ens41` 表 100。部署状态见 [隔离核心分配登记](core_allocation.md)。
 
 2026-11-27 07:14 UTC，`binance_fr_arb01`（`ltp048_virtual`）和 `bybit_fr_arb02`
 （`LTbybit528`）各自启动账户监控。NAV 登记对应的 REST 出口占用，Binance 为
@@ -1257,6 +1262,7 @@ binance_exec_trade02         172.31.35.228, 172.31.35.234
 binance_exec_trade03         172.31.35.228, 172.31.35.234
 binance_exec_trade04         172.31.35.228, 172.31.35.234
 binance_exec_trade05         172.31.35.228                  RX02 RapidX，全部停止并归档，Manager禁用且解除跟随；原配置保留
+binance_exec_lgq_rx02_27      172.31.35.228                  旧 RX02 RapidX 账户，冷部署，待 Manager 规则缓存
 binance_exec_rx04_5m05       172.31.35.228                  RX04 5min已清仓至0，Manager账户和虚拟账户入口已移除；下单停止，监控/persist/Viz/Config保留
 binance_exec_trade06         172.31.35.228                  RX01旧运行目录已归档，Manager入口及绑定移除；新账户binance_exec_rx01
 binance_exec_trade07         172.31.35.228                  RX03旧运行目录已归档，Manager入口及绑定移除；新账户binance_exec_rx03

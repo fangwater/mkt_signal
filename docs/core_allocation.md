@@ -1,6 +1,21 @@
 # 隔离核心分配登记(jp-meta-elvpn / sg)
 
-最后更新于 2026-11-30 04:43 UTC。**部署、迁移、下线任何绑核进程时，请同步更新本表。**
+最后更新于 2026-12-04 11:01 UTC。**部署、迁移、下线任何绑核进程时，请同步更新本表。**
+
+2026-12-04 10:17 UTC，JP 的 `cta-prep-binance-futures`（CPU17，PID 2423209）热加载
+Prep03 配置。31 个 Binance USD-M 标的在 `1min` / `5min` / `15min` / `1h` 分别有
+52 / 55 / 70 / 13 条规则，四张仓位表的目标发布均关闭。35 币原生小时归档及 Kafka
+接续预检通过。新代次复用 223 个匹配的分钟窗口，11:01 UTC 接管 694 项计算。
+上线验收时 Prep03 分频段就绪数为 52/52、41/55、57/70、13/13，Prep01 和 Prep02
+的 13 张发布表继续运行。`binance_exec_lgq_rx02_27` 的交易进程保持停止。
+备份和发布回执位于
+`~/cta-prep-binance-futures/run/prep03-preflight-20261204/cutover/`。
+
+2026-12-04 09:23 UTC，JP 冷部署 `binance_exec_lgq_rx02_27`，使用旧 RX02 RapidX
+账户的 Binance USD-M 和 USDT 现货市场。本地 `arbmm` `36457c2b` 的六个 release
+二进制经 SHA-256 校验发布。预检通过，所有进程停止，未分配专用 CPU。
+Viz / Config 预留回环端口 `10067` / `18187`。启动前需在 Manager 注册该实例，
+并发布 USD-M 和现货规则缓存。源地址见 [JP IP 绑定](jp-meta-elvpn_ip_binding.md)。
 
 2026-11-30 04:43 UTC，JP 独立 FR Monitor 按操作员要求切换为 `--execute`，
 行情、订单、风险和敞口告警接入现有 FR 签名钉钉机器人。PID 4131733，继承共享
@@ -2427,7 +2442,7 @@ CPU 布局:`0-5` housekeeping(OS、SSH、PM2、系统服务),`6-47` 隔离
 | 14 | spread_pbs binance-futures market | 原 depth_pub binance-both 腾出；trade/incremental/derivatives |
 | 15 | persist_manager ×N | 原FR等及okex_exec_trade01/binance_exec_spread01持久化；新账户MM PID421889，旧MM alpha停止 |
 | 16 | spread_pbs gate-bitget-futures-bbo | 独立 Gate / Bitget USDT 合约 BBO；`spp_gate_bitget_futures_bbo`；IPC `futures_bbo` |
-| 17 | cta-prep-binance-futures | PID2168358；Prep01四频段与Prep02三券池×5min/15min/1h，同进程596项计算，回放完成且四张小时表已启用；原仓位账本保留；无额外独占核 |
+| 17 | cta-prep-binance-futures | PID 2423209，694 项共享计算。Prep01 四频段与 Prep02 三券池共 13 张表启用发布。Prep03 四频段在线计算，目标发布关闭。 |
 | 18 | cta-factor-spread | PID1140614，Spread01 和 Spread02 各四个频段发布开启，双侧各 1 份，小时项分别 109/109 和 130/130 就绪 |
 | 19 | 空闲 | RX03 旧因子/信号/页面已停止，Exec07 已清仓解绑并移除 Manager 入口 |
 | 20 | exec_volatility_pub(exec_volatility_binance) | 共享Binance现货/永续Vol，PID2865016；独立于RX01生命周期 |
