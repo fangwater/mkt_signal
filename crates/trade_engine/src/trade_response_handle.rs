@@ -75,6 +75,7 @@ fn encode_trade_response(
     out: &TradeExecOutcome,
     error_code: i32,
     hyperliquid_account_hash: Option<[u8; 32]>,
+    restriction_hint: u8,
 ) -> std::result::Result<[u8; 64], &'static str> {
     let mut buf = encode_trade_header(
         out.req_type,
@@ -101,6 +102,7 @@ fn encode_trade_response(
         buf[tail + 17..tail + 25].copy_from_slice(&out.executed_qty.to_le_bytes());
         buf[tail + 25..tail + 33].copy_from_slice(&out.response_price.to_le_bytes());
     }
+    buf[order_common::TRADE_RESPONSE_RESTRICTION_HINT_OFFSET] = restriction_hint;
     Ok(buf)
 }
 
@@ -455,16 +457,24 @@ pub fn publish_trade_response(
     } else {
         None
     };
-    let buf = match encode_trade_response(&out, error_code, hyperliquid_account_hash) {
-        Ok(buf) => buf,
-        Err(err) => {
-            warn!(
-                "drop invalid trade response ex={:?} type={:?} cli_ord_id={}: {}",
-                out.exchange, out.req_type, out.client_order_id, err
-            );
-            return;
-        }
+    // Opening refused / reduce-only-only, recognised from the exchange's own words so pre_trade
+    // can lock even for codes its tables do not list yet.
+    let restriction_hint = if !is_2xx || error_code != 0 {
+        order_common::restriction_hint_from_message(msg.as_deref().unwrap_or(&out.body))
+    } else {
+        order_common::RESTRICTION_HINT_NONE
     };
+    let buf =
+        match encode_trade_response(&out, error_code, hyperliquid_account_hash, restriction_hint) {
+            Ok(buf) => buf,
+            Err(err) => {
+                warn!(
+                    "drop invalid trade response ex={:?} type={:?} cli_ord_id={}: {}",
+                    out.exchange, out.req_type, out.client_order_id, err
+                );
+                return;
+            }
+        };
     let req_type = out.req_type as u32;
     debug!(
         "publish trade resp header: type={}, status={}, code={}",
@@ -701,7 +711,7 @@ mod tests {
         out.order_status_u8 = 1;
         let account_hash = [0xabu8; 32];
 
-        let payload = encode_trade_response(&out, 0, Some(account_hash)).unwrap();
+        let payload = encode_trade_response(&out, 0, Some(account_hash), 0).unwrap();
 
         assert_eq!(
             i64::from_le_bytes(payload[22..30].try_into().unwrap()),
@@ -722,10 +732,10 @@ mod tests {
             TradeRequestType::HyperliquidCancelUMOrder,
             Exchange::Hyperliquid,
         );
-        assert!(encode_trade_response(&out, 0, None).is_err());
+        assert!(encode_trade_response(&out, 0, None, 0).is_err());
 
         out.executed_qty = 1.0;
-        assert!(encode_trade_response(&out, 0, Some([1; 32])).is_err());
+        assert!(encode_trade_response(&out, 0, Some([1; 32]), 0).is_err());
     }
 
     #[test]
@@ -735,7 +745,7 @@ mod tests {
         out.executed_qty = 2.5;
         out.response_price = 101.25;
 
-        let payload = encode_trade_response(&out, 0, None).unwrap();
+        let payload = encode_trade_response(&out, 0, None, 0).unwrap();
 
         assert_eq!(i64::from_le_bytes(payload[31..39].try_into().unwrap()), 123);
         assert_eq!(f64::from_le_bytes(payload[39..47].try_into().unwrap()), 2.5);

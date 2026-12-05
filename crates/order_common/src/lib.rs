@@ -58,9 +58,11 @@ impl PositionEffect {
 pub use query_engine_response::{QueryEngineResponse, QueryEngineResponseMessage};
 pub use query_order_updates::{OrderQueryOrderUpdate, OrderQueryTradeUpdate};
 pub use trade_engine_response::{
-    TradeEngineResponse, TradeEngineResponseMessage, TradeRequestKind,
-    HYPERLIQUID_TRADE_RESPONSE_ACCOUNT_HASH_END, HYPERLIQUID_TRADE_RESPONSE_ACCOUNT_HASH_LEN,
-    HYPERLIQUID_TRADE_RESPONSE_ACCOUNT_HASH_OFFSET,
+    restriction_hint_from_message, TradeEngineResponse, TradeEngineResponseMessage,
+    TradeRequestKind, HYPERLIQUID_TRADE_RESPONSE_ACCOUNT_HASH_END,
+    HYPERLIQUID_TRADE_RESPONSE_ACCOUNT_HASH_LEN, HYPERLIQUID_TRADE_RESPONSE_ACCOUNT_HASH_OFFSET,
+    RESTRICTION_HINT_BOTH, RESTRICTION_HINT_BUY, RESTRICTION_HINT_NONE, RESTRICTION_HINT_SELL,
+    TRADE_RESPONSE_RESTRICTION_HINT_OFFSET,
 };
 pub use trade_request_type::{
     cqg_cancel_cl_order_id, cqg_cl_order_id_from_client_order_id,

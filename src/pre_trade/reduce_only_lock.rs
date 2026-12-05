@@ -212,6 +212,8 @@ impl Policy {
                 -4106 => Some(symbol(PositionRisk, BuyOnly)),
                 -4107 => Some(symbol(PositionRisk, SellOnly)),
                 -4189 => Some(symbol(RestrictedSymbol, Both)),
+                // Please sign TradFi-Perps agreement contract: every new order on such symbols.
+                -4411 => Some(symbol(RestrictedSymbol, Both)),
                 -4087 => Some(account(AccountReduceOnly, false)),
                 _ => None,
             },
@@ -535,9 +537,35 @@ fn record_with_policy(
         }
         return false;
     }
-    let Some(mut restriction) = policy.classify(code) else {
+    let Some(restriction) = policy.classify(code) else {
         return false;
     };
+    record_restriction(
+        policy,
+        venue,
+        symbol,
+        side,
+        order_reduce_only,
+        code,
+        restriction,
+        "error_code",
+        now_us,
+    );
+    true
+}
+
+#[allow(clippy::too_many_arguments)]
+fn record_restriction(
+    policy: Policy,
+    venue: TradingVenue,
+    symbol: &str,
+    side: Side,
+    order_reduce_only: bool,
+    code: i32,
+    mut restriction: Restriction,
+    matched_by: &str,
+    now_us: i64,
+) {
     // A reduce-only order refused by a restriction means closing is blocked as well.
     restriction.hard |= order_reduce_only;
     let (fresh, lock, newly_hard) = {
@@ -571,8 +599,13 @@ fn record_with_policy(
                 "opening children held, reducing children sent reduceOnly"
             }
         );
+        if matched_by != "error_code" {
+            warn!(
+                "ReduceOnlyLock: code={code} is not in the {} table but its message matched restriction keywords; consider adding it",
+                policy.as_str()
+            );
+        }
     }
-    true
 }
 
 /// Decision for one child order.
@@ -1058,7 +1091,22 @@ pub fn observe_trade_engine_response(response: &TradeEngineResponseMessage) {
         return;
     };
     let code = response.error_code();
+    let now_us = get_timestamp_us();
     if policy.classify(code).is_none() && !policy.is_conflict(code) {
+        // Unknown code whose message says opening is refused / only reduce-only is accepted.
+        if let Some(restriction) = restriction_from_hint(response.restriction_hint()) {
+            record_restriction(
+                policy,
+                order.venue,
+                &order.symbol,
+                order.side,
+                order.reduce_only,
+                code,
+                restriction,
+                "message_keywords",
+                now_us,
+            );
+        }
         return;
     }
     record_with_policy(
@@ -1068,8 +1116,19 @@ pub fn observe_trade_engine_response(response: &TradeEngineResponseMessage) {
         order.side,
         order.reduce_only,
         code,
-        get_timestamp_us(),
+        now_us,
     );
+}
+
+/// Symbol restriction implied by trade_engine's message-keyword hint.
+fn restriction_from_hint(hint: u8) -> Option<Restriction> {
+    let scope = match hint {
+        order_common::RESTRICTION_HINT_BOTH => LockScope::Both,
+        order_common::RESTRICTION_HINT_BUY => LockScope::BuyOnly,
+        order_common::RESTRICTION_HINT_SELL => LockScope::SellOnly,
+        _ => return None,
+    };
+    Some(symbol(LockKind::RestrictedSymbol, scope))
 }
 
 #[cfg(test)]
@@ -1107,6 +1166,28 @@ mod tests {
             }
             None => false,
         }
+    }
+
+    #[test]
+    fn tradfi_agreement_and_message_hints_lock_the_symbol() {
+        assert_eq!(
+            BN.classify(-4411),
+            Some(symbol(LockKind::RestrictedSymbol, LockScope::Both))
+        );
+        assert_eq!(
+            restriction_from_hint(order_common::RESTRICTION_HINT_BUY).map(|r| r.scope),
+            Some(LockScope::BuyOnly)
+        );
+        assert_eq!(
+            restriction_from_hint(order_common::RESTRICTION_HINT_SELL).map(|r| r.scope),
+            Some(LockScope::SellOnly)
+        );
+        assert!(restriction_from_hint(order_common::RESTRICTION_HINT_BOTH)
+            .is_some_and(|r| !r.account && !r.hard));
+        assert_eq!(
+            restriction_from_hint(order_common::RESTRICTION_HINT_NONE),
+            None
+        );
     }
 
     #[test]

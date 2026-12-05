@@ -1020,7 +1020,8 @@ impl TradeEngChannel {
                         executed_qty,
                         response_price,
                     )
-                    .with_cqg_action_tail(payload);
+                    .with_cqg_action_tail(payload)
+                    .with_restriction_hint_tail(payload);
 
                     responses.push(response);
                 }

@@ -14,6 +14,62 @@ pub const HYPERLIQUID_TRADE_RESPONSE_ACCOUNT_HASH_END: usize =
 /// CQG's deferral timestamp occupies reserved padding after the lifecycle tail.
 pub const CQG_TRADE_RESPONSE_RETRY_AT_OFFSET: usize = 55;
 pub const CQG_TRADE_RESPONSE_RETRY_AT_END: usize = CQG_TRADE_RESPONSE_RETRY_AT_OFFSET + 8;
+/// Last byte of the 64-byte trade response, unused by every venue layout (CQG retry ends at 63,
+/// the Hyperliquid account hash ends at 63). trade_engine writes the restriction hint derived
+/// from the exchange's error message here.
+pub const TRADE_RESPONSE_RESTRICTION_HINT_OFFSET: usize = 63;
+/// No restriction recognised in the error message.
+pub const RESTRICTION_HINT_NONE: u8 = 0;
+/// The venue accepts only reduce-only / closing orders on both sides (or refuses opening).
+pub const RESTRICTION_HINT_BOTH: u8 = 1;
+/// Only buy orders must be reduce-only.
+pub const RESTRICTION_HINT_BUY: u8 = 2;
+/// Only sell orders must be reduce-only.
+pub const RESTRICTION_HINT_SELL: u8 = 3;
+
+/// Classifies an exchange rejection message that says opening is refused / only reduce-only
+/// orders are accepted, independent of the numeric code. Deliberately phrase based, so plain
+/// reduce-only conflicts ("ReduceOnly Order is rejected") do not match.
+pub fn restriction_hint_from_message(message: &str) -> u8 {
+    let text = message.to_ascii_lowercase();
+    let side_scoped = [
+        "can only works with reduce",
+        "can only work with reduce",
+        "only works with reduce",
+        "only work with reduce",
+    ];
+    if side_scoped.iter().any(|phrase| text.contains(phrase)) {
+        if text.contains("buy order") {
+            return RESTRICTION_HINT_BUY;
+        }
+        if text.contains("sell order") {
+            return RESTRICTION_HINT_SELL;
+        }
+        return RESTRICTION_HINT_BOTH;
+    }
+    const BOTH: [&str; 12] = [
+        "only reduce",
+        "can only place reduce",
+        "reduce-only mode",
+        "reduce only mode",
+        "reduceonly mode",
+        "not allowed to open",
+        "opening is not allowed",
+        "open position is not allowed",
+        "opening positions is not allowed",
+        "cannot open position",
+        "can not open position",
+        "can't open position",
+    ];
+    if BOTH.iter().any(|phrase| text.contains(phrase)) {
+        return RESTRICTION_HINT_BOTH;
+    }
+    // Unsigned product agreements (e.g. Binance -4411 TradFi-Perps) refuse every new order.
+    if text.contains("agreement") && text.contains("sign") {
+        return RESTRICTION_HINT_BOTH;
+    }
+    RESTRICTION_HINT_NONE
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TradeRequestKind {
@@ -390,6 +446,47 @@ pub trait TradeEngineResponse {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn restriction_hint_matches_exchange_phrases_only() {
+        use super::*;
+        for (message, hint) in [
+            ("Futures Trading Quantitative Rules violated, only reduceOnly order is allowed, please try again later.", RESTRICTION_HINT_BOTH),
+            ("Symbol is under position risk control, only reduce-only order is allowed.", RESTRICTION_HINT_BOTH),
+            ("Symbol is under position risk control, buy order can only works with reduce-only.", RESTRICTION_HINT_BUY),
+            ("Symbol is under position risk control, sell order can only works with reduce-only.", RESTRICTION_HINT_SELL),
+            ("User can only place reduce only order", RESTRICTION_HINT_BOTH),
+            ("Restricted account permission: can only place reduceOnly order on the symbol.", RESTRICTION_HINT_BOTH),
+            ("Please sign TradFi-Perps agreement contract fapi.", RESTRICTION_HINT_BOTH),
+            ("ReduceOnly Order is rejected.", RESTRICTION_HINT_NONE),
+            ("ReduceOnly Order Failed. Please check your existing position and open orders", RESTRICTION_HINT_NONE),
+            ("Margin is insufficient.", RESTRICTION_HINT_NONE),
+            ("Order would immediately match and take.", RESTRICTION_HINT_NONE),
+        ] {
+            assert_eq!(restriction_hint_from_message(message), hint, "{message}");
+        }
+    }
+
+    #[test]
+    fn restriction_hint_tail_round_trips_and_ignores_unknown_values() {
+        use super::*;
+        let mut payload = [0u8; 64];
+        payload[TRADE_RESPONSE_RESTRICTION_HINT_OFFSET] = RESTRICTION_HINT_SELL;
+        let message = TradeEngineResponseMessage::new(400, 1, 1, 7, -9999)
+            .with_restriction_hint_tail(&payload);
+        assert_eq!(message.restriction_hint(), RESTRICTION_HINT_SELL);
+        payload[TRADE_RESPONSE_RESTRICTION_HINT_OFFSET] = 200;
+        let message = TradeEngineResponseMessage::new(400, 1, 1, 7, -9999)
+            .with_restriction_hint_tail(&payload);
+        assert_eq!(message.restriction_hint(), RESTRICTION_HINT_NONE);
+        assert_eq!(
+            TradeEngineResponseMessage::new(400, 1, 1, 7, -9999)
+                .with_restriction_hint_tail(&payload[..22])
+                .restriction_hint(),
+            RESTRICTION_HINT_NONE
+        );
+    }
+
     use super::*;
 
     #[test]
@@ -996,6 +1093,7 @@ pub struct TradeEngineResponseMessage {
     executed_qty: f64,
     response_price: f64,
     cqg_retry_at_us: Option<i64>,
+    restriction_hint: u8,
 }
 
 impl TradeEngineResponseMessage {
@@ -1018,6 +1116,7 @@ impl TradeEngineResponseMessage {
             executed_qty: 0.0,
             response_price: 0.0,
             cqg_retry_at_us: None,
+            restriction_hint: RESTRICTION_HINT_NONE,
         }
     }
 
@@ -1045,7 +1144,22 @@ impl TradeEngineResponseMessage {
             executed_qty,
             response_price,
             cqg_retry_at_us: None,
+            restriction_hint: RESTRICTION_HINT_NONE,
         }
+    }
+
+    /// Reads the message-derived restriction hint written by trade_engine (0 for older engines).
+    pub fn with_restriction_hint_tail(mut self, payload: &[u8]) -> Self {
+        self.restriction_hint = payload
+            .get(TRADE_RESPONSE_RESTRICTION_HINT_OFFSET)
+            .copied()
+            .filter(|hint| *hint <= RESTRICTION_HINT_SELL)
+            .unwrap_or(RESTRICTION_HINT_NONE);
+        self
+    }
+
+    pub fn restriction_hint(&self) -> u8 {
+        self.restriction_hint
     }
 
     pub fn with_cqg_action_tail(mut self, payload: &[u8]) -> Self {
