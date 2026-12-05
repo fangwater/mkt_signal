@@ -1399,9 +1399,25 @@ impl ChaseExecStrategy {
                 return;
             }
         };
+        // A child that goes out reduce-only on a venue exempting reduce-only orders from min
+        // notional only needs min qty / step; otherwise target-0 tails above tolerance but
+        // below min notional could never be closed.
+        let sizing_limits =
+            if crate::pre_trade::reduce_only_lock::reduce_only_child_waives_min_notional(
+                self.exec_venue,
+                &self.symbol,
+                side,
+            ) {
+                ChaseOrderLimits {
+                    min_notional: 0.0,
+                    ..limits
+                }
+            } else {
+                limits
+            };
         let minimum_base_qty = match minimum_executable_base_qty(
             self.inverse_reference_price.unwrap_or(maker_price),
-            limits,
+            sizing_limits,
         ) {
             Ok(qty) => qty,
             Err(err) => {
@@ -1581,11 +1597,6 @@ impl ChaseExecStrategy {
         is_taker: bool,
     ) -> f64 {
         MonitorChannel::instance().refresh_exec_risk_state();
-        let reduce_only_decision = crate::pre_trade::reduce_only_lock::exec_child_decision(
-            self.exec_venue,
-            &self.symbol,
-            side,
-        );
         let qty_step = self
             .load_order_limits(if price > 0.0 {
                 price
@@ -1595,25 +1606,22 @@ impl ChaseExecStrategy {
             .ok()
             .map(|limits| limits.qty_step);
         let Some((qty_venue, qty_base, reduce_only)) =
-            crate::pre_trade::reduce_only_lock::apply_to_child(
-                &reduce_only_decision,
+            crate::pre_trade::reduce_only_lock::plan_exec_child(
+                "ChaseExecStrategy",
+                self.strategy_id,
+                self.exec_venue,
+                &self.symbol,
+                side,
                 qty_venue,
                 qty_base,
                 qty_multiplier,
                 qty_step,
             )
         else {
-            if let crate::pre_trade::reduce_only_lock::ReduceOnlyDecision::Hold { reason } =
-                &reduce_only_decision
-            {
-                crate::pre_trade::log_throttle::log_open_risk_reject_summary(
-                    "ChaseExecStrategy",
-                    Some(self.strategy_id),
-                    &self.symbol,
-                    "只减仓",
-                    reason,
-                );
-            }
+            // Held by a reduce-only restriction: back off instead of re-planning every pass.
+            self.submit_blocked_until_us = self
+                .submit_blocked_until_us
+                .max(now_ts.saturating_add(crate::pre_trade::reduce_only_lock::HOLD_BACKOFF_US));
             return 0.0;
         };
         if let Err(reason) = MonitorChannel::instance().check_exec_order_leverage(
@@ -2209,7 +2217,23 @@ impl ChaseExecStrategy {
         let price = self
             .inverse_reference_price
             .unwrap_or(quote.bid.max(quote.ask));
-        residual_below_exchange_minimum(position_qty, price, self.load_order_limits(price))
+        // Reduce-only closes are exempt from min notional where the venue says so; such a
+        // residual is still executable and must stay visible.
+        let waive_notional =
+            crate::pre_trade::reduce_only_lock::venue_waives_min_notional_for_reduce_only(
+                self.exec_venue,
+            );
+        let limits = self.load_order_limits(price).map(|limits| {
+            if waive_notional {
+                ChaseOrderLimits {
+                    min_notional: 0.0,
+                    ..limits
+                }
+            } else {
+                limits
+            }
+        });
+        residual_below_exchange_minimum(position_qty, price, limits)
     }
 
     pub fn snapshot(&self, _now_ts: i64) -> ChaseExecSnapshot {

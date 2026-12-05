@@ -9,6 +9,7 @@ ENV_NAME="${EXEC_PUBLISH_ENV:-}"
 VENUE="${EXEC_PUBLISH_VENUE:-}"
 CHECK_ONLY=0
 SKIP_BUILD=0
+BUILD_ONLY=0
 
 usage() {
   cat <<'USAGE'
@@ -21,6 +22,9 @@ Options:
                         For cqg_exec_<suffixNN> specify cme-futures, cbot-futures, nymex-futures or comex-futures
   --check-only          Only verify that publish target processes are stopped
   --skip-build          Reuse already-built release binaries
+  --build-only          Build the release binaries and exit (no remote file changes)
+
+Release artifacts are read from ${CARGO_TARGET_DIR:-<repo>/target}/release.
   -h, --help            Show this help
 
 Unless --check-only or --skip-build is used, all required release binaries are
@@ -54,6 +58,10 @@ while [[ $# -gt 0 ]]; do
       ;;
     --skip-build)
       SKIP_BUILD=1
+      shift
+      ;;
+    --build-only)
+      BUILD_ONLY=1
       shift
       ;;
     -h|--help)
@@ -189,6 +197,9 @@ if [[ "$CHECK_ONLY" -eq 0 && "$SKIP_BUILD" -eq 0 ]]; then
       --bin exec-pre-trade \
       --bin trade_engine \
       --bin "$ACCOUNT_MONITOR_BIN"
+    if [[ "$EXEC_BACKEND" == "ltp" ]]; then
+      cargo build --release -p mkt_signal --bin rapidx_open_orders
+    fi
     if [[ "$EXCHANGE" == "cqg" ]]; then
       cargo build --release -p mkt_signal --bin cqg_md
     fi
@@ -196,6 +207,14 @@ if [[ "$CHECK_ONLY" -eq 0 && "$SKIP_BUILD" -eq 0 ]]; then
     cargo build --release -p viz_server --bin viz_server
     cargo build --release -p persist_manager --features runtime --bin persist_manager
   )
+fi
+if [[ "$BUILD_ONLY" -eq 1 ]]; then
+  if [[ "$SKIP_BUILD" -eq 1 || "$CHECK_ONLY" -eq 1 ]]; then
+    echo "[ERROR] --build-only cannot be combined with --skip-build or --check-only" >&2
+    exit 2
+  fi
+  echo "[INFO] build-only complete; no remote files were changed"
+  exit 0
 fi
 
 check_remote_stopped() {
@@ -428,7 +447,23 @@ case "$EXCHANGE" in
     UPLOAD_NAMES+=("okx_swap_open_orders.py")
     DESTINATIONS+=("scripts/okx_swap_open_orders.py")
     ;;
+  bybit)
+    LOCAL_RELATIVE+=("scripts/bybit_cancel_all_um_orders.py")
+    UPLOAD_NAMES+=("bybit_cancel_all_um_orders.py")
+    DESTINATIONS+=("scripts/bybit_cancel_all_um_orders.py")
+    ;;
+  bitget)
+    LOCAL_RELATIVE+=("scripts/bitget_cancel_all_um_orders.py")
+    UPLOAD_NAMES+=("bitget_cancel_all_um_orders.py")
+    DESTINATIONS+=("scripts/bitget_cancel_all_um_orders.py")
+    ;;
 esac
+# Stop/update use it to cancel and verify the RapidX portfolio's open orders.
+if [[ "$EXEC_BACKEND" == "ltp" ]]; then
+  LOCAL_RELATIVE+=("target/release/rapidx_open_orders")
+  UPLOAD_NAMES+=("rapidx_open_orders")
+  DESTINATIONS+=("rapidx_open_orders")
+fi
 
 if [[ "${#LOCAL_RELATIVE[@]}" -ne "${#UPLOAD_NAMES[@]}" ||
       "${#LOCAL_RELATIVE[@]}" -ne "${#DESTINATIONS[@]}" ]]; then
@@ -439,7 +474,12 @@ fi
 LOCAL_PATHS=()
 declare -A SEEN_UPLOAD_NAMES=()
 for index in "${!LOCAL_RELATIVE[@]}"; do
-  local_path="${ROOT_DIR}/${LOCAL_RELATIVE[$index]}"
+  local_relative="${LOCAL_RELATIVE[$index]}"
+  if [[ "$local_relative" == target/release/* && -n "${CARGO_TARGET_DIR:-}" ]]; then
+    local_path="${CARGO_TARGET_DIR%/}/release/${local_relative#target/release/}"
+  else
+    local_path="${ROOT_DIR}/${local_relative}"
+  fi
   upload_name="${UPLOAD_NAMES[$index]}"
   if [[ ! -f "$local_path" ]]; then
     echo "[ERROR] local publish file not found: $local_path" >&2

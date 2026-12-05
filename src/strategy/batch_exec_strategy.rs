@@ -1722,7 +1722,23 @@ impl BatchExecStrategy {
         let price = self
             .inverse_reference_price
             .unwrap_or(quote.bid.max(quote.ask));
-        residual_below_exchange_minimum(position_qty, price, self.load_order_limits(price))
+        // Reduce-only closes are exempt from min notional where the venue says so; such a
+        // residual is still executable and must stay visible.
+        let waive_notional =
+            crate::pre_trade::reduce_only_lock::venue_waives_min_notional_for_reduce_only(
+                self.exec_venue,
+            );
+        let limits = self.load_order_limits(price).map(|limits| {
+            if waive_notional {
+                BatchOrderLimits {
+                    min_notional: 0.0,
+                    ..limits
+                }
+            } else {
+                limits
+            }
+        });
+        residual_below_exchange_minimum(position_qty, price, limits)
     }
 
     pub fn snapshot(&self, now_ts: i64) -> BatchExecSnapshot {
@@ -2308,9 +2324,23 @@ impl BatchExecStrategy {
                     }
                 }
             };
+        // Reduce-only children on venues exempting them from min notional only need min qty.
+        let sizing_limits =
+            if crate::pre_trade::reduce_only_lock::reduce_only_child_waives_min_notional(
+                self.exec_venue,
+                &self.symbol,
+                side,
+            ) {
+                BatchOrderLimits {
+                    min_notional: 0.0,
+                    ..limits
+                }
+            } else {
+                limits
+            };
         let minimum_base_qty = match minimum_executable_base_qty(
             self.inverse_reference_price.unwrap_or(minimum_order_price),
-            limits,
+            sizing_limits,
         ) {
             Ok(qty) => qty,
             Err(err) => {
@@ -2753,31 +2783,23 @@ impl BatchExecStrategy {
             .and_then(|plan| self.load_order_limits(plan.sizing_price).ok())
             .map(|limits| limits.qty_step);
         for mut plan in plans {
-            let reduce_only_decision = crate::pre_trade::reduce_only_lock::exec_child_decision(
-                self.exec_venue,
-                &self.symbol,
-                plan.side,
-            );
             let Some((qty_venue, qty_base, reduce_only)) =
-                crate::pre_trade::reduce_only_lock::apply_to_child(
-                    &reduce_only_decision,
+                crate::pre_trade::reduce_only_lock::plan_exec_child(
+                    "BatchExecStrategy",
+                    self.strategy_id,
+                    self.exec_venue,
+                    &self.symbol,
+                    plan.side,
                     plan.qty_venue,
                     plan.qty_base,
                     plan.qty_multiplier,
                     qty_step,
                 )
             else {
-                if let crate::pre_trade::reduce_only_lock::ReduceOnlyDecision::Hold { reason } =
-                    &reduce_only_decision
-                {
-                    crate::pre_trade::log_throttle::log_open_risk_reject_summary(
-                        "BatchExecStrategy",
-                        Some(self.strategy_id),
-                        &self.symbol,
-                        "只减仓",
-                        reason,
-                    );
-                }
+                // Held by a reduce-only restriction: wait instead of re-running every tick.
+                self.next_batch_at_us = self.next_batch_at_us.max(
+                    now_ts.saturating_add(crate::pre_trade::reduce_only_lock::HOLD_BACKOFF_US),
+                );
                 break;
             };
             plan.qty_venue = qty_venue;

@@ -9,6 +9,8 @@ SSH_HOST="${EXEC_STOP_HOST:-cta_exec}"
 ENV_NAME="${EXEC_STOP_ENV:-}"
 VENUE="${EXEC_STOP_VENUE:-}"
 CHECK_ONLY=0
+CANCEL_ORDERS=0
+ARCHIVE_LOGS=0
 
 usage() {
   cat <<'USAGE'
@@ -19,16 +21,23 @@ Options:
   --env-name <nameNN>   Exec environment (required), e.g. binance_exec_trade01
   --venue <name>        Venue (binance-futures, binance-coin-futures, okex-futures, bybit-futures or bitget-futures)
   --check-only          Validate the target and show matching processes only
+  --cancel-orders       After trade_engine and exec-pre-trade stop, cancel every open
+                        order of the Exec venue and verify the book is empty before
+                        stopping the rest (native Binance UM/CM, OKX, Bybit, Bitget;
+                        RapidX portfolios via rapidx_open_orders)
+  --archive-logs        Before stopping, move this env's pmdaemon logs to
+                        <env>/run/logs_<UTC>/ so stop/start wrappers cannot truncate them
   -h, --help            Show this help
 
 Live stop order:
   1. trade_engine
   2. exec-pre-trade
-  3. trade_signal (if present)
-  4. account_monitor
-  5. persist_manager
-  6. viz_server
-  7. config_server
+  3. (--cancel-orders) cancel all venue open orders, then verify empty
+  4. trade_signal (if present)
+  5. account_monitor
+  6. persist_manager
+  7. viz_server
+  8. config_server
 USAGE
 }
 
@@ -48,6 +57,14 @@ while [[ $# -gt 0 ]]; do
       ;;
     --check-only)
       CHECK_ONLY=1
+      shift
+      ;;
+    --cancel-orders)
+      CANCEL_ORDERS=1
+      shift
+      ;;
+    --archive-logs)
+      ARCHIVE_LOGS=1
       shift
       ;;
     -h|--help)
@@ -104,13 +121,17 @@ if [[ "$REMOTE_REAL" != "$REMOTE_DIR" ]]; then
 fi
 
 echo "[INFO] stop target host=$SSH_HOST exchange=$EXCHANGE venue=$VENUE env=$ENV_NAME dir=$REMOTE_DIR"
-ssh_remote_bash SSH "$SSH_HOST" "$REMOTE_DIR" "$EXCHANGE" "$VENUE" "$CHECK_ONLY" <<'REMOTE_STOP'
+{
+  cat "$SCRIPT_DIR/execution_backend_lib.sh"
+  cat <<'REMOTE_STOP'
 set -euo pipefail
 
 target="$1"
 exchange="$2"
 venue="$3"
 check_only="$4"
+cancel_orders="$5"
+archive_logs="$6"
 if [[ -d "$HOME/.local/bin" ]]; then
   export PATH="$HOME/.local/bin:$PATH"
 fi
@@ -124,7 +145,7 @@ if [[ "$(basename "$target")" != "${exchange}_exec_"* ]]; then
   echo "[ERROR] exchange/target mismatch: exchange=$exchange target=$target" >&2
   exit 1
 fi
-if [[ "$venue" != "${exchange}-futures" ]]; then
+if [[ "$venue" != "${exchange}-futures" && "$venue" != "binance-coin-futures" ]]; then
   echo "[ERROR] venue/exchange mismatch: venue=$venue exchange=$exchange" >&2
   exit 1
 fi
@@ -210,6 +231,188 @@ find_running_targets() {
   return 0
 }
 
+# Values below are non-secret selectors only; credentials stay inside the cancel subshell.
+env_value() {
+  (
+    set +u
+    set -a
+    # shellcheck disable=SC1090
+    source "$target/env.sh" >/dev/null 2>&1
+    set +a
+    printf '%s\n' "${!1:-}"
+  )
+}
+
+cancel_script=""
+cancel_execute_args=()
+cancel_verify_args=()
+cancel_empty_regex=""
+if [[ "$cancel_orders" == "1" ]]; then
+  backend="$(
+    set +u
+    set -a
+    # shellcheck disable=SC1090
+    source "$target/env.sh" >/dev/null 2>&1
+    set +a
+    execution_backend_for_exchange "$exchange"
+  )" || {
+    echo "[ERROR] cannot resolve execution backend from env.sh" >&2
+    exit 1
+  }
+  account_mode="$(env_value BINANCE_ACCOUNT_MODE)"
+  account_mode="${account_mode^^}"
+  case "$backend:$venue:$account_mode" in
+    native:binance-futures:STANDARD)
+      cancel_script="$scripts_dir/binance_cancel_all_std_um_ws_orders.py"
+      cancel_verify_args=(--env-dir "$target")
+      cancel_execute_args=(--env-dir "$target" --execute)
+      cancel_empty_regex='^\[plan\] no open UM futures orders found'
+      ;;
+    native:binance-futures:UNIFIED)
+      cancel_script="$scripts_dir/binance_cancel_all_unified_open_orders.py"
+      cancel_verify_args=(--scope um)
+      cancel_execute_args=(--scope um --execute)
+      cancel_empty_regex='^\[um\] no open-order symbols found'
+      ;;
+    native:binance-coin-futures:STANDARD)
+      cancel_script="$scripts_dir/binance_cancel_all_std_cm_orders.py"
+      cancel_verify_args=(--env-dir "$target")
+      cancel_execute_args=(--env-dir "$target" --execute)
+      cancel_empty_regex='^COIN-M open_orders=0 '
+      ;;
+    native:binance-coin-futures:UNIFIED)
+      cancel_script="$scripts_dir/binance_cancel_all_unified_open_orders.py"
+      cancel_verify_args=(--scope cm)
+      cancel_execute_args=(--scope cm --execute)
+      cancel_empty_regex='^\[cm\] no open-order symbols found'
+      ;;
+    native:okex-futures:*)
+      cancel_script="$scripts_dir/okx_swap_open_orders.py"
+      cancel_verify_args=(--inst-type SWAP --fetch-all --max-pages 0)
+      cancel_execute_args=(--inst-type SWAP --fetch-all --max-pages 0 --cancel)
+      cancel_empty_regex='^Open orders count: 0$'
+      ;;
+    native:bybit-futures:*)
+      cancel_script="$scripts_dir/bybit_cancel_all_um_orders.py"
+      cancel_verify_args=(--env-dir "$target")
+      cancel_execute_args=(--env-dir "$target" --execute)
+      cancel_empty_regex='^\[bybit\] open linear orders: 0$'
+      ;;
+    native:bitget-futures:*)
+      cancel_script="$scripts_dir/bitget_cancel_all_um_orders.py"
+      cancel_verify_args=()
+      cancel_execute_args=(--execute)
+      cancel_empty_regex='^\[bitget\] open usdt-futures orders: 0$'
+      ;;
+    ltp:binance-futures:*|ltp:okex-futures:*)
+      # Portfolio-scoped RapidX orders (spot, margin, perp); --execute cancels and verifies.
+      cancel_script="$target/rapidx_open_orders"
+      cancel_verify_args=(--exchange "$exchange")
+      cancel_execute_args=(--exchange "$exchange" --execute)
+      cancel_empty_regex='^\[plan\] no RapidX spot, margin, or perpetual open orders found'
+      ;;
+    *)
+      echo "[ERROR] --cancel-orders has no verified cancel command for backend=$backend venue=$venue account_mode=${account_mode:-unset}" >&2
+      exit 1
+      ;;
+  esac
+  if [[ ! -f "$cancel_script" ]]; then
+    echo "[ERROR] cancel script not found: $cancel_script (publish it first)" >&2
+    exit 1
+  fi
+  if ! command -v python3 >/dev/null 2>&1; then
+    echo "[ERROR] required remote command not found: python3" >&2
+    exit 1
+  fi
+  echo "[INFO] cancel plan: script=$(basename "$cancel_script") venue=$venue account_mode=${account_mode:-n/a}"
+fi
+
+run_cancel_script() {
+  (
+    set +u
+    set -a
+    # shellcheck disable=SC1090
+    source "$target/env.sh" >/dev/null 2>&1
+    set +a
+    cd "$target"
+    if [[ "$cancel_script" == *.py ]]; then
+      python3 "$cancel_script" "$@" </dev/null 2>&1
+    else
+      "$cancel_script" "$@" </dev/null 2>&1
+    fi
+  )
+}
+
+cancel_and_verify_orders() {
+  local output="" status=0 attempt=0 empty=0
+  echo
+  echo "[STEP] cancel all $venue open orders"
+  set +e
+  output="$(run_cancel_script "${cancel_execute_args[@]}")"
+  status=$?
+  set -e
+  [[ -n "$output" ]] && printf '%s\n' "$output"
+  if [[ "$status" -ne 0 ]]; then
+    echo "[ERROR] cancel script failed with status=$status; remaining processes left running for inspection" >&2
+    exit "$status"
+  fi
+  for attempt in 1 2 3; do
+    echo "[INFO] verifying open orders are empty (attempt $attempt/3)"
+    set +e
+    output="$(run_cancel_script "${cancel_verify_args[@]}")"
+    status=$?
+    set -e
+    [[ -n "$output" ]] && printf '%s\n' "$output"
+    if [[ "$status" -ne 0 ]] || grep -Eq '^(\[WARN\]|\[ERROR\]|WARN:|ERROR:)' <<<"$output"; then
+      echo "[ERROR] unable to verify open orders after cancellation" >&2
+      exit 1
+    fi
+    if grep -Eq "$cancel_empty_regex" <<<"$output"; then
+      empty=1
+      break
+    fi
+    [[ "$attempt" -lt 3 ]] && sleep 1
+  done
+  if [[ "$empty" -ne 1 ]]; then
+    echo "[ERROR] open orders remain after cancellation; stopping sequence" >&2
+    exit 1
+  fi
+  echo "[INFO] all $venue open orders confirmed empty"
+}
+
+archive_env_logs() {
+  local log_dir="$HOME/.pmdaemon/logs"
+  local env_basename suffix short dest moved=0 file
+  env_basename="$(basename "$target")"
+  suffix="${env_basename#"${exchange}"_exec_}"
+  case "$exchange" in
+    binance) short=bn ;;
+    okex) short=ok ;;
+    bybit) short=bb ;;
+    bitget) short=bg ;;
+    *) short="$exchange" ;;
+  esac
+  dest="$target/run/logs_$(date -u +%Y%m%dT%H%M%SZ)"
+  [[ -d "$log_dir" ]] || { echo "[INFO] no pmdaemon log dir; nothing to archive"; return 0; }
+  shopt -s nullglob
+  local -a files=(
+    "$log_dir"/exec_*_"${env_basename}"-out.log
+    "$log_dir"/exec_*_"${env_basename}"-error.log
+    "$log_dir"/exec_am_"${short}"_"${suffix}"-out.log
+    "$log_dir"/exec_am_"${short}"_"${suffix}"-error.log
+  )
+  shopt -u nullglob
+  [[ "${#files[@]}" -gt 0 ]] || { echo "[INFO] no pmdaemon logs matched $env_basename"; return 0; }
+  mkdir -p "$dest"
+  chmod 700 "$dest"
+  for file in "${files[@]}"; do
+    # Same filesystem: running processes keep appending to the moved inode until they exit.
+    mv -- "$file" "$dest/"
+    moved=$((moved + 1))
+  done
+  echo "[INFO] archived $moved pmdaemon log files to $dest"
+}
+
 echo "[INFO] remote preflight passed"
 running_before="$(find_running_targets)"
 if [[ -n "$running_before" ]]; then
@@ -219,7 +422,11 @@ else
   echo "[INFO] no matching processes are currently running"
 fi
 if [[ "$check_only" == "1" ]]; then
-  echo "[INFO] check-only complete; no process changes were made"
+  if [[ "$cancel_orders" == "1" ]]; then
+    echo "[INFO] dry-run open orders (no cancel):"
+    run_cancel_script "${cancel_verify_args[@]}" || true
+  fi
+  echo "[INFO] check-only complete; no process or order changes were made"
   exit 0
 fi
 
@@ -233,9 +440,23 @@ run_step() {
 
 cd "$target"
 env_basename="$(basename "$target")"
-echo "[WARN] LIVE stop begins: env=$env_basename venue=$venue"
+echo "[WARN] LIVE stop begins: env=$env_basename venue=$venue cancel_orders=$cancel_orders"
+if [[ "$archive_logs" == "1" ]]; then
+  archive_env_logs
+fi
 run_step "stop trade_engine" bash "$scripts_dir/stop_exec_trade_engine.sh"
 run_step "stop exec-pre-trade" bash "$scripts_dir/stop_exec_pre_trade.sh"
+if [[ "$cancel_orders" == "1" ]]; then
+  for exe in "$target/trade_engine" "$target/exec-pre-trade"; do
+    for pid in $(pgrep -f -- "$exe" || true); do
+      if [[ "$(readlink "/proc/$pid/exe" 2>/dev/null)" == "$exe"* ]]; then
+        echo "[ERROR] $exe still running (pid=$pid); refusing to cancel while orders can be placed" >&2
+        exit 1
+      fi
+    done
+  done
+  cancel_and_verify_orders
+fi
 run_step "stop trade_signal" bash "$scripts_dir/stop_exec_trade_signal.sh"
 run_step "stop account_monitor" bash "$scripts_dir/stop_account_monitor.sh"
 run_step "stop persist_manager" bash "$scripts_dir/stop_exec_persist_manager.sh"
@@ -249,5 +470,6 @@ if [[ -n "$remaining" ]]; then
   exit 1
 fi
 echo
-echo "[INFO] stop complete: env=$env_basename processes_stopped=true"
+echo "[INFO] stop complete: env=$env_basename processes_stopped=true orders_cancelled=$cancel_orders"
 REMOTE_STOP
+} | ssh_remote_bash SSH "$SSH_HOST" "$REMOTE_DIR" "$EXCHANGE" "$VENUE" "$CHECK_ONLY" "$CANCEL_ORDERS" "$ARCHIVE_LOGS"
