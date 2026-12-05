@@ -2330,6 +2330,7 @@ impl BatchExecStrategy {
                 self.exec_venue,
                 &self.symbol,
                 side,
+                unallocated_qty,
             ) {
                 BatchOrderLimits {
                     min_notional: 0.0,

@@ -167,7 +167,6 @@ required_files=(
 )
 required_executables=(
   "$target/exec-pre-trade"
-  "$target/trade_signal"
   "$target/viz_server"
   "$target/persist_manager"
   "$target/trade_engine"

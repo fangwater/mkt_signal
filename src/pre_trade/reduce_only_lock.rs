@@ -12,11 +12,12 @@
 //!
 //! Rules, applied per symbol against the signed account position:
 //!
-//! 1. A child opposite to the position is a reducing order. It is capped at
-//!    `|position| - unfilled qty already working on that side`; a child that would cross zero
-//!    sends only the reducing part now and the strategy re-plans the rest once flat. Every
-//!    reducing child carries `reduceOnly=true` (accounts are one-way); reduce-only can never
-//!    open a position, so a stale position snapshot can only cost a rejected order.
+//! 1. A child opposite to the position that fits within `|position| - unfilled qty already
+//!    working on that side` is a pure reduction and carries `reduceOnly=true` (accounts are
+//!    one-way); reduce-only can never open a position, so a stale snapshot can only cost a
+//!    rejected order. A child that would cross zero goes out as one ordinary order (close and
+//!    open together), so opening never waits behind a reducing child. Only while locked is a
+//!    crossing child cut to its reducing part, because the venue refuses the opening anyway.
 //! 2. A classified restriction locks the symbol (or account) at once: reducing children still go
 //!    out reduce-only, opening children are held locally instead of being retried. When even a
 //!    reduce-only child is restricted (or the code says closing is blocked) the lock is *hard*
@@ -681,7 +682,13 @@ pub fn apply_to_child(
             if qty_base <= max_base + tolerance {
                 return Ok((qty_venue, qty_base, true));
             }
-            // Crossing zero: send only the reducing part now; the strategy re-plans the rest.
+            if !*locked {
+                // Crossing zero while unlocked: one ordinary order closes and opens in one-way
+                // mode. Splitting it would make the opening wait for the reducing part to fill
+                // (a resting maker child for a dust position could block the opening forever).
+                return Ok((qty_venue, qty_base, false));
+            }
+            // Locked: the venue accepts only reduce-only, so send the reducing part alone.
             let mut capped_venue = if multiplier > 0.0 {
                 max_base / multiplier
             } else {
@@ -693,14 +700,9 @@ pub fn apply_to_child(
             if capped_venue > QTY_EPS {
                 return Ok((capped_venue, capped_venue * multiplier, true));
             }
-            if *locked {
-                Err(format!(
-                    "锁定中，可减仓数量 {max_base:.8} 不足一个下单步长，暂不下单"
-                ))
-            } else {
-                // Sub-step remainder of the position: an ordinary order, as before.
-                Ok((qty_venue, qty_base, false))
-            }
+            Err(format!(
+                "锁定中，可减仓数量 {max_base:.8} 不足一个下单步长，暂不下单"
+            ))
         }
     }
 }
@@ -792,19 +794,21 @@ pub fn plan_exec_child(
     }
 }
 
-/// True when this child will go out reduce-only on a venue whose reduce-only orders are exempt
-/// from the minimum notional, so the strategy may size it below that minimum.
+/// True when trading `remaining_base` on `side` is a pure reduction that goes out reduce-only on
+/// a venue exempting reduce-only orders from the minimum notional, so the strategy may size it
+/// below that minimum. Zero-crossing children are ordinary orders and keep the minimum.
 pub fn reduce_only_child_waives_min_notional(
     venue: TradingVenue,
     symbol: &str,
     side: Side,
+    remaining_base: f64,
 ) -> bool {
     if !policy_for(venue).is_some_and(Policy::reduce_only_waives_min_notional) {
         return false;
     }
     matches!(
         exec_child_decision(venue, symbol, side),
-        ReduceOnlyDecision::ReduceOnly { .. }
+        ReduceOnlyDecision::ReduceOnly { max_base, .. } if remaining_base.abs() <= max_base + QTY_EPS
     )
 }
 
@@ -1321,8 +1325,22 @@ mod tests {
     }
 
     #[test]
-    fn crossing_zero_sends_only_the_reducing_part() {
+    fn crossing_zero_is_one_ordinary_order_unless_locked() {
+        // Long 10, sell 15 (target short 5): one ordinary order, opening is never delayed.
         let decision = decide(BN, input(Side::Sell, 10.0, 0.0, None));
+        assert_eq!(
+            apply_to_child(&decision, 15.0, 15.0, 1.0, Some(1.0)),
+            Ok((15.0, 15.0, false))
+        );
+        // Dust opposite position (the COMPUSDT case) does not hold the opening either.
+        let decision = decide(BN, input(Side::Buy, -0.001, 0.0, None));
+        assert_eq!(
+            apply_to_child(&decision, 13.785, 13.785, 1.0, Some(0.001)),
+            Ok((13.785, 13.785, false))
+        );
+        // Locked: only the reducing part may go out, reduce-only.
+        let locked = lock(LockKind::QuantRule, LockScope::Both, false);
+        let decision = decide(BN, input(Side::Sell, 10.0, 0.0, locked));
         assert_eq!(
             apply_to_child(&decision, 15.0, 15.0, 1.0, Some(1.0)),
             Ok((10.0, 10.0, true))
@@ -1331,13 +1349,13 @@ mod tests {
             apply_to_child(&decision, 4.0, 4.0, 1.0, Some(1.0)),
             Ok((4.0, 4.0, true))
         );
-        let decision = decide(BN, input(Side::Sell, 10.5, 0.0, None));
+        let decision = decide(BN, input(Side::Sell, 10.5, 0.0, locked));
         assert_eq!(
             apply_to_child(&decision, 15.0, 15.0, 1.0, Some(1.0)),
             Ok((10.0, 10.0, true))
         );
         // Large quantities: float noise must not drop a whole step.
-        let decision = decide(BN, input(Side::Sell, 123_456.0, 0.0, None));
+        let decision = decide(BN, input(Side::Sell, 123_456.0, 0.0, locked));
         assert_eq!(
             apply_to_child(&decision, 200_000.0, 200_000.0, 1.0, Some(1.0)),
             Ok((123_456.0, 123_456.0, true))

@@ -203,7 +203,6 @@ if [[ "$CHECK_ONLY" -eq 0 && "$SKIP_BUILD" -eq 0 ]]; then
     if [[ "$EXCHANGE" == "cqg" ]]; then
       cargo build --release -p mkt_signal --bin cqg_md
     fi
-    cargo build --release -p trade_signal --bin trade_signal
     cargo build --release -p viz_server --bin viz_server
     cargo build --release -p persist_manager --features runtime --bin persist_manager
   )
@@ -312,7 +311,6 @@ fi
 
 LOCAL_RELATIVE=(
   "target/release/exec-pre-trade"
-  "target/release/trade_signal"
   "target/release/${ACCOUNT_MONITOR_BIN}"
   "target/release/viz_server"
   "target/release/trade_engine"
@@ -331,7 +329,6 @@ LOCAL_RELATIVE=(
   "scripts/stop_exec_trade_engine.sh"
   "scripts/start_exec_pre_trade.sh"
   "scripts/stop_exec_pre_trade.sh"
-  "scripts/start_exec_trade_signal.sh"
   "scripts/stop_exec_trade_signal.sh"
   "scripts/start_account_monitor.sh"
   "scripts/stop_account_monitor.sh"
@@ -346,7 +343,6 @@ LOCAL_RELATIVE=(
 )
 UPLOAD_NAMES=(
   "exec-pre-trade"
-  "trade_signal"
   "$ACCOUNT_MONITOR_BIN"
   "viz_server"
   "trade_engine"
@@ -365,7 +361,6 @@ UPLOAD_NAMES=(
   "stop_exec_trade_engine.sh"
   "start_exec_pre_trade.sh"
   "stop_exec_pre_trade.sh"
-  "start_exec_trade_signal.sh"
   "stop_exec_trade_signal.sh"
   "start_account_monitor.sh"
   "stop_account_monitor.sh"
@@ -380,7 +375,6 @@ UPLOAD_NAMES=(
 )
 DESTINATIONS=(
   "exec-pre-trade"
-  "trade_signal"
   "$ACCOUNT_MONITOR_DEST"
   "viz_server"
   "trade_engine"
@@ -399,7 +393,6 @@ DESTINATIONS=(
   "scripts/stop_exec_trade_engine.sh"
   "scripts/start_exec_pre_trade.sh"
   "scripts/stop_exec_pre_trade.sh"
-  "scripts/start_exec_trade_signal.sh"
   "scripts/stop_exec_trade_signal.sh"
   "scripts/start_account_monitor.sh"
   "scripts/stop_account_monitor.sh"

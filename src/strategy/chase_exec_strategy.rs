@@ -1407,6 +1407,7 @@ impl ChaseExecStrategy {
                 self.exec_venue,
                 &self.symbol,
                 side,
+                remaining_base,
             ) {
                 ChaseOrderLimits {
                     min_notional: 0.0,
