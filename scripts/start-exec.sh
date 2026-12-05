@@ -11,6 +11,9 @@ VENUE="${EXEC_START_VENUE:-}"
 CHECK_ONLY=0
 STARTUP_WAIT_SECONDS="${EXEC_START_WAIT_SECONDS:-15}"
 STARTUP_SETTLE_SECONDS="${EXEC_START_SETTLE_SECONDS:-3}"
+# Re-check every process this long after the last start: a process can pass its own
+# short stability check and still exit later (e.g. persist_manager on a stale IPC slot).
+FINAL_SETTLE_SECONDS="${EXEC_START_FINAL_SETTLE_SECONDS:-15}"
 LOG_LINES="${EXEC_START_LOG_LINES:-80}"
 
 usage() {
@@ -31,6 +34,9 @@ Live start order, with a health check after every step:
   4. exec-pre-trade
   5. viz_server
   6. config_server
+
+After the last start every process is re-verified once more after
+EXEC_START_FINAL_SETTLE_SECONDS (default 15) so a late exit fails the start.
 
 trade_signal is never started. The script refuses to begin when trade_signal
 is running and verifies that it remains stopped at the end.
@@ -102,6 +108,7 @@ require_positive_integer() {
 
 require_positive_integer EXEC_START_WAIT_SECONDS "$STARTUP_WAIT_SECONDS"
 require_positive_integer EXEC_START_SETTLE_SECONDS "$STARTUP_SETTLE_SECONDS"
+require_positive_integer EXEC_START_FINAL_SETTLE_SECONDS "$FINAL_SETTLE_SECONDS"
 require_positive_integer EXEC_START_LOG_LINES "$LOG_LINES"
 
 if ! command -v ssh >/dev/null 2>&1; then
@@ -130,7 +137,8 @@ ssh_remote_bash SSH "$SSH_HOST" \
   "$CHECK_ONLY" \
   "$STARTUP_WAIT_SECONDS" \
   "$STARTUP_SETTLE_SECONDS" \
-  "$LOG_LINES" <<'REMOTE_START'
+  "$LOG_LINES" \
+  "$FINAL_SETTLE_SECONDS" <<'REMOTE_START'
 set -euo pipefail
 
 target="$1"
@@ -140,6 +148,7 @@ check_only="$4"
 startup_wait_seconds="$5"
 startup_settle_seconds="$6"
 log_lines="$7"
+final_settle_seconds="$8"
 if [[ -d "$HOME/.local/bin" ]]; then
   export PATH="$HOME/.local/bin:$PATH"
 fi
@@ -761,8 +770,31 @@ done
 start_and_verify_config_server
 
 require_signals_stopped
+
+# A process may pass its own short stability check and exit later; verify the
+# whole stack again after a final settle before declaring success.
+echo "[INFO] final settle ${final_settle_seconds}s before re-verifying every process"
+sleep "$final_settle_seconds"
+final_failures=0
+for index in "${!labels[@]}"; do
+  mapfile -t pids < <(find_exact_pids "${binaries[$index]}")
+  if [[ "${#pids[@]}" -ne 1 ]]; then
+    echo "[ERROR] ${labels[$index]} is not running as exactly one process after the final settle: ${pids[*]:-none}" >&2
+    final_failures=$((final_failures + 1))
+  fi
+done
+mapfile -t pids < <(find_config_server_pids)
+if [[ "${#pids[@]}" -ne 1 ]] || ! config_server_is_healthy; then
+  echo "[ERROR] config_server is not healthy after the final settle: ${pids[*]:-none}" >&2
+  final_failures=$((final_failures + 1))
+fi
+require_signals_stopped
 echo
 echo "[INFO] final process state"
 print_process_state
+if [[ "$final_failures" -ne 0 ]]; then
+  echo "[ERROR] start failed: $final_failures process(es) exited after their own health check; see ~/.pmdaemon/logs" >&2
+  exit 1
+fi
 echo "[INFO] start complete: env=$env_basename config_server_started=true signal_processes_started=false"
 REMOTE_START
