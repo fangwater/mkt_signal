@@ -155,7 +155,6 @@ required_files=(
   "$scripts_dir/process_match_lib.sh"
   "$scripts_dir/stop_exec_trade_engine.sh"
   "$scripts_dir/stop_exec_pre_trade.sh"
-  "$scripts_dir/stop_exec_trade_signal.sh"
   "$scripts_dir/stop_account_monitor.sh"
   "$scripts_dir/stop_exec_persist_manager.sh"
   "$scripts_dir/stop_exec_viz_server.sh"
@@ -457,7 +456,15 @@ if [[ "$cancel_orders" == "1" ]]; then
   done
   cancel_and_verify_orders
 fi
-run_step "stop trade_signal" bash "$scripts_dir/stop_exec_trade_signal.sh"
+# Exec does not use trade_signal; older environments may not even have its stop wrapper.
+if [[ -f "$scripts_dir/stop_exec_trade_signal.sh" ]]; then
+  run_step "stop trade_signal" bash "$scripts_dir/stop_exec_trade_signal.sh"
+elif pgrep -f -- "$target/trade_signal" >/dev/null 2>&1; then
+  echo "[ERROR] trade_signal is running but $scripts_dir/stop_exec_trade_signal.sh is missing" >&2
+  exit 1
+else
+  echo "[INFO] trade_signal stop wrapper absent and trade_signal not running; skipped"
+fi
 run_step "stop account_monitor" bash "$scripts_dir/stop_account_monitor.sh"
 run_step "stop persist_manager" bash "$scripts_dir/stop_exec_persist_manager.sh"
 run_step "stop viz_server" bash "$scripts_dir/stop_exec_viz_server.sh"
