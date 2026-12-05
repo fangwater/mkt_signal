@@ -45,6 +45,26 @@ pub fn write_trade_update(
     ExtensionRef::of_trade(trade).write(buf);
 }
 
+/// Crypto trade update: the base layout only. Crypto adapters may report
+/// per-fill facts (e.g. OKX `fillSz` as `last_filled_quantity`) for in-process
+/// use, but crypto readers reject any record extension, so it is never stored.
+pub fn serialize_crypto_trade_update(
+    trade: &dyn TradeUpdate,
+    recv_ts_us: i64,
+    normalized_symbol: &str,
+    normalized_cum_qty: f64,
+) -> Bytes {
+    let mut buf = BytesMut::with_capacity(128);
+    write_trade_update_base(
+        &mut buf,
+        trade,
+        recv_ts_us,
+        normalized_symbol,
+        normalized_cum_qty,
+    );
+    buf.freeze()
+}
+
 pub fn serialize_cqg_trade_update(
     trade: &order_common::cqg_updates::TradeFact,
     recv_ts_us: i64,
@@ -378,5 +398,20 @@ mod tests {
                 position_effect
             );
         }
+    }
+
+    #[test]
+    fn crypto_trade_record_never_carries_an_extension() {
+        // An adapter reporting per-fill facts (OKX fillSz) must still store the
+        // plain crypto layout; the Manager rejects crypto records with a tail.
+        let trade = FixtureTrade {
+            venue: TradingVenue::BinanceFutures,
+            position_effect: Some(PositionEffect::Open),
+        };
+        let crypto = serialize_crypto_trade_update(&trade, 1, "A", 2.0);
+        let full = serialize_trade_update(&trade, 1, "A", 2.0);
+        assert!(full.len() > crypto.len());
+        assert_eq!(crypto.as_ref(), &full[..crypto.len()]);
+        assert!(decode_trade_update(&crypto).unwrap().extension.is_none());
     }
 }

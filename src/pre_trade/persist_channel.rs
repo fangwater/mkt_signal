@@ -415,7 +415,12 @@ fn serialize_trade_update(trade: &dyn TradeUpdate) -> Bytes {
         trade.cumulative_filled_quantity(),
         trade.price(),
     );
-    persist_common::native_codec::serialize_trade_update(trade, get_timestamp_us(), &symbol, qty)
+    persist_common::native_codec::serialize_crypto_trade_update(
+        trade,
+        get_timestamp_us(),
+        &symbol,
+        qty,
+    )
 }
 
 /// 将 OrderUpdate trait object 序列化为字节流

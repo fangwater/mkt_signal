@@ -28,8 +28,9 @@ Live update order:
   1. Build every Exec release binary locally (exec-pre-trade, trade_engine, account
      monitor, viz_server, persist_manager); a build failure changes nothing. Exec does not
      use trade_signal: it is neither built nor published, and must stay stopped
-  2. Archive this env's pmdaemon logs, stop trade_engine and exec-pre-trade, cancel all
-     open orders of the venue and verify the book is empty, then stop the rest
+  2. Archive this env's pmdaemon logs, stop trade_engine, cancel all open orders of the
+     venue and verify the book is empty while exec-pre-trade still records the cancels and
+     last fills, then stop exec-pre-trade and the rest
   3. Publish all prebuilt files with SHA-256 verification (viz_server included)
   4. Start persist_manager, trade_engine, account_monitor, exec-pre-trade, viz_server,
      config_server with a health check after every step (trade_signal stays stopped)

@@ -21,18 +21,19 @@ Options:
   --env-name <nameNN>   Exec environment (required), e.g. binance_exec_trade01
   --venue <name>        Venue (binance-futures, binance-coin-futures, okex-futures, bybit-futures or bitget-futures)
   --check-only          Validate the target and show matching processes only
-  --cancel-orders       After trade_engine and exec-pre-trade stop, cancel every open
-                        order of the Exec venue and verify the book is empty before
-                        stopping the rest (native Binance UM/CM, OKX, Bybit, Bitget;
-                        RapidX portfolios via rapidx_open_orders)
+  --cancel-orders       After trade_engine stops (exec-pre-trade still running so it
+                        persists every cancel/fill), cancel every open order of the Exec
+                        venue and verify the book is empty before stopping the rest
+                        (native Binance UM/CM, OKX, Bybit, Bitget; RapidX portfolios via
+                        rapidx_open_orders)
   --archive-logs        Before stopping, move this env's pmdaemon logs to
                         <env>/run/logs_<UTC>/ so stop/start wrappers cannot truncate them
   -h, --help            Show this help
 
 Live stop order:
   1. trade_engine
-  2. exec-pre-trade
-  3. (--cancel-orders) cancel all venue open orders, then verify empty
+  2. (--cancel-orders) cancel all venue open orders, verify empty, settle 5 s
+  3. exec-pre-trade
   4. trade_signal (if present)
   5. account_monitor
   6. persist_manager
@@ -450,18 +451,24 @@ if [[ "$archive_logs" == "1" ]]; then
   archive_env_logs
 fi
 run_step "stop trade_engine" bash "$scripts_dir/stop_exec_trade_engine.sh"
-run_step "stop exec-pre-trade" bash "$scripts_dir/stop_exec_pre_trade.sh"
 if [[ "$cancel_orders" == "1" ]]; then
-  for exe in "$target/trade_engine" "$target/exec-pre-trade"; do
-    for pid in $(pgrep -f -- "$exe" || true); do
-      if [[ "$(readlink "/proc/$pid/exe" 2>/dev/null)" == "$exe"* ]]; then
-        echo "[ERROR] $exe still running (pid=$pid); refusing to cancel while orders can be placed" >&2
-        exit 1
-      fi
-    done
+  # Without trade_engine no new order can reach the venue (order_reqs keeps no history, so
+  # nothing queued is replayed on restart). exec-pre-trade keeps running on purpose: it still
+  # receives account_monitor updates and persists every cancel and last fill of its children.
+  # Stopping it before the cancel lost those fills from persist/NAV (2026-12-05 XRPUSDT).
+  exe="$target/trade_engine"
+  for pid in $(pgrep -f -- "$exe" || true); do
+    if [[ "$(readlink "/proc/$pid/exe" 2>/dev/null)" == "$exe"* ]]; then
+      echo "[ERROR] $exe still running (pid=$pid); refusing to cancel while orders can be placed" >&2
+      exit 1
+    fi
   done
   cancel_and_verify_orders
+  settle="${EXEC_STOP_CANCEL_SETTLE_SECONDS:-5}"
+  echo "[INFO] waiting ${settle}s for exec-pre-trade to persist cancel/fill updates"
+  sleep "$settle"
 fi
+run_step "stop exec-pre-trade" bash "$scripts_dir/stop_exec_pre_trade.sh"
 # Exec does not use trade_signal; older environments may not even have its stop wrapper.
 if [[ -f "$scripts_dir/stop_exec_trade_signal.sh" ]]; then
   run_step "stop trade_signal" bash "$scripts_dir/stop_exec_trade_signal.sh"
