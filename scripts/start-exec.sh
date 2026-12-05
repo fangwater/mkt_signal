@@ -704,6 +704,11 @@ check_recent_logs() {
   fi
 
   clean_output="$(printf '%s\n' "$log_output" | sed -E $'s/\033\\[[0-9;]*[[:alpha:]]//g')"
+  # Known non-fatal errors the process handles itself:
+  # - OKX code=64003: the fee tier lacks the fills channel; okex_account_monitor disables that
+  #   subscription and keeps running (seen on every el01 OKX Exec account).
+  local benign_pattern='code=64003, msg=Your trading fee tier'
+  clean_output="$(printf '%s\n' "$clean_output" | grep -Ev "$benign_pattern" || true)"
   if grep -Eq "$error_pattern" <<<"$clean_output"; then
     echo "[ERROR] $label recent logs contain a startup error signature" >&2
     printf '%s\n' "$clean_output" | grep -E "$error_pattern" >&2 || true

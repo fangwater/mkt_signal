@@ -404,10 +404,16 @@ archive_env_logs() {
   [[ "${#files[@]}" -gt 0 ]] || { echo "[INFO] no pmdaemon logs matched $env_basename"; return 0; }
   mkdir -p "$dest"
   chmod 700 "$dest"
+  local -A seen=()
   for file in "${files[@]}"; do
+    [[ -n "${seen[$file]:-}" ]] && continue
+    seen[$file]=1
+    # A log may vanish between glob and move (already archived by an earlier attempt).
+    [[ -e "$file" ]] || continue
     # Same filesystem: running processes keep appending to the moved inode until they exit.
-    mv -- "$file" "$dest/"
-    moved=$((moved + 1))
+    if mv -- "$file" "$dest/" 2>/dev/null; then
+      moved=$((moved + 1))
+    fi
   done
   echo "[INFO] archived $moved pmdaemon log files to $dest"
 }
