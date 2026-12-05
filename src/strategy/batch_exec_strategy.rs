@@ -1722,23 +1722,9 @@ impl BatchExecStrategy {
         let price = self
             .inverse_reference_price
             .unwrap_or(quote.bid.max(quote.ask));
-        // Reduce-only closes are exempt from min notional where the venue says so; such a
-        // residual is still executable and must stay visible.
-        let waive_notional =
-            crate::pre_trade::reduce_only_lock::venue_waives_min_notional_for_reduce_only(
-                self.exec_venue,
-            );
-        let limits = self.load_order_limits(price).map(|limits| {
-            if waive_notional {
-                BatchOrderLimits {
-                    min_notional: 0.0,
-                    ..limits
-                }
-            } else {
-                limits
-            }
-        });
-        residual_below_exchange_minimum(position_qty, price, limits)
+        // Target 0 and the position is below the venue minimum (min qty / min notional):
+        // nothing left to execute, so the row is not pushed to the frontend.
+        residual_below_exchange_minimum(position_qty, price, self.load_order_limits(price))
     }
 
     pub fn snapshot(&self, now_ts: i64) -> BatchExecSnapshot {

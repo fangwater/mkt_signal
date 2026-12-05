@@ -812,11 +812,6 @@ pub fn reduce_only_child_waives_min_notional(
     )
 }
 
-/// True when a target-0 residual of this venue can be closed reduce-only below min notional.
-pub fn venue_waives_min_notional_for_reduce_only(venue: TradingVenue) -> bool {
-    policy_for(venue).is_some_and(Policy::reduce_only_waives_min_notional)
-}
-
 // ---------------------------------------------------------------------------------------------
 // Status polling (Binance apiTradingStatus)
 
