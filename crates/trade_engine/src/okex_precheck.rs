@@ -34,6 +34,37 @@ pub async fn ensure_unified_margin_mode(client: &Client, creds: &OkexCredentials
     Ok(())
 }
 
+/// Exec guard: the OKX account must be in one-way (`posMode=net_mode`) position mode.
+pub async fn ensure_exec_net_mode(client: &Client, creds: &OkexCredentials) -> Result<()> {
+    let config = fetch_account_config(client, creds, OKEX_REST_BASE).await?;
+    crate::exec_position_mode::ensure_okx_net_mode(&config)
+}
+
+async fn fetch_account_config(
+    client: &Client,
+    creds: &OkexCredentials,
+    base_url: &str,
+) -> Result<Value> {
+    let (status, body) = okex_rest_get_with_base(client, creds, base_url, ACCOUNT_CONFIG_PATH)
+        .await
+        .with_context(|| format!("okex precheck: GET {ACCOUNT_CONFIG_PATH} failed"))?;
+    if status != 200 {
+        bail!(
+            "okex precheck: GET {ACCOUNT_CONFIG_PATH} http_status={} body={}",
+            status,
+            truncate_body(&body)
+        );
+    }
+    let v: Value = serde_json::from_str(&body).with_context(|| {
+        format!(
+            "okex precheck: GET {ACCOUNT_CONFIG_PATH} response not JSON: {}",
+            truncate_body(&body)
+        )
+    })?;
+    check_code(&v, ACCOUNT_CONFIG_PATH)?;
+    Ok(v)
+}
+
 pub async fn fetch_acct_lv(
     client: &Client,
     creds: &OkexCredentials,

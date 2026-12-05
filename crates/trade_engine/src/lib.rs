@@ -11,6 +11,7 @@ pub mod config;
 pub mod dispatcher;
 pub mod engine;
 pub mod exec_backend;
+pub mod exec_position_mode;
 pub mod gate_precheck;
 pub mod gate_query;
 pub mod gate_ws;

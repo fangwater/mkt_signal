@@ -6,8 +6,7 @@
 //! * which new-order reject codes mean "only reduce-only orders are accepted" and for what
 //!   scope (symbol or account, one side or both, reducing still possible or not);
 //! * which reject codes are only reduce-only conflicts / stale-position races (no lock);
-//! * whether children opposite to the position are *always* sent reduce-only, and how many
-//!   working reduce-only orders a side may hold (RapidX / Bitget keep only one);
+//! * how many working reduce-only orders a side may hold (RapidX / Bitget keep only one);
 //! * whether a status endpoint reports when a restriction lifts (Binance `apiTradingStatus`);
 //! * whether reduce-only orders are exempt from the venue's minimum notional.
 //!
@@ -15,8 +14,8 @@
 //!
 //! 1. A child opposite to the position is a reducing order. It is capped at
 //!    `|position| - unfilled qty already working on that side`; a child that would cross zero
-//!    sends only the reducing part now and the strategy re-plans the rest once flat. Where the
-//!    policy allows (or while locked) the child carries `reduceOnly=true`; reduce-only can never
+//!    sends only the reducing part now and the strategy re-plans the rest once flat. Every
+//!    reducing child carries `reduceOnly=true` (accounts are one-way); reduce-only can never
 //!    open a position, so a stale position snapshot can only cost a rejected order.
 //! 2. A classified restriction locks the symbol (or account) at once: reducing children still go
 //!    out reduce-only, opening children are held locally instead of being retried. When even a
@@ -255,30 +254,15 @@ impl Policy {
     /// Reduce-only conflicts and stale-position races: the strategy re-plans, nothing locks.
     pub fn is_conflict(self, code: i32) -> bool {
         match self {
-            Self::BinanceUmNative => matches!(code, -2022 | -4118),
-            Self::BinanceCmNative => matches!(code, -2022 | -4112),
+            // -4062 / 51205 (reduceOnly refused by the position mode) cannot happen on the
+            // enforced one-way accounts; if one does, it is logged here rather than locked.
+            Self::BinanceUmNative => matches!(code, -2022 | -4118 | -4062),
+            Self::BinanceCmNative => matches!(code, -2022 | -4112 | -4062),
             Self::OkexSwapNative => matches!(code, 51148 | 51169 | 51170 | 51205),
             Self::BybitNative => matches!(code, 110017),
             Self::BitgetNative => false,
             Self::RapidX => matches!(code, 401047 | 401048 | 401059 | 401068 | 401081 | 401120),
         }
-    }
-
-    /// Send every child opposite to the position reduce-only, not only while locked.
-    ///
-    /// On only where one-way position mode is guaranteed and the venue accepts several working
-    /// reduce-only orders: Binance UM (the stack assumes one-way) and Bybit (enforced at
-    /// startup). OKX / Binance CM need a position-mode check first; RapidX and Bitget keep only
-    /// one reduce-only order per side.
-    pub fn always_reduce_only_opposite(self) -> bool {
-        match *ALWAYS_REDUCE_ONLY_OVERRIDE {
-            Some(value) => value,
-            None => self.default_always_reduce_only_opposite(),
-        }
-    }
-
-    fn default_always_reduce_only_opposite(self) -> bool {
-        matches!(self, Self::BinanceUmNative | Self::BybitNative)
     }
 
     /// Working reduce-only orders allowed per side before further reducing children wait.
@@ -298,21 +282,6 @@ impl Policy {
         matches!(self, Self::BinanceUmNative)
     }
 }
-
-/// `EXEC_ALWAYS_REDUCE_ONLY=1|0` overrides the policy default for this process, so an env whose
-/// position mode was verified (OKX net mode, RapidX amend behaviour) can opt in without a build.
-static ALWAYS_REDUCE_ONLY_OVERRIDE: Lazy<Option<bool>> = Lazy::new(|| {
-    let raw = std::env::var("EXEC_ALWAYS_REDUCE_ONLY").ok()?;
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "1" | "true" | "yes" | "on" => Some(true),
-        "0" | "false" | "no" | "off" => Some(false),
-        "" => None,
-        other => {
-            warn!("ReduceOnlyLock: ignoring invalid EXEC_ALWAYS_REDUCE_ONLY={other}");
-            None
-        }
-    }
-});
 
 static BACKENDS: Lazy<Mutex<HashMap<Exchange, Option<ExecBackend>>>> =
     Lazy::new(|| Mutex::new(HashMap::new()));
@@ -652,11 +621,13 @@ pub fn decide(policy: Policy, input: DecisionInput) -> ReduceOnlyDecision {
     if opposite {
         let available = position_base.abs() - working_same_side_base.max(0.0);
         if available > QTY_EPS {
-            if locked.is_none() && !policy.always_reduce_only_opposite() {
-                return ReduceOnlyDecision::Normal;
-            }
             if let Some(max) = policy.max_working_reduce_only_per_side() {
                 if working_reduce_only_orders >= max {
+                    if locked.is_none() {
+                        // One-way mode: an ordinary opposite order reduces as well, and a
+                        // second reduce-only order would replace / be refused by the venue.
+                        return ReduceOnlyDecision::Normal;
+                    }
                     return ReduceOnlyDecision::Hold {
                         reason: format!(
                             "{} 只允许同方向 {} 笔在途减仓单，等待其结束",
@@ -1243,15 +1214,21 @@ mod tests {
     }
 
     #[test]
-    fn non_always_policies_only_flag_while_locked() {
+    fn every_policy_flags_reducing_children() {
         for policy in [
             Policy::RapidX,
             Policy::OkexSwapNative,
             Policy::BinanceCmNative,
             Policy::BitgetNative,
+            Policy::BybitNative,
         ] {
-            assert_eq!(
+            assert!(matches!(
                 decide(policy, input(Side::Sell, 10.0, 0.0, None)),
+                ReduceOnlyDecision::ReduceOnly { locked: false, .. }
+            ));
+            // Adding to the position is never touched.
+            assert_eq!(
+                decide(policy, input(Side::Buy, 10.0, 0.0, None)),
                 ReduceOnlyDecision::Normal
             );
             assert_eq!(
@@ -1270,10 +1247,7 @@ mod tests {
                 }
             );
         }
-        assert!(matches!(
-            decide(Policy::BybitNative, input(Side::Sell, 10.0, 0.0, None)),
-            ReduceOnlyDecision::ReduceOnly { locked: false, .. }
-        ));
+        assert!(Policy::OkexSwapNative.is_conflict(51205));
     }
 
     #[test]
@@ -1285,11 +1259,15 @@ mod tests {
             lock(LockKind::AccountRiskControl, LockScope::Both, false),
         );
         locked_input.working_reduce_only_orders = 1;
+        let mut unlocked_input = locked_input;
+        unlocked_input.lock = None;
         for policy in [Policy::RapidX, Policy::BitgetNative] {
             assert!(matches!(
                 decide(policy, locked_input),
                 ReduceOnlyDecision::Hold { .. }
             ));
+            // Unlocked: the next reducing child goes out as an ordinary order.
+            assert_eq!(decide(policy, unlocked_input), ReduceOnlyDecision::Normal);
         }
         assert!(matches!(
             decide(BN, locked_input),

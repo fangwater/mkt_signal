@@ -1806,6 +1806,20 @@ impl TradeEngine {
         } else {
             None
         };
+        if let (Some(dispatcher), Some(venue)) = (rest_dispatcher.as_ref(), exec_venue) {
+            if matches!(
+                venue,
+                order_common::TradingVenue::BinanceFutures
+                    | order_common::TradingVenue::BinanceCoinFutures
+            ) {
+                crate::exec_position_mode::ensure_binance_one_way(
+                    dispatcher,
+                    venue,
+                    binance_account_mode(),
+                )
+                .await?;
+            }
+        }
 
         // 初始化 WebSocket 客户端（用于 OKEx/Gate/Binance）
         let binance_ws_enabled = exchange == Exchange::Binance
@@ -2299,6 +2313,13 @@ impl TradeEngine {
                 &okex_precheck_creds,
             )
             .await?;
+            if exec_venue == Some(order_common::TradingVenue::OkexFutures) && !use_ltp_backend {
+                crate::okex_precheck::ensure_exec_net_mode(
+                    &okex_precheck_http,
+                    &okex_precheck_creds,
+                )
+                .await?;
+            }
 
             let mut local_ips = self.local_ips.clone();
             if local_ips.is_empty() {
