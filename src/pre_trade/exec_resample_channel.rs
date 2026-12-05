@@ -27,10 +27,31 @@ pub struct ExecResampleChannel {
     risk_pub: Option<ResamplePublisher>,
 }
 
+/// Ledger quantities at or below this magnitude are float noise, not a position.
+const FLAT_QTY_EPS: f64 = 1e-12;
+
+/// The strategy's own position is either flat or a target-0 residual that the
+/// venue cannot trade (below min qty / step / min notional). NaN stays visible.
+fn position_is_flat_or_untradable_residual(
+    position_qty: f64,
+    effective_position_qty: f64,
+    residual_below_exchange_minimum: bool,
+) -> bool {
+    let flat = position_qty.abs() <= FLAT_QTY_EPS && effective_position_qty.abs() <= FLAT_QTY_EPS;
+    flat || (residual_below_exchange_minimum
+        && position_qty.is_finite()
+        && effective_position_qty.is_finite())
+}
+
+/// Rows hidden from Exec Viz: target 0, settled, nothing live or pending, and
+/// at most an untradable dust position. Any non-idle field makes it reappear.
 fn is_idle_batch_exec(snapshot: &BatchExecSnapshot) -> bool {
     snapshot.target_qty == Some(0.0)
-        && snapshot.position_qty == 0.0
-        && snapshot.effective_position_qty == 0.0
+        && position_is_flat_or_untradable_residual(
+            snapshot.position_qty,
+            snapshot.effective_position_qty,
+            snapshot.residual_below_exchange_minimum,
+        )
         && snapshot.live_order_qty == 0.0
         && snapshot.pending_qty == 0.0
         && snapshot.active_batches == 0
@@ -42,8 +63,11 @@ fn is_idle_batch_exec(snapshot: &BatchExecSnapshot) -> bool {
 
 fn is_idle_chase_exec(snapshot: &ChaseExecSnapshot) -> bool {
     snapshot.target_qty == Some(0.0)
-        && snapshot.position_qty == 0.0
-        && snapshot.effective_position_qty == 0.0
+        && position_is_flat_or_untradable_residual(
+            snapshot.position_qty,
+            snapshot.effective_position_qty,
+            snapshot.residual_below_exchange_minimum,
+        )
         && snapshot.live_order_qty == 0.0
         && snapshot.pending_qty == 0.0
         && snapshot.live_children == 0
@@ -314,6 +338,7 @@ mod tests {
             estimated_completion_ts_ms: 0,
             execution_complete: true,
             completion_reason: "target_reached".into(),
+            residual_below_exchange_minimum: false,
         }
     }
 
@@ -337,6 +362,7 @@ mod tests {
             taker_obligation_pending: false,
             execution_complete: true,
             completion_reason: "target_reached".into(),
+            residual_below_exchange_minimum: false,
         }
     }
 
@@ -392,6 +418,85 @@ mod tests {
         keeps_row!(execution_complete = false);
         keeps_row!(position_allocated = false);
         keeps_row!(pending_qty = f64::NAN);
+    }
+
+    #[test]
+    fn untradable_zero_target_residuals_are_filtered() {
+        let mut batch = idle_batch();
+        batch.position_qty = 0.003;
+        batch.effective_position_qty = 0.003;
+        batch.completion_reason = "target_tolerance".into();
+        assert!(
+            !is_idle_batch_exec(&batch),
+            "tradable residual stays visible"
+        );
+        batch.residual_below_exchange_minimum = true;
+        assert!(is_idle_batch_exec(&batch));
+
+        let mut chase = idle_chase();
+        chase.position_qty = -0.003;
+        chase.effective_position_qty = -0.003;
+        chase.completion_reason = "exchange_minimum".into();
+        assert!(
+            !is_idle_chase_exec(&chase),
+            "tradable residual stays visible"
+        );
+        chase.residual_below_exchange_minimum = true;
+        assert!(is_idle_chase_exec(&chase));
+
+        // Float noise in the ledger is flat, not a position.
+        let mut noise = idle_batch();
+        noise.position_qty = 1e-15;
+        noise.effective_position_qty = -1e-15;
+        assert!(is_idle_batch_exec(&noise));
+    }
+
+    #[test]
+    fn dust_rows_reappear_when_anything_is_live() {
+        let mut dust_batch = idle_batch();
+        dust_batch.position_qty = 0.003;
+        dust_batch.effective_position_qty = 0.003;
+        dust_batch.residual_below_exchange_minimum = true;
+        assert!(is_idle_batch_exec(&dust_batch));
+        macro_rules! batch_keeps_row {
+            ($field:ident = $value:expr) => {{
+                let mut snapshot = dust_batch.clone();
+                snapshot.$field = $value;
+                assert!(!is_idle_batch_exec(&snapshot), stringify!($field));
+            }};
+        }
+        batch_keeps_row!(target_qty = Some(0.01));
+        batch_keeps_row!(target_qty = None);
+        batch_keeps_row!(live_order_qty = -0.003);
+        batch_keeps_row!(pending_qty = -0.003);
+        batch_keeps_row!(active_batches = 1);
+        batch_keeps_row!(remaining_batches = 1);
+        batch_keeps_row!(has_execution_in_flight = true);
+        batch_keeps_row!(execution_complete = false);
+        batch_keeps_row!(position_allocated = false);
+        batch_keeps_row!(effective_position_qty = f64::NAN);
+
+        let mut dust_chase = idle_chase();
+        dust_chase.position_qty = 0.003;
+        dust_chase.effective_position_qty = 0.003;
+        dust_chase.residual_below_exchange_minimum = true;
+        assert!(is_idle_chase_exec(&dust_chase));
+        macro_rules! chase_keeps_row {
+            ($field:ident = $value:expr) => {{
+                let mut snapshot = dust_chase.clone();
+                snapshot.$field = $value;
+                assert!(!is_idle_chase_exec(&snapshot), stringify!($field));
+            }};
+        }
+        chase_keeps_row!(target_qty = Some(-0.01));
+        chase_keeps_row!(live_order_qty = -0.003);
+        chase_keeps_row!(pending_qty = -0.003);
+        chase_keeps_row!(live_children = 1);
+        chase_keeps_row!(has_execution_in_flight = true);
+        chase_keeps_row!(taker_obligation_pending = true);
+        chase_keeps_row!(execution_complete = false);
+        chase_keeps_row!(position_allocated = false);
+        chase_keeps_row!(residual_below_exchange_minimum = false);
     }
 
     #[test]

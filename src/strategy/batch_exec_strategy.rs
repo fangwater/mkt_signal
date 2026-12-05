@@ -590,6 +590,10 @@ pub struct BatchExecSnapshot {
     pub estimated_completion_ts_ms: i64,
     pub execution_complete: bool,
     pub completion_reason: String,
+    /// Target is zero and the remaining position is below the venue's
+    /// executable minimum (min qty / step / min notional), so it can never
+    /// be traded. False whenever quote or market-rule data is unavailable.
+    pub residual_below_exchange_minimum: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -676,6 +680,20 @@ fn align_child_qty_ceil(raw_qty: f64, qty_step: f64) -> f64 {
     } else {
         raw_qty
     }
+}
+
+/// A non-zero residual below the smallest order the venue accepts at `price`.
+/// Missing or invalid rule data reports false so the residual stays visible.
+fn residual_below_exchange_minimum(
+    position_qty: f64,
+    price: f64,
+    limits: Result<BatchOrderLimits, String>,
+) -> bool {
+    position_qty.is_finite()
+        && position_qty.abs() > QTY_EPS
+        && limits
+            .and_then(|limits| minimum_executable_base_qty(price, limits))
+            .is_ok_and(|minimum| position_qty.abs() + QTY_EPS < minimum)
 }
 
 fn minimum_executable_base_qty(price: f64, limits: BatchOrderLimits) -> Result<f64, String> {
@@ -1687,6 +1705,26 @@ impl BatchExecStrategy {
         })
     }
 
+    /// Whether a target-0 residual is dust the venue can never trade. The
+    /// higher book side is used so the min-notional threshold is the lowest
+    /// achievable one: anything executable at any book price stays visible.
+    fn zero_target_residual_below_exchange_minimum(
+        &self,
+        target_qty: Option<f64>,
+        position_qty: f64,
+    ) -> bool {
+        if target_qty != Some(0.0) || position_qty.abs() <= QTY_EPS {
+            return false;
+        }
+        let Some(quote) = MktChannel::instance().get_quote(&self.symbol, self.exec_venue) else {
+            return false;
+        };
+        let price = self
+            .inverse_reference_price
+            .unwrap_or(quote.bid.max(quote.ask));
+        residual_below_exchange_minimum(position_qty, price, self.load_order_limits(price))
+    }
+
     pub fn snapshot(&self, now_ts: i64) -> BatchExecSnapshot {
         let account_position_qty =
             MonitorChannel::instance().get_position_qty(&self.symbol, self.exec_venue);
@@ -1812,6 +1850,8 @@ impl BatchExecStrategy {
                 .map(BatchExecCompletionReason::as_str)
                 .unwrap_or_default()
                 .to_string(),
+            residual_below_exchange_minimum: self
+                .zero_target_residual_below_exchange_minimum(target_qty, position_qty),
         }
     }
 
@@ -2708,7 +2748,40 @@ impl BatchExecStrategy {
         MonitorChannel::instance().refresh_exec_risk_state();
         let mut sent_ids = Vec::new();
         let mut rate_limited_retry_at_us = None;
-        for plan in plans {
+        let qty_step = plans
+            .first()
+            .and_then(|plan| self.load_order_limits(plan.sizing_price).ok())
+            .map(|limits| limits.qty_step);
+        for mut plan in plans {
+            let reduce_only_decision = crate::pre_trade::reduce_only_lock::exec_child_decision(
+                self.exec_venue,
+                &self.symbol,
+                plan.side,
+            );
+            let Some((qty_venue, qty_base, reduce_only)) =
+                crate::pre_trade::reduce_only_lock::apply_to_child(
+                    &reduce_only_decision,
+                    plan.qty_venue,
+                    plan.qty_base,
+                    plan.qty_multiplier,
+                    qty_step,
+                )
+            else {
+                if let crate::pre_trade::reduce_only_lock::ReduceOnlyDecision::Hold { reason } =
+                    &reduce_only_decision
+                {
+                    crate::pre_trade::log_throttle::log_open_risk_reject_summary(
+                        "BatchExecStrategy",
+                        Some(self.strategy_id),
+                        &self.symbol,
+                        "只减仓",
+                        reason,
+                    );
+                }
+                break;
+            };
+            plan.qty_venue = qty_venue;
+            plan.qty_base = qty_base;
             if let Err(reason) = MonitorChannel::instance().check_exec_order_leverage(
                 &self.symbol,
                 self.exec_venue,
@@ -2750,7 +2823,7 @@ impl BatchExecStrategy {
                     plan.side,
                     plan.qty_venue,
                     plan.price,
-                    false,
+                    reduce_only,
                     qty_multiplier,
                     plan.order_type.is_limit(),
                 );
@@ -4596,6 +4669,27 @@ mod tests {
         qty_dominates.min_qty = 0.3;
         let minimum = minimum_executable_base_qty(100.0, qty_dominates).unwrap();
         assert!((minimum - 0.3).abs() < QTY_EPS);
+    }
+
+    #[test]
+    fn zero_target_dust_is_only_what_the_venue_cannot_trade() {
+        // Minimum at 100 is max(min_qty 0.01, 20 USDT / 100 = 0.2) = 0.2.
+        let limits = || Ok(binance_twenty_usdt_limits());
+        assert!(residual_below_exchange_minimum(0.19, 100.0, limits()));
+        assert!(residual_below_exchange_minimum(-0.19, 100.0, limits()));
+        assert!(!residual_below_exchange_minimum(0.2, 100.0, limits()));
+        assert!(!residual_below_exchange_minimum(-0.5, 100.0, limits()));
+        // A higher price lowers the min-notional floor and exposes the residual.
+        assert!(!residual_below_exchange_minimum(0.19, 200.0, limits()));
+        // Flat, non-finite, or unknown rules never count as hideable dust.
+        assert!(!residual_below_exchange_minimum(0.0, 100.0, limits()));
+        assert!(!residual_below_exchange_minimum(f64::NAN, 100.0, limits()));
+        assert!(!residual_below_exchange_minimum(0.19, 0.0, limits()));
+        assert!(!residual_below_exchange_minimum(
+            0.19,
+            100.0,
+            Err("missing min qty table".into())
+        ));
     }
 
     #[test]

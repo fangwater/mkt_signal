@@ -48,6 +48,7 @@ pub mod price_table;
 pub mod query_eng_channel;
 pub mod reactor_latency;
 pub mod rebalance_usdt;
+pub mod reduce_only_lock;
 pub mod resample_channel;
 pub mod response_reconcile;
 mod runner;

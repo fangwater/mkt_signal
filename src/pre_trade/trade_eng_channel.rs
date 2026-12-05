@@ -1053,6 +1053,7 @@ fn dispatch_trade_engine_response(response: &TradeEngineResponseMessage) {
         super::cqg_routing::apply_trade_response(response);
         return;
     }
+    super::reduce_only_lock::observe_trade_engine_response(response);
     if RebalanceUsdtService::handle_trade_engine_response(response) {
         return;
     }

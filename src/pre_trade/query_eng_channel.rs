@@ -618,6 +618,13 @@ impl QueryEngChannel {
                                 ) {
                                     continue;
                                 }
+                                if crate::pre_trade::reduce_only_lock::handle_query_response(
+                                    req_type,
+                                    resp.client_query_id(),
+                                    resp.body_bytes(),
+                                ) {
+                                    continue;
+                                }
                                 if handle_account_open_block_query_response(
                                     req_type,
                                     resp.client_query_id(),

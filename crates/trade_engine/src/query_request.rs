@@ -55,6 +55,10 @@ pub enum QueryRequestType {
     BinancePmCmAccountSnapshot = 6109,
     BinancePmUsdtCash = 6110,
     BinancePmUsdtMaxBorrowable = 6111,
+    /// `GET /fapi/v1/apiTradingStatus` (standard UM account).
+    BinanceUmApiTradingStatusStd = 6112,
+    /// `GET /papi/v1/um/apiTradingStatus` (portfolio margin UM).
+    BinancePmUmApiTradingStatus = 6113,
     OkexMarginQuery = 7001,
     OkexUMQuery = 7002,
     OkexAccountBalanceSnapshot = 7101,
@@ -126,6 +130,8 @@ impl TryFrom<u32> for QueryRequestType {
             6109 => Ok(QueryRequestType::BinancePmCmAccountSnapshot),
             6110 => Ok(QueryRequestType::BinancePmUsdtCash),
             6111 => Ok(QueryRequestType::BinancePmUsdtMaxBorrowable),
+            6112 => Ok(QueryRequestType::BinanceUmApiTradingStatusStd),
+            6113 => Ok(QueryRequestType::BinancePmUmApiTradingStatus),
             7001 => Ok(QueryRequestType::OkexMarginQuery),
             7002 => Ok(QueryRequestType::OkexUMQuery),
             7101 => Ok(QueryRequestType::OkexAccountBalanceSnapshot),

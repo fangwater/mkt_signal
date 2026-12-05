@@ -650,6 +650,8 @@ fn exec_query_request_allowed(
             request,
             BinanceUMQuery
                 | BinanceWsUMQuery
+                | BinanceUmApiTradingStatusStd
+                | BinancePmUmApiTradingStatus
                 | BinancePmBalanceSnapshot
                 | BinancePmAccountSnapshot
                 | BinanceUmAccountSnapshot

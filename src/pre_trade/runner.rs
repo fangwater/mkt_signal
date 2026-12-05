@@ -1044,6 +1044,7 @@ impl PreTrade {
                 if instant_now >= next_order_rate_cleanup {
                     let now = get_timestamp_us();
                     OrderRateLimiter::cleanup_expired(now);
+                    crate::pre_trade::reduce_only_lock::drive(now);
                     while instant_now >= next_order_rate_cleanup {
                         next_order_rate_cleanup += order_rate_cleanup_interval;
                     }
@@ -1104,6 +1105,9 @@ impl PreTrade {
                     next_throttle_log += throttle_log_interval;
                 }
 
+                if instant_now >= next_order_rate_cleanup {
+                    crate::pre_trade::reduce_only_lock::drive(now);
+                }
                 while instant_now >= next_order_rate_cleanup {
                     OrderRateLimiter::cleanup_expired(now);
                     next_order_rate_cleanup += order_rate_cleanup_interval;

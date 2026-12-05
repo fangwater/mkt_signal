@@ -18,6 +18,8 @@ impl QueryTypeMapping {
                 | QueryRequestType::BinancePmAccountSnapshot
                 | QueryRequestType::BinancePmUsdtCash
                 | QueryRequestType::BinancePmUsdtMaxBorrowable
+                | QueryRequestType::BinanceUmApiTradingStatusStd
+                | QueryRequestType::BinancePmUmApiTradingStatus
                 | QueryRequestType::BinanceCmQuery
                 | QueryRequestType::BinanceCmBalanceSnapshotStd
                 | QueryRequestType::BinanceCmAccountSnapshotStd
@@ -98,6 +100,8 @@ impl QueryTypeMapping {
             QueryRequestType::BinancePmAccountSnapshot => "/papi/v1/account",
             QueryRequestType::BinancePmUsdtCash => "/papi/v1/balance",
             QueryRequestType::BinancePmUsdtMaxBorrowable => "/papi/v1/margin/maxBorrowable",
+            QueryRequestType::BinanceUmApiTradingStatusStd => "/fapi/v1/apiTradingStatus",
+            QueryRequestType::BinancePmUmApiTradingStatus => "/papi/v1/um/apiTradingStatus",
             QueryRequestType::BinanceCmQuery => "/dapi/v1/order",
             QueryRequestType::BinanceCmBalanceSnapshotStd => "/dapi/v1/balance",
             QueryRequestType::BinanceCmAccountSnapshotStd => "/dapi/v1/account",
@@ -155,6 +159,8 @@ impl QueryTypeMapping {
             | QueryRequestType::BinancePmAccountSnapshot
             | QueryRequestType::BinancePmUsdtCash
             | QueryRequestType::BinancePmUsdtMaxBorrowable
+            | QueryRequestType::BinanceUmApiTradingStatusStd
+            | QueryRequestType::BinancePmUmApiTradingStatus
             | QueryRequestType::BinanceCmQuery
             | QueryRequestType::BinanceCmBalanceSnapshotStd
             | QueryRequestType::BinanceCmAccountSnapshotStd
@@ -216,6 +222,9 @@ impl QueryTypeMapping {
             QueryRequestType::BinancePmAccountSnapshot => 20,
             QueryRequestType::BinancePmUsdtCash => 20,
             QueryRequestType::BinancePmUsdtMaxBorrowable => 100,
+            // Weight 1 with `symbol`; the poller always passes one symbol.
+            QueryRequestType::BinanceUmApiTradingStatusStd
+            | QueryRequestType::BinancePmUmApiTradingStatus => 1,
             QueryRequestType::BinanceCmQuery => 1,
             QueryRequestType::BinanceCmBalanceSnapshotStd
             | QueryRequestType::BinanceCmAccountSnapshotStd => 5,
@@ -288,6 +297,14 @@ mod tests {
             (
                 QueryRequestType::BinancePmUsdtMaxBorrowable,
                 "/papi/v1/margin/maxBorrowable",
+            ),
+            (
+                QueryRequestType::BinanceUmApiTradingStatusStd,
+                "/fapi/v1/apiTradingStatus",
+            ),
+            (
+                QueryRequestType::BinancePmUmApiTradingStatus,
+                "/papi/v1/um/apiTradingStatus",
             ),
         ] {
             assert_eq!(QueryRequestType::try_from(kind as u32), Ok(kind));

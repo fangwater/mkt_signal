@@ -172,6 +172,20 @@ fn align_child_qty_ceil(raw_qty: f64, qty_step: f64) -> f64 {
     }
 }
 
+/// A non-zero residual below the smallest order the venue accepts at `price`.
+/// Missing or invalid rule data reports false so the residual stays visible.
+fn residual_below_exchange_minimum(
+    position_qty: f64,
+    price: f64,
+    limits: Result<ChaseOrderLimits, String>,
+) -> bool {
+    position_qty.is_finite()
+        && position_qty.abs() > QTY_EPS
+        && limits
+            .and_then(|limits| minimum_executable_base_qty(price, limits))
+            .is_ok_and(|minimum| position_qty.abs() + QTY_EPS < minimum)
+}
+
 fn minimum_executable_base_qty(price: f64, limits: ChaseOrderLimits) -> Result<f64, String> {
     if !price.is_finite() || price <= 0.0 {
         return Err(format!("invalid minimum-order price={price}"));
@@ -1567,6 +1581,41 @@ impl ChaseExecStrategy {
         is_taker: bool,
     ) -> f64 {
         MonitorChannel::instance().refresh_exec_risk_state();
+        let reduce_only_decision = crate::pre_trade::reduce_only_lock::exec_child_decision(
+            self.exec_venue,
+            &self.symbol,
+            side,
+        );
+        let qty_step = self
+            .load_order_limits(if price > 0.0 {
+                price
+            } else {
+                (quote.bid + quote.ask) * 0.5
+            })
+            .ok()
+            .map(|limits| limits.qty_step);
+        let Some((qty_venue, qty_base, reduce_only)) =
+            crate::pre_trade::reduce_only_lock::apply_to_child(
+                &reduce_only_decision,
+                qty_venue,
+                qty_base,
+                qty_multiplier,
+                qty_step,
+            )
+        else {
+            if let crate::pre_trade::reduce_only_lock::ReduceOnlyDecision::Hold { reason } =
+                &reduce_only_decision
+            {
+                crate::pre_trade::log_throttle::log_open_risk_reject_summary(
+                    "ChaseExecStrategy",
+                    Some(self.strategy_id),
+                    &self.symbol,
+                    "只减仓",
+                    reason,
+                );
+            }
+            return 0.0;
+        };
         if let Err(reason) = MonitorChannel::instance().check_exec_order_leverage(
             &self.symbol,
             self.exec_venue,
@@ -1612,7 +1661,7 @@ impl ChaseExecStrategy {
                 side,
                 qty_venue,
                 price,
-                false,
+                reduce_only,
                 qty_multiplier,
                 order_type.is_limit(),
             );
@@ -2143,6 +2192,26 @@ impl ChaseExecStrategy {
         }
     }
 
+    /// Whether a target-0 residual is dust the venue can never trade. The
+    /// higher book side is used so the min-notional threshold is the lowest
+    /// achievable one: anything executable at any book price stays visible.
+    fn zero_target_residual_below_exchange_minimum(
+        &self,
+        target_qty: Option<f64>,
+        position_qty: f64,
+    ) -> bool {
+        if target_qty != Some(0.0) || position_qty.abs() <= QTY_EPS {
+            return false;
+        }
+        let Some(quote) = MktChannel::instance().get_quote(&self.symbol, self.exec_venue) else {
+            return false;
+        };
+        let price = self
+            .inverse_reference_price
+            .unwrap_or(quote.bid.max(quote.ask));
+        residual_below_exchange_minimum(position_qty, price, self.load_order_limits(price))
+    }
+
     pub fn snapshot(&self, _now_ts: i64) -> ChaseExecSnapshot {
         let account_position_qty =
             MonitorChannel::instance().get_position_qty(&self.symbol, self.exec_venue);
@@ -2183,6 +2252,8 @@ impl ChaseExecStrategy {
             completion_reason: completion_reason
                 .map(|reason| reason.as_str().to_string())
                 .unwrap_or_default(),
+            residual_below_exchange_minimum: self
+                .zero_target_residual_below_exchange_minimum(target_qty, position_qty),
         }
     }
 }
@@ -2612,6 +2683,36 @@ mod tests {
 
     fn config() -> ChaseExecConfig {
         ChaseExecConfig::default()
+    }
+
+    #[test]
+    fn zero_target_dust_is_only_what_the_venue_cannot_trade() {
+        // Minimum at 100 is max(min_qty 0.01, 5 USDT / 100 = 0.05) = 0.05.
+        let limits = || {
+            Ok(ChaseOrderLimits {
+                price_tick: 0.01,
+                qty_step: 0.01,
+                min_qty: 0.01,
+                min_notional: 5.0,
+                qty_multiplier: 1.0,
+                inverse_contract_size: None,
+            })
+        };
+        assert!(residual_below_exchange_minimum(0.04, 100.0, limits()));
+        assert!(residual_below_exchange_minimum(-0.04, 100.0, limits()));
+        assert!(!residual_below_exchange_minimum(0.05, 100.0, limits()));
+        assert!(!residual_below_exchange_minimum(0.04, 200.0, limits()));
+        assert!(!residual_below_exchange_minimum(0.0, 100.0, limits()));
+        assert!(!residual_below_exchange_minimum(
+            f64::INFINITY,
+            100.0,
+            limits()
+        ));
+        assert!(!residual_below_exchange_minimum(
+            0.04,
+            100.0,
+            Err("missing min qty table".into())
+        ));
     }
 
     fn make_strategy() -> ChaseExecStrategy {

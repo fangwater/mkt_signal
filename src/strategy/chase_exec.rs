@@ -196,6 +196,10 @@ pub struct ChaseExecSnapshot {
     pub taker_obligation_pending: bool,
     pub execution_complete: bool,
     pub completion_reason: String,
+    /// Target is zero and the remaining position is below the venue's
+    /// executable minimum (min qty / step / min notional), so it can never
+    /// be traded. False whenever quote or market-rule data is unavailable.
+    pub residual_below_exchange_minimum: bool,
 }
 
 pub fn validate_chase_target(target: &ChaseExecTarget) -> Result<(), String> {
