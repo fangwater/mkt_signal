@@ -634,13 +634,21 @@ pub struct DecisionInput {
 
 /// Pure decision used by the Exec send path.
 pub fn decide(policy: Policy, input: DecisionInput) -> ReduceOnlyDecision {
-    let DecisionInput {
-        side,
-        position_base,
-        working_same_side_base,
-        working_reduce_only_orders,
-        lock,
-    } = input;
+    decide_with_working_orders(policy, input.side, input.position_base, input.lock, || {
+        (
+            input.working_same_side_base,
+            input.working_reduce_only_orders,
+        )
+    })
+}
+
+fn decide_with_working_orders(
+    policy: Policy,
+    side: Side,
+    position_base: f64,
+    lock: Option<LockView>,
+    working_orders: impl FnOnce() -> (f64, usize),
+) -> ReduceOnlyDecision {
     let locked = lock.filter(|lock| lock.hard || lock.scope.covers(side));
     if let Some(lock) = locked.filter(|lock| lock.hard) {
         return ReduceOnlyDecision::Hold {
@@ -652,7 +660,8 @@ pub fn decide(policy: Policy, input: DecisionInput) -> ReduceOnlyDecision {
     }
     let opposite = (side == Side::Sell && position_base > QTY_EPS)
         || (side == Side::Buy && position_base < -QTY_EPS);
-    if opposite {
+    let working = opposite.then(working_orders);
+    if let Some((working_same_side_base, working_reduce_only_orders)) = working {
         let available = position_base.abs() - working_same_side_base.max(0.0);
         if available > QTY_EPS {
             if let Some(max) = policy.max_working_reduce_only_per_side() {
@@ -679,13 +688,14 @@ pub fn decide(policy: Policy, input: DecisionInput) -> ReduceOnlyDecision {
         // Everything reducible is already working: this child opens beyond the position.
     }
     if let Some(lock) = locked {
+        let working_detail = working
+            .map(|(qty, _)| format!(" working_same_side={qty:.8}"))
+            .unwrap_or_default();
         return ReduceOnlyDecision::Hold {
             reason: format!(
-                "{} 锁定中（{}），交易所只接受减仓单，开仓暂停 position={:.8} working_same_side={:.8}",
+                "{} 锁定中（{}），交易所只接受减仓单，开仓暂停 position={position_base:.8}{working_detail}",
                 lock.kind.as_str(),
                 lock.scope.as_str(),
-                position_base,
-                working_same_side_base
             ),
         };
     }
@@ -771,17 +781,12 @@ pub fn exec_child_decision(venue: TradingVenue, symbol: &str, side: Side) -> Red
         return ReduceOnlyDecision::Normal;
     };
     let now_us = get_timestamp_us();
-    let (working_same_side_base, working_reduce_only_orders) =
-        working_same_side(venue, symbol, side);
-    decide(
+    decide_with_working_orders(
         policy,
-        DecisionInput {
-            side,
-            position_base: MonitorChannel::instance().get_position_qty(symbol, venue),
-            working_same_side_base,
-            working_reduce_only_orders,
-            lock: active_lock(venue, symbol, now_us),
-        },
+        side,
+        MonitorChannel::instance().get_position_qty(symbol, venue),
+        active_lock(venue, symbol, now_us),
+        || working_same_side(venue, symbol, side),
     )
 }
 
@@ -1243,6 +1248,33 @@ mod tests {
             Policy::for_venue_backend(TradingVenue::GateFutures, ExecBackend::Native),
             None
         );
+    }
+
+    #[test]
+    fn opening_flat_and_hard_locked_children_skip_working_order_scan() {
+        let soft_buy = lock(LockKind::PositionRisk, LockScope::BuyOnly, false);
+        let hard_buy = lock(LockKind::PositionRisk, LockScope::BuyOnly, true);
+        let skip_scan = || panic!("working orders cannot affect this decision");
+        for (side, position, lock) in [
+            (Side::Buy, 2.0, None),
+            (Side::Sell, -2.0, soft_buy),
+            (Side::Sell, 0.0, None),
+        ] {
+            assert_eq!(
+                decide_with_working_orders(BN, side, position, lock, skip_scan),
+                ReduceOnlyDecision::Normal
+            );
+        }
+        for (side, position, lock) in [
+            (Side::Buy, 0.0, soft_buy),
+            (Side::Buy, 2.0, soft_buy),
+            (Side::Sell, 2.0, hard_buy),
+        ] {
+            assert!(matches!(
+                decide_with_working_orders(BN, side, position, lock, skip_scan),
+                ReduceOnlyDecision::Hold { .. }
+            ));
+        }
     }
 
     #[test]

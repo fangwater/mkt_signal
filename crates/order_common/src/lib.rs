@@ -2,7 +2,7 @@ pub mod cqg_updates;
 use ahash::RandomState;
 use log::{debug, info, warn};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use symbol_utils::symbol_util::normalize_symbol_for_internal;
 use symbol_utils::time_util::get_timestamp_us;
 
@@ -593,6 +593,7 @@ pub struct ProtectedCumulativeFill {
 /// 订单管理器
 pub struct OrderManager {
     orders: FastHashMap<i64, Order>, //映射order id到order
+    active_order_ids: BTreeSet<i64>,
     pending_limit_order_count: FastHashMap<String, i32>, //单个交易品种当前有多少待成交的maker单
     pending_limit_buy_order_count: FastHashMap<String, i32>,
     pending_limit_sell_order_count: FastHashMap<String, i32>,
@@ -612,6 +613,7 @@ impl OrderManager {
         }
         Self {
             orders: fast_hash_map(),
+            active_order_ids: BTreeSet::new(),
             pending_limit_order_count: fast_hash_map(),
             pending_limit_buy_order_count: fast_hash_map(),
             pending_limit_sell_order_count: fast_hash_map(),
@@ -1076,6 +1078,7 @@ impl OrderManager {
         let pending_key = Self::pending_limit_key(&order);
 
         let order_id = order.client_order_id;
+        self.index_order_status(order_id, order.status);
         let prev = self.orders.insert(order_id, order);
 
         if let Some(prev_order) = prev {
@@ -1135,14 +1138,17 @@ impl OrderManager {
     where
         F: FnOnce(&mut Order),
     {
-        let Some((before_key, after_key)) = self.orders.get_mut(&order_id).map(|order| {
-            let before_key = Self::pending_limit_key(order);
-            f(order);
-            let after_key = Self::pending_limit_key(order);
-            (before_key, after_key)
-        }) else {
+        let Some(order) = self.orders.get_mut(&order_id) else {
             return false;
         };
+        let before_key = Self::pending_limit_key(order);
+        let was_terminal = order.status.is_terminal();
+        f(order);
+        let after_key = Self::pending_limit_key(order);
+        let status = order.status;
+        if was_terminal != status.is_terminal() {
+            self.index_order_status(order_id, status);
+        }
 
         if before_key != after_key {
             if let Some((scope, symbol, side)) = before_key {
@@ -1197,6 +1203,7 @@ impl OrderManager {
         let removed = self.orders.remove(&order_id);
 
         if let Some(ref order) = removed {
+            self.active_order_ids.remove(&order_id);
             // 如果是限价单，减少计数
             if let Some((scope, symbol, side)) = Self::pending_limit_key(order) {
                 self.decrement_pending_limit_count_normalized(scope, &symbol, side);
@@ -1213,9 +1220,7 @@ impl OrderManager {
 
     /// Orders whose remaining quantity may still execute, including unacknowledged submissions.
     pub fn active_orders(&self) -> impl Iterator<Item = &Order> {
-        self.orders
-            .values()
-            .filter(|order| !order.status.is_terminal())
+        self.active_order_ids.iter().map(|id| &self.orders[id])
     }
 
     /// 获取订单数量
@@ -1226,12 +1231,21 @@ impl OrderManager {
     /// 清空所有订单
     pub fn clear(&mut self) {
         self.orders.clear();
+        self.active_order_ids.clear();
         self.pending_limit_order_count.clear();
         self.pending_limit_buy_order_count.clear();
         self.pending_limit_sell_order_count.clear();
         self.pending_arb_close_limit_order_count.clear();
         self.pending_arb_close_limit_buy_order_count.clear();
         self.pending_arb_close_limit_sell_order_count.clear();
+    }
+
+    fn index_order_status(&mut self, order_id: i64, status: OrderExecutionStatus) {
+        if status.is_terminal() {
+            self.active_order_ids.remove(&order_id);
+        } else {
+            self.active_order_ids.insert(order_id);
+        }
     }
 
     fn pending_limit_key(order: &Order) -> Option<(PendingLimitScope, String, Side)> {
@@ -1625,6 +1639,60 @@ mod tests {
             false,
             1.0,
         );
+    }
+
+    #[test]
+    fn active_orders_match_history_filter_across_order_lifecycle() {
+        fn check(manager: &OrderManager) {
+            let indexed: BTreeSet<_> = manager.active_orders().map(|o| o.client_order_id).collect();
+            let expected: BTreeSet<_> = manager
+                .orders
+                .iter()
+                .filter(|(_, order)| !order.status.is_terminal())
+                .map(|(&id, _)| id)
+                .collect();
+            assert_eq!(indexed, expected);
+        }
+
+        let mut manager = OrderManager::new(None);
+        insert_test_order(&mut manager, 42);
+        insert_test_order(&mut manager, 51);
+        check(&manager);
+        manager.set_submit_time_and_signal_meta(42, 1_000, true);
+        manager.apply_remote_update(42, |order| {
+            order.status = OrderExecutionStatus::Create;
+            order.cumulative_filled_quantity = 0.5;
+        });
+        check(&manager);
+        manager.apply_remote_update(42, |order| {
+            order.cumulative_filled_quantity = order.quantity;
+            order.status = OrderExecutionStatus::Filled;
+        });
+        check(&manager);
+        let filled = manager.get(42).unwrap();
+        assert_eq!(
+            OrderManager::should_skip_idempotent_order_update(
+                &filled,
+                ExecutionType::New,
+                OrderStatus::New,
+                100,
+                0.0,
+                "test",
+                1,
+            ),
+            Some(OrderUpdateSkipReason::StaleNewOnTerminal)
+        );
+
+        insert_test_order(&mut manager, 42);
+        check(&manager);
+        manager.insert(filled);
+        check(&manager);
+        manager.update(42, |order| order.status = OrderExecutionStatus::Commit);
+        check(&manager);
+        manager.remove(42).unwrap();
+        check(&manager);
+        manager.clear();
+        check(&manager);
     }
 
     #[test]
