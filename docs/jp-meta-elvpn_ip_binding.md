@@ -1,6 +1,11 @@
 # jp-meta-elvpn IP 绑定
 
-最后更新于 2026-12-04 09:23 UTC。**分配、改写 `trade_engine.toml local_ips`、新开或下线任何用独立 source IP 的环境时，请同步更新本文件。**
+最后更新于 2026-12-04 15:12 UTC。**分配、改写 `trade_engine.toml local_ips`、新开或下线任何用独立 source IP 的环境时，请同步更新本文件。**
+
+2026-12-04 15:11 UTC，`binance_exec_lgq_rx02_27` 经 Manager 启用 Prep03 1min 实盘。
+RapidX 交易继续绑定 `172.31.35.228`（`ens41` 表 100）。Exec Viz / Config 监听回环
+`10067` / `18187`，经已有 4191 网关 `/exec_trade27/` 和 `/exec_trade27/config/`
+提供 LGQ 鉴权入口。验收见 [隔离核心分配登记](core_allocation.md)。
 
 2026-12-04 09:23 UTC，JP 冷部署 `binance_exec_lgq_rx02_27`，将
 `trade_engine.toml local_ips` 设为旧 RX02 RapidX 账户使用的共享交易地址
@@ -1262,7 +1267,7 @@ binance_exec_trade02         172.31.35.228, 172.31.35.234
 binance_exec_trade03         172.31.35.228, 172.31.35.234
 binance_exec_trade04         172.31.35.228, 172.31.35.234
 binance_exec_trade05         172.31.35.228                  RX02 RapidX，全部停止并归档，Manager禁用且解除跟随；原配置保留
-binance_exec_lgq_rx02_27      172.31.35.228                  旧 RX02 RapidX 账户，冷部署，待 Manager 规则缓存
+binance_exec_lgq_rx02_27      172.31.35.228                  RX02 独立实盘，Prep03 1min shares=1/ctaker，Viz/Config 经 /exec_trade27/
 binance_exec_rx04_5m05       172.31.35.228                  RX04 5min已清仓至0，Manager账户和虚拟账户入口已移除；下单停止，监控/persist/Viz/Config保留
 binance_exec_trade06         172.31.35.228                  RX01旧运行目录已归档，Manager入口及绑定移除；新账户binance_exec_rx01
 binance_exec_trade07         172.31.35.228                  RX03旧运行目录已归档，Manager入口及绑定移除；新账户binance_exec_rx03

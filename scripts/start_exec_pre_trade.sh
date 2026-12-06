@@ -156,6 +156,16 @@ case "$VENUE" in
 esac
 fi
 
+# Forward the setting explicitly even when env.sh used a plain shell assignment.
+clock_env=""
+if [[ "$EXCHANGE" != cqg && -v EXEC_STRATEGY_CLOCK_MS ]]; then
+  if ! [[ "$EXEC_STRATEGY_CLOCK_MS" =~ ^[0-9]{1,10}$ ]] || (( 10#$EXEC_STRATEGY_CLOCK_MS < 1 || 10#$EXEC_STRATEGY_CLOCK_MS > 4294967295 )); then
+    echo "[ERROR] EXEC_STRATEGY_CLOCK_MS must be a positive 32-bit integer in milliseconds" >&2
+    exit 1
+  fi
+  clock_env=",\"EXEC_STRATEGY_CLOCK_MS\":\"$EXEC_STRATEGY_CLOCK_MS\""
+fi
+
 PMDAEMON_BIN="${PMDAEMON_BIN:-pmdaemon}"
 command -v "$PMDAEMON_BIN" >/dev/null 2>&1 || { echo "[ERROR] pmdaemon not found: ${PMDAEMON_BIN}" >&2; exit 1; }
 dir_tag="$(basename "$BASE_DIR" | tr '[:upper:]' '[:lower:]' | sed 's/[^a-z0-9_-]/_/g')"
@@ -172,7 +182,7 @@ done
 cfg_file="$(mktemp)"
 trap 'rm -f "$cfg_file"' EXIT
 cat >"$cfg_file" <<JSON
-{"apps":[{"name":"${PROC_NAME}","script":"${BIN_PATH}","args":[${json_args}],"cwd":"${BASE_DIR}","env":{"RUST_LOG":"${RUST_LOG:-info}","EXEC_VENUE":"${VENUE}","EXEC_START_VENUE":"${EXEC_START_VENUE:-}","enable_ipc_fast_poll":"0","ENABLE_IPC_FAST_POLL":"0"}}]}
+{"apps":[{"name":"${PROC_NAME}","script":"${BIN_PATH}","args":[${json_args}],"cwd":"${BASE_DIR}","env":{"RUST_LOG":"${RUST_LOG:-info}","EXEC_VENUE":"${VENUE}","EXEC_START_VENUE":"${EXEC_START_VENUE:-}","enable_ipc_fast_poll":"0","ENABLE_IPC_FAST_POLL":"0"${clock_env}}}]}
 JSON
 
 PMDAEMON_NAME="$PROC_NAME" "${SCRIPT_DIR}/stop_exec_pre_trade.sh"

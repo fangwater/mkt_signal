@@ -1,6 +1,6 @@
 # Exec batch residual settlement and warning limits
 
-Last updated: 2026-11-15 UTC.
+Last updated 2026-12-06 UTC.
 
 Batch completion uses the complete target minus allocated-position gap. An idle
 batch without children or orphan orders can settle as target reached, target
@@ -16,8 +16,9 @@ Such a batch must keep its scheduler awake. Its next-batch deadline therefore
 cannot also suppress repeated warnings: using `next_batch_at_us != i64::MAX`
 logs once on every check, observed around 48 times/second on el01 trade07.
 
-The minimum-quantity warning has independent per-strategy in-memory state. Emit
-its first warning, then at most one summary per 60 seconds with a `suppressed`
+An idle quantity or notional remainder settles quietly. The minimum-quantity
+warning for a remainder alongside a working batch has independent per-strategy
+in-memory state. Emit its first warning, then at most one summary per 60 seconds with a `suppressed`
 count. New targets and changing retry deadlines cannot bypass this budget.
 A backwards clock change reanchors the interval. The log budget never changes
 completion reasons, reservations, retries, quantities, trading parameters or
@@ -35,3 +36,40 @@ Binance USD-M. Manager's separate monitor residual calculation is fixed in
 is recorded independently in that project's `docs/el01_dzy_btc_monitor_20261115.md`.
 Only explicitly selected environments receive this replacement; other deployed
 accounts and venues retain their existing artifacts.
+
+## Binance USD-M minimum notional
+
+Native Binance USD-M exempts a pure account-level reduce-only child from the
+minimum notional. Batch sizing, maker levels, requotes and taker fallback use
+the same exemption. Exec merges undersized levels first and applies the
+exemption to the final combined child. Immediately before submission, it checks
+the actual quantity and reduce-only flag against the venue rules. The quantity step and
+minimum quantity still apply. An opening child or an unlocked order crossing
+zero must meet the ordinary minimum notional. A parked residual is reconsidered
+when the target, account reduction capacity, venue rules or executable price changes.
+
+## Crypto Exec strategy clock
+
+Set `export EXEC_STRATEGY_CLOCK_MS=50` in the Exec environment's `env.sh` to
+run the periodic strategy and orphan checks every 50 ms. The default is 200 ms (five periodic checks per second).
+The crypto Exec process reads the positive integer once at startup and logs
+the effective interval. Increasing it reduces periodic scans and can delay
+timer-driven submissions, requotes and order watchdog checks until the next
+tick. Incoming execution reports continue through the IPC loop independently.
+
+## Batch rejects and rate limits
+
+BatchExec retries a rejected post-only level immediately when the Exec account
+has order capacity. It preserves live siblings. Each strategy/symbol logs its
+first post-only reject and, on further rejects, one summary per 60 seconds
+with the suppressed count. Other open failures keep their individual warnings.
+
+BatchExec checks the shared 10-second and one-minute windows before planning
+a submission and before creating each child. A full window parks submission
+until the next available slot. A new target or reject cannot cancel that wait.
+Changes to the configured limits trigger a fresh check. Fills, cancellations,
+reconciliation and watchdogs continue during the wait.
+
+For a symbol blocked by Manager market rules, an outstanding target gap emits
+a warning when the block begins. Refreshing the same blocked demand keeps it
+quiet. A settled allocation can stay parked without an outstanding-gap warning.

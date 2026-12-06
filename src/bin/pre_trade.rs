@@ -818,6 +818,11 @@ async fn run_pre_trade(startup_stable: Arc<AtomicBool>) -> Result<()> {
         );
         return run_cqg_inputs(open_venue, args.config_reload_ms).await;
     }
+    let mut pre_trade = PreTrade::new();
+    if exec_pre_trade {
+        pre_trade = pre_trade
+            .with_exec_strategy_clock_ms(std::env::var_os("EXEC_STRATEGY_CLOCK_MS").as_deref())?;
+    }
     let venue_arb_mode = ArbMode::from_venues(open_venue, hedge_venue);
     let cwd_arb_mode = infer_arb_mode_from_cwd();
     let arb_mode = cwd_arb_mode.unwrap_or(venue_arb_mode);
@@ -1578,7 +1583,7 @@ async fn run_pre_trade(startup_stable: Arc<AtomicBool>) -> Result<()> {
             }
 
             // 8. 运行主循环
-            let mut pre_trade = PreTrade::new().with_snapshot_query(snapshot_query);
+            let mut pre_trade = pre_trade.with_snapshot_query(snapshot_query);
             // HFT keeps the fixed synchronous refresh window (open signals may be
             // dropped); exec CTA refreshes asynchronously and never drops targets.
             if exec_pre_trade {

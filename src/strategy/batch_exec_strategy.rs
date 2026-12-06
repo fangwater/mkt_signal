@@ -41,7 +41,7 @@ use trade_signal::MktChannel;
 
 const QTY_EPS: f64 = 1e-12;
 const POSITION_RECONCILE_SETTLE_US: i64 = 5_000_000;
-const EXCHANGE_MINIMUM_WARNING_INTERVAL_US: i64 = 60_000_000;
+const BATCH_WARNING_INTERVAL_US: i64 = 60_000_000;
 const BATCH_EXEC_SIGNAL_KIND: u8 = 0;
 pub const ALLOWED_TARGET_SIGNALS: [i32; 5] = [-2, -1, 0, 1, 2];
 
@@ -623,6 +623,7 @@ struct BatchOrderLimits {
 // position ledger. Contract face value is independent of the maker limit price.
 #[derive(Clone, Copy)]
 struct ChildPlanContext {
+    allow_reduce_only_tail: bool,
     value: f64,
     notional_price: Option<f64>,
     volatility: Option<f64>,
@@ -631,6 +632,7 @@ struct ChildPlanContext {
 impl From<f64> for ChildPlanContext {
     fn from(value: f64) -> Self {
         Self {
+            allow_reduce_only_tail: false,
             value,
             notional_price: None,
             volatility: None,
@@ -640,6 +642,28 @@ impl From<f64> for ChildPlanContext {
 }
 
 impl BatchOrderLimits {
+    fn with_notional_waiver(mut self, waived: bool) -> Self {
+        if waived {
+            self.min_notional = 0.0;
+        }
+        self
+    }
+
+    fn accepts_submitted_child(
+        self,
+        plan: &BatchChildOrderPlan,
+        venue: TradingVenue,
+        reduce_only: bool,
+    ) -> bool {
+        if child_order_meets_exchange_minimums(plan, self.min_qty, self.min_notional) {
+            return true;
+        }
+        reduce_only
+            && crate::pre_trade::reduce_only_lock::policy_for(venue)
+                .is_some_and(|policy| policy.reduce_only_waives_min_notional())
+            && child_order_meets_exchange_minimums(plan, self.min_qty, 0.0)
+    }
+
     fn qty_multiplier_at(self, price: f64) -> Result<f64, String> {
         let multiplier = if let Some(contract_size) = self.inverse_contract_size {
             if !price.is_finite() || price <= 0.0 {
@@ -825,13 +849,12 @@ fn child_order_meets_exchange_minimums(
     plan: &BatchChildOrderPlan,
     min_qty: f64,
     min_notional: f64,
-    qty_multiplier: f64,
 ) -> bool {
     if min_qty.is_finite() && min_qty > 0.0 && plan.qty_venue + QTY_EPS < min_qty {
         return false;
     }
     if min_notional.is_finite() && min_notional > 0.0 {
-        let notional = plan.qty_venue * qty_multiplier * plan.sizing_price;
+        let notional = plan.qty_base * plan.sizing_price;
         if !notional.is_finite() || notional + QTY_EPS < min_notional {
             return false;
         }
@@ -844,16 +867,22 @@ fn merge_invalid_child_order_tails(
     qty_step: f64,
     min_qty: f64,
     min_notional: f64,
-    qty_multiplier: f64,
+    context: ChildPlanContext,
 ) -> Vec<BatchChildOrderPlan> {
     let mut index = plans.len();
     while index > 0 {
         index -= 1;
-        if child_order_meets_exchange_minimums(&plans[index], min_qty, min_notional, qty_multiplier)
-        {
+        if child_order_meets_exchange_minimums(&plans[index], min_qty, min_notional) {
             continue;
         }
         if plans.len() == 1 {
+            // Preserve normal child merging. Only the final combined reducing
+            // child may use the notional exemption, and it still needs a full lot.
+            if context.allow_reduce_only_tail
+                && child_order_meets_exchange_minimums(&plans[0], min_qty, 0.0)
+            {
+                break;
+            }
             return Vec::new();
         }
 
@@ -862,7 +891,7 @@ fn merge_invalid_child_order_tails(
         let raw_merged_qty = plans[recipient_index].qty_venue + invalid.qty_venue;
         let merged_qty = align_child_qty_floor(raw_merged_qty, qty_step);
         plans[recipient_index].qty_venue = merged_qty;
-        plans[recipient_index].qty_base = merged_qty * qty_multiplier;
+        plans[recipient_index].qty_base = merged_qty * context.value;
     }
     plans
 }
@@ -976,7 +1005,7 @@ fn build_child_order_plans(
         qty_step,
         min_qty,
         min_notional,
-        qty_multiplier,
+        conversion,
     ))
 }
 
@@ -1045,7 +1074,7 @@ fn rebuild_child_order_plans_at_preserved_levels(
         qty_step,
         min_qty,
         min_notional,
-        qty_multiplier,
+        conversion,
     ))
 }
 
@@ -1073,16 +1102,39 @@ pub struct BatchExecStrategy {
     batch_seq: u64,
     order_seq: u32,
     next_batch_at_us: i64,
+    order_rate_wait: Option<ExecRateWait>,
+    warned_untradable_gap: bool,
     completion_reason: Option<BatchExecCompletionReason>,
-    exchange_minimum_warning_at_us: Option<i64>,
-    exchange_minimum_suppressed_warnings: u64,
+    exchange_minimum_warnings: BatchWarningThrottle,
+    post_only_warnings: BatchWarningThrottle,
     borrow_unavailable_generation: Option<i64>,
     reconcile_state: HedgeOrderReconcileState,
     alive_flag: bool,
 }
 
-fn is_exec_rate_limit_error(error: &str) -> bool {
-    error.starts_with("exec ") && error.contains("下单数") && error.contains("达到上限")
+struct ExecRateWait {
+    retry_at_us: i64,
+    per_min: i32,
+    per_10s: i32,
+}
+
+#[derive(Default)]
+struct BatchWarningThrottle {
+    last_us: Option<i64>,
+    suppressed: u64,
+}
+
+impl BatchWarningThrottle {
+    fn on_event(&mut self, now_us: i64) -> Option<u64> {
+        if self.last_us.is_none_or(|last| {
+            now_us < last || now_us.saturating_sub(last) >= BATCH_WARNING_INTERVAL_US
+        }) {
+            self.last_us = Some(now_us);
+            return Some(std::mem::take(&mut self.suppressed));
+        }
+        self.suppressed = self.suppressed.saturating_add(1);
+        None
+    }
 }
 
 impl BatchExecStrategy {
@@ -1117,9 +1169,11 @@ impl BatchExecStrategy {
             batch_seq: 0,
             order_seq: 0,
             next_batch_at_us: 0,
+            order_rate_wait: None,
+            warned_untradable_gap: false,
             completion_reason: None,
-            exchange_minimum_warning_at_us: None,
-            exchange_minimum_suppressed_warnings: 0,
+            exchange_minimum_warnings: BatchWarningThrottle::default(),
+            post_only_warnings: BatchWarningThrottle::default(),
             borrow_unavailable_generation: None,
             reconcile_state: HedgeOrderReconcileState::default(),
             alive_flag: true,
@@ -1615,17 +1669,10 @@ impl BatchExecStrategy {
     }
 
     fn exchange_minimum_warning(&mut self, now_ts: i64) -> Option<u64> {
-        if self.exchange_minimum_warning_at_us.is_none_or(|last| {
-            now_ts < last || now_ts.saturating_sub(last) >= EXCHANGE_MINIMUM_WARNING_INTERVAL_US
-        }) {
-            self.exchange_minimum_warning_at_us = Some(now_ts);
-            return Some(std::mem::take(
-                &mut self.exchange_minimum_suppressed_warnings,
-            ));
+        if self.batches.is_empty() {
+            return None;
         }
-        self.exchange_minimum_suppressed_warnings =
-            self.exchange_minimum_suppressed_warnings.saturating_add(1);
-        None
+        self.exchange_minimum_warnings.on_event(now_ts)
     }
 
     fn record_exchange_minimum(&mut self) {
@@ -2158,12 +2205,11 @@ impl BatchExecStrategy {
             return;
         }
 
-        let Some((target_qty, target_generation, target_from_key, target_signal)) =
+        let Some((target_qty, target_generation, target_signal)) =
             self.active_target.as_ref().map(|target| {
                 (
                     target.target.qty,
                     target.generation_time,
-                    target.from_key.clone(),
                     target.target.signal,
                 )
             })
@@ -2176,22 +2222,17 @@ impl BatchExecStrategy {
                 self.begin_cancel_batch(batch_seq, BatchPhase::CancellingForTarget);
             }
             if self.batches.is_empty() {
-                if self.completion_reason != Some(BatchExecCompletionReason::SymbolNotTradable) {
-                    warn!(
-                        "BatchExecStrategy: strategy_id={} strategy_name={} symbol={} execution blocked because Manager market rules mark the symbol not tradable",
-                        self.strategy_id, self.strategy_name, self.symbol
-                    );
-                }
-                self.completion_reason = Some(BatchExecCompletionReason::SymbolNotTradable);
-                self.next_batch_at_us = i64::MAX;
+                self.park_untradable_target(target_qty);
             }
             return;
         }
-        if self.completion_reason == Some(BatchExecCompletionReason::SymbolNotTradable) {
+        if std::mem::take(&mut self.warned_untradable_gap) {
             info!(
                 "BatchExecStrategy: strategy_id={} strategy_name={} symbol={} resumed after Manager market rules marked the symbol tradable",
                 self.strategy_id, self.strategy_name, self.symbol
             );
+        }
+        if self.completion_reason == Some(BatchExecCompletionReason::SymbolNotTradable) {
             self.completion_reason = None;
             self.next_batch_at_us = now_ts;
         }
@@ -2233,6 +2274,11 @@ impl BatchExecStrategy {
                     return;
                 }
             }
+        }
+        // A new target or an immediate post-only retry may move the batch deadline.
+        // Only the account quota can release this wait. Cancels and settlement run above.
+        if self.order_rate_wait.is_some() && self.order_rate_limited() {
+            return;
         }
         let ready_batch = self.batches.iter().find_map(|(batch_seq, batch)| {
             (batch.phase == BatchPhase::ReadyToSubmit).then_some(*batch_seq)
@@ -2310,21 +2356,8 @@ impl BatchExecStrategy {
                     }
                 }
             };
-        // Reduce-only children on venues exempting them from min notional only need min qty.
         let sizing_limits =
-            if crate::pre_trade::reduce_only_lock::reduce_only_child_waives_min_notional(
-                self.exec_venue,
-                &self.symbol,
-                side,
-                unallocated_qty,
-            ) {
-                BatchOrderLimits {
-                    min_notional: 0.0,
-                    ..limits
-                }
-            } else {
-                limits
-            };
+            limits.with_notional_waiver(self.waives_min_notional(limits, side, unallocated_qty));
         let minimum_base_qty = match minimum_executable_base_qty(
             self.inverse_reference_price.unwrap_or(minimum_order_price),
             sizing_limits,
@@ -2470,6 +2503,9 @@ impl BatchExecStrategy {
         if now_ts < self.next_batch_at_us {
             return;
         }
+        let Some(from_key) = self.current_from_key() else {
+            return;
+        };
         let batch_seq = self.next_batch_seq();
         self.batches.insert(
             batch_seq,
@@ -2488,12 +2524,27 @@ impl BatchExecStrategy {
                 child_order_ids: BTreeSet::new(),
                 remaining_qty_by_level: BTreeMap::new(),
                 expires_at_us: 0,
-                from_key: target_from_key,
+                from_key,
                 saw_open_reject: false,
                 stale_paused: false,
             },
         );
         self.submit_batch(batch_seq, now_ts);
+    }
+
+    fn park_untradable_target(&mut self, target_qty: f64) {
+        let has_gap = self
+            .virtual_position_qty()
+            .is_some_and(|position| (target_qty - position).abs() > QTY_EPS);
+        if has_gap && !self.warned_untradable_gap {
+            warn!(
+                "BatchExecStrategy: strategy_id={} strategy_name={} symbol={} execution blocked because Manager market rules mark the symbol not tradable",
+                self.strategy_id, self.strategy_name, self.symbol
+            );
+        }
+        self.warned_untradable_gap = has_gap;
+        self.completion_reason = Some(BatchExecCompletionReason::SymbolNotTradable);
+        self.next_batch_at_us = i64::MAX;
     }
 
     fn load_order_limits(&self, reference_price: f64) -> Result<BatchOrderLimits, String> {
@@ -2554,15 +2605,30 @@ impl BatchExecStrategy {
             .then(|| table.is_tradable_symbol(&self.symbol))
     }
 
+    fn waives_min_notional(&self, limits: BatchOrderLimits, side: Side, qty: f64) -> bool {
+        limits.min_notional > 0.0
+            && crate::pre_trade::reduce_only_lock::reduce_only_child_waives_min_notional(
+                self.exec_venue,
+                &self.symbol,
+                side,
+                qty,
+            )
+    }
+
     fn build_child_orders(
         &self,
         batch: &BatchState,
         bid: f64,
         ask: f64,
+        limits: BatchOrderLimits,
     ) -> Result<Vec<BatchChildOrderPlan>, String> {
-        let limits = self.load_order_limits((bid + ask) * 0.5)?;
-
+        // Requotes and delayed batches may have a different reduction capacity.
         let conversion = ChildPlanContext {
+            allow_reduce_only_tail: self.waives_min_notional(
+                limits,
+                batch.side,
+                batch.remaining_base_qty,
+            ),
             value: limits.qty_multiplier,
             notional_price: self.inverse_reference_price,
             volatility: self.grid_volatility(get_timestamp_us()),
@@ -2638,6 +2704,9 @@ impl BatchExecStrategy {
     }
 
     fn submit_batch(&mut self, batch_seq: u64, now_ts: i64) {
+        if self.order_rate_limited() {
+            return;
+        }
         let Some(mut batch) = self.batches.get(&batch_seq).cloned() else {
             return;
         };
@@ -2683,7 +2752,13 @@ impl BatchExecStrategy {
             self.active_target_signal(),
             self.exec_venue.is_spot(),
         );
-        let plans = match self.build_child_orders(&batch, quote.bid, quote.ask) {
+        let planning = self
+            .load_order_limits((quote.bid + quote.ask) * 0.5)
+            .and_then(|limits| {
+                let plans = self.build_child_orders(&batch, quote.bid, quote.ask, limits)?;
+                Ok((plans, limits))
+            });
+        let (plans, limits) = match planning {
             Ok(value) => value,
             Err(err) => {
                 warn!(
@@ -2710,10 +2785,6 @@ impl BatchExecStrategy {
                 }
                 return;
             }
-            warn!(
-                "BatchExecStrategy: strategy_id={} symbol={} batch={} has no order quantity satisfying min qty/notional; release residual to aggregate carry",
-                self.strategy_id, self.symbol, batch_seq
-            );
             self.batches.remove(&batch_seq);
             self.record_exchange_minimum();
             return;
@@ -2751,7 +2822,7 @@ impl BatchExecStrategy {
             ),
             None,
         );
-        self.send_child_orders(batch_seq, quote.ts, signal_bbo, plans);
+        self.send_child_orders(batch_seq, quote.ts, signal_bbo, plans, limits);
     }
 
     fn send_child_orders(
@@ -2760,16 +2831,16 @@ impl BatchExecStrategy {
         quote_ts: i64,
         signal_bbo: Option<SignalBbo>,
         plans: Vec<BatchChildOrderPlan>,
+        limits: BatchOrderLimits,
     ) {
         let now_ts = get_timestamp_us();
         MonitorChannel::instance().refresh_exec_risk_state();
         let mut sent_ids = Vec::new();
-        let mut rate_limited_retry_at_us = None;
-        let qty_step = plans
-            .first()
-            .and_then(|plan| self.load_order_limits(plan.sizing_price).ok())
-            .map(|limits| limits.qty_step);
         for mut plan in plans {
+            // Earlier levels in this batch may have consumed the final slot.
+            if self.order_rate_limited() {
+                break;
+            }
             let Some((qty_venue, qty_base, reduce_only)) =
                 crate::pre_trade::reduce_only_lock::plan_exec_child(
                     "BatchExecStrategy",
@@ -2780,7 +2851,7 @@ impl BatchExecStrategy {
                     plan.qty_venue,
                     plan.qty_base,
                     plan.qty_multiplier,
-                    qty_step,
+                    Some(limits.qty_step),
                 )
             else {
                 // Held by a reduce-only restriction: wait instead of re-running every tick.
@@ -2791,6 +2862,14 @@ impl BatchExecStrategy {
             };
             plan.qty_venue = qty_venue;
             plan.qty_base = qty_base;
+            // Recheck the actual quantity and flag after the account-wide send gate.
+            // A child that now opens exposure cannot use a planning-time exemption.
+            if !limits.accepts_submitted_child(&plan, self.exec_venue, reduce_only) {
+                self.next_batch_at_us = self.next_batch_at_us.max(
+                    now_ts.saturating_add(crate::pre_trade::reduce_only_lock::HOLD_BACKOFF_US),
+                );
+                break;
+            }
             if let Err(reason) = MonitorChannel::instance().check_exec_order_leverage(
                 &self.symbol,
                 self.exec_venue,
@@ -2867,16 +2946,6 @@ impl BatchExecStrategy {
                     .order_manager()
                     .borrow_mut()
                     .remove(client_order_id);
-                if is_exec_rate_limit_error(&err) {
-                    let params = PreTradeParamsLoader::instance();
-                    rate_limited_retry_at_us = Some(OrderRateLimiter::next_available_at_us(
-                        OrderRateBucket::Exec,
-                        params.exec_order_rate_limit_per_min(),
-                        params.exec_order_rate_limit_10s(),
-                        now_ts,
-                    ));
-                    break;
-                }
                 warn!(
                     "BatchExecStrategy: strategy_id={} send child failed order_id={} err={}",
                     self.strategy_id, client_order_id, err
@@ -2890,16 +2959,6 @@ impl BatchExecStrategy {
             self.post_only_retry_levels
                 .remove(&(batch_seq, plan.level_index));
             sent_ids.push(client_order_id);
-        }
-
-        if let Some(retry_at_us) = rate_limited_retry_at_us {
-            self.next_batch_at_us = self.next_batch_at_us.max(retry_at_us);
-            warn!(
-                "BatchExecStrategy: strategy_id={} symbol={} deferred after local exec order-rate limit retry_at_us={}",
-                self.strategy_id,
-                self.symbol,
-                self.next_batch_at_us
-            );
         }
 
         let Some(batch) = self.batches.get_mut(&batch_seq) else {
@@ -2916,6 +2975,43 @@ impl BatchExecStrategy {
         }
     }
 
+    fn order_rate_limited(&mut self) -> bool {
+        let params = PreTradeParamsLoader::instance();
+        self.check_order_rate(
+            get_timestamp_us(),
+            params.exec_order_rate_limit_per_min(),
+            params.exec_order_rate_limit_10s(),
+        )
+    }
+
+    fn check_order_rate(&mut self, now_ts: i64, per_min: i32, per_10s: i32) -> bool {
+        if self.order_rate_wait.as_ref().is_some_and(|wait| {
+            now_ts < wait.retry_at_us && wait.per_min == per_min && wait.per_10s == per_10s
+        }) {
+            return true;
+        }
+        let bucket = OrderRateBucket::Exec;
+        if let Err(err) = OrderRateLimiter::check_limit(bucket, per_min, per_10s, now_ts) {
+            self.order_rate_wait = Some(ExecRateWait {
+                retry_at_us: OrderRateLimiter::next_available_at_us(
+                    bucket, per_min, per_10s, now_ts,
+                ),
+                per_min,
+                per_10s,
+            });
+            log_order_rate_limit_summary(
+                "BatchExecStrategy",
+                Some(self.strategy_id),
+                OrderRateBucket::Exec,
+                &self.symbol,
+                &err,
+            );
+            return true;
+        }
+        self.order_rate_wait = None;
+        false
+    }
+
     fn send_order(&self, client_order_id: i64) -> Result<(), String> {
         let order = MonitorChannel::instance()
             .order_manager()
@@ -2924,22 +3020,6 @@ impl BatchExecStrategy {
             .ok_or_else(|| "missing local child order".to_string())?;
         let req_bin = order.get_order_request_bytes()?;
         let now_ts = get_timestamp_us();
-        let params = PreTradeParamsLoader::instance();
-        if let Err(err) = OrderRateLimiter::check_limit(
-            OrderRateBucket::Exec,
-            params.exec_order_rate_limit_per_min(),
-            params.exec_order_rate_limit_10s(),
-            now_ts,
-        ) {
-            log_order_rate_limit_summary(
-                "BatchExecStrategy",
-                Some(self.strategy_id),
-                OrderRateBucket::Exec,
-                &self.symbol,
-                &err,
-            );
-            return Err(err);
-        }
         TradeEngHub::publish_order_request_for(
             client_order_id,
             order.venue.trade_engine_exchange(),
@@ -3542,13 +3622,22 @@ impl HedgeOrderReconcileCommon for BatchExecStrategy {
                 batch.phase = BatchPhase::CancellingForTarget;
             }
         }
-        warn!(
-            "BatchExecStrategy: strategy_id={} child open failed order_id={} code={}({})",
-            self.strategy_id,
-            client_order_id,
-            response.error_code(),
-            code_desc
-        );
+        if retry_post_only_immediately {
+            if let Some(suppressed) = self.post_only_warnings.on_event(get_timestamp_us()) {
+                warn!(
+                    "BatchExecStrategy: strategy_id={} symbol={} post-only reject order_id={} code={} suppressed={}",
+                    self.strategy_id, self.symbol, client_order_id, response.error_code(), suppressed
+                );
+            }
+        } else {
+            warn!(
+                "BatchExecStrategy: strategy_id={} child open failed order_id={} code={}({})",
+                self.strategy_id,
+                client_order_id,
+                response.error_code(),
+                code_desc
+            );
+        }
         if let Some(meta) = self.child_orders.get(&client_order_id) {
             if let Some(batch) = self.batches.get_mut(&meta.batch_seq) {
                 if retry_post_only_immediately {
@@ -3886,6 +3975,7 @@ mod tests {
 
     fn grid_context(cash: bool) -> ChildPlanContext {
         ChildPlanContext {
+            allow_reduce_only_tail: false,
             value: 1.0,
             notional_price: None,
             volatility: Some(0.01),
@@ -4535,6 +4625,7 @@ mod tests {
     #[test]
     fn inverse_plans_use_mark_for_contract_face_and_close_the_last_contract() {
         let conversion = ChildPlanContext {
+            allow_reduce_only_tail: false,
             value: 100.0 / 50000.0,
             notional_price: Some(50000.0),
             volatility: None,
@@ -4744,14 +4835,83 @@ mod tests {
     }
 
     #[test]
-    fn identifies_only_local_exec_rate_limit_errors_for_backoff() {
-        assert!(is_exec_rate_limit_error(
-            "exec 近10秒下单数=200，达到上限 200"
-        ));
-        assert!(is_exec_rate_limit_error(
-            "exec 近60秒下单数=400，达到上限 400"
-        ));
-        assert!(!is_exec_rate_limit_error("Binance rejected position side"));
+    fn post_only_retry_obeys_both_account_windows_without_losing_the_rejected_level() {
+        let mut strategy = live_sibling_strategy();
+        let now = get_timestamp_us();
+        OrderRateLimiter::record(OrderRateBucket::Exec, 101, now);
+        assert!(strategy.check_order_rate(now, 1, 1));
+        let response = TradeEngineResponseMessage::new(
+            400,
+            TradeRequestType::BinanceWsNewUMOrder as u32,
+            Exchange::Binance as u32,
+            102,
+            -5022,
+        );
+        strategy.handle_hedge_open_failed(&response, "Post Only rejected", 102);
+        assert_eq!(strategy.post_only_retry_levels, BTreeSet::from([(1, 1)]));
+        assert_eq!(
+            strategy.batches[&1].child_order_ids,
+            BTreeSet::from([101, 103])
+        );
+        assert!(strategy.check_order_rate(now + 10_000_000, 1, 1));
+        assert!(strategy.check_order_rate(now + 59_999_999, 1, 1));
+        assert!(!strategy.check_order_rate(now + 60_000_000, 1, 1));
+        assert!(strategy.order_rate_wait.is_none());
+        assert!(strategy.post_only_retry_batch(1).is_some());
+    }
+
+    #[test]
+    fn raised_account_limit_releases_wait_and_next_child_checks_remaining_capacity() {
+        let mut strategy = live_sibling_strategy();
+        let now = get_timestamp_us();
+        OrderRateLimiter::record(OrderRateBucket::Exec, 101, now);
+        assert!(strategy.check_order_rate(now, 0, 1));
+        assert!(!strategy.check_order_rate(now + 1, 0, 2));
+        OrderRateLimiter::record(OrderRateBucket::Exec, 102, now + 1);
+        assert!(strategy.check_order_rate(now + 2, 0, 2));
+        assert!(!strategy.check_order_rate(now + 10_000_000, 0, 2));
+    }
+
+    #[test]
+    fn repeated_post_only_reports_queue_both_levels_but_emit_one_warning() {
+        let mut strategy = live_sibling_strategy();
+        for order_id in [101, 102] {
+            let response = TradeEngineResponseMessage::new(
+                400,
+                TradeRequestType::BinanceWsNewUMOrder as u32,
+                Exchange::Binance as u32,
+                order_id,
+                -5022,
+            );
+            strategy.handle_hedge_open_failed(&response, "Post Only rejected", order_id);
+        }
+        assert_eq!(strategy.post_only_warnings.suppressed, 1);
+        assert_eq!(
+            strategy.post_only_retry_levels,
+            BTreeSet::from([(1, 0), (1, 1)])
+        );
+        assert_eq!(strategy.batches[&1].child_order_ids, BTreeSet::from([103]));
+        assert!(strategy.exchange_minimum_warnings.last_us.is_none());
+    }
+
+    #[test]
+    fn untradable_warning_tracks_outstanding_gap_across_completion_refreshes() {
+        let mut strategy = live_sibling_strategy();
+        strategy.virtual_position_qty = Some(0.0);
+        strategy.park_untradable_target(0.0);
+        assert!(!strategy.warned_untradable_gap);
+        strategy.park_untradable_target(1.0);
+        assert!(strategy.warned_untradable_gap);
+        strategy.completion_reason = None;
+        strategy.park_untradable_target(2.0);
+        assert!(strategy.warned_untradable_gap);
+        assert_eq!(
+            strategy.completion_reason,
+            Some(BatchExecCompletionReason::SymbolNotTradable)
+        );
+        assert_eq!(strategy.next_batch_at_us, i64::MAX);
+        strategy.park_untradable_target(0.0);
+        assert!(!strategy.warned_untradable_gap);
     }
 
     #[test]
@@ -5415,6 +5575,100 @@ mod tests {
         assert_eq!(strategy.exchange_minimum_warning(60_000_001), Some(2_999));
         assert_eq!(strategy.exchange_minimum_warning(60_000_001), None);
         assert_eq!(strategy.exchange_minimum_warning(120_000_001), Some(1));
+    }
+
+    #[test]
+    fn settled_minimum_is_quiet_across_clock_ticks() {
+        let mut strategy = idle_residual_strategy(0.000799);
+        strategy.batches.clear();
+        strategy.record_exchange_minimum();
+        for tick in 0..3_100 {
+            assert_eq!(strategy.exchange_minimum_warning(tick * 20_000), None);
+        }
+        assert_eq!(strategy.next_batch_at_us, i64::MAX);
+        assert_eq!(strategy.exchange_minimum_warnings.last_us, None);
+    }
+
+    #[test]
+    fn binance_subminimum_batch_uses_current_account_capacity_on_every_plan() {
+        use crate::pre_trade::monitor_channel::tests::{
+            install_binance_arb_hedge_exposure_fixture, update_arb_hedge_exposure_fixture,
+        };
+        install_binance_arb_hedge_exposure_fixture(0.0, 3078.32, false);
+        // The fixture's FILUSDT position has the same direction and lot limits as the incident.
+        let mut strategy = strategy_with_orphan_batch(&[(101, 0, 1.6113, 0.0)]);
+        strategy.symbol = "FILUSDT".into();
+        let mut batch = strategy.batches.remove(&1).unwrap();
+        batch.side = Side::Sell;
+        let limits = binance_twenty_usdt_limits();
+        for pass in 0..3 {
+            if pass == 1 {
+                batch.remaining_qty_by_level.clear();
+            } else if pass == 2 {
+                batch.maker_requotes = strategy.config.max_maker_requotes + 1;
+            }
+            // The sell is a pure reduction, then crosses zero, then is entirely opening.
+            for position in [3078.32, 1.0, 0.0] {
+                update_arb_hedge_exposure_fixture(position, 0.01);
+                let reducing = position > 2.0;
+                let sizing = limits.with_notional_waiver(strategy.waives_min_notional(
+                    limits,
+                    batch.side,
+                    batch.remaining_base_qty,
+                ));
+                let minimum = minimum_executable_base_qty(7.36, sizing).unwrap();
+                assert_eq!(batch.remaining_base_qty >= minimum, reducing);
+                let plans = strategy
+                    .build_child_orders(&batch, 7.35, 7.36, limits)
+                    .unwrap();
+                if reducing {
+                    assert_eq!(plans.len(), 1);
+                    let child = &plans[0];
+                    assert!((child.qty_venue - 1.61).abs() < QTY_EPS);
+                    assert_eq!(child.order_type.is_limit(), pass != 2);
+                    assert!(limits.accepts_submitted_child(child, strategy.exec_venue, true));
+                    assert!(!limits.accepts_submitted_child(child, strategy.exec_venue, false));
+                    assert!(!limits.accepts_submitted_child(
+                        child,
+                        TradingVenue::OkexFutures,
+                        true
+                    ));
+                } else {
+                    assert!(plans.is_empty());
+                    assert!(!strategy
+                        .build_child_orders(&batch, 14.0, 14.01, limits)
+                        .unwrap()
+                        .is_empty());
+                }
+            }
+        }
+        // A reduce-only batch with three small levels still merges them into a single child.
+        update_arb_hedge_exposure_fixture(3078.32, 0.01);
+        batch.maker_requotes = 0;
+        strategy.config.single_order_usdt = 5.0;
+        for qty in [1.61, 3.0] {
+            batch.remaining_base_qty = qty;
+            let plans = strategy
+                .build_child_orders(&batch, 7.35, 7.36, limits)
+                .unwrap();
+            assert_eq!(plans.len(), 1);
+            assert!((plans[0].qty_base - qty).abs() < QTY_EPS);
+        }
+        // Neither the lot step nor the minimum venue quantity is exempt.
+        batch.remaining_base_qty = 0.009;
+        assert!(strategy
+            .build_child_orders(&batch, 7.35, 7.36, limits)
+            .unwrap()
+            .is_empty());
+        batch.remaining_base_qty = 0.02;
+        let larger_lot = BatchOrderLimits {
+            min_qty: 0.1,
+            ..limits
+        };
+        assert!(strategy
+            .build_child_orders(&batch, 7.35, 7.36, larger_lot)
+            .unwrap()
+            .is_empty());
     }
 
     #[test]

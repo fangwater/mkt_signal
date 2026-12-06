@@ -20,13 +20,14 @@ use crate::pre_trade::unimmr_force_close::UnimmrForceClose;
 use crate::pre_trade::unimmr_open_lock::UnimmrOpenLock;
 use crate::strategy::{OrphanStrategyManager, StrategyManager};
 use account_common::BinanceAccountMode;
-use anyhow::Result;
+use anyhow::{Context, Result};
 use bytes::Bytes;
 use log::{debug, info, warn};
 use order_common::TradingVenue;
 use runtime_common::redis_client::RedisSettings;
 use runtime_common::time_util::get_timestamp_us;
 use std::cell::RefCell;
+use std::num::NonZeroU32;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 use trade_engine::query_request::{GenericQueryRequest, HyperliquidQueryParams, QueryRequestType};
@@ -199,6 +200,7 @@ impl SnapshotQueryConfig {
 }
 
 pub struct PreTrade {
+    strategy_clock: Duration,
     param_refresh: Option<ParamRefreshConfig>,
     intra_bwd_refresh: Option<IntraBwdRefreshConfig>,
     taker_decision_model_refresh: Option<TakerDecisionModelRefreshConfig>,
@@ -522,6 +524,7 @@ impl Default for PreTrade {
 impl PreTrade {
     pub fn new() -> Self {
         Self {
+            strategy_clock: Duration::from_millis(20),
             param_refresh: None,
             intra_bwd_refresh: None,
             taker_decision_model_refresh: None,
@@ -531,6 +534,16 @@ impl PreTrade {
             auto_collection: None,
             publish_legacy_resample: true,
         }
+    }
+
+    pub fn with_exec_strategy_clock_ms(mut self, value: Option<&std::ffi::OsStr>) -> Result<Self> {
+        let ms = value
+            .unwrap_or(std::ffi::OsStr::new("200"))
+            .to_str()
+            .and_then(|s| s.parse::<NonZeroU32>().ok())
+            .context("EXEC_STRATEGY_CLOCK_MS must be a positive 32-bit integer in milliseconds")?;
+        self.strategy_clock = Duration::from_millis(u64::from(ms.get()));
+        Ok(self)
     }
 
     pub fn with_param_refresh(mut self, config: ParamRefreshConfig) -> Self {
@@ -653,9 +666,11 @@ impl PreTrade {
             PARAM_REFRESH_INTERVAL.as_secs()
         );
 
-        // 周期检查频率设为 20ms，提高 MM trigger 响应及时性，同时保持较低调度开销。
-        // IPC hot path 不等待这个 tick；fast poll 关闭时空闲 1ms，充分让出 CPU。
-        let period_clock_interval = Duration::from_millis(20);
+        let period_clock_interval = self.strategy_clock;
+        info!(
+            "pre_trade strategy clock interval_ms={}",
+            period_clock_interval.as_millis()
+        );
         let mut next_period_clock = Instant::now();
         let mut pending_period_strategy_inspect = 0usize;
         let mut pending_period_orphan_inspect = 0usize;
@@ -1077,14 +1092,22 @@ impl PreTrade {
                     }
                     finish_fast_poll_work!(next_loop_open_drop_reason);
                 }
-            } else if instant_now >= next_period_clock {
+            } else if instant_now >= next_period_clock
+                || (publish_legacy_resample && instant_now >= next_resample)
+                || instant_now >= next_throttle_log
+                || instant_now >= next_order_rate_cleanup
+                || instant_now >= next_account_open_block_poll
+                || instant_now >= next_arb_startup_net_log
+            {
                 ran_periodic = true;
                 let periodic_start_us = get_timestamp_us();
                 let now = get_timestamp_us();
-                drive_strategy_manager_period_clock(now);
-                drive_orphan_manager_period_clock(now);
-                while instant_now >= next_period_clock {
-                    next_period_clock += period_clock_interval;
+                if instant_now >= next_period_clock {
+                    drive_strategy_manager_period_clock(now);
+                    drive_orphan_manager_period_clock(now);
+                    while instant_now >= next_period_clock {
+                        next_period_clock += period_clock_interval;
+                    }
                 }
 
                 // 发布重采样数据
@@ -1214,6 +1237,33 @@ mod tests {
     fn env_test_lock() -> std::sync::MutexGuard<'static, ()> {
         static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
         LOCK.get_or_init(|| Mutex::new(())).lock().unwrap()
+    }
+
+    #[test]
+    fn crypto_exec_strategy_clock_defaults_to_200_ms_and_requires_positive_milliseconds() {
+        use super::PreTrade;
+        use std::ffi::OsStr;
+        use std::time::Duration;
+
+        assert_eq!(PreTrade::new().strategy_clock, Duration::from_millis(20));
+        assert_eq!(
+            PreTrade::new()
+                .with_exec_strategy_clock_ms(None)
+                .unwrap()
+                .strategy_clock,
+            Duration::from_millis(200)
+        );
+        for ms in [1, 50, 100, u32::MAX] {
+            let runner = PreTrade::new()
+                .with_exec_strategy_clock_ms(Some(OsStr::new(&ms.to_string())))
+                .unwrap();
+            assert_eq!(runner.strategy_clock, Duration::from_millis(u64::from(ms)));
+        }
+        for invalid in ["", "0", "-1", "10ms", "20.5", "4294967296"] {
+            assert!(PreTrade::new()
+                .with_exec_strategy_clock_ms(Some(OsStr::new(invalid)))
+                .is_err());
+        }
     }
 
     #[test]

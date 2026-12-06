@@ -1,6 +1,19 @@
 # 隔离核心分配登记(jp-meta-elvpn / sg)
 
-最后更新于 2026-12-04 11:01 UTC。**部署、迁移、下线任何绑核进程时，请同步更新本表。**
+最后更新于 2026-12-04 15:12 UTC。**部署、迁移、下线任何绑核进程时，请同步更新本表。**
+
+2026-12-04 15:11 UTC，JP 的 `binance_exec_lgq_rx02_27` 在 Manager 独立登记并启用
+Binance USD-M 实盘。开机时账户零持仓、零挂单，以新账本开始记录。唯一绑定为
+`cta-prep03-bn-1min-pos`，24 币、52 条规则、1 份。因子规则单份 100 USDT，
+`lgq_cta_ctaker` 单笔 100 USDT。沿用冷部署二进制启用 RapidX 无借贷模式，加载
+Manager USD-M / 现货规则及 LGQ 的 0.4 倍账户敞口上限。首轮 5 币成交，
+交易所与 Exec 仓位一致，总名义约 497 USDT，零挂单。Prep03 其他频段的发布开关关闭。
+
+Exec 六进程均使用 housekeeping `0-5,48-95`。`trade_engine` PID 1368507、
+`exec-pre-trade` PID 1368606、RapidX 账户监控 PID 1265389、持久化 PID 1265225、
+Viz PID 1267337、Config PID 1267431。Manager `cta_web` PID 1290568 绑定 CPU24。
+运行回执和配置备份位于
+`~/crypto_cta_manager/maintenance-backups/rx02_prep03_activation_20261204T150110Z/`。
 
 2026-12-04 10:17 UTC，JP 的 `cta-prep-binance-futures`（CPU17，PID 2423209）热加载
 Prep03 配置。31 个 Binance USD-M 标的在 `1min` / `5min` / `15min` / `1h` 分别有
@@ -2442,14 +2455,14 @@ CPU 布局:`0-5` housekeeping(OS、SSH、PM2、系统服务),`6-47` 隔离
 | 14 | spread_pbs binance-futures market | 原 depth_pub binance-both 腾出；trade/incremental/derivatives |
 | 15 | persist_manager ×N | 原FR等及okex_exec_trade01/binance_exec_spread01持久化；新账户MM PID421889，旧MM alpha停止 |
 | 16 | spread_pbs gate-bitget-futures-bbo | 独立 Gate / Bitget USDT 合约 BBO；`spp_gate_bitget_futures_bbo`；IPC `futures_bbo` |
-| 17 | cta-prep-binance-futures | PID 2423209，694 项共享计算。Prep01 四频段与 Prep02 三券池共 13 张表启用发布。Prep03 四频段在线计算，目标发布关闭。 |
+| 17 | cta-prep-binance-futures | PID 2423209，694 项共享计算。Prep01 四频段与 Prep02 三券池共 13 张表启用发布。Prep03 1min 发布至 RX02，其他频段在线计算。 |
 | 18 | cta-factor-spread | PID1140614，Spread01 和 Spread02 各四个频段发布开启，双侧各 1 份，小时项分别 109/109 和 130/130 就绪 |
 | 19 | 空闲 | RX03 旧因子/信号/页面已停止，Exec07 已清仓解绑并移除 Manager 入口 |
 | 20 | exec_volatility_pub(exec_volatility_binance) | 共享Binance现货/永续Vol，PID2865016；独立于RX01生命周期 |
 | 21 | okex_exec_trade01 account_monitor | PID944519；UID577437828112804477（LTOKEx656） |
 | 22 | okex_exec_trade01 exec-pre-trade | PID1244465，Spread01/02 |
 | 23 | okex_exec_trade01 trade_engine | PID1244236，Spread01/02 |
-| 24 | crypto_cta_manager / cta_web + crypto_nav_manager | CTA PID3909484；NAV PID483448，MM83777统计接入，交易进程保持 |
+| 24 | crypto_cta_manager / cta_web | PID 1290568，接入 RX02 Exec27。 |
 | 25 | binance_exec_spread01 account_monitor | PID3912185；81857独立执行环境 |
 | 26–27 | binance_exec_spread01 exec-pre-trade / trade_engine | PID1244460/CPU26，PID1244223/CPU27 |
 | 28 | redis-server.service + Delist | Redis PID2769589，全部7线程及systemd CPUAffinity=28；Delist PID3195932（11-12单币持续报警与独立系数），env.sh DELIST_CORE=28；SG隧道于11-11停止 |
@@ -2459,7 +2472,7 @@ CPU 布局:`0-5` housekeeping(OS、SSH、PM2、系统服务),`6-47` 隔离
 | 32 | okex_mm_83777 trade_engine | PID291094；实盘交易开启，二进制SHA-256启动校验保留 |
 | 33 | spread_pbs bybit-both market | 现货/永续成交、增量及衍生指标 |
 | 34 | spread_pbs bybit-both bookticker | 现货/永续 BBO |
-| 35 | (空) | 原 binance-intra-arb02 已下线删除 |
+| 35 | crypto_nav_manager | PID 39425，含 MM83777 统计。原 binance-intra-arb02 已下线。 |
 | 36 | Manager 冷信号清理 | 定时任务 |
 | 37 | 未分配 | Bybit depth_pub 已迁到 CPU 13 |
 | 38–39 | 未分配 | |
