@@ -14,7 +14,9 @@ use mkt_signal::common::delist_store::DelistStore;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use signal_common::public_api::bitget_public_api_url;
+use signal_common::public_api::{
+    bitget_public_api_base, bitget_public_api_url, DEFAULT_BITGET_PUBLIC_API_BASE,
+};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::Arc;
@@ -496,15 +498,36 @@ fn parse_gate_futures_tickers(body: &str) -> Result<BTreeMap<String, f64>> {
     Ok(out)
 }
 
+async fn get_bitget_text(client: &Client, path_and_query: &str, label: &str) -> Result<String> {
+    let primary = bitget_public_api_url(path_and_query);
+    match get_text(client, &primary, label).await {
+        Ok(body) => Ok(body),
+        Err(err) if bitget_public_api_base() != DEFAULT_BITGET_PUBLIC_API_BASE => {
+            let direct = format!(
+                "{DEFAULT_BITGET_PUBLIC_API_BASE}/{}",
+                path_and_query.trim_start_matches('/')
+            );
+            get_text(client, &direct, label)
+                .await
+                .with_context(|| format!("Bitget fallback failed after primary error: {err:#}"))
+        }
+        Err(err) => Err(err),
+    }
+}
+
 async fn fetch_bitget_spot_tickers(client: &Client) -> Result<BTreeMap<String, f64>> {
-    let url = bitget_public_api_url("/api/v2/spot/market/tickers");
-    let body = get_text(client, &url, "Bitget spot tickers").await?;
+    let body =
+        get_bitget_text(client, "/api/v2/spot/market/tickers", "Bitget spot tickers").await?;
     parse_bitget_tickers(&body, "Bitget spot")
 }
 
 async fn fetch_bitget_futures_tickers(client: &Client) -> Result<BTreeMap<String, f64>> {
-    let url = bitget_public_api_url("/api/v2/mix/market/tickers?productType=USDT-FUTURES");
-    let body = get_text(client, &url, "Bitget USDT futures tickers").await?;
+    let body = get_bitget_text(
+        client,
+        "/api/v2/mix/market/tickers?productType=USDT-FUTURES",
+        "Bitget USDT futures tickers",
+    )
+    .await?;
     parse_bitget_tickers(&body, "Bitget futures")
 }
 
