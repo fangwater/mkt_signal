@@ -103,6 +103,7 @@ ARGS=(
   --announcement-interval-secs "${DELIST_ANNOUNCEMENT_INTERVAL_SECS:-86400}"
   --official-interval-secs "${DELIST_OFFICIAL_INTERVAL_SECS:-86400}"
   --listing-interval-secs "${DELIST_LISTING_INTERVAL_SECS:-86400}"
+  --liquidity-interval-secs "${DELIST_LIQUIDITY_INTERVAL_SECS:-300}"
   --position-risk-interval-secs "${DELIST_POSITION_RISK_INTERVAL_SECS:-60}"
   --unimmr-list-interval-secs "${DELIST_UNIMMR_LIST_INTERVAL_SECS:-60}"
   --position-risk-threshold-usdt "${DELIST_POSITION_RISK_THRESHOLD_USDT:-50}"

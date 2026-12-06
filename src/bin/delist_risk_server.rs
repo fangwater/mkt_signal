@@ -96,6 +96,8 @@ mod cta_mapping;
 mod exposure;
 #[path = "delist_risk_server/exposure_parameters.rs"]
 mod exposure_parameters;
+#[path = "delist_risk_server/fr_liquidity.rs"]
+mod fr_liquidity;
 #[path = "delist_risk_server/fr_yield.rs"]
 mod fr_yield;
 #[path = "delist_risk_server/notifications.rs"]
@@ -154,6 +156,10 @@ struct Args {
     /// Complete public product-catalog interval. Default 24h.
     #[arg(long, default_value_t = 86_400)]
     listing_interval_secs: u64,
+
+    /// Public 24h ticker refresh interval for FR liquidity monitoring. Default 5m.
+    #[arg(long, default_value_t = 300)]
+    liquidity_interval_secs: u64,
 
     /// Remove symbols from Redis after any account venue confirms removal.
     #[arg(long)]
@@ -346,6 +352,9 @@ struct AppState {
     exposure: Arc<RwLock<exposure::Monitor>>,
     fr_yield: Arc<RwLock<fr_yield::Report>>,
     fr_yield_lock: Arc<AsyncMutex<()>>,
+    fr_liquidity_tickers: Arc<RwLock<fr_liquidity::VenueTickerBook>>,
+    fr_liquidity_thresholds: Arc<RwLock<fr_liquidity::LiquidityThresholds>>,
+    fr_liquidity_refresh_lock: Arc<AsyncMutex<()>>,
     exposure_settings: exposure::Settings,
     fr_notifications: Option<Arc<notifications::Notifications>>,
     store: Option<Arc<DelistStore>>,
@@ -567,6 +576,11 @@ async fn main() -> Result<()> {
     } else {
         None
     };
+    let initial_liquidity_thresholds = fr_liquidity::load_persisted_thresholds(
+        store.as_ref(),
+        &args.book.with_file_name("fr_liquidity_thresholds.json"),
+    )
+    .await;
     let state = AppState {
         book: Arc::new(RwLock::new(book)),
         status: Arc::new(RwLock::new(status)),
@@ -576,6 +590,9 @@ async fn main() -> Result<()> {
         accounts: Arc::new(RwLock::new(Vec::new())),
         fr_yield: Arc::new(RwLock::new(fr_yield::Report::default())),
         fr_yield_lock: Arc::new(AsyncMutex::new(())),
+        fr_liquidity_tickers: Arc::new(RwLock::new(fr_liquidity::VenueTickerBook::default())),
+        fr_liquidity_thresholds: Arc::new(RwLock::new(initial_liquidity_thresholds)),
+        fr_liquidity_refresh_lock: Arc::new(AsyncMutex::new(())),
         exposure: Arc::new(RwLock::new(exposure::Monitor::new(
             exposure_settings.clone(),
         ))),
@@ -1143,9 +1160,43 @@ async fn main() -> Result<()> {
         }
     });
 
+    let liquidity_state = state.clone();
+    let liquidity_interval_secs = args.liquidity_interval_secs.max(30);
+    tokio::spawn(async move {
+        let client = match public_http_client() {
+            Ok(client) => client,
+            Err(err) => {
+                warn!("FR liquidity HTTP client init failed: {err:#}");
+                return;
+            }
+        };
+        let mut interval = time::interval(Duration::from_secs(liquidity_interval_secs));
+        interval.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
+        loop {
+            interval.tick().await;
+            let _guard = liquidity_state.fr_liquidity_refresh_lock.lock().await;
+            let book = fr_liquidity::fetch_all_venue_tickers(&client).await;
+            let ok_count = book.feeds.values().filter(|f| f.ok).count();
+            let total_count = book.feeds.len();
+            if ok_count < total_count {
+                warn!(
+                    "FR liquidity 24h tickers refreshed: {ok_count}/{total_count} venues healthy"
+                );
+            }
+            *liquidity_state.fr_liquidity_tickers.write().await = book;
+        }
+    });
+
     let app = Router::new()
         .route("/", get(index_page))
         .route("/index.html", get(index_page))
+        .route("/liquidity", get(fr_liquidity_page))
+        .route("/api/fr-liquidity", get(query_fr_liquidity))
+        .route(
+            "/api/fr-liquidity/thresholds",
+            post(update_fr_liquidity_thresholds),
+        )
+        .route("/api/fr-liquidity/refresh", post(refresh_fr_liquidity))
         .route("/healthz", get(healthz))
         .route("/risk", get(query_risk))
         .route("/venues", get(query_venues))
@@ -2097,6 +2148,83 @@ async fn query_exposures(State(state): State<AppState>) -> Json<exposure::Report
 
 async fn parameter_history_page() -> Html<&'static str> {
     Html(include_str!("../../web/delist_risk/parameter_changes.html"))
+}
+
+async fn fr_liquidity_page() -> Html<&'static str> {
+    Html(include_str!("../../web/delist_risk/fr_liquidity.html"))
+}
+
+async fn build_fr_liquidity_report(state: &AppState) -> fr_liquidity::LiquidityReport {
+    let account_specs = state.accounts.read().await.clone();
+    let open_accounts = fr_liquidity::load_fr_open_symbols(&account_specs, &state.jp_redis).await;
+    let tickers = state.fr_liquidity_tickers.read().await.clone();
+    let thresholds = state.fr_liquidity_thresholds.read().await.clone();
+    let nav_current = nav_accounts_ready(state).await;
+    fr_liquidity::evaluate(
+        &open_accounts,
+        &tickers,
+        &thresholds,
+        nav_current,
+        Utc::now().timestamp_millis(),
+    )
+}
+
+async fn query_fr_liquidity(State(state): State<AppState>) -> Json<fr_liquidity::LiquidityReport> {
+    Json(build_fr_liquidity_report(&state).await)
+}
+
+async fn update_fr_liquidity_thresholds(
+    State(state): State<AppState>,
+    Json(request): Json<fr_liquidity::UpdateThresholdsRequest>,
+) -> Response {
+    let now_ms = Utc::now().timestamp_millis();
+    let thresholds = match request.into_thresholds(now_ms) {
+        Ok(thresholds) => thresholds,
+        Err(err) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({"ok": false, "error": format!("{err:#}")})),
+            )
+                .into_response();
+        }
+    };
+    let path = state
+        .book_path
+        .with_file_name("fr_liquidity_thresholds.json");
+    if let Err(err) =
+        fr_liquidity::persist_thresholds(state.store.as_ref(), &path, &thresholds).await
+    {
+        warn!("persist FR liquidity thresholds failed: {err:#}");
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"ok": false, "error": format!("保存阈值失败: {err:#}")})),
+        )
+            .into_response();
+    }
+    *state.fr_liquidity_thresholds.write().await = thresholds;
+    Json(build_fr_liquidity_report(&state).await).into_response()
+}
+
+async fn refresh_fr_liquidity(State(state): State<AppState>) -> Response {
+    let _guard = state.fr_liquidity_refresh_lock.lock().await;
+    let now_ms = Utc::now().timestamp_millis();
+    let last_ms = state.fr_liquidity_tickers.read().await.updated_ms;
+    if last_ms > 0 && now_ms.saturating_sub(last_ms) < fr_liquidity::MANUAL_REFRESH_COOLDOWN_MS {
+        return Json(build_fr_liquidity_report(&state).await).into_response();
+    }
+    let client = match public_http_client() {
+        Ok(client) => client,
+        Err(err) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({"ok": false, "error": format!("HTTP 客户端初始化失败: {err:#}")})),
+            )
+                .into_response();
+        }
+    };
+    let book = fr_liquidity::fetch_all_venue_tickers(&client).await;
+    *state.fr_liquidity_tickers.write().await = book;
+    Json(build_fr_liquidity_report(&state).await).into_response()
 }
 async fn parameter_history(State(state): State<AppState>) -> Json<serde_json::Value> {
     Json(match &state.fr_notifications {
@@ -4214,6 +4342,11 @@ mod tests {
             accounts: Arc::new(RwLock::new(Vec::new())),
             fr_yield: Arc::new(RwLock::new(fr_yield::Report::default())),
             fr_yield_lock: Arc::new(AsyncMutex::new(())),
+            fr_liquidity_tickers: Arc::new(RwLock::new(fr_liquidity::VenueTickerBook::default())),
+            fr_liquidity_thresholds: Arc::new(RwLock::new(
+                fr_liquidity::LiquidityThresholds::default(),
+            )),
+            fr_liquidity_refresh_lock: Arc::new(AsyncMutex::new(())),
             exposure: Arc::new(RwLock::new(exposure::Monitor::new(
                 exposure::Settings::default(),
             ))),

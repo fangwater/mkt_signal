@@ -223,7 +223,7 @@ async fn require_session(
     next: Next,
 ) -> Response {
     if !access.authorized(request.headers(), None) {
-        return if matches!(request.uri().path(), "/" | "/index.html") {
+        return if matches!(request.uri().path(), "/" | "/index.html" | "/liquidity") {
             Redirect::to("/delist/login").into_response()
         } else {
             denied(StatusCode::UNAUTHORIZED, "请先登录 delist")

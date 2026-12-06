@@ -497,6 +497,11 @@ impl DelistStore {
                     );
                     CREATE INDEX IF NOT EXISTS exchange_symbol_snapshots_lookup_idx
                         ON exchange_symbol_snapshots (venue, normalized_symbol, snapshot_date DESC);
+                    CREATE TABLE IF NOT EXISTS fr_liquidity_thresholds (
+                        id TEXT PRIMARY KEY,
+                        config JSONB NOT NULL,
+                        updated_ms BIGINT NOT NULL
+                    );
                     "#,
                 )
                 .await
@@ -1376,6 +1381,41 @@ impl DelistStore {
                 )
                 .await
                 .context("record exchange symbol snapshot failure failed")?;
+            Ok((client, ()))
+        })
+        .await
+    }
+
+    pub async fn load_fr_liquidity_thresholds(&self) -> Result<Option<(Value, i64)>> {
+        self.run(move |client| async move {
+            let row = client
+                .query_opt(
+                    "SELECT config, updated_ms FROM fr_liquidity_thresholds WHERE id = 'default'",
+                    &[],
+                )
+                .await
+                .context("load fr_liquidity_thresholds failed")?;
+            let value = row.map(|row| (row.get::<_, Value>(0), row.get::<_, i64>(1)));
+            Ok((client, value))
+        })
+        .await
+    }
+
+    pub async fn save_fr_liquidity_thresholds(&self, config: Value, updated_ms: i64) -> Result<()> {
+        self.run(move |client| async move {
+            client
+                .execute(
+                    r#"
+                    INSERT INTO fr_liquidity_thresholds (id, config, updated_ms)
+                    VALUES ('default', $1, $2)
+                    ON CONFLICT (id) DO UPDATE SET
+                        config = EXCLUDED.config,
+                        updated_ms = EXCLUDED.updated_ms
+                    "#,
+                    &[&config, &updated_ms],
+                )
+                .await
+                .context("save fr_liquidity_thresholds failed")?;
             Ok((client, ()))
         })
         .await
