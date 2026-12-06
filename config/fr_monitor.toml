@@ -94,6 +94,7 @@ symbols = ["BTCUSDT", "ETHUSDT"]
 id = "gate_fr_arb02"
 namespace = "gate_fr_arb02"
 enabled = true
+alert_on_leverage_limit = false
 viz_url = "http://127.0.0.1:20122"
 rocksdb_path = "/home/ubuntu/gate_fr_arb02/data/persist_manager"
 max_asset_exposure_usdt = 1000.0
