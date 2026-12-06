@@ -57,22 +57,36 @@ button { cursor: pointer; }
   background: var(--surface);
   border-bottom: 1.5px solid var(--rule-dark);
   padding: 10px 26px;
-  display: flex; align-items: center; justify-content: space-between;
-  gap: 14px; flex-wrap: wrap;
   position: sticky; top: 0; z-index: 50;
 }
-.tb-left { display: flex; align-items: center; gap: 12px; }
+.topbar-inner {
+  max-width: 1480px;
+  margin: 0 auto;
+  display: flex; align-items: center; justify-content: space-between;
+  gap: 14px; flex-wrap: wrap;
+}
+.tb-left { display: flex; align-items: center; gap: 11px; }
 .tb-badge {
   width: 34px; height: 34px; border-radius: 4px;
   background: var(--rule-dark); color: #fff;
   font-family: var(--serif); font-weight: 700; font-size: 12.5px;
   display: grid; place-items: center; flex-shrink: 0; letter-spacing: 0.04em;
 }
-.topbar h1 {
+.topbar-brand {
   margin: 0; font-family: var(--serif); font-size: 16.5px; font-weight: 700; line-height: 1.2;
 }
 .tb-sub { font-size: 11.5px; color: var(--ink-3); margin-top: 2px; }
-.tb-right { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.tb-right { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-left: auto; }
+.page-head {
+  display: flex; align-items: flex-end; justify-content: space-between;
+  gap: 16px; flex-wrap: wrap;
+  padding-bottom: 14px; margin-bottom: 16px;
+  border-bottom: 1px solid var(--border-strong);
+}
+.page-head h1 {
+  margin: 0; font-family: var(--serif); font-size: 22px; font-weight: 700; line-height: 1.25;
+}
+.page-head p { margin: 4px 0 0; font-size: 12.5px; color: var(--ink-2); }
 
 .portal-nav {
   display: inline-flex; background: var(--surface-2); border: 1px solid var(--border-strong);
@@ -349,26 +363,35 @@ table.academic tbody tr.row-unavail { background: rgba(180, 83, 9, 0.025); }
 </head>
 <body>
 <header class="topbar">
-  <div class="tb-left">
-    <div class="tb-badge" aria-hidden="true">FR</div>
-    <div>
-      <h1>FR 流动性监控</h1>
-      <div class="tb-sub" id="subtitle">全量 FR Open 币对 · 币安及上线交易所现货/合约日成交额（USDT）阈值检查</div>
+  <div class="topbar-inner">
+    <div class="tb-left">
+      <div class="tb-badge" aria-hidden="true">RM</div>
+      <div>
+        <div class="topbar-brand">Risk Monitor</div>
+        <div class="tb-sub">上下架风险 · 敞口 · 流动性 · 策略运行</div>
+      </div>
     </div>
-  </div>
-  <div class="tb-right">
-    <nav class="portal-nav" aria-label="主要页面">
-      <a href="/delist/">FR 日常检查</a>
-      <a href="/delist/?view=cta">CTA 策略与因子</a>
-      <a href="/delist/transfers/">资金划转</a>
-      <a href="/delist/liquidity" aria-current="page">FR 流动性监控</a>
-    </nav>
-    <button class="btn" id="btn-refresh" type="button">立即刷新行情</button>
-    <button class="btn" id="btn-logout" type="button">退出</button>
+    <div class="tb-right">
+      <nav class="portal-nav" aria-label="主要页面">
+        <a href="/delist/">上下架与日常检查</a>
+        <a href="/delist/liquidity" aria-current="page">FR 流动性监控</a>
+        <a href="/delist/?view=cta">CTA 策略与因子</a>
+        <a href="/delist/transfers/">资金划转</a>
+        <a href="/delist/parameter-changes">参数变更</a>
+      </nav>
+      <button class="btn" id="btn-refresh" type="button">立即刷新行情</button>
+      <button class="btn" id="btn-logout" type="button">退出</button>
+    </div>
   </div>
 </header>
 
 <main class="wrap">
+  <section class="page-head">
+    <div>
+      <h1>FR 流动性监控</h1>
+      <p id="subtitle">全量 FR Open 币对 · 币安及对应上线交易所现货/合约日成交额（USDT）阈值检查</p>
+    </div>
+  </section>
   <div id="banner" class="notice-banner" hidden></div>
 
   <section class="kpi-grid" aria-label="流动性摘要">

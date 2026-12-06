@@ -3,24 +3,71 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>登录 · 下架风险</title>
+  <title>登录 · Risk Monitor</title>
   <style>
+    :root {
+      --bg: #f7f6f2;
+      --surface: #ffffff;
+      --paper: #fbfaf7;
+      --border: #e2e5ea;
+      --border-strong: #c5ccd6;
+      --rule-dark: #18202c;
+      --ink: #111827;
+      --ink-2: #4b5563;
+      --red: #b91c1c;
+      --serif: "Georgia", "Noto Serif SC", "Songti SC", "Source Han Serif SC", "STSong", serif;
+      --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Noto Sans SC", "Microsoft YaHei", sans-serif;
+    }
     * { box-sizing: border-box; }
-    body { margin: 0; background: #f7f8fa; color: #1f2933; font: 14px/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", sans-serif; }
-    main { width: min(380px, calc(100% - 40px)); margin: 15vh auto; padding: 28px; background: white; border: 1px solid #dfe4ea; border-radius: 6px; }
-    h1 { margin: 0 0 6px; font-size: 23px; }
-    p { margin: 0 0 24px; color: #637083; }
-    label { display: block; margin: 16px 0 5px; }
-    input, button { width: 100%; min-height: 42px; padding: 9px 11px; border: 1px solid #cbd3dc; border-radius: 4px; font: inherit; }
-    button { margin-top: 22px; background: #17714e; color: white; border-color: #17714e; cursor: pointer; }
+    body {
+      margin: 0;
+      background: var(--bg);
+      color: var(--ink);
+      font: 13.5px/1.55 var(--sans);
+      -webkit-font-smoothing: antialiased;
+    }
+    main {
+      width: min(390px, calc(100% - 32px));
+      margin: 14vh auto;
+      padding: 26px 28px 28px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-top: 3px solid var(--rule-dark);
+      border-radius: 5px;
+    }
+    .brand { display: flex; align-items: center; gap: 10px; margin-bottom: 14px; }
+    .mark {
+      width: 32px; height: 32px; border-radius: 4px;
+      background: var(--rule-dark); color: #fff;
+      font-family: var(--serif); font-size: 12px; font-weight: 700;
+      display: grid; place-items: center; letter-spacing: 0.04em;
+    }
+    h1 { margin: 0; font-family: var(--serif); font-size: 20px; font-weight: 700; line-height: 1.2; }
+    p { margin: 0 0 20px; color: var(--ink-2); font-size: 12.5px; }
+    label { display: block; margin: 14px 0 5px; font-size: 12px; font-weight: 600; color: var(--ink-2); }
+    input, button {
+      width: 100%; min-height: 38px; padding: 8px 11px;
+      border: 1px solid var(--border-strong); border-radius: 4px; font: inherit;
+    }
+    input { background: var(--surface); color: var(--ink); }
+    input:focus { outline: 2px solid #bfdbfe; border-color: #1d4ed8; }
+    button {
+      margin-top: 20px;
+      background: var(--rule-dark); color: #ffffff;
+      border-color: var(--rule-dark); font-weight: 600; cursor: pointer;
+    }
+    button:hover:not(:disabled) { background: #2b3648; border-color: #2b3648; }
     button:disabled { opacity: .6; cursor: wait; }
-    #error { margin-top: 12px; color: #b33a35; }
+    #error { margin-top: 12px; color: var(--red); font-size: 12.5px; }
   </style>
 </head>
 <body>
   <main>
-    <h1>下架风险</h1>
-    <p>登录后查看公告、账户净值及配置面板。</p>
+    <div class="brand">
+      <span class="mark" aria-hidden="true">RM</span>
+      <h1>Risk Monitor</h1>
+    </div>
+    <p>登录后查看上下架风险、FR 流动性监控、敞口与配置面板。</p>
     <form id="login" action="/delist/login" method="post">
       <label for="username">账户</label>
       <input id="username" name="username" autocomplete="username" required autofocus maxlength="128">

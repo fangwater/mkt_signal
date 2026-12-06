@@ -1,6 +1,183 @@
-<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>参数变更记录</title>
-<style>body{font:15px system-ui;background:#101827;color:#e8edf5;margin:2rem;max-width:1100px}a{color:#83c6ff}article{border:1px solid #42516a;border-radius:8px;margin:1rem 0;padding:1rem}pre{white-space:pre-wrap;overflow-wrap:anywhere}small{color:#b6c3d6}</style>
-<a href="/delist/">← Delist</a><h1>参数变更记录</h1><p>覆盖 CTA Prep／Spread、FR、MM。显示最近 200 次实际变更；钉钉中的记录链接可查询对应完整存档。共享登录只能确认登录账号，不能确定具体操作人。</p><p id="status">读取中…</p><main id="changes"></main>
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>参数变更记录 · Risk Monitor</title>
+<link rel="icon" href="data:," />
+<style>
+:root {
+  --bg: #f7f6f2;
+  --surface: #ffffff;
+  --surface-2: #f3f4f6;
+  --paper: #fbfaf7;
+  --border: #e2e5ea;
+  --border-strong: #c5ccd6;
+  --rule-dark: #18202c;
+  --ink: #111827;
+  --ink-2: #4b5563;
+  --ink-3: #6b7280;
+  --blue: #1d4ed8;
+  --blue-bg: #eff6ff;
+  --blue-bd: #bfdbfe;
+  --red: #b91c1c;
+  --red-bg: #fef2f2;
+  --red-bd: #fecaca;
+  --serif: "Georgia", "Noto Serif SC", "Songti SC", "Source Han Serif SC", "STSong", serif;
+  --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Noto Sans SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+  --mono: "JetBrains Mono", "SFMono-Regular", Menlo, Consolas, "Liberation Mono", monospace;
+}
+* { box-sizing: border-box; }
+html, body {
+  margin: 0; padding: 0;
+  background: var(--bg); color: var(--ink);
+  font-family: var(--sans); font-size: 13px; line-height: 1.55;
+  -webkit-font-smoothing: antialiased;
+}
+a { color: var(--blue); text-decoration: none; }
+a:hover { text-decoration: underline; }
+button { font: inherit; cursor: pointer; }
+
+.topbar {
+  background: var(--surface);
+  border-bottom: 1.5px solid var(--rule-dark);
+  padding: 10px 26px;
+  position: sticky; top: 0; z-index: 50;
+}
+.topbar-inner {
+  max-width: 1480px; margin: 0 auto;
+  display: flex; align-items: center; justify-content: space-between;
+  gap: 14px; flex-wrap: wrap;
+}
+.tb-left { display: flex; align-items: center; gap: 11px; }
+.tb-badge {
+  width: 34px; height: 34px; border-radius: 4px;
+  background: var(--rule-dark); color: #fff;
+  font-family: var(--serif); font-weight: 700; font-size: 12.5px;
+  display: grid; place-items: center; flex-shrink: 0; letter-spacing: 0.04em;
+}
+.topbar-brand { font-family: var(--serif); font-size: 16.5px; font-weight: 700; line-height: 1.2; color: var(--ink); }
+.tb-sub { font-size: 11.5px; color: var(--ink-3); margin-top: 2px; }
+.tb-right { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-left: auto; }
+.portal-nav {
+  display: inline-flex; background: var(--surface-2); border: 1px solid var(--border-strong);
+  border-radius: 4px; padding: 2px; gap: 2px; flex-wrap: wrap;
+}
+.portal-nav a {
+  text-decoration: none; color: var(--ink-2);
+  padding: 4px 11px; border-radius: 3px; font-size: 12px; font-weight: 600;
+}
+.portal-nav a:hover { color: var(--ink); text-decoration: none; }
+.portal-nav a[aria-current="page"] { background: var(--rule-dark); color: #fff; }
+.btn {
+  padding: 4px 11px; border-radius: 4px; border: 1px solid var(--border-strong);
+  background: var(--surface); color: var(--ink-2); font-size: 12px; font-weight: 600;
+}
+.btn:hover { border-color: var(--rule-dark); color: var(--ink); background: var(--paper); }
+
+.wrap { max-width: 1200px; margin: 0 auto; padding: 20px 26px 56px; }
+.page-head {
+  padding-bottom: 14px; margin-bottom: 16px; border-bottom: 1px solid var(--border-strong);
+}
+.page-head h1 { margin: 0; font-family: var(--serif); font-size: 22px; font-weight: 700; }
+.page-head p { margin: 6px 0 0; color: var(--ink-2); font-size: 12.5px; }
+#status {
+  margin: 0 0 14px; font-family: var(--mono); font-size: 12px; color: var(--ink-3);
+}
+article {
+  background: var(--surface); border: 1px solid var(--border);
+  border-top: 2.5px solid var(--rule-dark); border-radius: 5px;
+  margin-bottom: 14px; overflow: hidden;
+}
+.rec-head {
+  padding: 10px 16px; background: var(--paper); border-bottom: 1px solid var(--border);
+  display: flex; align-items: baseline; justify-content: space-between; gap: 12px; flex-wrap: wrap;
+}
+article h2 { margin: 0; font-family: var(--serif); font-size: 14.5px; font-weight: 700; }
+.rec-meta { padding: 8px 16px 0; color: var(--ink-3); font-family: var(--mono); font-size: 11.5px; }
+pre {
+  margin: 10px 16px 14px; padding: 10px 12px;
+  background: var(--paper); border: 1px solid var(--border); border-radius: 4px;
+  font-family: var(--mono); font-size: 11.5px; line-height: 1.5;
+  white-space: pre-wrap; overflow-wrap: anywhere; max-height: 360px; overflow: auto;
+}
+@media (max-width: 760px) {
+  .topbar { padding: 10px 12px; }
+  .wrap { padding: 14px 12px 40px; }
+}
+</style>
+</head>
+<body>
+<header class="topbar">
+  <div class="topbar-inner">
+    <div class="tb-left">
+      <div class="tb-badge" aria-hidden="true">RM</div>
+      <div>
+        <div class="topbar-brand">Risk Monitor</div>
+        <div class="tb-sub">上下架风险 · 敞口 · 流动性 · 策略运行</div>
+      </div>
+    </div>
+    <div class="tb-right">
+      <nav class="portal-nav" aria-label="主要页面">
+        <a href="/delist/">上下架与日常检查</a>
+        <a href="/delist/liquidity">FR 流动性监控</a>
+        <a href="/delist/?view=cta">CTA 策略与因子</a>
+        <a href="/delist/transfers/">资金划转</a>
+        <a href="/delist/parameter-changes" aria-current="page">参数变更</a>
+      </nav>
+      <button class="btn" id="btn-logout" type="button">退出</button>
+    </div>
+  </div>
+</header>
+<div class="wrap">
+  <section class="page-head">
+    <h1>参数变更记录</h1>
+    <p>覆盖 CTA Prep／Spread、FR、MM。显示最近 200 次实际变更；钉钉中的记录链接可查询对应完整存档。共享登录只能确认登录账号，不能确定具体操作人。</p>
+  </section>
+  <p id="status">读取中…</p>
+  <main id="changes"></main>
+</div>
 <script>
-(async()=>{const status=document.querySelector('#status'),main=document.querySelector('#changes');try{const target=location.hash.match(/^#(jp|sg)-(\d+)$/);const url=target?`api/parameter-change?site=${target[1]}&id=${target[2]}`:'api/parameter-changes';const response=await fetch(url,{cache:'no-store'});if(!response.ok)throw Error(response.status===401?'请先登录 Delist':'读取记录失败');const data=await response.json(),records=target?[data]:(data.changes||[]).slice().reverse();status.textContent=data.disabled?'通知服务未启用':`共 ${records.length} 条记录`;for(const entry of records){const event=entry.event,article=document.createElement('article'),title=document.createElement('h2'),detail=document.createElement('p'),pre=document.createElement('pre'),link=document.createElement('a');title.textContent=`${event.family} / ${event.environment}`;detail.textContent=`${new Date(event.time_us/1000).toISOString()} · ${entry.site} · ${event.source} · 账号 ${event.actor||'未知'} · IP ${event.source_ip||'未知'} · 会话 ${event.session_id||'未知'}`;link.href=`#${entry.site}-${event.id}`;link.textContent='本条完整存档';link.onclick=()=>location.reload();pre.textContent=JSON.stringify(event.objects,null,2);article.append(title,detail,link,pre);main.append(article);}}catch(error){status.textContent=error.message;}})();
-</script></html>
+"use strict";
+document.getElementById("btn-logout").addEventListener("click", async () => {
+  await fetch("/delist/logout", { method: "POST" }).catch(() => {});
+  location.href = "/delist/login";
+});
+(async () => {
+  const status = document.querySelector("#status"), main = document.querySelector("#changes");
+  try {
+    const target = location.hash.match(/^#(jp|sg)-(\d+)$/);
+    const url = target ? `api/parameter-change?site=${target[1]}&id=${target[2]}` : "api/parameter-changes";
+    const response = await fetch(url, { cache: "no-store" });
+    if (response.status === 401) { location.replace("/delist/login"); return; }
+    if (!response.ok) throw Error("读取记录失败");
+    const data = await response.json();
+    const records = target ? [data] : (data.changes || []).slice().reverse();
+    status.textContent = data.disabled ? "通知服务未启用" : `共 ${records.length} 条记录`;
+    for (const entry of records) {
+      const event = entry.event;
+      const article = document.createElement("article");
+      const head = document.createElement("div");
+      head.className = "rec-head";
+      const title = document.createElement("h2");
+      title.textContent = `${event.family} / ${event.environment}`;
+      const link = document.createElement("a");
+      link.href = `#${entry.site}-${event.id}`;
+      link.textContent = "本条完整存档 ↗";
+      link.onclick = () => location.reload();
+      head.append(title, link);
+      const detail = document.createElement("div");
+      detail.className = "rec-meta";
+      detail.textContent = `${new Date(event.time_us / 1000).toISOString()} · ${entry.site} · ${event.source} · 账号 ${event.actor || "未知"} · IP ${event.source_ip || "未知"} · 会话 ${event.session_id || "未知"}`;
+      const pre = document.createElement("pre");
+      pre.textContent = JSON.stringify(event.objects, null, 2);
+      article.append(head, detail, pre);
+      main.append(article);
+    }
+  } catch (error) {
+    status.textContent = error.message;
+  }
+})();
+</script>
+</body>
+</html>

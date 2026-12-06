@@ -62,4 +62,4 @@ function YieldAlerts() {
 }
 
 const root = document.getElementById('fr-yield');
-if (root) createRoot(root).render(<ConfigProvider theme={{ token: { colorPrimary: '#30685d', borderRadius: 8, fontFamily: 'system-ui, sans-serif' } }}><YieldAlerts /></ConfigProvider>);
+if (root) createRoot(root).render(<ConfigProvider theme={{ token: { colorPrimary: '#18202c', colorBorderSecondary: '#e2e5ea', colorBgContainer: '#ffffff', borderRadius: 4, fontFamily: '-apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Noto Sans SC", "Microsoft YaHei", sans-serif', fontSize: 13 } }}><YieldAlerts /></ConfigProvider>);
