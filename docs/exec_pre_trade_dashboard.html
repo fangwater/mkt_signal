@@ -416,8 +416,8 @@
           if (reason === "mixed") return "包含多种结束原因";
           return "执行已结束";
         }
-        function rowStatus(row, ready) {
-          if (!ready || row.position_allocated === false) return ["等待仓位", "wait"];
+        function rowStatus(row) {
+          if (row.position_allocated !== true) return ["等待仓位", "wait"];
           const working = row.has_working === true
             || Math.abs(row.live_order_usdt || 0) > 0.01
             || (row.active_batches || 0) > 0;
@@ -483,7 +483,7 @@
               group_detail: `${children.length} 个策略`,
               symbol,
               position_title: useAccountPosition ? "交易所账户综合实际仓位" : "筛选策略的实际仓位汇总",
-              position_allocated: children.every((row) => row.position_allocated !== false),
+              position_allocated: children.every((row) => row.position_allocated === true),
               has_working: children.some((row) => Math.abs(row.live_order_usdt || 0) > 0.01 || (row.active_batches || 0) > 0),
               has_unsettled: children.some((row) => Math.abs(row.delta_usdt || 0) > 0.01),
               target_qty: targetQty,
@@ -528,7 +528,7 @@
               group_detail: `${symbols.size} 个品种`,
               strategy_name: strategy,
               position_title: quantitiesComparable ? "策略实际仓位汇总" : "跨品种数量不可直接相加",
-              position_allocated: children.every((row) => row.position_allocated !== false),
+              position_allocated: children.every((row) => row.position_allocated === true),
               has_working: children.some((row) => Math.abs(row.live_order_usdt || 0) > 0.01 || (row.active_batches || 0) > 0),
               has_unsettled: children.some((row) => Math.abs(row.delta_usdt || 0) > 0.01),
               target_qty: qty("target_qty"),
@@ -552,8 +552,8 @@
           }).sort((a, b) => Math.abs(b.aggregate.delta_usdt) - Math.abs(a.aggregate.delta_usdt) || a.aggregate.group_label.localeCompare(b.aggregate.group_label, "zh-CN"));
         }
 
-        function renderTableRow(row, ready) {
-          const [status, statusClass, statusTitle = ""] = rowStatus(row, ready);
+        function renderTableRow(row) {
+          const [status, statusClass, statusTitle = ""] = rowStatus(row);
           const rowClass = row.aggregate ? "aggregate-row" : "detail-row";
           const collapsed = row.aggregate && state.collapsed[row.group_mode].has(row.group_key);
           const primary = row.aggregate
@@ -617,12 +617,12 @@
           });
           const summaryRows = groups.map((group) => group.aggregate);
           const tbody = byId("rows");
-          tbody.innerHTML = displayRows.map((row) => renderTableRow(row, ready)).join("");
+          tbody.innerHTML = displayRows.map(renderTableRow).join("");
           const empty = byId("empty");
           empty.style.display = displayRows.length ? "none" : "block";
           empty.textContent = !entry ? "等待 Exec 状态数据"
-            : !ready ? "等待仓位就绪"
             : allRows.length ? "当前筛选没有匹配的仓位"
+            : !ready ? "等待仓位就绪"
             : "当前无持仓或待执行目标";
           const sum = (key) => sumField(summaryRows, key);
           byId("sum-delta").textContent = fmt(sum("delta_usdt"), usdFmt);
@@ -635,7 +635,11 @@
           const symbolCount = new Set(allRows.map((row) => String(row.symbol || ""))).size;
           const strategyCount = new Set(allRows.map((row) => String(row.strategy_name || ""))).size;
           const stale = !demoMode && latest > 0 && Date.now() - latest > STALE_MS;
-          byId("state-meta").textContent = `${ready ? "仓位已就绪" : "等待仓位"} / ${strategyCount} 个策略 / ${symbolCount} 个品种${stale ? " / 数据延迟" : ""}`;
+          const pendingAllocations = rawRows.filter((row) => row.position_allocated !== true).length;
+          const positionStatus = ready ? "仓位已就绪"
+            : pendingAllocations ? `${pendingAllocations} 条记录等待仓位`
+            : "等待仓位就绪";
+          byId("state-meta").textContent = `${positionStatus} / ${strategyCount} 个策略 / ${symbolCount} 个品种${stale ? " / 数据延迟" : ""}`;
           byId("state-meta").classList.toggle("stale", stale);
           byId("scope-column").textContent = state.groupMode === "symbol" ? "品种 / 策略" : "策略 / 品种";
           byId("detail-column").textContent = state.groupMode === "symbol" ? "所属品种" : "所属策略";
