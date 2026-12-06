@@ -25,10 +25,10 @@ pub const NON_BINANCE_EXCHANGES: [&str; 4] = ["gate", "bitget", "bybit", "okex"]
 pub const MAX_THRESHOLD_USDT: f64 = 1e13;
 pub const MANUAL_REFRESH_COOLDOWN_MS: i64 = 15_000;
 
-const DEFAULT_BINANCE_SPOT_MIN_USDT: f64 = 1_000_000.0;
-const DEFAULT_BINANCE_FUTURES_MIN_USDT: f64 = 5_000_000.0;
-const DEFAULT_EXCHANGE_SPOT_MIN_USDT: f64 = 500_000.0;
-const DEFAULT_EXCHANGE_FUTURES_MIN_USDT: f64 = 2_000_000.0;
+const DEFAULT_BINANCE_SPOT_MIN_USDT: f64 = 100_000.0;
+const DEFAULT_BINANCE_FUTURES_MIN_USDT: f64 = 500_000.0;
+const DEFAULT_EXCHANGE_SPOT_MIN_USDT: f64 = 50_000.0;
+const DEFAULT_EXCHANGE_FUTURES_MIN_USDT: f64 = 200_000.0;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ExchangeThreshold {
@@ -880,6 +880,7 @@ pub struct LiquidityReport {
     pub as_of_ms: i64,
     pub tickers_updated_ms: i64,
     pub nav_accounts_current: bool,
+    pub notify_enabled: bool,
     pub thresholds: LiquidityThresholds,
     pub summary: LiquiditySummary,
     pub exchanges: Vec<ExchangeSummary>,
@@ -1168,6 +1169,7 @@ pub fn evaluate(
         as_of_ms: now_ms,
         tickers_updated_ms: tickers.updated_ms,
         nav_accounts_current,
+        notify_enabled: false,
         thresholds: thresholds.clone(),
         summary,
         exchanges,
@@ -1311,7 +1313,7 @@ mod tests {
             Ok(BTreeMap::from([
                 ("BTCUSDT".into(), 20_000_000_000.0),
                 ("ALPINEUSDT".into(), 8_000_000.0),
-                ("JELLYJELLYUSDT".into(), 3_000_000.0),
+                ("JELLYJELLYUSDT".into(), 300_000.0),
             ])),
             1_000,
         );
@@ -1329,7 +1331,7 @@ mod tests {
             "futures",
             Ok(BTreeMap::from([
                 ("ALPINEUSDT".into(), 3_000_000.0),
-                ("JELLYJELLYUSDT".into(), 1_000_000.0),
+                ("JELLYJELLYUSDT".into(), 100_000.0),
             ])),
             1_000,
         );

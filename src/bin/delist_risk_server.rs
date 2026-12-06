@@ -208,6 +208,10 @@ struct Args {
     #[arg(long)]
     fr_notify: bool,
 
+    /// Push FR liquidity threshold breaches to the FR DingTalk channel (off by default).
+    #[arg(long)]
+    fr_liquidity_notify: bool,
+
     /// Validate the FR DingTalk configuration without starting services or sending.
     #[arg(long)]
     fr_notify_check: bool,
@@ -355,6 +359,7 @@ struct AppState {
     fr_liquidity_tickers: Arc<RwLock<fr_liquidity::VenueTickerBook>>,
     fr_liquidity_thresholds: Arc<RwLock<fr_liquidity::LiquidityThresholds>>,
     fr_liquidity_refresh_lock: Arc<AsyncMutex<()>>,
+    fr_liquidity_notify: bool,
     exposure_settings: exposure::Settings,
     fr_notifications: Option<Arc<notifications::Notifications>>,
     store: Option<Arc<DelistStore>>,
@@ -593,6 +598,7 @@ async fn main() -> Result<()> {
         fr_liquidity_tickers: Arc::new(RwLock::new(fr_liquidity::VenueTickerBook::default())),
         fr_liquidity_thresholds: Arc::new(RwLock::new(initial_liquidity_thresholds)),
         fr_liquidity_refresh_lock: Arc::new(AsyncMutex::new(())),
+        fr_liquidity_notify: args.fr_liquidity_notify,
         exposure: Arc::new(RwLock::new(exposure::Monitor::new(
             exposure_settings.clone(),
         ))),
@@ -2161,13 +2167,15 @@ async fn build_fr_liquidity_report(state: &AppState) -> fr_liquidity::LiquidityR
     let tickers = state.fr_liquidity_tickers.read().await.clone();
     let thresholds = state.fr_liquidity_thresholds.read().await.clone();
     let nav_current = nav_accounts_ready(state).await;
-    fr_liquidity::evaluate(
+    let mut report = fr_liquidity::evaluate(
         &open_accounts,
         &tickers,
         &thresholds,
         nav_current,
         Utc::now().timestamp_millis(),
-    )
+    );
+    report.notify_enabled = state.fr_notifications.is_some() && state.fr_liquidity_notify;
+    report
 }
 
 async fn query_fr_liquidity(State(state): State<AppState>) -> Json<fr_liquidity::LiquidityReport> {
@@ -2178,6 +2186,9 @@ async fn observe_fr_liquidity(
     state: &AppState,
     precomputed: Option<&fr_liquidity::LiquidityReport>,
 ) {
+    if !state.fr_liquidity_notify {
+        return;
+    }
     let Some(notifier) = &state.fr_notifications else {
         return;
     };
@@ -4393,6 +4404,7 @@ mod tests {
                 fr_liquidity::LiquidityThresholds::default(),
             )),
             fr_liquidity_refresh_lock: Arc::new(AsyncMutex::new(())),
+            fr_liquidity_notify: false,
             exposure: Arc::new(RwLock::new(exposure::Monitor::new(
                 exposure::Settings::default(),
             ))),

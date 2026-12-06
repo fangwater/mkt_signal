@@ -854,7 +854,7 @@
           `${s.total_pairs || 0} 对 FR Open`,
           s.non_compliant_pairs > 0 ? `${s.non_compliant_pairs} 对不满足日阈值（涉及 ${s.affected_accounts || 0} 个账户）` : '全部满足日阈值',
           feedErrs > 0 ? `${feedErrs} 路行情异常` : '',
-          '已接入统一钉钉告警',
+          liquidityPayload.notify_enabled ? '已开启钉钉推送' : '仅看板展示（钉钉暂不推送）',
         ].filter(Boolean).join(' · ');
         const legCell = (leg, sameAsBn) => {
           if (sameAsBn) return '<span class="account-venues">同币安</span>';
@@ -883,7 +883,7 @@
         bodyEl.innerHTML = `<div class="exposure__heading">
           <h2>FR Open 币对流动性报警</h2>
           <p class="exposure__note">当前币安日阈值：现货 ≥ ${escapeHtml(fmtCompactUsdt(th.binance_spot_min_usdt))} U · 合约 ≥ ${escapeHtml(fmtCompactUsdt(th.binance_futures_min_usdt))} U（各上线所阈值可在 <a href="/delist/liquidity">FR 流动性监控页 ↗</a> 调整并保存）。</p>
-          <p class="exposure__note">${escapeHtml(formatTime(liquidityPayload.tickers_updated_ms))} · 与敞口、上下架共用同一套 FR 钉钉机器人（首次触发与恢复去重推送）。</p>
+          <p class="exposure__note">${escapeHtml(formatTime(liquidityPayload.tickers_updated_ms))} · ${liquidityPayload.notify_enabled ? '已开启统一 FR 钉钉推送（首次触发与恢复去重）。' : '当前仅看板展示，钉钉推送已关闭（可在 env 中设置 DELIST_FR_LIQUIDITY_NOTIFY=1 开启）。'}</p>
           <div class="exposure__summary">
             <span>FR Open 币对 <strong>${s.total_pairs || 0}</strong></span>
             <span>不满足阈值 <strong class="${s.non_compliant_pairs ? 'account-value--risk' : ''}">${s.non_compliant_pairs || 0}</strong></span>

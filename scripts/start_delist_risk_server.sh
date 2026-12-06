@@ -135,6 +135,9 @@ ARGS=(
 if [[ "${DELIST_FR_NOTIFY_ENABLED:-1}" == "1" && -n "${FR_DINGTALK_WEBHOOK_URL:-}" ]]; then
   ARGS+=(--fr-notify)
 fi
+if [[ "${DELIST_FR_LIQUIDITY_NOTIFY:-0}" == "1" ]]; then
+  ARGS+=(--fr-liquidity-notify)
+fi
 if [[ -n "${DELIST_FORCE_LLM_IDS:-}" ]]; then
   ARGS+=(--force-llm-ids "${DELIST_FORCE_LLM_IDS}")
 fi
