@@ -1184,6 +1184,7 @@ async fn main() -> Result<()> {
                 );
             }
             *liquidity_state.fr_liquidity_tickers.write().await = book;
+            observe_fr_liquidity(&liquidity_state, None).await;
         }
     });
 
@@ -2173,6 +2174,33 @@ async fn query_fr_liquidity(State(state): State<AppState>) -> Json<fr_liquidity:
     Json(build_fr_liquidity_report(&state).await)
 }
 
+async fn observe_fr_liquidity(
+    state: &AppState,
+    precomputed: Option<&fr_liquidity::LiquidityReport>,
+) {
+    let Some(notifier) = &state.fr_notifications else {
+        return;
+    };
+    let owned;
+    let report = match precomputed {
+        Some(report) => report,
+        None => {
+            owned = build_fr_liquidity_report(state).await;
+            &owned
+        }
+    };
+    if report.tickers_updated_ms <= 0 || report.accounts.is_empty() {
+        return;
+    }
+    let observations = notifier.liquidity_observations(report).await;
+    if observations.is_empty() {
+        return;
+    }
+    if let Err(err) = notifier.observe(observations).await {
+        warn!("queue FR liquidity observations failed: {err}");
+    }
+}
+
 async fn update_fr_liquidity_thresholds(
     State(state): State<AppState>,
     Json(request): Json<fr_liquidity::UpdateThresholdsRequest>,
@@ -2202,7 +2230,9 @@ async fn update_fr_liquidity_thresholds(
             .into_response();
     }
     *state.fr_liquidity_thresholds.write().await = thresholds;
-    Json(build_fr_liquidity_report(&state).await).into_response()
+    let report = build_fr_liquidity_report(&state).await;
+    observe_fr_liquidity(&state, Some(&report)).await;
+    Json(report).into_response()
 }
 
 async fn refresh_fr_liquidity(State(state): State<AppState>) -> Response {
@@ -2224,7 +2254,9 @@ async fn refresh_fr_liquidity(State(state): State<AppState>) -> Response {
     };
     let book = fr_liquidity::fetch_all_venue_tickers(&client).await;
     *state.fr_liquidity_tickers.write().await = book;
-    Json(build_fr_liquidity_report(&state).await).into_response()
+    let report = build_fr_liquidity_report(&state).await;
+    observe_fr_liquidity(&state, Some(&report)).await;
+    Json(report).into_response()
 }
 async fn parameter_history(State(state): State<AppState>) -> Json<serde_json::Value> {
     Json(match &state.fr_notifications {
@@ -2308,7 +2340,21 @@ async fn fr_heartbeat(state: &AppState, nav_client: &Client) {
         .map(|s| s.source.as_str())
         .collect::<Vec<_>>();
     let yield_summary = fr_yield::report(state).await.summary();
-    let summary = format!("{}FR 覆盖 {} 个：敞口告警 {}，数据不完整 {}\n公告及监控源：{}\n本轮按现有配置检查；没有新增策略、手工下单或调仓。自动风控实际操作列在下方日志中。", if yield_summary.is_empty() { String::new() } else { format!("{yield_summary}\n") }, report.accounts.len(), report.accounts.iter().filter(|a| a.risk_status == "alert").count(), report.accounts.iter().filter(|a| !a.complete).count(), if failures.is_empty() { "全部已报告成功".into() } else { format!("存在失败/未知：{}", failures.join(", ")) });
+    let liquidity_report = build_fr_liquidity_report(state).await;
+    let liquidity_summary = if liquidity_report.tickers_updated_ms <= 0 {
+        "FR 流动性：行情待首次拉取".to_string()
+    } else {
+        let ls = &liquidity_report.summary;
+        format!(
+            "FR 流动性：不满足 {} / {} 对（涉及 {} 个账户，行情源正常 {}/{}）",
+            ls.non_compliant_pairs,
+            ls.total_pairs,
+            ls.affected_accounts,
+            ls.healthy_feeds,
+            ls.total_feeds
+        )
+    };
+    let summary = format!("{}FR 覆盖 {} 个：敞口告警 {}，数据不完整 {}\n{}\n公告及监控源：{}\n本轮按现有配置检查；没有新增策略、手工下单或调仓。自动风控实际操作列在下方日志中。", if yield_summary.is_empty() { String::new() } else { format!("{yield_summary}\n") }, report.accounts.len(), report.accounts.iter().filter(|a| a.risk_status == "alert").count(), report.accounts.iter().filter(|a| !a.complete).count(), liquidity_summary, if failures.is_empty() { "全部已报告成功".into() } else { format!("存在失败/未知：{}", failures.join(", ")) });
     if let Err(err) = notifier.heartbeat(&summary).await {
         warn!("queue FR heartbeat failed: {err}");
     }

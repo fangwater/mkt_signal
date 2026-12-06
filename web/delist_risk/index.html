@@ -225,6 +225,21 @@
         gap: 12px;
         margin-top: 16px;
       }
+      .metrics--five { grid-template-columns: repeat(5, minmax(0, 1fr)); }
+      .metric-link { cursor: pointer; }
+      .metric-link:hover { border-color: var(--rule-dark); background: var(--paper); }
+      .metric small { color: var(--quiet); font-size: 11px; }
+      .panel-summary-link {
+        float: right;
+        font-family: var(--sans);
+        font-size: 12px;
+        font-weight: 600;
+        color: var(--blue);
+        text-decoration: none;
+      }
+      .panel-summary-link:hover { text-decoration: underline; }
+      .liq-reasons { display: flex; flex-wrap: wrap; gap: 4px; }
+      .liq-val-bad { color: var(--danger); font-weight: 700; }
       .metric {
         padding: 13px 16px;
         display: flex;
@@ -510,9 +525,11 @@
         font-weight: 500;
       }
       .exposure-panel[data-tone="risk"] { border-top-color: var(--danger); }
-      .exposure-panel[data-tone="risk"] #exposure-summary { color: var(--danger); font-weight: 600; }
+      .exposure-panel[data-tone="risk"] #exposure-summary,
+      .exposure-panel[data-tone="risk"] #liquidity-summary { color: var(--danger); font-weight: 600; }
       .exposure-panel[data-tone="error"] { border-top-color: var(--warn); }
-      .exposure-panel[data-tone="error"] #exposure-summary { color: var(--warn); font-weight: 600; }
+      .exposure-panel[data-tone="error"] #exposure-summary,
+      .exposure-panel[data-tone="error"] #liquidity-summary { color: var(--warn); font-weight: 600; }
       .exposure-panel[open] > summary { border-bottom: 1px solid var(--border); }
       .exposure { min-width: 0; }
       .exposure__heading { padding: 14px 16px 10px; }
@@ -661,6 +678,10 @@
         <summary>FR 敞口计算<span id="exposure-summary" aria-live="polite">正在读取 · 展开查看明细</span></summary>
         <section class="exposure" id="exposures" aria-label="FR 敞口检查"><div class="exposure__heading"><h2>FR 敞口检查</h2><p class="exposure__note">正在读取账户持仓</p></div></section>
       </details>
+      <details class="exposure-panel" id="liquidity-panel" data-view="fr">
+        <summary>FR 流动性报警<span id="liquidity-summary" aria-live="polite">正在读取 · 展开查看不满足币对</span><a class="panel-summary-link" href="/delist/liquidity">阈值设定与完整列表 ↗</a></summary>
+        <section class="exposure" id="liquidity-body" aria-label="FR 流动性报警明细"><div class="exposure__heading"><h2>FR Open 币对流动性报警</h2><p class="exposure__note">正在读取各交易所 24h 成交额</p></div></section>
+      </details>
       <section class="exchange-list" id="cta-strategies" data-view="cta" aria-label="CTA 组合与执行账户"></section>
       <section class="exchange-list" id="exchange-list" data-view="fr" aria-label="交易所风险明细"></section>
     </main>
@@ -684,6 +705,8 @@
       let exposurePayload = null;
       let notificationPayload = null;
       let exposureError = '';
+      let liquidityPayload = null;
+      let liquidityError = '';
       let flattenByKey = new Map();
       let positionStatusByKey = new Map();
 
@@ -730,9 +753,23 @@
         const exposureFailed = exposureError || (exposurePayload?.errors || []).length;
         const flattenErrors = (flattenPayload?.snapshot_errors || []).length;
         const dumpErrors = (flattenPayload?.dump_errors || []).length;
-        const errors = summary.error || flattenErrors || dumpErrors || unknown || exposureFailed;
-        const text = [alerts ? `${alerts} 个 FR 敞口超限` : '', unknown ? `${unknown} 个 FR 敞口数据不完整` : exposureFailed ? '敞口检查读取失败' : '', summary.error ? `${summary.error} 个数据源或策略状态异常` : '', flattenErrors ? `${flattenErrors} 个持仓快照异常` : '', dumpErrors ? `${dumpErrors} 个 dump 状态异常` : '', delistRiskN ? `${delistRiskN} 个盘子有下架风险` : ''].filter(Boolean).join(' · ');
-        setSystem(errors ? 'error' : alerts || summary.risk ? 'risk' : 'ok', text || '数据已同步');
+        const liqBreach = PAGE === 'fr' ? Number(liquidityPayload?.summary?.non_compliant_pairs || 0) : 0;
+        const liqFeedErr = PAGE === 'fr' && liquidityPayload
+          ? Math.max(0, Number(liquidityPayload.summary?.total_feeds || 0) - Number(liquidityPayload.summary?.healthy_feeds || 0))
+          : 0;
+        const liqFailed = PAGE === 'fr' && (Boolean(liquidityError) || liqFeedErr > 0 || Number(liquidityPayload?.summary?.redis_failed_accounts || 0) > 0);
+        const errors = summary.error || flattenErrors || dumpErrors || unknown || exposureFailed || liqFailed;
+        const text = [
+          alerts ? `${alerts} 个 FR 敞口超限` : '',
+          delistRiskN ? `${delistRiskN} 个盘子有下架风险` : '',
+          liqBreach ? `${liqBreach} 对 FR 流动性不足` : '',
+          unknown ? `${unknown} 个 FR 敞口数据不完整` : exposureFailed ? '敞口检查读取失败' : '',
+          liquidityError ? '流动性检查读取失败' : liqFeedErr ? `${liqFeedErr} 路流动性行情源异常` : '',
+          summary.error ? `${summary.error} 个数据源或策略状态异常` : '',
+          flattenErrors ? `${flattenErrors} 个持仓快照异常` : '',
+          dumpErrors ? `${dumpErrors} 个 dump 状态异常` : '',
+        ].filter(Boolean).join(' · ');
+        setSystem(errors ? 'error' : alerts || summary.risk || liqBreach ? 'risk' : 'ok', text || '数据已同步');
       }
       function renderExposures() {
         const root = document.getElementById('exposures');
@@ -790,6 +827,83 @@
         if (payload) render();
         updateSystem();
       }
+      function fmtCompactUsdt(v) {
+        if (v == null || !Number.isFinite(v)) return '–';
+        if (v >= 1e8) return `${(v / 1e8).toFixed(2)} 亿`;
+        if (v >= 1e4) return `${(v / 1e4).toFixed(1)} 万`;
+        return Math.round(v).toLocaleString('en-US');
+      }
+      function renderLiquidityPanel() {
+        const panel = document.getElementById('liquidity-panel');
+        const summaryEl = document.getElementById('liquidity-summary');
+        const bodyEl = document.getElementById('liquidity-body');
+        if (!panel || !summaryEl || !bodyEl) return;
+        if (!liquidityPayload) {
+          panel.dataset.tone = liquidityError ? 'error' : '';
+          summaryEl.textContent = liquidityError ? '读取失败 · 展开查看详情' : '正在读取 · 展开查看不满足币对';
+          bodyEl.innerHTML = `<div class="exposure__heading"><h2>FR Open 币对流动性报警</h2><p class="exposure__issues">${escapeHtml(liquidityError || '正在读取各交易所 24h 成交额')}</p></div>`;
+          return;
+        }
+        const s = liquidityPayload.summary || {};
+        const th = liquidityPayload.thresholds || {};
+        const breaches = (liquidityPayload.rows || []).filter(r => (r.breach_legs || []).length > 0 || r.has_unavailable);
+        const feedErrs = Math.max(0, Number(s.total_feeds || 0) - Number(s.healthy_feeds || 0));
+        const hasErr = Boolean(liquidityError) || feedErrs > 0 || Number(s.redis_failed_accounts || 0) > 0;
+        panel.dataset.tone = s.non_compliant_pairs > 0 ? 'risk' : hasErr || s.unavailable_pairs > 0 ? 'error' : 'ok';
+        summaryEl.textContent = [
+          `${s.total_pairs || 0} 对 FR Open`,
+          s.non_compliant_pairs > 0 ? `${s.non_compliant_pairs} 对不满足日阈值（涉及 ${s.affected_accounts || 0} 个账户）` : '全部满足日阈值',
+          feedErrs > 0 ? `${feedErrs} 路行情异常` : '',
+          '已接入统一钉钉告警',
+        ].filter(Boolean).join(' · ');
+        const legCell = (leg, sameAsBn) => {
+          if (sameAsBn) return '<span class="account-venues">同币安</span>';
+          if (!leg) return '–';
+          if (leg.status === 'unavailable') return '<span class="chip chip--error">源异常</span>';
+          if (leg.status === 'missing') return '<span class="chip chip--risk">未上线</span>';
+          const bad = leg.status === 'below';
+          return `<span class="${bad ? 'liq-val-bad' : ''}">${escapeHtml(fmtCompactUsdt(leg.volume_24h_usdt))} U</span>`;
+        };
+        const rowsHtml = breaches.slice(0, 50).map(r => {
+          const isBn = r.exchange === 'binance';
+          const accs = (r.accounts || []).map(a => `${a.slug}${a.fwd && a.bwd ? '(正/反)' : a.fwd ? '(正)' : '(反)'}`).join('、');
+          const reasons = (r.breach_reasons || []).length
+            ? `<div class="liq-reasons">${r.breach_reasons.map(m => `<span class="chip chip--risk">${escapeHtml(m)}</span>`).join('')}</div>`
+            : '<span class="chip chip--error">行情源异常</span>';
+          return `<tr>
+            <td class="symbol">${escapeHtml(r.symbol)}<small>${escapeHtml(EXCHANGES[r.exchange] || r.exchange)}</small></td>
+            <td style="text-align:left;font-family:var(--sans)">${escapeHtml(accs)}</td>
+            <td>${legCell(r.exchange_spot, isBn)}</td>
+            <td>${legCell(r.exchange_futures, isBn)}</td>
+            <td>${legCell(r.binance_spot, false)}</td>
+            <td>${legCell(r.binance_futures, false)}</td>
+            <td style="text-align:left;font-family:var(--sans)">${reasons}</td>
+          </tr>`;
+        }).join('');
+        bodyEl.innerHTML = `<div class="exposure__heading">
+          <h2>FR Open 币对流动性报警</h2>
+          <p class="exposure__note">当前币安日阈值：现货 ≥ ${escapeHtml(fmtCompactUsdt(th.binance_spot_min_usdt))} U · 合约 ≥ ${escapeHtml(fmtCompactUsdt(th.binance_futures_min_usdt))} U（各上线所阈值可在 <a href="/delist/liquidity">FR 流动性监控页 ↗</a> 调整并保存）。</p>
+          <p class="exposure__note">${escapeHtml(formatTime(liquidityPayload.tickers_updated_ms))} · 与敞口、上下架共用同一套 FR 钉钉机器人（首次触发与恢复去重推送）。</p>
+          <div class="exposure__summary">
+            <span>FR Open 币对 <strong>${s.total_pairs || 0}</strong></span>
+            <span>不满足阈值 <strong class="${s.non_compliant_pairs ? 'account-value--risk' : ''}">${s.non_compliant_pairs || 0}</strong></span>
+            <span>上线所现货/合约不满足 <strong>${s.exchange_spot_breaches || 0} / ${s.exchange_futures_breaches || 0}</strong></span>
+            <span>币安现货/合约不满足 <strong>${s.binance_spot_breaches || 0} / ${s.binance_futures_breaches || 0}</strong></span>
+            <span>行情源正常 <strong>${s.healthy_feeds || 0}/${s.total_feeds || 0}</strong></span>
+          </div>
+        </div>
+        ${breaches.length
+          ? `<div class="exposure__scroll"><table><thead><tr><th>币对 / 上线所</th><th style="text-align:left">关联 FR Open 账户</th><th>上线所现货 24h</th><th>上线所合约 24h</th><th>币安现货 24h</th><th>币安合约 24h</th><th style="text-align:left">不满足项</th></tr></thead><tbody>${rowsHtml}</tbody></table></div>${breaches.length > 50 ? `<p class="exposure__note" style="padding:10px 16px">仅展示前 50 项最严重币对，完整 ${breaches.length} 项请前往 <a href="/delist/liquidity">FR 流动性监控 ↗</a> 查看。</p>` : ''}`
+          : `<p class="exposure__note" style="padding:0 16px 14px">全部 FR Open 币对均满足当前日流动性阈值。</p>`
+        }`;
+      }
+      async function loadLiquidity() {
+        try { liquidityPayload = await api('api/fr-liquidity'); liquidityError = ''; }
+        catch (error) { liquidityError = error.message || '未知错误'; }
+        renderLiquidityPanel();
+        if (payload) render();
+        updateSystem();
+      }
       function renderFilters() {
         const root = document.getElementById('filters');
         root.innerHTML = FILTERS.map(([value, label]) => `<button type="button" class="${filter === value ? 'is-active' : ''}" data-filter="${value}">${label}</button>`).join('');
@@ -797,7 +911,40 @@
       }
       function renderMetrics(summary) {
         const data = summary || {};
-        document.getElementById('metrics').innerHTML = [[PAGE === 'cta' ? '组合策略' : '当前账户', data.accounts || 0, ''], ['需关注', data.risk || 0, 'risk'], ['数据与状态异常', data.error || 0, 'error'], ['正常', data.ok || 0, '']]
+        const root = document.getElementById('metrics');
+        if (PAGE === 'fr') {
+          const expAlerts = exposureAccounts().filter(a => a.risk_status === 'alert').length;
+          const liqBreaches = liquidityPayload ? Number(liquidityPayload.summary?.non_compliant_pairs || 0) : '–';
+          const liqTotal = liquidityPayload ? Number(liquidityPayload.summary?.total_pairs || 0) : 0;
+          const expUnknown = exposureAccounts().filter(a => !a.complete).length;
+          const liqFeedErr = liquidityPayload
+            ? Math.max(0, Number(liquidityPayload.summary?.total_feeds || 0) - Number(liquidityPayload.summary?.healthy_feeds || 0))
+            : 0;
+          const totalErr = Number(data.error || 0) + expUnknown + liqFeedErr + (liquidityError ? 1 : 0);
+          root.className = 'metrics metrics--five';
+          root.innerHTML = [
+            ['当前账户', data.accounts || 0, '', '', ''],
+            ['上下架 / UniMMR 风险', data.risk || 0, 'risk', '', ''],
+            ['敞口告警', expAlerts, 'risk', 'exposure-panel', ''],
+            ['流动性不足', liqBreaches, 'risk', 'liquidity-panel', liquidityPayload ? `共 ${liqTotal} 对 FR Open` : '读取中'],
+            ['数据与状态异常', totalErr, 'error', '', ''],
+          ].map(([label, value, tone, targetId, sub]) => {
+            const activeTone = tone && typeof value === 'number' && value > 0 ? `metric--${tone}` : '';
+            const cls = `metric ${activeTone} ${targetId ? 'metric-link' : ''}`.trim();
+            return `<div class="${cls}" ${targetId ? `data-jump="${targetId}"` : ''}><span>${label}</span><strong>${value}</strong>${sub ? `<small>${escapeHtml(sub)}</small>` : ''}</div>`;
+          }).join('');
+          root.querySelectorAll('[data-jump]').forEach((card) => {
+            card.addEventListener('click', () => {
+              const target = document.getElementById(card.dataset.jump);
+              if (!target) return;
+              target.open = true;
+              target.scrollIntoView({ behavior: 'smooth', block: 'start' });
+            });
+          });
+          return;
+        }
+        root.className = 'metrics';
+        root.innerHTML = [['组合策略', data.accounts || 0, ''], ['需关注', data.risk || 0, 'risk'], ['数据与状态异常', data.error || 0, 'error'], ['正常', data.ok || 0, '']]
           .map(([label, value, tone]) => `<div class="metric ${tone && value ? `metric--${tone}` : ''}"><span>${label}</span><strong>${value}</strong></div>`).join('');
       }
       function combinedSummary() {
@@ -1077,7 +1224,10 @@
         } else {
           renderFilters();
           renderList(selectedAccounts());
-          document.getElementById('exposure-panel').hidden = !['all', 'funding_rate'].includes(filter);
+          const showFrPanels = ['all', 'funding_rate'].includes(filter);
+          document.getElementById('exposure-panel').hidden = !showFrPanels;
+          const liqPanel = document.getElementById('liquidity-panel');
+          if (liqPanel) liqPanel.hidden = !showFrPanels;
         }
         document.getElementById('as-of').textContent = formatTime((PAGE === 'cta' ? ctaPayload : payload).as_of_ms);
       }
@@ -1126,7 +1276,7 @@
           await load();
         }
       }
-      document.getElementById('refresh').addEventListener('click', () => { load(); if (PAGE === 'fr') loadExposures(); });
+      document.getElementById('refresh').addEventListener('click', () => { load(); if (PAGE === 'fr') { loadExposures(); loadLiquidity(); } });
       document.getElementById('logout').addEventListener('click', async () => {
         await api('logout', { method: 'POST' });
         window.sessionStorage.removeItem('delistFlattenToken');
@@ -1136,7 +1286,9 @@
       window.setInterval(load, 60_000);
       if (PAGE === 'fr') {
         loadExposures();
+        loadLiquidity();
         window.setInterval(loadExposures, 10_000);
+        window.setInterval(loadLiquidity, 60_000);
       }
     </script>
   </body>

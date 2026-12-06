@@ -698,6 +698,44 @@ impl Notifications {
         observations
     }
 
+    pub async fn liquidity_observations(
+        &self,
+        report: &super::fr_liquidity::LiquidityReport,
+    ) -> Vec<Observation> {
+        let mut observations = liquidity_observations(report);
+        let active_pairs: BTreeSet<(&str, &str)> = report
+            .rows
+            .iter()
+            .map(|row| (row.exchange.as_str(), row.symbol.as_str()))
+            .collect();
+        let exchange_redis_complete = |exchange: &str| {
+            report.nav_accounts_current
+                && report
+                    .accounts
+                    .iter()
+                    .filter(|account| account.exchange == exchange)
+                    .all(|account| account.redis_ok)
+        };
+        let book = self.book.lock().await;
+        for (key, issue) in book.issues.iter() {
+            let Some(rest) = key.strip_prefix("liquidity/") else {
+                continue;
+            };
+            let Some((exchange, symbol)) = rest.split_once('/') else {
+                continue;
+            };
+            if !active_pairs.contains(&(exchange, symbol)) && exchange_redis_complete(exchange) {
+                observations.push(Observation {
+                    key: key.clone(),
+                    title: issue.title.clone(),
+                    problem: Some(false),
+                    detail: "已移出该交易所全部 FR Open 名单".into(),
+                });
+            }
+        }
+        observations
+    }
+
     pub async fn heartbeat(&self, summary: &str) -> Result<()> {
         let now = now_ms();
         let mut book = self.book.lock().await;
@@ -916,6 +954,92 @@ pub fn exposure_observations(report: &super::exposure::Report) -> Vec<Observatio
                     "；缺价/缺失持仓未计入，只是下界"
                 }
             ),
+        });
+    }
+    observations
+}
+
+fn liquidity_exchange_label(exchange: &str) -> &str {
+    match exchange {
+        "binance" => "Binance",
+        "gate" => "Gate",
+        "bitget" => "Bitget",
+        "bybit" => "Bybit",
+        "okex" => "OKX",
+        other => other,
+    }
+}
+
+pub fn liquidity_observations(report: &super::fr_liquidity::LiquidityReport) -> Vec<Observation> {
+    if report.tickers_updated_ms <= 0 {
+        return Vec::new();
+    }
+    let mut observations = Vec::new();
+    let mut active_exchanges: BTreeSet<&str> = BTreeSet::from(["binance"]);
+    for account in &report.accounts {
+        active_exchanges.insert(account.exchange.as_str());
+    }
+    for feed in &report.feeds {
+        if !active_exchanges.contains(feed.exchange.as_str()) {
+            continue;
+        }
+        observations.push(Observation {
+            key: format!("liquidity-feed/{}", feed.venue),
+            title: format!("FR 流动性行情源 {}", feed.venue),
+            problem: Some(!feed.ok),
+            detail: if feed.ok {
+                format!("24h 行情源已恢复（覆盖 {} 个币对）", feed.symbol_count)
+            } else {
+                "24h 公开行情拉取失败，受影响币对暂不判定恢复；详情见 Delist 流动性页与服务日志"
+                    .into()
+            },
+        });
+    }
+    for row in &report.rows {
+        let problem = if !row.breach_legs.is_empty() {
+            Some(true)
+        } else if row.has_unavailable {
+            None
+        } else {
+            Some(false)
+        };
+        let detail = if !row.breach_legs.is_empty() {
+            let mut acc_parts: Vec<String> = row
+                .accounts
+                .iter()
+                .take(6)
+                .map(|a| {
+                    let dir = match (a.fwd, a.bwd) {
+                        (true, true) => "正/反",
+                        (true, false) => "正",
+                        (false, true) => "反",
+                        (false, false) => "",
+                    };
+                    format!("{}({dir})", a.slug)
+                })
+                .collect();
+            if row.accounts.len() > 6 {
+                acc_parts.push(format!("等 {} 个账户", row.accounts.len()));
+            }
+            format!(
+                "{}；涉及 FR Open：{}",
+                row.breach_reasons.join("；"),
+                acc_parts.join(", ")
+            )
+        } else if row.has_unavailable {
+            "部分交易所 24h 行情源拉取失败，无法确认流动性是否恢复".into()
+        } else {
+            "币安与对应上线交易所 24h 现货/合约成交额已满足当前日流动性阈值".into()
+        };
+        observations.push(Observation {
+            key: format!("liquidity/{}/{}", row.exchange, row.symbol),
+            title: format!(
+                "{} {} FR 流动性不足",
+                liquidity_exchange_label(&row.exchange),
+                row.symbol
+            ),
+            problem,
+            detail,
         });
     }
     observations
@@ -1692,6 +1816,133 @@ mod tests {
         assert!(observations
             .iter()
             .any(|o| o.key == "exposure/test/BTC" && o.problem == Some(false)));
+        drop(notifier);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn liquidity_breach_alerts_once_ignores_feed_outage_and_recovers_on_removal() {
+        use super::super::fr_liquidity::{
+            evaluate, FrOpenAccountData, LiquidityThresholds, VenueTickerBook,
+        };
+        use mkt_signal::common::delist_accounts::{AccountSpec, RedisSite};
+
+        let dir = std::env::temp_dir().join(format!("fr-liquidity-notify-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let notifier = Notifications::open(
+            dir.join("state.json"),
+            DingTalk::test_sender(reqwest::Url::parse("http://127.0.0.1:1/unused").unwrap()),
+        )
+        .await
+        .unwrap();
+
+        let spec = AccountSpec {
+            slug: "gate_fr_arb02".into(),
+            alias: "02".into(),
+            exchange: "gate".into(),
+            kind: "funding_rate".into(),
+            host: "jp".into(),
+            site: RedisSite::Jp,
+            config_url: String::new(),
+        };
+        let thresholds = LiquidityThresholds::default();
+
+        // 1. ALPINEUSDT breaches Gate spot -> triggers one alert.
+        let mut book = VenueTickerBook::default();
+        book.apply_venue(
+            "binance",
+            "spot",
+            Ok(BTreeMap::from([("ALPINEUSDT".into(), 2_000_000.0)])),
+            1000,
+        );
+        book.apply_venue(
+            "binance",
+            "futures",
+            Ok(BTreeMap::from([("ALPINEUSDT".into(), 8_000_000.0)])),
+            1000,
+        );
+        book.apply_venue(
+            "gate",
+            "spot",
+            Ok(BTreeMap::from([("ALPINEUSDT".into(), 12_000.0)])),
+            1000,
+        );
+        book.apply_venue(
+            "gate",
+            "futures",
+            Ok(BTreeMap::from([("ALPINEUSDT".into(), 3_000_000.0)])),
+            1000,
+        );
+        let open = vec![FrOpenAccountData {
+            spec: spec.clone(),
+            redis_ok: true,
+            redis_error: None,
+            fwd: BTreeSet::from(["ALPINEUSDT".into()]),
+            bwd: BTreeSet::new(),
+        }];
+        let report = evaluate(&open, &book, &thresholds, true, 2000);
+        let obs = notifier.liquidity_observations(&report).await;
+        notifier.observe(obs).await.unwrap();
+        {
+            let mut b = notifier.book.lock().await;
+            let sent = deliver(&mut b, now_ms());
+            assert!(!sent.recovery);
+            assert!(sent.body.contains("Gate ALPINEUSDT FR 流动性不足"));
+            assert!(sent.body.contains("gate_fr_arb02(正)"));
+        }
+
+        // 2. Repeated breach must not re-alert; Gate spot outage must not fake recovery.
+        book.apply_venue("gate", "spot", Err(anyhow::anyhow!("timeout")), 3000);
+        let outage = evaluate(&open, &book, &thresholds, true, 3000);
+        let obs = notifier.liquidity_observations(&outage).await;
+        assert!(obs
+            .iter()
+            .any(|o| o.key == "liquidity/gate/ALPINEUSDT" && o.problem.is_none()));
+        assert!(obs
+            .iter()
+            .any(|o| o.key == "liquidity-feed/gate-margin" && o.problem == Some(true)));
+
+        // 3. Redis read failure hides ALPINEUSDT -> must NOT falsely recover.
+        let redis_err = vec![FrOpenAccountData {
+            spec: spec.clone(),
+            redis_ok: false,
+            redis_error: Some("redis down".into()),
+            fwd: BTreeSet::new(),
+            bwd: BTreeSet::new(),
+        }];
+        let hidden = evaluate(&redis_err, &book, &thresholds, true, 4000);
+        let obs = notifier.liquidity_observations(&hidden).await;
+        assert!(!obs
+            .iter()
+            .any(|o| o.key == "liquidity/gate/ALPINEUSDT" && o.problem == Some(false)));
+
+        // 4. Clean removal from FR Open list with healthy Redis & feeds -> recovers cleanly.
+        book.apply_venue(
+            "gate",
+            "spot",
+            Ok(BTreeMap::from([("BTCUSDT".into(), 500_000_000.0)])),
+            5000,
+        );
+        let removed = vec![FrOpenAccountData {
+            spec,
+            redis_ok: true,
+            redis_error: None,
+            fwd: BTreeSet::new(),
+            bwd: BTreeSet::new(),
+        }];
+        let clean = evaluate(&removed, &book, &thresholds, true, 5000);
+        let obs = notifier.liquidity_observations(&clean).await;
+        assert!(obs
+            .iter()
+            .any(|o| o.key == "liquidity/gate/ALPINEUSDT" && o.problem == Some(false)));
+        notifier.observe(obs).await.unwrap();
+        {
+            let mut b = notifier.book.lock().await;
+            let sent = deliver(&mut b, now_ms());
+            assert!(sent.recovery);
+            assert!(sent.body.contains("ALPINEUSDT"));
+        }
+
         drop(notifier);
         std::fs::remove_dir_all(dir).unwrap();
     }
