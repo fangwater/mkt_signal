@@ -174,6 +174,16 @@ duplicate versioned types, compatibility branches, or a schema-version field.
 Venue-owned external paths such as Binance `/fapi/v1/...` retain the names the
 venue requires and are not internal contract versions.
 
+## Crypto Exec Strategy Clock
+
+For crypto Exec environments on `jp-meta-elvpn` (jp-meta), set
+`export EXEC_STRATEGY_CLOCK_MS=20` in the environment's `env.sh`. On el01
+(`cta_exec`), set `export EXEC_STRATEGY_CLOCK_MS=200`. Apply these host
+defaults when provisioning or deploying an Exec environment. Use the
+environment-local start script and verify the effective interval in the
+`pre_trade strategy clock interval_ms=` startup log. The setting controls
+periodic strategy and orphan checks and is read once at startup.
+
 ## Crypto Market SID Map And Storage Layers
 
 `tardis_agg_1s_daily/tardis_1s_{SYMBOL}_sids_1_6_{YYYYMMDD}.h5` is a local synthesis export, not exchange official data and not a Tardis official product. The official inputs are Tardis raw `trades` and `incremental_book_L2` (and optionally `quotes`). Do not call these HDF files official.

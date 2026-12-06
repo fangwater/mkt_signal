@@ -1,6 +1,14 @@
 # 隔离核心分配登记(jp-meta-elvpn / sg)
 
-最后更新于 2026-12-04 15:12 UTC。**部署、迁移、下线任何绑核进程时，请同步更新本表。**
+最后更新于 2026-12-06 21:51 UTC。**部署、迁移、下线任何绑核进程时，请同步更新本表。**
+
+2026-12-06 21:49 UTC，JP 的 `binance_exec_trade03` 和 `binance_exec_trade04`
+并行发布 `arbmm c5aed580`，更新 `exec-pre-trade` 和对应启动脚本。新 PID 分别为
+813421、813425，CPU 亲和为 `0-5,48-95`。两路通过启动撤单检查，Viz 快照持续刷新。
+trade03 仓位就绪，trade04 的 `SYSTEM_BNB_RESERVE / BNBUSDC` 等待仓位归属。
+两路本次启动使用 200 ms。后续部署按主机写入 `EXEC_STRATEGY_CLOCK_MS`，jp-meta
+设为 20，el01 设为 200，并核对启动日志。回退文件和日志位于各环境的
+`backups/exec-full-c5aed580-20261206T214600Z/`。
 
 2026-12-04 15:11 UTC，JP 的 `binance_exec_lgq_rx02_27` 在 Manager 独立登记并启用
 Binance USD-M 实盘。开机时账户零持仓、零挂单，以新账本开始记录。唯一绑定为

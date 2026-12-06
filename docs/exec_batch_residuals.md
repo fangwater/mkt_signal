@@ -50,8 +50,9 @@ when the target, account reduction capacity, venue rules or executable price cha
 
 ## Crypto Exec strategy clock
 
-Set `export EXEC_STRATEGY_CLOCK_MS=50` in the Exec environment's `env.sh` to
-run the periodic strategy and orphan checks every 50 ms. The default is 200 ms (five periodic checks per second).
+Set `export EXEC_STRATEGY_CLOCK_MS=20` in each jp-meta Exec environment's
+`env.sh` and `export EXEC_STRATEGY_CLOCK_MS=200` on el01. The binary falls back
+to 200 ms when the setting is absent.
 The crypto Exec process reads the positive integer once at startup and logs
 the effective interval. Increasing it reduces periodic scans and can delay
 timer-driven submissions, requotes and order watchdog checks until the next
