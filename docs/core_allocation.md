@@ -1,6 +1,32 @@
 # 隔离核心分配登记(jp-meta-elvpn / sg)
 
-最后更新于 2026-12-06 21:51 UTC。**部署、迁移、下线任何绑核进程时，请同步更新本表。**
+最后更新于 2026-12-06 22:07 UTC。**部署、迁移、下线任何绑核进程时，请同步更新本表。**
+
+2026-12-06 22:04–22:07 UTC，JP Meta 全部 11 路 Crypto Exec 发布 `arbmm 63a4fd8b`
+的 `exec-pre-trade`、Viz 和 pre-trade 启动脚本，按 6、3、2 路分批并发，
+trade03/04 在最后一批。各环境 `env.sh` 设置 `EXEC_STRATEGY_CLOCK_MS=20`；
+10 路从启动日志核验，`sbh11` 的 WARN 日志级别下从运行进程环境和就绪快照核验。
+rx03、sbh12 保持 1000 ms 配置刷新，其余保持 30000 ms。
+
+| 环境 | exec-pre-trade PID | Viz PID | pre-trade CPU |
+| --- | ---: | ---: | --- |
+| `binance_exec_trade01` | 991499 | 993082 | `0-5,48-95` |
+| `binance_exec_trade02` | 991678 | 993419 | `0-5,48-95` |
+| `binance_exec_rx01` | 991619 | 993403 | `0-5,48-95` |
+| `binance_exec_rx03` | 991623 | 993177 | `0-5,48-95` |
+| `binance_exec_sbh11` | 991537 | 993153 | `0-5,48-95` |
+| `binance_exec_sbh12` | 991580 | 993408 | `0-5,48-95` |
+| `binance_exec_lgq_rx02_27` | 1009216 | 1011325 | `0-5,48-95` |
+| `binance_exec_spread01` | 1009294 | 1011298 | `26` |
+| `okex_exec_trade01` | 1009257 | 1011293 | `22` |
+| `binance_exec_trade03` | 1021036 | 1023051 | `0-5,48-95` |
+| `binance_exec_trade04` | 1021073 | 1023053 | `0-5,48-95` |
+
+11 路快照持续刷新，10 路仓位就绪。trade04 只有 `SYSTEM_BNB_RESERVE / BNBUSDC`
+等待归属，交易所空仓与约 −25.50 BNB 的储备账本仍待核对。129 个受保护进程的 PID
+和启动时间一致。总验收回执保存在
+`~/.exec-releases/exec-rollout-63a4fd8b-20261206T220000Z/verified.json`，
+回退文件和日志保存在各环境的同名 `backups/` 子目录。
 
 2026-12-06 21:49 UTC，JP 的 `binance_exec_trade03` 和 `binance_exec_trade04`
 并行发布 `arbmm c5aed580`，更新 `exec-pre-trade` 和对应启动脚本。新 PID 分别为
