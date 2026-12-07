@@ -90,14 +90,43 @@ predicted position. Names and parameters follow the crypto
 
 | `algorithm` | Behaviour |
 |---|---|
-| `"ctaker"` (default) | Crosses the whole tradable gap at once like the crypto ctaker; domestic venues have no usable market order, so it is a limit/FAK at the opposite touch. Waits for every live order of the contract to resolve and for `retry_interval_ms` between attempts. |
+| `"ctaker"` (default) | Crosses the whole tradable gap at once like the crypto ctaker; the CTP adapter sends no native market order, so it is a limit/FAK at the opposite touch plus the hot-loaded `cross_ticks`. Waits for every live order of the contract to resolve and for `retry_interval_ms` between attempts. |
 | `"chase"` | Joins the near touch with one Day limit; cancels it when the target side or size changed; once the touch has moved and the order has rested `chase.maker_amend_cooldown_ms` (100–60000, default 500) cancels and re-places it (no native amend); after the gap has stayed open `chase.maker_timeout_ms` (cooldown–3600000, default 5000) cancels and crosses with FAK. |
 
 ```toml
 [exec]
 algorithm = "chase"
 chase = { maker_amend_cooldown_ms = 500, maker_timeout_ms = 5000 }
+params_redis = { key = "cn_exec_params:ctp_chuangyuan01" }
 ```
+
+### Hot-reloaded parameters
+
+`params_redis` (optional; `host` default `127.0.0.1`, `port` 6379, `db` 0,
+`password_env` names an environment variable, `key` required) points at one
+Redis hash that `ctp-trader` reads before trading and then every 250 ms on the
+business loop's I/O tasks, like crypto Exec's `pre_trade_risk_params`. No Redis
+I/O happens on the order path. A missing hash or invalid value at startup stops
+the trader; a failed or invalid refresh keeps the last valid values and logs
+once (`Exec params refresh failed; retaining ...`, then `... recovered`). Every
+change logs `Exec cross_ticks applied: N`. Unknown fields are rejected, so a
+typo cannot silently fall back to a default. Without `params_redis` the values
+stay at their defaults; `yida-trader` does not read the hash.
+
+| Field | Range | Effect |
+|---|---|---|
+| `cross_ticks` | 0–1000 | Ticks beyond the opposite touch for every crossing FAK (the `ctaker` order and the `chase` timeout crossing): buys at ask + N, sells at bid − N, capped at the tick's daily price limit. 0 keeps the order at the touch. |
+
+```sh
+redis-cli HSET cn_exec_params:ctp_chuangyuan01 cross_ticks 1
+```
+
+The venue matches price-time priority, so a deeper limit fills against each
+resting level at that level's price and only bounds the worst price; the
+unfilled rest is cancelled immediately. A large value sweeps up to the daily
+limit, the bounded equivalent of a market FAK. A contract whose limits are not
+whole ticks waits with `price_limit_invalid` while `cross_ticks` is non-zero.
+Makers keep joining the near touch.
 
 Algorithms never touch orders this process did not place (manual orders or a
 previous process's orders after restart); the contract waits with

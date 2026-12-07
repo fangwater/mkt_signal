@@ -29,6 +29,10 @@ pub struct Settings {
     pub algorithm: ExecutionAlgorithm,
     #[serde(default)]
     pub chase: ChaseParameters,
+    /// Redis hash of hot-reloaded Exec parameters; without it they stay at
+    /// their defaults (see [`super::exec_params`]).
+    #[serde(default)]
+    pub params_redis: Option<super::exec_params::RedisSource>,
 }
 impl Settings {
     pub fn algo(&self) -> AlgoConfig {
@@ -264,6 +268,7 @@ impl YidaSettings {
             retry_interval_ms: self.retry_interval_ms,
             algorithm: self.algorithm,
             chase: self.chase,
+            params_redis: None,
         }
     }
 }
@@ -716,6 +721,23 @@ impl Exec {
         ) else {
             return Ok("price_tick_invalid");
         };
+        let (cross_buy_ticks, cross_sell_ticks) = match super::exec_params::cross_ticks() {
+            0 => (ask_ticks, bid_ticks),
+            cross => {
+                // book_valid already holds lower_limit <= bid <= ask <= upper_limit.
+                let (Some(lower), Some(upper)) = (
+                    ticks(quote.lower_limit, rule.price_tick),
+                    ticks(quote.upper_limit, rule.price_tick),
+                ) else {
+                    return Ok("price_limit_invalid");
+                };
+                let cross = i64::from(cross);
+                (
+                    (ask_ticks + cross).min(upper),
+                    (bid_ticks - cross).max(lower),
+                )
+            }
+        };
         let delta = contract.net - account_net;
         let side = if delta > 0 { Side::Buy } else { Side::Sell };
         let opposite = if side == Side::Buy { &short } else { &long };
@@ -752,6 +774,8 @@ impl Exec {
                 tradable,
                 bid_ticks,
                 ask_ticks,
+                cross_buy_ticks,
+                cross_sell_ticks,
                 live: &live,
                 now_us,
             },

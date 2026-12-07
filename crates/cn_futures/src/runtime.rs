@@ -372,6 +372,14 @@ pub fn run_with_strategy<S: crate::ctp::strategy::Strategy>(
     // Network I/O (Manager subscription, target listeners, dominant lookup) runs
     // as local tasks driven from this loop; no I/O thread exists.
     let mut io = cn_futures_target::IoLoop::new(placement.background_hook())?;
+    if let Some(source) = config
+        .exec
+        .as_ref()
+        .and_then(|exec| exec.params_redis.as_ref())
+    {
+        // The one blocking startup read runs off the business CPU.
+        placement.on_background(|| ctp::exec_params::start(source, &io))?;
+    }
     let mut idle = crate::poll::Idle::new(config.poll);
     let target_ingress = if let Some(cfg) = &config.position_target_ingress {
         Some(if execute {

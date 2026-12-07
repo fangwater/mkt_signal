@@ -18,7 +18,8 @@ pub use chase::ChaseParameters;
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ExecutionAlgorithm {
-    /// Limit FAK at the opposite touch for the whole tradable gap.
+    /// Limit FAK at the opposite touch (plus the hot-loaded cross ticks) for
+    /// the whole tradable gap.
     #[default]
     Ctaker,
     /// Maker at the near touch, amended as the touch moves, crossing after
@@ -82,6 +83,11 @@ pub(crate) struct Step<'a> {
     pub tradable: i64,
     pub bid_ticks: i64,
     pub ask_ticks: i64,
+    /// Crossing limit prices: ask + cross ticks capped at the upper price
+    /// limit for buys, bid - cross ticks floored at the lower limit for sells.
+    /// Equal to the opposite touch when no crossing ticks are configured.
+    pub cross_buy_ticks: i64,
+    pub cross_sell_ticks: i64,
     pub live: &'a [LiveOrder],
     pub now_us: u64,
 }
@@ -93,11 +99,11 @@ impl Step<'_> {
             Side::Sell
         }
     }
-    /// Opposite touch: crosses the spread.
+    /// Crossing price: the opposite touch plus the hot-loaded cross ticks.
     fn aggressive(&self, side: Side) -> i64 {
         match side {
-            Side::Buy => self.ask_ticks,
-            Side::Sell => self.bid_ticks,
+            Side::Buy => self.cross_buy_ticks,
+            Side::Sell => self.cross_sell_ticks,
         }
     }
     /// Near touch: joins the queue.

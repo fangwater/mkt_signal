@@ -30,6 +30,8 @@ iceoryx2 = "0.8.1"
 serde_json.workspace = true
 toml = "0.8"
 smallvec = { version = "1.15", features = ["serde"] }
+redis = { version = "0.27", features = ["tokio-comp", "disable-client-setinfo"] }
+tokio = { version = "1", features = ["time"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = "0.2"

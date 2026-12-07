@@ -786,12 +786,14 @@ dependencies = [
  "log",
  "order_common",
  "persist_common",
+ "redis",
  "reqwest",
  "rocksdb",
  "serde",
  "serde_json",
  "sha2",
  "smallvec",
+ "tokio",
  "toml 0.8.23",
 ]
 
