@@ -11,7 +11,7 @@ use crate::msg::basic_account_msg::{
     BasicUmUnrealizedMsg, OkexOrderMsg,
 };
 use bytes::Bytes;
-use log::{debug, info, warn};
+use log::{debug, warn};
 use sonic_rs::JsonValueTrait;
 use symbol_utils::TradingVenue;
 
@@ -137,7 +137,7 @@ impl OkexAccountEventParser {
         };
         let timestamp = parse_i64_field(pos.get("uTime"));
 
-        info!(
+        debug!(
             "OKX position: source={} instId={} posSide={} pos={} uTime={}",
             source, inst_id, pos_side, position_amount, timestamp
         );
