@@ -1076,7 +1076,7 @@ impl StrategyManager {
                 .and_then(|s| s.as_any_mut().downcast_mut::<BatchExecStrategy>())
                 .filter(|s| s.exec_venue() == venue)
             {
-                exec.observe_pov_trade(ts_us, now_us, base_qty, price);
+                exec.observe_exec_trade(ts_us, now_us, base_qty, price);
             }
         }
     }
@@ -2106,6 +2106,7 @@ mod tests {
     fn hedge_and_batch_exec_strategy_indexes_follow_lifecycle() {
         let mut manager = StrategyManager::new();
         let batch_exec_config = BatchExecConfig {
+            twap_minutes: 5,
             algorithm: crate::strategy::pov::ExecAlgorithm::Batch,
             grid: crate::strategy::grid_exec::GridConfig::default(),
             pov: crate::strategy::pov::PovConfig::default(),

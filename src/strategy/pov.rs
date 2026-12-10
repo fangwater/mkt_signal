@@ -9,6 +9,7 @@ pub enum ExecAlgorithm {
     Pov,
     Ctaker,
     Grid,
+    PacedTwap,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]

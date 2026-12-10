@@ -31,8 +31,9 @@ ORDER_PARAMETER_FIELDS = (
     "algorithm",
     "pov",
     "grid",
+    "twap_minutes",
 )
-REQUIRED_CONFIG_FIELDS = set(ORDER_PARAMETER_FIELDS) - {"algorithm", "pov", "grid"} | {"targets"}
+REQUIRED_CONFIG_FIELDS = set(ORDER_PARAMETER_FIELDS) - {"algorithm", "pov", "grid", "twap_minutes"} | {"targets"}
 CONFIG_FIELDS = set(ORDER_PARAMETER_FIELDS) | {"targets", "symbol_overrides"}
 OPTIONAL_CONFIG_FIELDS = {"updated_at_us"}
 ALLOWED_TARGET_SIGNALS = (-2, -1, 0, 1, 2)
@@ -48,6 +49,7 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "target_tolerance_usdt": 10.0,
     "targets": {},
     "algorithm": "batch",
+    "twap_minutes": 5,
     "grid": {
         "spot": {"orders_per_batch": 3, "maker_timeout_ms": 1000, "vol_multiplier": 1.0, "max_maker_requotes": 2},
         "futures": {"orders_per_batch": 3, "maker_timeout_ms": 1000, "vol_multiplier": 1.0, "max_maker_requotes": None},
@@ -303,9 +305,12 @@ def normalize_exec_config(raw: Any) -> Dict[str, Any]:
         raise ValueError(f"missing fields: {', '.join(missing)}")
 
     algorithm = raw.get("algorithm", "batch")
-    if algorithm not in ("batch", "pov", "ctaker", "grid"):
-        raise ValueError("algorithm must be batch, pov, ctaker or grid")
+    if algorithm not in ("batch", "pov", "ctaker", "grid", "paced_twap"):
+        raise ValueError("algorithm must be batch, pov, ctaker, grid or paced_twap")
 
+    minutes = integer(raw.get("twap_minutes", DEFAULT_CONFIG["twap_minutes"]), "twap_minutes", positive=True)
+    if minutes not in (3, 5, 12, 30):
+        raise ValueError("twap_minutes must be 3, 5, 12 or 30")
     anchor = str(raw["maker_price_anchor"]).strip()
     if anchor not in {"own_best", "opposite_best_plus_one_tick"}:
         raise ValueError("invalid maker_price_anchor")
@@ -318,6 +323,7 @@ def normalize_exec_config(raw: Any) -> Dict[str, Any]:
 
     normalized = {
         "algorithm": algorithm,
+        "twap_minutes": minutes,
         "pov": normalize_pov(raw.get("pov", {})),
         "grid": normalize_grid(raw.get("grid", {})),
         "single_order_usdt": finite_float(
@@ -462,7 +468,7 @@ def normalize_order_parameters(
     )
     allowed = set(fields)
     unknown = sorted(set(raw) - allowed)
-    optional = {"algorithm", "pov", "grid"} if family == "batch_exec" else set()
+    optional = {"algorithm", "pov", "grid", "twap_minutes"} if family == "batch_exec" else set()
     missing = sorted(allowed - optional - set(raw))
     if unknown:
         raise ValueError(f"unknown order parameter fields: {', '.join(unknown)}")
@@ -837,9 +843,10 @@ INDEX_HTML = r"""<!doctype html>
           <div class="field"><label>Maker Timeout ms</label><input id="maker_timeout_ms" inputmode="numeric" disabled /></div>
           <div class="field"><label>Max Maker Requotes</label><input id="max_maker_requotes" inputmode="numeric" disabled /></div>
           <div class="field"><label>Target Tolerance __NOTIONAL_CURRENCY__</label><input id="target_tolerance_usdt" inputmode="decimal" disabled /></div>
-          <div class="field"><label>Algorithm</label><select id="algorithm" disabled><option value="batch">Batch</option><option value="pov">POV</option><option value="ctaker">CTaker</option><option value="grid">Grid</option></select></div>
+          <div class="field"><label>Algorithm</label><select id="algorithm" disabled><option value="batch">Batch</option><option value="pov">POV</option><option value="ctaker">CTaker</option><option value="grid">Grid</option><option value="paced_twap">Paced TWAP</option></select></div>
         </div>
       </section>
+      <section id="paced-section" hidden><label>TWAP minutes <input id="twap_minutes" disabled></label></section>
       <section id="grid-section" hidden>
         <div class="section-head"><h2>Grid</h2><span class="readonly-state">Read only</span></div>
         <p>Spot and futures independently configure Vol multipliers and Maker rounds. Finite rounds include the initial order and then fall back to Taker; Unlimited keeps requoting. Explicit signal ±1 retains taker execution.</p>
@@ -912,6 +919,8 @@ INDEX_HTML = r"""<!doctype html>
             input.value = (config.pov || DEFAULTS.pov)[name] ?? "";
             field.append(caption, input); el("pov-fields").append(field);
           });
+          el("paced-section").hidden = config.algorithm !== "paced_twap";
+          el("twap_minutes").value = config.twap_minutes ?? DEFAULTS.twap_minutes;
           el("grid-section").hidden = config.algorithm !== "grid";
           el("grid-fields").replaceChildren();
           const gridLabels = {vol_multiplier: "Vol Multiplier", orders_per_batch: "Orders per Batch", maker_timeout_ms: "Maker Timeout ms", max_maker_requotes: "Maker Rounds"};
@@ -928,8 +937,9 @@ INDEX_HTML = r"""<!doctype html>
             });
           });
           ["max_batch", "maker_price_anchor", "tick_spacing", "orders_per_batch", "maker_timeout_ms", "max_maker_requotes"].forEach((name) => {
-            el(name).parentElement.hidden = config.algorithm === "grid";
+            el(name).parentElement.hidden = ["grid", "paced_twap"].includes(config.algorithm);
           });
+          ["single_order_usdt", "batch_interval_ms", "target_tolerance_usdt"].forEach(name => { el(name).parentElement.hidden = config.algorithm === "paced_twap"; });
           renderTargets(config.targets);
           el("redis-key").textContent = state.bootstrap ? `${state.bootstrap.key_prefix}${state.name}` : "-";
         }

@@ -1,4 +1,5 @@
 pub(crate) mod cqg;
+mod paced;
 pub use cqg::run as run_cqg_batch;
 
 use crate::pre_trade::log_throttle::log_order_rate_limit_summary;
@@ -54,6 +55,8 @@ pub struct BatchExecConfig {
     pub algorithm: ExecAlgorithm,
     #[serde(default)]
     pub pov: PovConfig,
+    #[serde(default = "paced::default_minutes")]
+    pub twap_minutes: u32,
     #[serde(default)]
     pub grid: GridConfig,
     pub single_order_usdt: f64,
@@ -73,6 +76,7 @@ impl Default for BatchExecConfig {
         Self {
             algorithm: ExecAlgorithm::Batch,
             pov: PovConfig::default(),
+            twap_minutes: paced::default_minutes(),
             grid: GridConfig::default(),
             single_order_usdt: 100.0,
             orders_per_batch: 3,
@@ -251,6 +255,12 @@ impl BatchExecConfig {
     // Resolve the order's market once at strategy construction/reconfiguration.
     // Discard the inactive market settings so edits there cannot cancel this market's orders.
     fn for_market(mut self, cash: bool) -> Self {
+        if self.algorithm == ExecAlgorithm::PacedTwap {
+            self.target_tolerance_usdt = 0.0;
+            self.orders_per_batch = 1;
+            self.maker_price_anchor = MakerPriceAnchor::OwnBest;
+            self.batch_interval_ms = 0;
+        }
         if self.algorithm == ExecAlgorithm::Grid {
             if cash {
                 self.orders_per_batch = self.grid.spot.orders_per_batch;
@@ -270,6 +280,9 @@ impl BatchExecConfig {
     pub fn validate(&self) -> Result<(), String> {
         self.pov.validate()?;
         self.grid.validate()?;
+        if !matches!(self.twap_minutes, 3 | 5 | 12 | 30) {
+            return Err("twap_minutes must be 3, 5, 12 or 30".into());
+        }
         if !self.single_order_usdt.is_finite() || self.single_order_usdt <= 0.0 {
             return Err("single_order_usdt must be positive".to_string());
         }
@@ -312,6 +325,8 @@ pub struct BatchExecConfigOverride {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub grid: Option<GridConfig>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub twap_minutes: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub single_order_usdt: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub orders_per_batch: Option<u32>,
@@ -336,6 +351,7 @@ impl BatchExecConfigOverride {
         self.algorithm.is_none()
             && self.pov.is_none()
             && self.grid.is_none()
+            && self.twap_minutes.is_none()
             && self.single_order_usdt.is_none()
             && self.orders_per_batch.is_none()
             && self.max_batch.is_none()
@@ -351,6 +367,7 @@ impl BatchExecConfigOverride {
         BatchExecConfig {
             algorithm: self.algorithm.unwrap_or(defaults.algorithm),
             pov: self.pov.clone().unwrap_or_else(|| defaults.pov.clone()),
+            twap_minutes: self.twap_minutes.unwrap_or(defaults.twap_minutes),
             grid: self.grid.clone().unwrap_or_else(|| defaults.grid.clone()),
             single_order_usdt: self.single_order_usdt.unwrap_or(defaults.single_order_usdt),
             orders_per_batch: self.orders_per_batch.unwrap_or(defaults.orders_per_batch),
@@ -1085,6 +1102,7 @@ pub struct BatchExecStrategy {
     exec_venue: TradingVenue,
     config: BatchExecConfig,
     pov_state: PovState,
+    paced: paced::PacedState,
     config_transition_in_progress: bool,
     config_transition_pov_started_at_us: Option<i64>,
     source_updated_at_us: i64,
@@ -1152,6 +1170,7 @@ impl BatchExecStrategy {
             exec_venue,
             config: config.for_market(exec_venue.is_spot()),
             pov_state: PovState::default(),
+            paced: Default::default(),
             config_transition_in_progress: false,
             config_transition_pov_started_at_us: None,
             source_updated_at_us: 0,
@@ -1263,7 +1282,17 @@ impl BatchExecStrategy {
         }
     }
 
-    pub fn observe_pov_trade(&mut self, timestamp_us: i64, now_us: i64, base_qty: f64, price: f64) {
+    pub fn observe_exec_trade(
+        &mut self,
+        timestamp_us: i64,
+        now_us: i64,
+        base_qty: f64,
+        price: f64,
+    ) {
+        if self.config.algorithm == ExecAlgorithm::PacedTwap {
+            self.paced.history.trade(timestamp_us, price);
+            return;
+        }
         if self.config.algorithm != ExecAlgorithm::Pov
             || self.config_transition_in_progress
             || self.pending_target.is_some()
@@ -1485,6 +1514,7 @@ impl BatchExecStrategy {
             None
         };
         let previous = self.virtual_position_qty();
+        self.paced.reset_parent();
         self.virtual_position_qty = Some(position_qty);
         self.inverse_position_notional = inverse_notional;
         self.position_allocation_ready = true;
@@ -1805,38 +1835,48 @@ impl BatchExecStrategy {
                 })
                 .unwrap_or(raw_pending_qty)
         };
-        let (remaining_batches, estimated_completion_ts_ms) = if execution_complete
-            || matches!(
-                self.config.algorithm,
-                ExecAlgorithm::Pov | ExecAlgorithm::Grid
-            ) {
-            (0, 0)
-        } else {
-            target_qty
-                .and_then(|target| self.mark_price().map(|price| (target, price)))
-                .filter(|(_, price)| price.is_finite() && *price > 0.0)
-                .map(|(target, price)| {
-                    let (active_batches, active_completion_ts_us) =
-                        self.relevant_active_batch_progress(target, position_qty, now_ts);
-                    estimate_batch_progress(
-                        &self.effective_config(),
-                        (target - position_qty) * price,
-                        active_batches,
-                        active_completion_ts_us,
-                        now_ts,
-                        self.next_batch_at_us,
-                        self.current_target()
-                            .is_some_and(BatchExecTarget::uses_taker_only),
-                    )
-                })
-                .unwrap_or((0, 0))
-        };
+        let (remaining_batches, estimated_completion_ts_ms) =
+            if !execution_complete && self.config.algorithm == ExecAlgorithm::PacedTwap {
+                (
+                    self.paced
+                        .remaining_batches()
+                        .saturating_add(self.batches.len() as u32),
+                    self.paced_deadline().unwrap_or(0) / 1_000,
+                )
+            } else if execution_complete
+                || matches!(
+                    self.config.algorithm,
+                    ExecAlgorithm::Pov | ExecAlgorithm::Grid
+                )
+            {
+                (0, 0)
+            } else {
+                target_qty
+                    .and_then(|target| self.mark_price().map(|price| (target, price)))
+                    .filter(|(_, price)| price.is_finite() && *price > 0.0)
+                    .map(|(target, price)| {
+                        let (active_batches, active_completion_ts_us) =
+                            self.relevant_active_batch_progress(target, position_qty, now_ts);
+                        estimate_batch_progress(
+                            &self.effective_config(),
+                            (target - position_qty) * price,
+                            active_batches,
+                            active_completion_ts_us,
+                            now_ts,
+                            self.next_batch_at_us,
+                            self.current_target()
+                                .is_some_and(BatchExecTarget::uses_taker_only),
+                        )
+                    })
+                    .unwrap_or((0, 0))
+            };
         BatchExecSnapshot {
             algorithm: match self.config.algorithm {
                 ExecAlgorithm::Batch => "batch",
                 ExecAlgorithm::Pov => "pov",
                 ExecAlgorithm::Ctaker => "ctaker",
                 ExecAlgorithm::Grid => "grid",
+                ExecAlgorithm::PacedTwap => "paced_twap",
             }
             .into(),
             pov: (self.config.algorithm == ExecAlgorithm::Pov).then(|| {
@@ -2046,8 +2086,11 @@ impl BatchExecStrategy {
         let algorithm_changed = self.config.algorithm != config.algorithm;
         let pov_changed = self.config.pov != config.pov;
         let grid_changed = self.config.algorithm == ExecAlgorithm::Grid && self.config != config;
+        let paced_changed = config.algorithm == ExecAlgorithm::PacedTwap
+            && self.config.twap_minutes != config.twap_minutes;
         self.config = config;
         if algorithm_changed
+            || paced_changed
             || grid_changed
             || (pov_changed && self.config.algorithm == ExecAlgorithm::Pov)
         {
@@ -2086,6 +2129,7 @@ impl BatchExecStrategy {
         if !self.config_transition_in_progress || self.has_execution_in_flight() {
             return;
         }
+        self.paced.reset_parent();
         let preserved_started_at_us = self.config_transition_pov_started_at_us.take();
         self.pov_state.reset(now_ts);
         if self.config.algorithm == ExecAlgorithm::Pov {
@@ -2173,6 +2217,7 @@ impl BatchExecStrategy {
             pending.generation_time
         );
         self.borrow_unavailable_generation = None;
+        self.paced.reset_parent();
         self.active_target = Some(ActiveTarget {
             target: pending.target,
             generation_time: pending.generation_time,
@@ -2278,6 +2323,12 @@ impl BatchExecStrategy {
         // A new target or an immediate post-only retry may move the batch deadline.
         // Only the account quota can release this wait. Cancels and settlement run above.
         if self.order_rate_wait.is_some() && self.order_rate_limited() {
+            return;
+        }
+        if self.config.algorithm == ExecAlgorithm::PacedTwap {
+            if self.next_batch_at_us <= now_ts || self.next_batch_at_us == i64::MAX {
+                self.paced_tick(now_ts, quote, target_qty);
+            }
             return;
         }
         let ready_batch = self.batches.iter().find_map(|(batch_seq, batch)| {
@@ -2634,7 +2685,31 @@ impl BatchExecStrategy {
             volatility: self.grid_volatility(get_timestamp_us()),
             cash: self.exec_venue.is_spot(),
         };
-        let effective_config = self.effective_config();
+        let mut effective_config = self.effective_config();
+        if effective_config.algorithm == ExecAlgorithm::PacedTwap {
+            // The paced allocator has already chosen a single capped hand and its liquidity.
+            effective_config.single_order_usdt = paced::cap_usdt(&self.symbol);
+            let price = match (batch.side, batch.use_taker) {
+                (Side::Buy, false) | (Side::Sell, true) => bid,
+                _ => ask,
+            };
+            let max_base =
+                effective_config.single_order_usdt / self.inverse_reference_price.unwrap_or(price);
+            return build_child_order_plans(
+                &effective_config,
+                batch.side,
+                batch.remaining_base_qty.min(max_base),
+                0,
+                i32::from(batch.use_taker),
+                bid,
+                ask,
+                limits.price_tick,
+                limits.qty_step,
+                limits.min_qty,
+                limits.min_notional,
+                conversion,
+            );
+        }
         let use_taker = should_use_taker(
             &effective_config,
             batch.maker_requotes,
@@ -2746,12 +2821,17 @@ impl BatchExecStrategy {
             }
             return;
         }
-        let use_taker = should_use_taker(
-            &self.config,
-            batch.maker_requotes,
-            self.active_target_signal(),
-            self.exec_venue.is_spot(),
-        );
+        let paced = self.config.algorithm == ExecAlgorithm::PacedTwap;
+        let use_taker = if paced {
+            batch.use_taker
+        } else {
+            should_use_taker(
+                &self.config,
+                batch.maker_requotes,
+                self.active_target_signal(),
+                self.exec_venue.is_spot(),
+            )
+        };
         let planning = self
             .load_order_limits((quote.bid + quote.ask) * 0.5)
             .and_then(|limits| {
@@ -2801,7 +2881,7 @@ impl BatchExecStrategy {
                 .map(|plan| (plan.level_index, plan.qty_base))
                 .collect();
             batch.use_taker = use_taker;
-            batch.expires_at_us = if use_taker {
+            batch.expires_at_us = if paced || use_taker {
                 0
             } else {
                 now_ts.saturating_add(i64::from(self.config.maker_timeout_ms) * 1_000)
@@ -3068,16 +3148,27 @@ impl BatchExecStrategy {
         {
             return;
         }
-        let Some(order) = MonitorChannel::instance()
+        let paced = self.config.algorithm == ExecAlgorithm::PacedTwap || self.paced.has_plan();
+        let local_order = MonitorChannel::instance()
             .order_manager()
             .borrow()
-            .get(client_order_id)
-        else {
-            self.finish_child_order(client_order_id);
+            .get(client_order_id);
+        let Some(order) = local_order else {
+            if paced {
+                self.handoff_hedge_order_after_query_failure(
+                    client_order_id,
+                    "missing local order during paced cancel",
+                );
+            } else {
+                self.finish_child_order(client_order_id);
+            }
             return;
         };
         if order.status.is_terminal() {
             self.finish_child_order(client_order_id);
+            return;
+        }
+        if paced && self.order_rate_limited() {
             return;
         }
         let exchange = order.venue.trade_engine_exchange();
@@ -3086,6 +3177,13 @@ impl BatchExecStrategy {
                 if TradeEngHub::publish_order_request_for(client_order_id, exchange, &req_bin)
                     .is_ok()
                 {
+                    if paced {
+                        OrderRateLimiter::record(
+                            OrderRateBucket::Exec,
+                            client_order_id,
+                            get_timestamp_us(),
+                        );
+                    }
                     if let Some(meta) = self.child_orders.get_mut(&client_order_id) {
                         meta.cancel_requested = true;
                     }
@@ -3103,6 +3201,9 @@ impl BatchExecStrategy {
     }
 
     fn retry_cancel_after_live_update(&mut self, client_order_id: i64) {
+        if self.config.algorithm == ExecAlgorithm::PacedTwap {
+            return;
+        }
         let should_retry = self
             .child_orders
             .get(&client_order_id)
@@ -3318,7 +3419,8 @@ impl BatchExecStrategy {
                 cancel_siblings_for_requote = !batch.child_order_ids.is_empty();
             }
             if batch.child_order_ids.is_empty() && !has_orphaned_sibling {
-                if batch.phase == BatchPhase::CancellingForTarget
+                if self.config.algorithm == ExecAlgorithm::PacedTwap
+                    || batch.phase == BatchPhase::CancellingForTarget
                     || batch.remaining_base_qty <= QTY_EPS
                 {
                     remove_batch = true;
@@ -3830,7 +3932,8 @@ impl Strategy for BatchExecStrategy {
         let retry_cancel = self
             .order_query_reason(client_order_id)
             .is_some_and(HedgeOrderReconcileState::is_cancel_reconcile_reason);
-        let cancel_already_retried = retry_cancel
+        let cancel_already_retried = self.config.algorithm != ExecAlgorithm::PacedTwap
+            && retry_cancel
             && query_advanced_fill
             && self
                 .child_orders
@@ -3882,7 +3985,14 @@ impl Strategy for BatchExecStrategy {
         }
         self.handle_order_query_watchdogs();
         self.cancel_batches_when_target_no_longer_needs_them();
-        self.handle_batch_timeouts(now_ts);
+        if self.config.algorithm == ExecAlgorithm::PacedTwap {
+            if let Some(quote) = MktChannel::instance().get_quote(&self.symbol, self.exec_venue) {
+                self.paced.history.quote(now_ts, quote);
+            }
+            self.drain_paced_makers(now_ts);
+        } else {
+            self.handle_batch_timeouts(now_ts);
+        }
         self.retry_unsent_cancels();
         self.process_pending_target(now_ts);
         self.finish_config_transition_if_settled(now_ts);
@@ -3942,6 +4052,7 @@ mod tests {
         BatchExecConfig {
             algorithm: ExecAlgorithm::Batch,
             pov: PovConfig::default(),
+            twap_minutes: paced::default_minutes(),
             grid: GridConfig::default(),
             single_order_usdt: 100.0,
             orders_per_batch: 3,
@@ -4441,7 +4552,7 @@ mod tests {
 
         assert!(strategy.config_transition_in_progress);
         assert_eq!(strategy.batches[&1].phase, BatchPhase::CancellingForTarget);
-        strategy.observe_pov_trade(1_000, 1_000, 20.0, 100.0);
+        strategy.observe_exec_trade(1_000, 1_000, 20.0, 100.0);
         assert_eq!(strategy.pov_state.market_base_qty, 0.0);
 
         assert!(strategy.apply_exec_orphan_terminal(&orphan_terminal(12, 0.0)));
@@ -4450,7 +4561,7 @@ mod tests {
 
         assert!(!strategy.config_transition_in_progress);
         assert_eq!(strategy.pov_state.started_at_us, 2_000);
-        strategy.observe_pov_trade(2_001, 2_001, 20.0, 100.0);
+        strategy.observe_exec_trade(2_001, 2_001, 20.0, 100.0);
         assert_eq!(strategy.pov_state.market_base_qty, 20.0);
     }
 
@@ -4832,6 +4943,55 @@ mod tests {
         assert!(residual_should_coalesce(0.1, 100.0, 10.0, 0.2));
         assert!(residual_should_coalesce(0.15, 100.0, 10.0, 0.2));
         assert!(!residual_should_coalesce(0.25, 100.0, 10.0, 0.2));
+    }
+
+    #[test]
+    fn paced_strategies_share_the_same_last_account_request() {
+        let now = get_timestamp_us();
+        let cfg = BatchExecConfig {
+            algorithm: ExecAlgorithm::PacedTwap,
+            ..config()
+        };
+        let mut a = BatchExecStrategy::new(
+            7,
+            "alpha",
+            "BTCUSDT",
+            TradingVenue::BinanceFutures,
+            cfg.clone(),
+        );
+        let mut b = BatchExecStrategy::new(8, "beta", "SOLUSDT", TradingVenue::BinanceFutures, cfg);
+        for id in 1..300 {
+            OrderRateLimiter::record(OrderRateBucket::Exec, id, now);
+        }
+        assert!(!a.check_order_rate(now, 1200, 300));
+        OrderRateLimiter::record(OrderRateBucket::Exec, 300, now);
+        assert!(b.check_order_rate(now, 1200, 300));
+        assert!(a.check_order_rate(now + 9_999_999, 1200, 300));
+        assert!(!b.check_order_rate(now + 10_000_000, 1200, 300));
+    }
+
+    #[test]
+    fn paced_deadline_waits_for_every_terminal_and_nets_late_fills() {
+        let mut s = strategy_with_orphan_batch(&[(11, 0, 1., 0.2), (12, 1, 1., 0.)]);
+        s.config.algorithm = ExecAlgorithm::PacedTwap;
+        s.active_target = Some(ActiveTarget {
+            target: BatchExecTarget::new(2., 0).unwrap(),
+            generation_time: 10,
+            from_key: b"batch_exec:test".to_vec(),
+            effective_single_order_usdt: None,
+        });
+        let deadline = s.paced_deadline().unwrap();
+        s.drain_paced_makers(deadline - 1);
+        assert_eq!(s.batches[&1].phase, BatchPhase::Live);
+        s.drain_paced_makers(deadline);
+        assert_eq!(s.batches[&1].phase, BatchPhase::CancellingForTarget);
+        assert!(s.apply_exec_orphan_terminal(&orphan_terminal(11, 0.5)));
+        assert!(s.has_execution_in_flight());
+        assert!(s.apply_exec_orphan_terminal(&orphan_terminal(12, 0.25)));
+        assert!(!s.has_execution_in_flight());
+        assert!((s.unallocated_qty_for_target(2.) - 1.25).abs() < 1e-10);
+        assert!(!s.apply_exec_orphan_terminal(&orphan_terminal(12, 0.25)));
+        assert!((s.unallocated_qty_for_target(2.) - 1.25).abs() < 1e-10);
     }
 
     #[test]
