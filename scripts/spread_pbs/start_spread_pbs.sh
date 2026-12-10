@@ -413,6 +413,15 @@ if [[ -n "${SPREAD_PBS_SYMBOLS:-}" ]]; then
         \"SPREAD_PBS_SYMBOLS\": \"${json_spread_pbs_symbols}\""
 fi
 
+trade_output_env=""
+for key in SPREAD_PBS_ENABLE_TRADE SPREAD_PBS_ENABLE_KLINE SPREAD_PBS_KLINE_SECONDS; do
+  if [[ -n "${!key:-}" ]]; then
+    value="$(json_escape "${!key}")"
+    trade_output_env+=",
+        \"$key\": \"$value\""
+  fi
+done
+
 binance_latency_env_line=""
 if [[ "$venue" == "binance-futures" || "$venue" == "binance-both" ]]; then
   binance_latency_env_line=",
@@ -469,7 +478,7 @@ if [[ ! -f "$BASE_DIR/config/iceoryx2.toml" && -f "$ROOT_DIR/config/iceoryx2.tom
 fi
 
 # pmdaemon args = ["-c", "<core>", "<bin>", "--venue", "<v>", "--core", "<core>"]
-common_env="\"RUST_LOG\": \"${json_rust_log}\"${binance_sbe_env_line}${binance_fix_md_env_line}${binance_futures_mm_ws_env_line}${spread_pbs_symbols_env_line}${binance_futures_split_env_line}${binance_latency_env_line}${bybit_split_env_line}${okex_sbe_env_line}"
+common_env="\"RUST_LOG\": \"${json_rust_log}\"${binance_sbe_env_line}${binance_fix_md_env_line}${binance_futures_mm_ws_env_line}${spread_pbs_symbols_env_line}${trade_output_env}${binance_futures_split_env_line}${binance_latency_env_line}${bybit_split_env_line}${okex_sbe_env_line}"
 if [[ "$venue" == "binance-futures" ]]; then
   if [[ "$binance_futures_role" == "market" ]]; then
     cat >"$cfg_file" <<JSON

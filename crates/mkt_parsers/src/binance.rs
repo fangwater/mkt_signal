@@ -70,6 +70,7 @@ pub struct Bbo {
 pub struct Trade {
     pub symbol: String,
     pub timestamp_us: i64,
+    pub match_time_us: i64,
     pub seq_id: i64,
     pub trade_id: i64,
     pub side: char,
@@ -92,6 +93,7 @@ pub struct RawBbo<'a> {
 pub struct RawTrade<'a> {
     pub symbol: &'a str,
     pub timestamp_us: i64,
+    pub match_time_us: i64,
     pub seq_id: i64,
     pub trade_id: i64,
     pub side: char,
@@ -1070,6 +1072,11 @@ pub fn parse_trade_json(value: &Value) -> Option<Trade> {
     Some(Trade {
         symbol,
         timestamp_us,
+        match_time_us: payload
+            .get("T")
+            .and_then(parse_i64)
+            .map(ms_to_us)
+            .unwrap_or(timestamp_us),
         seq_id: trade_id,
         trade_id,
         side,
@@ -1083,6 +1090,7 @@ pub fn parse_trade_raw(raw: &[u8]) -> Option<Trade> {
     Some(Trade {
         symbol: payload.symbol.to_ascii_uppercase(),
         timestamp_us: payload.timestamp_us,
+        match_time_us: payload.match_time_us,
         seq_id: payload.seq_id,
         trade_id: payload.trade_id,
         side: payload.side,
@@ -1104,6 +1112,7 @@ pub fn parse_trade_raw_borrowed(raw: &[u8]) -> Option<RawTrade<'_>> {
     let mut symbol = None;
     let mut trade_id = None;
     let mut timestamp_us = None;
+    let mut match_time_us = None;
     let mut price = None;
     let mut amount = None;
     let mut is_buyer_maker = false;
@@ -1130,8 +1139,10 @@ pub fn parse_trade_raw_borrowed(raw: &[u8]) -> Option<RawTrade<'_>> {
                 timestamp_us = Some(ms_to_us(value.i64()?));
                 seen |= 1 << 2;
             }
-            b"T" if timestamp_us.is_none() => {
-                timestamp_us = Some(ms_to_us(value.i64()?));
+            b"T" => {
+                let time = ms_to_us(value.i64()?);
+                match_time_us = Some(time);
+                timestamp_us.get_or_insert(time);
                 seen |= 1 << 2;
             }
             b"p" => {
@@ -1148,7 +1159,7 @@ pub fn parse_trade_raw_borrowed(raw: &[u8]) -> Option<RawTrade<'_>> {
             }
             _ => {}
         }
-        if seen_event && seen == TRADE_REQUIRED {
+        if seen_event && seen == TRADE_REQUIRED && match_time_us.is_some() {
             break;
         }
     }
@@ -1166,6 +1177,7 @@ pub fn parse_trade_raw_borrowed(raw: &[u8]) -> Option<RawTrade<'_>> {
     let out = RawTrade {
         symbol: symbol?,
         timestamp_us: timestamp_us?,
+        match_time_us: match_time_us.unwrap_or(timestamp_us?),
         seq_id: trade_id,
         trade_id,
         side: if is_buyer_maker { 'S' } else { 'B' },
@@ -1218,27 +1230,30 @@ fn parse_trade_payload_fast<'a>(raw: &'a [u8], pos: &mut usize) -> Option<RawTra
         return None;
     }
 
-    let timestamp_us = if consume_raw_literal_if(raw, pos, br#""E""#) {
+    let (timestamp_us, match_time_us) = if consume_raw_literal_if(raw, pos, br#""E""#) {
         expect_raw_byte(raw, pos, b':')?;
         let event_time_us = ms_to_us(parse_raw_i64_value(raw, pos)?);
         if !consume_raw_field_separator(raw, pos)? {
             return None;
         }
-        if consume_raw_literal_if(raw, pos, br#""T""#) {
+        let trade_time_us = if consume_raw_literal_if(raw, pos, br#""T""#) {
             expect_raw_byte(raw, pos, b':')?;
-            parse_raw_i64_value(raw, pos)?;
+            let time = ms_to_us(parse_raw_i64_value(raw, pos)?);
             if !consume_raw_field_separator(raw, pos)? {
                 return None;
             }
-        }
-        event_time_us
+            Some(time)
+        } else {
+            None
+        };
+        (event_time_us, trade_time_us)
     } else if consume_raw_literal_if(raw, pos, br#""T""#) {
         expect_raw_byte(raw, pos, b':')?;
         let trade_time_us = ms_to_us(parse_raw_i64_value(raw, pos)?);
         if !consume_raw_field_separator(raw, pos)? {
             return None;
         }
-        trade_time_us
+        (trade_time_us, Some(trade_time_us))
     } else {
         return None;
     };
@@ -1271,35 +1286,32 @@ fn parse_trade_payload_fast<'a>(raw: &'a [u8], pos: &mut usize) -> Option<RawTra
         return None;
     }
 
-    let is_buyer_maker = loop {
-        if consume_raw_literal_if(raw, pos, br#""m""#) {
-            expect_raw_byte(raw, pos, b':')?;
-            let value = parse_raw_bool_value(raw, pos)?;
-            finish_raw_object(raw, pos)?;
-            break value;
-        }
-        if consume_raw_literal_if(raw, pos, br#""X""#) {
-            expect_raw_byte(raw, pos, b':')?;
-            take_unescaped_quoted_bytes(raw, pos)?;
-            if !consume_raw_field_separator(raw, pos)? {
-                return None;
-            }
-            continue;
-        }
-        take_unescaped_quoted_bytes(raw, pos)?;
+    let mut match_time_us = match_time_us;
+    let mut is_buyer_maker = None;
+    loop {
+        let field = take_unescaped_quoted_bytes(raw, pos)?;
         expect_raw_byte(raw, pos, b':')?;
-        skip_raw_json_value(raw, pos)?;
-        if !consume_raw_field_separator(raw, pos)? {
-            return None;
+        match field {
+            b"m" => is_buyer_maker = Some(parse_raw_bool_value(raw, pos)?),
+            b"T" => match_time_us = Some(ms_to_us(parse_raw_i64_value(raw, pos)?)),
+            _ => skip_raw_json_value(raw, pos)?,
         }
-    };
+        if is_buyer_maker.is_some() && match_time_us.is_some() {
+            finish_raw_object(raw, pos)?;
+            break;
+        }
+        if !consume_raw_field_separator(raw, pos)? {
+            break;
+        }
+    }
 
     let out = RawTrade {
         symbol,
         timestamp_us,
+        match_time_us: match_time_us.unwrap_or(timestamp_us),
         seq_id: trade_id,
         trade_id,
-        side: if is_buyer_maker { 'S' } else { 'B' },
+        side: if is_buyer_maker? { 'S' } else { 'B' },
         price,
         amount,
     };
@@ -1976,6 +1988,9 @@ pub fn parse_sbe_trades(msg: &[u8]) -> Vec<Trade> {
     let Some(timestamp_us) = read_i64_le(msg, base) else {
         return Vec::new();
     };
+    let Some(match_time_us) = read_i64_le(msg, base + 8) else {
+        return Vec::new();
+    };
     let Some(price_exponent) = read_i8(msg, base + 16) else {
         return Vec::new();
     };
@@ -2028,6 +2043,7 @@ pub fn parse_sbe_trades(msg: &[u8]) -> Vec<Trade> {
         out.push(Trade {
             symbol: symbol.clone(),
             timestamp_us,
+            match_time_us,
             seq_id: trade_id,
             trade_id,
             side: if is_buyer_maker { 'S' } else { 'B' },
@@ -3499,6 +3515,7 @@ mod tests {
         assert_eq!(trade.trade_id, 1001);
         assert_eq!(trade.seq_id, 1001);
         assert_eq!(trade.timestamp_us, 1_700_000_000_001_000);
+        assert_eq!(trade.match_time_us, 1_700_000_000_000_000);
         assert_eq!(trade.side, 'S');
         assert!((trade.price - 25.0).abs() < 1e-9);
         assert!((trade.amount - 100.0).abs() < 1e-9);
@@ -3516,6 +3533,7 @@ mod tests {
         assert_eq!(trade.symbol, "BTCUSDT");
         assert_eq!(trade.trade_id, 1001);
         assert_eq!(trade.timestamp_us, 1_700_000_000_001_000);
+        assert_eq!(trade.match_time_us, 1_700_000_000_000_000);
         assert_eq!(trade.side, 'B');
         assert!((trade.price - 25.0).abs() < 1e-9);
         assert!((trade.amount - 100.0).abs() < 1e-9);
@@ -3535,12 +3553,13 @@ mod tests {
 
     #[test]
     fn trade_fast_path_parses_raw_trade_object_shape() {
-        let raw = br#"{"e":"trade","E":1700000000001,"T":1700000000000,"s":"BTCUSDT","t":1001,"p":"25.0","q":"100","m":false}"#;
+        let raw = br#"{"e":"trade","E":1700000000001,"s":"BTCUSDT","t":1001,"p":"25.0","q":"100","m":false,"T":1700000000000}"#;
         let trade = super::parse_trade_object_fast(raw).expect("fast trade");
 
         assert_eq!(trade.symbol, "BTCUSDT");
         assert_eq!(trade.trade_id, 1001);
         assert_eq!(trade.timestamp_us, 1_700_000_000_001_000);
+        assert_eq!(trade.match_time_us, 1_700_000_000_000_000);
         assert_eq!(trade.side, 'B');
         assert!((trade.price - 25.0).abs() < 1e-9);
         assert!((trade.amount - 100.0).abs() < 1e-9);
@@ -3587,6 +3606,7 @@ mod tests {
         let raw = br#"{"e":"trade","E":1700000000001 ,"s":"BTCUSDT","t":1001 ,"p":25.0 ,"q":100 ,"m":true}"#;
         let trade = parse_trade_raw_borrowed(raw).expect("unquoted trade");
         assert_eq!(trade.timestamp_us, 1_700_000_000_001_000);
+        assert_eq!(trade.match_time_us, trade.timestamp_us);
         assert_eq!(trade.trade_id, 1001);
         assert!((trade.price - 25.0).abs() < 1e-9);
         assert!((trade.amount - 100.0).abs() < 1e-9);

@@ -297,9 +297,11 @@ impl VenueAdapter for RapidXAdapter {
             "sell" => 'S',
             other => bail!("RapidX TRADE invalid side {other:?}"),
         };
+        let timestamp_us = millis_to_micros(required_i64(data, "ts")?)?;
         Ok(vec![TradeFrame {
             symbol: self.internal_symbol(arg_symbol(value)?)?,
-            timestamp_us: millis_to_micros(required_i64(data, "ts")?)?,
+            timestamp_us,
+            match_time_us: timestamp_us,
             seq_id: trade_id,
             trade_id,
             side,

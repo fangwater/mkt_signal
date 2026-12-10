@@ -512,6 +512,7 @@ fn raw_trade_to_frame(trade: binance_codec::RawTrade<'_>) -> RawTradeFrame<'_> {
     RawTradeFrame {
         symbol: trade.symbol,
         timestamp_us: trade.timestamp_us,
+        match_time_us: trade.match_time_us,
         seq_id: trade.seq_id,
         trade_id: trade.trade_id,
         side: trade.side,
@@ -524,6 +525,7 @@ fn trade_to_frame(trade: binance_codec::Trade) -> TradeFrame {
     TradeFrame {
         symbol: trade.symbol,
         timestamp_us: trade.timestamp_us,
+        match_time_us: trade.match_time_us,
         seq_id: trade.seq_id,
         trade_id: trade.trade_id,
         side: trade.side,
@@ -926,6 +928,7 @@ mod tests {
         let trades = a.parse_trade_binary_frame(&sbe_trade_frame()).unwrap();
         assert_eq!(trades.len(), 2);
         assert_eq!(trades[0].timestamp_us, 1_700_000_000_001_002);
+        assert_eq!(trades[0].match_time_us, 1_700_000_000_001_000);
         assert_eq!(trades[0].trade_id, 1001);
         assert_eq!(trades[0].side, 'S');
         assert!((trades[1].amount - 50.0).abs() < 1e-9);

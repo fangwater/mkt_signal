@@ -1181,6 +1181,7 @@ impl HyperliquidAdapter {
         Ok(TradeFrame {
             symbol,
             timestamp_us,
+            match_time_us: timestamp_us,
             // `tid` is a non-monotonic 50-bit hash. The adapter advertises
             // RecentIdentity so the shared layer never high-water compares it.
             seq_id: trade_id,

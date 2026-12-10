@@ -204,6 +204,7 @@ impl VenueAdapter for BybitAdapter {
             emit(RawTradeFrame {
                 symbol: trade.symbol,
                 timestamp_us: trade.timestamp_us,
+                match_time_us: trade.timestamp_us,
                 seq_id: trade.seq_id,
                 trade_id: trade.trade_id,
                 side: trade.side,
@@ -388,6 +389,7 @@ fn parse_trade_frame(value: &Value) -> Result<Vec<TradeFrame>> {
         .map(|t| TradeFrame {
             symbol: t.symbol,
             timestamp_us: t.timestamp_us,
+            match_time_us: t.timestamp_us,
             seq_id: t.seq_id,
             trade_id: t.trade_id,
             side: t.side,

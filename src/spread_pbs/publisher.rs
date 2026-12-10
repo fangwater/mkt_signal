@@ -1104,7 +1104,12 @@ impl<const N: usize> SharedPublisherPool<N> {
         root: &str,
         channel: &str,
     ) -> Result<(Rc<Publisher<ipc::Service, [u8; N], ()>>, String)> {
-        let venue_slug = market_data_pub_slug(venue_slug);
+        let kline = channel.starts_with("kline");
+        let venue_slug = if kline {
+            venue_slug
+        } else {
+            market_data_pub_slug(venue_slug)
+        };
         let name = service_name(root, venue_slug, channel)?;
         let mut publishers = self.publishers.borrow_mut();
         if !publishers.contains_key(&name) {
@@ -1128,12 +1133,16 @@ impl<const N: usize> SharedPublisherPool<N> {
             let service = open_or_create_pubsub::<[u8; N]>(
                 &node,
                 &name,
-                if channel == "derivatives" {
+                if channel == "derivatives" || kline {
                     50
                 } else {
                     HISTORY_SIZE
                 },
-                if channel == "incremental" { 10 } else { 64 },
+                if channel == "incremental" || kline {
+                    10
+                } else {
+                    64
+                },
             )?;
             publishers.insert(name.clone(), Rc::new(service.publisher_builder().create()?));
             log::info!(
@@ -1153,6 +1162,19 @@ impl SpreadPbsPublisherPool {
         pool.small.node_config = Some(config.clone());
         pool.incremental.node_config = Some(config);
         pool
+    }
+
+    pub(super) fn kline_for(
+        &self,
+        venue_slug: &str,
+        root: &str,
+        period: super::kline::Period,
+    ) -> Result<SpreadKlinePublisher> {
+        // Existing Kline consumers use the venue slug even for Binance inverse futures.
+        let (publisher, _) = self
+            .small
+            .publisher_for(venue_slug, root, period.channel())?;
+        Ok(SpreadKlinePublisher(publisher))
     }
 
     pub fn bbo_for(&self, venue_slug: &str, root: &str) -> Result<SpreadPublisher> {
@@ -1212,6 +1234,14 @@ impl SpreadPbsPublisherPool {
             derivatives_prefix_by_symbol: RefCell::new(fast_hash_map()),
             derivatives_prefix_by_index: RefCell::new(Vec::new()),
         })
+    }
+}
+
+pub(super) struct SpreadKlinePublisher(Rc<Publisher<ipc::Service, [u8; 128], ()>>);
+
+impl SpreadKlinePublisher {
+    pub(super) fn publish(&self, bar: &mkt_parsers::msg::mkt_msg::KlineMsg) -> Result<()> {
+        publish_padded(&self.0, &bar.to_bytes(), "kline")
     }
 }
 

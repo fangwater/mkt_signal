@@ -74,6 +74,8 @@ pub struct TradeFrame {
     pub symbol: String,
     /// 交易所时间戳，微秒（us）。OKX SBE 使用 outTime 原样填入。
     pub timestamp_us: i64,
+    /// Exchange trade time for OHLC buckets. May differ from the stream event time.
+    pub match_time_us: i64,
     pub seq_id: i64,
     pub trade_id: i64,
     pub side: char,
@@ -115,6 +117,8 @@ pub enum SubscriptionAckPolicy {
 pub struct RawTradeFrame<'a> {
     pub symbol: &'a str,
     pub timestamp_us: i64,
+    /// Exchange trade time for OHLC buckets. May differ from the stream event time.
+    pub match_time_us: i64,
     pub seq_id: i64,
     pub trade_id: i64,
     pub side: char,

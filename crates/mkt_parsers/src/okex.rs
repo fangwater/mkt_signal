@@ -80,6 +80,7 @@ pub struct Trade {
 pub struct SbeTrade {
     pub inst_id_code: i64,
     pub timestamp_us: i64,
+    pub match_time_us: i64,
     pub seq_id: i64,
     pub trade_id: i64,
     pub side: char,
@@ -432,7 +433,7 @@ pub fn parse_sbe_trades(raw: &[u8]) -> Result<Vec<SbeTrade>, DecodeError> {
 
     let body_off = SBE_HEADER_SIZE;
     let inst_id_code = read_i64_le(raw, body_off)?;
-    let _ts_us = read_i64_le(raw, body_off + 8)?;
+    let match_time_us = read_i64_le(raw, body_off + 8)?;
     let out_time_us = read_i64_le(raw, body_off + 16)?;
     let seq_id = read_i64_le(raw, body_off + 24)?;
     let px_m = read_i64_le(raw, body_off + 32)?;
@@ -457,6 +458,7 @@ pub fn parse_sbe_trades(raw: &[u8]) -> Result<Vec<SbeTrade>, DecodeError> {
     Ok(vec![SbeTrade {
         inst_id_code,
         timestamp_us: out_time_us,
+        match_time_us,
         seq_id,
         trade_id,
         side,

@@ -252,6 +252,7 @@ fn parse_sbe_trades(
         out.push(TradeFrame {
             symbol,
             timestamp_us: trade.timestamp_us,
+            match_time_us: trade.match_time_us,
             seq_id: trade.seq_id,
             trade_id: trade.trade_id,
             side: trade.side,
@@ -691,6 +692,7 @@ mod tests {
         let t = &trades[0];
         assert_eq!(t.symbol, "BTCUSDT");
         assert_eq!(t.timestamp_us, 1_779_419_555_777_996);
+        assert_eq!(t.match_time_us, 1_779_419_555_777_000);
         assert_eq!(t.seq_id, 317_862_000_123);
         assert_eq!(t.trade_id, 9_876_543_210);
         assert_eq!(t.side, 'B');

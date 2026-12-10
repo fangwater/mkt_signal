@@ -23,6 +23,9 @@ class RoleScripts(unittest.TestCase):
             shutil.copy(ROOT / 'scripts/spread_pbs' / script.name, script)
             (venue / 'env.sh').write_text(
                 'export SPREAD_PBS_BINANCE_FUTURES_ROLE=split\n'
+                'export SPREAD_PBS_ENABLE_KLINE=true\n'
+                'export SPREAD_PBS_ENABLE_TRADE=false\n'
+                'export SPREAD_PBS_KLINE_SECONDS=15\n'
                 'export SPREAD_PBS_BINANCE_FUTURES_MARKET_CORE=14\n'
                 'export SPREAD_PBS_BINANCE_FUTURES_BOOKTICKER_CORE=9\n')
             (venue / 'spread_pbs').write_text('#!/bin/sh\nexit 0\n')
@@ -63,6 +66,9 @@ EOF
                 apps = json.loads(capture.read_text())['apps']
                 self.assertEqual(len(apps), 1)
                 self.assertEqual(apps[0]['args'][-2:], ['--binance-futures-role', role])
+                self.assertEqual(apps[0]['env']['SPREAD_PBS_ENABLE_KLINE'], 'true')
+                self.assertEqual(apps[0]['env']['SPREAD_PBS_ENABLE_TRADE'], 'false')
+                self.assertEqual(apps[0]['env']['SPREAD_PBS_KLINE_SECONDS'], '15')
             else:
                 self.assertEqual(len(commands), 1)
 

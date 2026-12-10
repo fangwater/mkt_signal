@@ -16,8 +16,8 @@ use runtime_common::time_util::get_timestamp_us;
 
 use crate::spread_pbs::adapter::{
     create_adapter, BboDedupPolicy, BboFrame, BinaryChannel, IncrementalDedupPolicy,
-    IncrementalFrame, KeepaliveSpec, RawIncremental, RawIncrementalView, TradeDedupPolicy,
-    TradeFrame, VenueAdapter,
+    IncrementalFrame, KeepaliveSpec, RawIncremental, RawIncrementalView, RawTradeFrame,
+    TradeDedupPolicy, TradeFrame, VenueAdapter,
 };
 use crate::spread_pbs::binance::{
     binance_futures_mm_ws_enabled, binance_futures_standard_ws_url,
@@ -27,12 +27,13 @@ use crate::spread_pbs::binance_fix_sbe::{
     decode_market_frame, new_bbo_state, run_fix_sbe_md, BinanceSpotTransport, FixMdLoopParams,
     FixMdStreamKind, FixSbeMarketEvent, ENV_BINANCE_SPOT_TRANSPORT, MAX_FIX_SBE_LEVELS,
 };
+use crate::spread_pbs::kline::{Period as KlinePeriod, TradeOutputs};
 use crate::spread_pbs::okex_derivatives::{
     build_okex_derivatives_subscribe_msgs, parse_okex_derivatives_frame, OKEX_PUBLIC_WS_URL,
 };
 use crate::spread_pbs::publisher::{
     PayloadLevel, SpreadDerivativesPublisher, SpreadIncrementalPublisher, SpreadPbsPublishRoots,
-    SpreadPbsPublisherPool, SpreadPublisher, SpreadTradePublisher,
+    SpreadPbsPublisherPool, SpreadPublisher,
 };
 use crate::spread_pbs::ws::{
     run_public_ws, run_public_ws_with_ack_policy, FrameHandler, RollingRestartSpec, WsLoopParams,
@@ -491,7 +492,7 @@ struct LegCtx {
     market_data_provider: MarketDataProvider,
     futures_bbo_only: bool,
     publisher: Option<Rc<SpreadPublisher>>,
-    trade_publisher: Option<Rc<SpreadTradePublisher>>,
+    trade_publisher: Option<Rc<TradeOutputs>>,
     incremental_publisher: Option<Rc<SpreadIncrementalPublisher>>,
     derivatives_publisher: Option<Rc<SpreadDerivativesPublisher>>,
     incremental_max_levels: Option<usize>,
@@ -748,8 +749,12 @@ impl SpreadPbsApp {
         let is_binance_futures_market_role =
             is_binance_futures_venue(venue) && binance_futures_role == BinanceFuturesRole::Market;
         let (bbo_enabled, replacement_enabled) = self.stream_policy();
+        let enable_kline = env_enabled_or(
+            "SPREAD_PBS_ENABLE_KLINE",
+            self.config.data_types.enable_kline,
+        );
         let direct_trade_enabled = replacement_enabled
-            && enable_trade
+            && (enable_trade || enable_kline)
             && direct_trade_replacement_enabled(venue, market_data_provider);
         let direct_incremental_enabled = enable_incremental
             && replacement_enabled
@@ -782,10 +787,11 @@ impl SpreadPbsApp {
                     .build_derivatives_subscribe(&initial_symbols)
                     .is_empty());
         log::info!(
-            "spread_pbs[{}] data_types askbid={} trade={} incremental={} derivatives={} env_overrides {}={:?} {}={:?} {}={:?}",
+            "spread_pbs[{}] data_types askbid={} trade={} kline={} incremental={} derivatives={} env_overrides {}={:?} {}={:?} {}={:?}",
             venue_slug,
             bbo_enabled,
-            direct_trade_enabled,
+            direct_trade_enabled && enable_trade,
+            direct_trade_enabled && enable_kline,
             direct_incremental_enabled,
             direct_derivatives_enabled,
             ENV_ENABLE_TRADE,
@@ -867,11 +873,22 @@ impl SpreadPbsApp {
             None
         };
         let trade_publisher = if direct_trade_enabled {
-            let publisher = Rc::new(
-                self.publishers
-                    .trade_for(venue_slug, publish_roots.dat_root())
-                    .with_context(|| format!("create trade IPC publisher for {}", venue_slug))?,
-            );
+            let period = enable_kline
+                .then(|| {
+                    KlinePeriod::parse(
+                        &env::var("SPREAD_PBS_KLINE_SECONDS").unwrap_or_else(|_| "60".into()),
+                    )
+                })
+                .transpose()?;
+            let publisher = TradeOutputs::new(
+                &self.publishers,
+                venue_slug,
+                publish_roots.dat_root(),
+                enable_trade,
+                period,
+                get_timestamp_us(),
+            )
+            .with_context(|| format!("create trade outputs for {venue_slug}"))?;
             publisher
                 .seed_symbols(&initial_symbols)
                 .with_context(|| format!("seed trade payload prefixes for {}", venue_slug))?;
@@ -1519,7 +1536,7 @@ impl SpreadPbsApp {
         primary_local_ip: String,
         secondary_local_ip: String,
         publisher: Rc<SpreadPublisher>,
-        trade_publisher: Option<Rc<SpreadTradePublisher>>,
+        trade_publisher: Option<Rc<TradeOutputs>>,
         incremental_publisher: Option<Rc<SpreadIncrementalPublisher>>,
         state: Rc<RefCell<SharedState>>,
         mut shutdown_rx: watch::Receiver<bool>,
@@ -1733,7 +1750,7 @@ fn make_fix_md_handler(
     kind: FixMdStreamKind,
     adapter: Rc<dyn VenueAdapter>,
     publisher: Option<Rc<SpreadPublisher>>,
-    trade_publisher: Option<Rc<SpreadTradePublisher>>,
+    trade_publisher: Option<Rc<TradeOutputs>>,
     incremental_publisher: Option<Rc<SpreadIncrementalPublisher>>,
     incremental_max_levels: Option<usize>,
     state: Rc<RefCell<SharedState>>,
@@ -1795,13 +1812,17 @@ fn make_fix_md_handler(
                         trade_publisher,
                         slot_index,
                         adapter.trade_dedup_policy(),
-                        symbol,
-                        seq_id,
-                        trade_id,
-                        timestamp_us,
-                        side,
-                        price,
-                        amount,
+                        recv_us,
+                        RawTradeFrame {
+                            symbol,
+                            seq_id,
+                            trade_id,
+                            timestamp_us,
+                            match_time_us: timestamp_us,
+                            side,
+                            price,
+                            amount,
+                        },
                     );
                 }
                 FixSbeMarketEvent::Book {
@@ -1931,7 +1952,7 @@ fn spawn_direct_extra_legs(
     symbols: &[String],
     config: &Config,
     local_ip: &str,
-    trade_publisher: Option<Rc<SpreadTradePublisher>>,
+    trade_publisher: Option<Rc<TradeOutputs>>,
     incremental_publisher: Option<Rc<SpreadIncrementalPublisher>>,
     derivatives_publisher: Option<Rc<SpreadDerivativesPublisher>>,
     state: Rc<RefCell<SharedState>>,
@@ -2001,7 +2022,7 @@ fn spawn_direct_replacement_batch_legs(
     local_ip: String,
     subscribe_msgs: Vec<serde_json::Value>,
     adapter: &Rc<dyn VenueAdapter>,
-    trade_publisher: Option<Rc<SpreadTradePublisher>>,
+    trade_publisher: Option<Rc<TradeOutputs>>,
     incremental_publisher: Option<Rc<SpreadIncrementalPublisher>>,
     derivatives_publisher: Option<Rc<SpreadDerivativesPublisher>>,
     incremental_max_levels: Option<usize>,
@@ -2052,7 +2073,7 @@ fn spawn_direct_replacement_leg(
     local_ip: String,
     subscribe_msgs: Vec<serde_json::Value>,
     adapter: Rc<dyn VenueAdapter>,
-    trade_publisher: Option<Rc<SpreadTradePublisher>>,
+    trade_publisher: Option<Rc<TradeOutputs>>,
     incremental_publisher: Option<Rc<SpreadIncrementalPublisher>>,
     derivatives_publisher: Option<Rc<SpreadDerivativesPublisher>>,
     incremental_max_levels: Option<usize>,
@@ -3048,7 +3069,7 @@ fn parse_binary_replacement_batch(
 fn make_replacement_handler(
     label: String,
     adapter: Rc<dyn VenueAdapter>,
-    trade_publisher: Option<Rc<SpreadTradePublisher>>,
+    trade_publisher: Option<Rc<TradeOutputs>>,
     incremental_publisher: Option<Rc<SpreadIncrementalPublisher>>,
     derivatives_publisher: Option<Rc<SpreadDerivativesPublisher>>,
     incremental_max_levels: Option<usize>,
@@ -3094,6 +3115,7 @@ fn make_replacement_handler(
                     trade_publisher,
                     slot_index,
                     adapter.trade_dedup_policy(),
+                    recv_us,
                     trade,
                 );
             }
@@ -3130,7 +3152,7 @@ fn process_raw_replacement_frame(
     adapter: &dyn VenueAdapter,
     raw: &[u8],
     recv_us: i64,
-    trade_publisher: Option<&Rc<SpreadTradePublisher>>,
+    trade_publisher: Option<&Rc<TradeOutputs>>,
     incremental_publisher: Option<&Rc<SpreadIncrementalPublisher>>,
     derivatives_publisher: Option<&Rc<SpreadDerivativesPublisher>>,
     incremental_max_levels: Option<usize>,
@@ -3214,13 +3236,8 @@ fn process_raw_replacement_frame(
                 publisher,
                 slot_index,
                 adapter.trade_dedup_policy(),
-                trade.symbol,
-                trade.seq_id,
-                trade.trade_id,
-                trade.timestamp_us,
-                trade.side,
-                trade.price,
-                trade.amount,
+                recv_us,
+                trade,
             );
             if s.trades_published > published_before {
                 if let Some(latency) = &mut s.binance_feed_latency {
@@ -3240,7 +3257,7 @@ fn make_handler(
     label: String,
     adapter: Rc<dyn VenueAdapter>,
     publisher: Rc<SpreadPublisher>,
-    trade_publisher: Option<Rc<SpreadTradePublisher>>,
+    trade_publisher: Option<Rc<TradeOutputs>>,
     incremental_publisher: Option<Rc<SpreadIncrementalPublisher>>,
     derivatives_publisher: Option<Rc<SpreadDerivativesPublisher>>,
     incremental_max_levels: Option<usize>,
@@ -3347,6 +3364,7 @@ fn make_handler(
                     trade_publisher,
                     slot_index,
                     adapter.trade_dedup_policy(),
+                    recv_us,
                     trade,
                 );
             }
@@ -3381,9 +3399,10 @@ fn make_handler(
 
 fn process_trade_frame(
     state: &mut SharedState,
-    publisher: &Rc<SpreadTradePublisher>,
+    publisher: &Rc<TradeOutputs>,
     slot_index: Option<usize>,
     dedup_policy: TradeDedupPolicy,
+    recv_us: i64,
     f: TradeFrame,
 ) {
     process_trade_fields(
@@ -3391,13 +3410,17 @@ fn process_trade_frame(
         publisher,
         slot_index,
         dedup_policy,
-        &f.symbol,
-        f.seq_id,
-        f.trade_id,
-        f.timestamp_us,
-        f.side,
-        f.price,
-        f.amount,
+        recv_us,
+        RawTradeFrame {
+            symbol: &f.symbol,
+            seq_id: f.seq_id,
+            trade_id: f.trade_id,
+            timestamp_us: f.timestamp_us,
+            match_time_us: f.match_time_us,
+            side: f.side,
+            price: f.price,
+            amount: f.amount,
+        },
     );
 }
 
@@ -3420,37 +3443,37 @@ fn should_drop_trade(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn process_trade_fields(
     state: &mut SharedState,
-    publisher: &Rc<SpreadTradePublisher>,
+    publisher: &Rc<TradeOutputs>,
     slot_index: Option<usize>,
     dedup_policy: TradeDedupPolicy,
-    symbol: &str,
-    seq_id: i64,
-    trade_id: i64,
-    timestamp_us: i64,
-    side: char,
-    price: f64,
-    amount: f64,
+    recv_us: i64,
+    trade: RawTradeFrame<'_>,
 ) {
     let slot = slot_index
         .map(|idx| state.symbol_state.trade_slot_by_index(idx))
-        .unwrap_or_else(|| state.symbol_state.trade_slot(symbol));
-    if should_drop_trade(state, &slot, seq_id, trade_id, timestamp_us, dedup_policy) {
+        .unwrap_or_else(|| state.symbol_state.trade_slot(trade.symbol));
+    if should_drop_trade(
+        state,
+        &slot,
+        trade.seq_id,
+        trade.trade_id,
+        trade.timestamp_us,
+        dedup_policy,
+    ) {
         state.trades_dropped_by_seq += 1;
         return;
     }
-    let publish_result =
-        publisher.publish_trade(symbol, trade_id, timestamp_us, side, price, amount);
+    let publish_result = publisher.publish_trade(recv_us, trade);
     if let Err(e) = publish_result {
         log::warn!("spread_pbs trade publish failed: {:#}", e);
         return;
     }
     if dedup_policy == TradeDedupPolicy::RecentIdentity {
-        state.record_recent_trade(slot.idx, timestamp_us, trade_id);
+        state.record_recent_trade(slot.idx, trade.timestamp_us, trade.trade_id);
     }
-    state.symbol_state.set_trade_slot(slot, seq_id);
+    state.symbol_state.set_trade_slot(slot, trade.seq_id);
     state.trades_published += 1;
 }
 
@@ -4267,6 +4290,135 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn kline_outputs_deduplicate_trade_frames_and_keep_raw_optional() {
+        tokio::task::LocalSet::new()
+            .run_until(check_kline_ipc())
+            .await;
+    }
+
+    async fn check_kline_ipc() {
+        use crate::spread_pbs::binance::BinanceAdapter;
+        use iceoryx2::prelude::{ipc, NodeBuilder, SemanticString, ServiceName};
+        use mkt_parsers::msg::mkt_msg::KlineMsg;
+
+        for (venue, symbol, period, seconds, channel, raw_enabled) in [
+            (
+                TradingVenue::BinanceCoinFutures,
+                "BTCUSD_PERP",
+                KlinePeriod::Minute,
+                60,
+                "kline",
+                false,
+            ),
+            (
+                TradingVenue::BinanceFutures,
+                "BTCUSDT",
+                KlinePeriod::S15,
+                15,
+                "kline_15s",
+                true,
+            ),
+        ] {
+            let directory = tempfile::tempdir().unwrap();
+            let mut config = iceoryx2::config::Config::default();
+            config.global.set_root_path(
+                &iceoryx2::prelude::Path::new(directory.path().as_os_str().as_encoded_bytes())
+                    .unwrap(),
+            );
+            let pool = SpreadPbsPublisherPool::with_test_config(config.clone());
+            let root = SpreadPbsPublishRoots::test();
+            let outputs = TradeOutputs::new(
+                &pool,
+                venue.data_pub_slug(),
+                root.dat_root(),
+                raw_enabled,
+                Some(period),
+                0,
+            )
+            .unwrap();
+            let node = NodeBuilder::new()
+                .config(&config)
+                .create::<ipc::Service>()
+                .unwrap();
+            let open_service = |path: &str| {
+                node.service_builder(&ServiceName::new(path).unwrap())
+                    .publish_subscribe::<[u8; 128]>()
+                    .open()
+            };
+            let service =
+                open_service(&format!("dat_pbs_test/{}/{channel}", venue.data_pub_slug())).unwrap();
+            let sub = service.subscriber_builder().create().unwrap();
+            assert!(open_service(&format!("dat_pbs/{}/{channel}", venue.data_pub_slug())).is_err());
+            if venue == TradingVenue::BinanceCoinFutures {
+                assert!(open_service("dat_pbs_test/binance-futures/kline").is_err());
+            }
+            let raw = open_service("dat_pbs_test/binance-futures/trade");
+            assert_eq!(raw.is_ok(), raw_enabled);
+            let raw_sub = raw
+                .as_ref()
+                .ok()
+                .map(|s| s.subscriber_builder().create().unwrap());
+            let state = Rc::new(RefCell::new(test_state(0)));
+            let handler = make_replacement_handler(
+                "kline-test".into(),
+                Rc::new(BinanceAdapter::new(venue)),
+                Some(outputs.clone()),
+                None,
+                None,
+                None,
+                state.clone(),
+            );
+            let now = 60_002_000;
+            let open_ms = 60_000 - seconds * 1000;
+            let frame = format!(
+                r#"{{"e":"trade","E":60001,"T":59999,"s":"{symbol}","t":10,"p":"100","q":"2","b":1,"a":2,"m":false}}"#
+            );
+            handler(now, frame.as_bytes()).unwrap();
+            handler(now, frame.as_bytes()).unwrap();
+            assert_eq!(state.borrow().trades_dropped_by_seq, 1);
+            assert!(sub.receive().unwrap().is_none());
+            // The only inputs are the two copies above. Drive the real idle timer.
+            let msg = tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    if let Some(msg) = sub.receive().unwrap() {
+                        return msg;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .unwrap();
+            let expected = KlineMsg::create_with_count(
+                symbol.into(),
+                100.0,
+                100.0,
+                100.0,
+                100.0,
+                2.0,
+                open_ms,
+                1,
+            )
+            .to_bytes();
+            assert_eq!(&msg.payload()[..expected.len()], &expected[..]);
+            assert!(sub.receive().unwrap().is_none());
+            if let Some(raw) = raw_sub {
+                let msg = raw.receive().unwrap().unwrap();
+                let expected = mkt_parsers::msg::mkt_msg::TradeMsg::create(
+                    symbol.into(),
+                    10,
+                    60_001_000,
+                    'B',
+                    100.0,
+                    2.0,
+                )
+                .to_bytes();
+                assert_eq!(&msg.payload()[..expected.len()], &expected[..]);
+                assert!(raw.receive().unwrap().is_none());
+            }
+        }
+    }
+
     #[test]
     fn binance_benchmark_uses_first_published_frame_per_channel_not_depth_chunks() {
         use crate::spread_pbs::binance::BinanceAdapter;
@@ -4281,7 +4433,7 @@ mod tests {
         );
         let pool = SpreadPbsPublisherPool::with_test_config(config);
         let bbo = Rc::new(pool.bbo_for("binance-futures", &root).unwrap());
-        let trade = Rc::new(pool.trade_for("binance-futures", &root).unwrap());
+        let trade = TradeOutputs::new(&pool, "binance-futures", &root, true, None, 0).unwrap();
         let depth = Rc::new(pool.incremental_for("binance-futures", &root).unwrap());
         let adapter: Rc<dyn VenueAdapter> =
             Rc::new(BinanceAdapter::new(TradingVenue::BinanceFutures));
@@ -5137,6 +5289,7 @@ mod tests {
                 Ok(vec![TradeFrame {
                     symbol: "BTCUSDT".to_string(),
                     timestamp_us: 1,
+                    match_time_us: 1,
                     seq_id: 1,
                     trade_id: 1,
                     side: 'B',

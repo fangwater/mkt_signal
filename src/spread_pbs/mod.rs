@@ -19,6 +19,7 @@ pub mod bybit;
 pub mod gate;
 pub mod gate_sbe;
 pub mod hyperliquid;
+mod kline;
 pub mod latency;
 pub mod okex;
 pub mod okex_derivatives;

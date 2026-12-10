@@ -217,6 +217,7 @@ pub(crate) fn trade_to_frame(trade: gate_codec::Trade) -> TradeFrame {
     TradeFrame {
         symbol: trade.symbol,
         timestamp_us: trade.timestamp_us,
+        match_time_us: trade.timestamp_us,
         seq_id: trade.seq_id,
         trade_id: trade.trade_id,
         side: trade.side,
