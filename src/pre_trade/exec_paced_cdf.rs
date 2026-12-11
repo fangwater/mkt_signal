@@ -10,7 +10,7 @@ use std::{cell::RefCell, collections::HashMap, rc::Rc, time::Duration};
 #[derive(Default)]
 struct Cache {
     slot: i64,
-    curves: HashMap<String, CrossingCdf>,
+    curves: HashMap<String, Option<CrossingCdf>>,
     requests: HashMap<String, i64>,
 }
 
@@ -31,12 +31,20 @@ impl Cache {
                 self.requests.clear();
                 None
             }
-            Frame::Curve(symbol, cdf)
-                if cdf.end_us / PERIOD_US == self.slot && !self.curves.contains_key(symbol) =>
-            {
-                self.curves.insert(symbol.to_owned(), cdf);
+            Frame::NoSamples(symbol, end_us) if end_us / PERIOD_US == self.slot => {
+                self.curves.insert(symbol.to_owned(), None);
                 self.requests.remove(symbol);
-                Some(symbol)
+                None
+            }
+            Frame::Curve(symbol, cdf) if cdf.end_us / PERIOD_US == self.slot => {
+                let prior = self.curves.get(symbol).and_then(Option::as_ref);
+                if prior.is_some_and(|old| old.sample_count() >= cdf.sample_count()) {
+                    return None;
+                }
+                let first = prior.is_none();
+                self.curves.insert(symbol.to_owned(), Some(cdf));
+                self.requests.remove(symbol);
+                first.then_some(symbol)
             }
             _ => None,
         }
@@ -75,7 +83,7 @@ impl Drop for Subscription {
 }
 
 /// A valid frame from the current live writer confirms this Exec's subscription.
-/// A reset alone suffices while the publisher collects its first 20 samples.
+/// A reset alone suffices before the first paired sample arrives.
 pub(crate) fn subscribed(venue: TradingVenue) -> bool {
     FEEDS.with_borrow(|feeds| {
         feeds.get(&venue).is_some_and(|feed| {
@@ -95,7 +103,7 @@ pub(crate) fn with_cdf<T>(
         let feed = feeds.get_mut(&venue)?;
         feed.cache.advance(now);
         if let Some(cdf) = feed.cache.curves.get(symbol) {
-            return Some(f(cdf));
+            return cdf.as_ref().map(f);
         }
         if feed.cache.should_request(symbol, now) {
             if let Err(err) = feed.client.request(symbol) {
@@ -180,6 +188,22 @@ mod tests {
         bytes.extend_from_slice(symbol.as_bytes());
         bytes.extend_from_slice(&f64::from(byte).to_le_bytes());
         bytes
+    }
+
+    #[test]
+    fn zero_sample_status_and_later_current_curve_have_distinct_meanings() {
+        let v = TradingVenue::OkexFutures;
+        let now = 100 * PERIOD_US;
+        let mut cache = Cache::default();
+        let name = "BTCUSDT";
+        cache.apply(Frame::NoSamples(name, now), now);
+        assert!(matches!(cache.curves.get(name), Some(None)));
+        let full = frame(name, 100, 1);
+        assert_eq!(cache.apply(decode(&full, v).unwrap(), now), Some(name));
+        cache.apply(Frame::NoSamples(name, now - PERIOD_US), now);
+        assert!(matches!(cache.curves.get(name), Some(Some(_))));
+        cache.apply(Frame::NoSamples(name, now + PERIOD_US), now + PERIOD_US);
+        assert!(matches!(cache.curves.get(name), Some(None)));
     }
 
     #[test]

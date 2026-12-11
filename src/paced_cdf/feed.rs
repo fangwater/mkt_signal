@@ -1,5 +1,5 @@
 use super::market::{next_book_boundary, Market};
-use super::message::{reset_frame, MAX_BYTES, MAX_SYMBOL};
+use super::message::{empty_frame, reset_frame, MAX_BYTES, MAX_SYMBOL};
 use super::{supported, PERIOD_US};
 use crate::spread_pbs::publisher::{DEFAULT_DAT_SERVICE_ROOT, DEFAULT_SPREAD_SERVICE_ROOT};
 use crate::spread_pbs::zmq_forward::decode_bbo_meta;
@@ -15,10 +15,7 @@ use iceoryx2::{
 use mkt_parsers::msg::mkt_msg::{AskBidSpreadMsg, KlineMsg};
 use order_common::TradingVenue;
 use runtime_common::{symbol_util::normalize_symbol_for_internal, time_util::get_timestamp_us};
-use std::{
-    collections::HashMap,
-    time::{Duration, Instant},
-};
+use std::time::{Duration, Instant};
 use trade_signal::Quote;
 
 type Sub<T> = Subscriber<ipc::Service, T, ()>;
@@ -101,9 +98,7 @@ pub fn connect(node: &Node<ipc::Service>, venue: TradingVenue) -> Result<Client>
 struct Output {
     publisher: Pub<[u8]>,
     requests: Sub<[u8; MAX_SYMBOL]>,
-    // Only current-slot encoded curves can answer a warm-start request.
-    cached: HashMap<String, Vec<u8>>,
-    slot: i64,
+    venue: TradingVenue,
 }
 
 impl Output {
@@ -145,19 +140,10 @@ impl Output {
         let output = Self {
             publisher,
             requests,
-            cached: HashMap::new(),
-            slot: 0,
+            venue,
         };
         output.send(&reset_frame(venue))?;
         Ok(output)
-    }
-
-    fn advance(&mut self, now: i64) {
-        let slot = now / PERIOD_US;
-        if self.slot != slot {
-            self.cached.clear();
-            self.slot = slot;
-        }
     }
 
     fn send(&self, bytes: &[u8]) -> Result<()> {
@@ -168,31 +154,12 @@ impl Output {
         Ok(())
     }
 
-    fn close_bar(
-        &mut self,
-        market: &mut Market,
-        venue: TradingVenue,
-        bar: &KlineMsg,
-        now: i64,
-    ) -> Result<()> {
-        self.advance(now);
-        if let Some((symbol, cdf)) = market.observe(bar, now) {
-            let bytes = cdf.encode(venue, &symbol)?;
-            // A failed live delivery must not discard five minutes of history.
-            if let Err(err) = self.send(&bytes) {
-                log::warn!("paced CDF publish {venue:?}/{symbol}: {err:#}");
-            }
-            self.cached.insert(symbol, bytes);
-        }
-        Ok(())
-    }
-
-    fn serve_requests(&mut self, now: i64) -> Result<()> {
-        // Deliver retained Reset (cold) or Curve (warm) when Exec joins an idle feed.
+    fn publish(&mut self, market: &mut Market, now: i64) -> Result<()> {
         if let Err(err) = self.publisher.update_connections() {
             log::debug!("paced CDF connection update will retry: {err:?}");
         }
-        self.advance(now);
+        let slot = now / PERIOD_US;
+        market.schedule_slot(slot);
         for _ in 0..REQUEST_BUFFER {
             let Some(sample) = self.requests.receive()? else {
                 break;
@@ -200,11 +167,24 @@ impl Output {
             let bytes = sample.payload();
             let len = bytes.iter().position(|&x| x == 0).unwrap_or(bytes.len());
             if let Ok(symbol) = std::str::from_utf8(&bytes[..len]) {
-                if let Some(frame) = self.cached.get(symbol) {
-                    if let Err(err) = self.send(frame) {
-                        log::warn!("paced CDF refresh {symbol}: {err:#}");
-                    }
+                if (1..=MAX_SYMBOL).contains(&len) && !symbol.contains(char::is_control) {
+                    market.request(symbol);
                 }
+            }
+        }
+        // Spread a full-market boundary over several input drains. A missing feed never stalls the clock.
+        for _ in 0..32 {
+            let Some(symbol) = market.next_update() else {
+                break;
+            };
+            let bytes = match market.window(&symbol, slot) {
+                Some(cdf) => cdf.encode(self.venue, &symbol)?,
+                None => empty_frame(self.venue, &symbol, slot * PERIOD_US)?,
+            };
+            if let Err(err) = self.send(&bytes) {
+                market.request(&symbol);
+                log::warn!("paced CDF publish {:?}/{symbol}: {err:#}", self.venue);
+                break;
             }
         }
         Ok(())
@@ -273,14 +253,16 @@ fn observe_bbo(market: &mut Market, venue: TradingVenue, bytes: &[u8; 128], seen
     let Ok(meta) = decode_bbo_meta(bytes) else {
         return;
     };
-    let Some(start) = next_book_boundary(meta.event_ts_us) else {
-        return;
-    };
     if meta.symbol.len() + 48 > bytes.len()
         || venue.market_data_venue_for_symbol(meta.symbol) != venue
     {
         return;
     }
+    let symbol = normalize_symbol_for_internal(meta.symbol);
+    market.track(&symbol);
+    let Some(start) = next_book_boundary(meta.event_ts_us) else {
+        return;
+    };
     let quote = Quote {
         ts: meta.event_ts_us,
         bid: AskBidSpreadMsg::get_bid_price(bytes),
@@ -288,12 +270,7 @@ fn observe_bbo(market: &mut Market, venue: TradingVenue, bytes: &[u8; 128], seen
         bid_qty: AskBidSpreadMsg::get_bid_amount(bytes),
         ask_qty: AskBidSpreadMsg::get_ask_amount(bytes),
     };
-    market.observe_quote(
-        &normalize_symbol_for_internal(meta.symbol),
-        quote,
-        seen,
-        start,
-    );
+    market.observe_quote(&symbol, quote, seen, start);
 }
 
 /// Run one independent publisher for a native market, shared by all local Exec accounts.
@@ -317,11 +294,13 @@ pub fn run(venue: TradingVenue) -> Result<()> {
         })?;
         bars.drain(&node, |bytes| {
             if let Ok(bar) = KlineMsg::from_bytes(bytes) {
-                output.close_bar(&mut market, venue, &bar, get_timestamp_us())?;
+                if venue.market_data_venue_for_symbol(&bar.symbol) == venue {
+                    market.observe(&bar, get_timestamp_us());
+                }
             }
             Ok(())
         })?;
-        output.serve_requests(get_timestamp_us())?;
+        output.publish(&mut market, get_timestamp_us())?;
         if node.wait(Duration::from_millis(2)).is_err() {
             return Ok(()); // Drop the single-writer ports on supervisor shutdown.
         }
@@ -382,7 +361,7 @@ mod tests {
         }
         // Creating a subscriber handle alone has not delivered the retained startup frame.
         assert!(!subscribed(venue));
-        out.serve_requests(PERIOD_US).unwrap();
+        out.publish(&mut Market::default(), PERIOD_US).unwrap();
         tokio::select! {
             result = &mut subscriber => panic!("subscriber exited: {result:?}"),
             _ = wait_for_confirmation() => (),
@@ -394,7 +373,9 @@ mod tests {
         assert!(!subscribed(venue)); // Exec still owns both IPC ports
         let mut replacement = Output::new(&node, venue).unwrap();
         assert!(!subscribed(venue)); // old frame does not qualify the new process
-        replacement.serve_requests(PERIOD_US).unwrap();
+        replacement
+            .publish(&mut Market::default(), PERIOD_US)
+            .unwrap();
         tokio::select! {
             result = &mut subscriber => panic!("subscriber exited: {result:?}"),
             _ = wait_for_confirmation() => (),
@@ -436,12 +417,82 @@ mod tests {
             );
             let result = market.observe(&bar, start + PERIOD_US);
             if slot == 99 {
-                let (_, cdf) = result.unwrap();
+                let symbol = result.unwrap();
+                let cdf = market.window(&symbol, slot + 1).unwrap();
                 assert_eq!(
                     cdf.cross_probabilities(order_common::Side::Buy, 0.0, 1.0),
                     (1.0, 1.0)
                 );
             }
+        }
+    }
+
+    #[test]
+    fn empty_and_partial_updates_continue_over_silent_slots() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = isolated_config(&dir);
+        let node = NodeBuilder::new()
+            .config(&cfg)
+            .create::<ipc::Service>()
+            .unwrap();
+        let venue = TradingVenue::BinanceFutures;
+        let mut out = Output::new(&node, venue).unwrap();
+        let client = connect(&node, venue).unwrap();
+        let mut market = Market::default();
+        let symbol = "BTCUSDT";
+        let observation = |slot: i64| {
+            while let Some(packet) = client.updates.receive().unwrap() {
+                match decode(packet.payload(), venue).unwrap() {
+                    Frame::NoSamples(key, end) if key == symbol && end == slot * PERIOD_US => {
+                        return (0, None)
+                    }
+                    Frame::Curve(key, cdf) if key == symbol && cdf.end_us == slot * PERIOD_US => {
+                        return (
+                            cdf.sample_count(),
+                            Some(cdf.cross_probabilities(Side::Buy, 0.0, 1.0).1),
+                        )
+                    }
+                    _ => (),
+                }
+            }
+            panic!("no current symbol frame for slot {slot}");
+        };
+        client.request(symbol).unwrap(); // No input data, including before the first-ever quote.
+        out.publish(&mut market, 80 * PERIOD_US).unwrap();
+        assert_eq!(observation(80), (0, None));
+        for slot in [80, 82] {
+            let start = slot * PERIOD_US;
+            let book = AskBidSpreadMsg::create(symbol.into(), start - 1, 100.0, 1.0, 101.0, 1.0);
+            observe_bbo(&mut market, venue, &packet(&book.to_bytes()), start - 1);
+            let low = if slot == 80 { 99.0 } else { 100.0 };
+            let bar = KlineMsg::create_with_count(
+                symbol.into(),
+                100.0,
+                102.0,
+                low,
+                101.0,
+                1.0,
+                start / 1000,
+                1,
+            );
+            market.observe(&bar, start + PERIOD_US);
+            out.publish(&mut market, start + PERIOD_US).unwrap();
+            if slot == 80 {
+                assert_eq!(observation(81), (1, Some(1.0)));
+            } else {
+                assert_eq!(observation(83), (2, Some(0.5)));
+            }
+        }
+        for slot in 84..=104 {
+            out.publish(&mut market, slot * PERIOD_US).unwrap();
+            let expected = if slot <= 100 {
+                (2, Some(0.5))
+            } else if slot <= 102 {
+                (1, Some(0.0))
+            } else {
+                (0, None)
+            };
+            assert_eq!(observation(slot), expected);
         }
     }
 
@@ -506,15 +557,15 @@ mod tests {
                 })
                 .unwrap();
             bars.drain(&node, |b| {
-                out.close_bar(
-                    &mut market,
-                    bn,
-                    &KlineMsg::from_bytes(b)?,
-                    start + PERIOD_US,
-                )
+                let bar = KlineMsg::from_bytes(b)?;
+                if bn.market_data_venue_for_symbol(&bar.symbol) == bn {
+                    market.observe(&bar, start + PERIOD_US);
+                }
+                Ok(())
             })
             .unwrap();
         }
+        out.publish(&mut market, 100 * PERIOD_US).unwrap();
         let drain = |client: &Client, venue| {
             let mut curves = Vec::new();
             while let Some(s) = client.updates.receive().unwrap() {
@@ -525,13 +576,15 @@ mod tests {
                     ));
                 }
             }
+            curves.sort_by(|a, b| a.0.cmp(&b.0));
             curves
         };
         assert_eq!(
             drain(&live, bn),
             vec![
                 ("BTCUSDT".into(), (1.0, 1.0)),
-                ("ETHUSDT".into(), (0.0, 0.0))
+                ("ETHUSDT".into(), (0.0, 0.0)),
+                ("GAPUSDT".into(), (1.0, 1.0))
             ]
         );
         assert!(drain(&other, okx).is_empty());
@@ -552,24 +605,23 @@ mod tests {
                 start / 1000,
                 1,
             );
-            okx_output
-                .close_bar(&mut swaps, okx, &bar, start + PERIOD_US)
-                .unwrap();
+            swaps.observe(&bar, start + PERIOD_US);
         }
+        okx_output.publish(&mut swaps, 100 * PERIOD_US).unwrap();
         assert_eq!(drain(&other, okx), vec![("BTCUSDT".into(), (0.0, 1.0))]);
         assert!(drain(&live, bn).is_empty());
         let late = connect(&node, bn).unwrap();
-        // Last retained IPC sample is ETH. Request BTC without new books/trades/candles.
+        // A late reader can request BTC without new books/trades/candles.
+        drain(&late, bn);
         late.request("BTCUSDT").unwrap();
-        out.serve_requests(100 * PERIOD_US).unwrap();
-        assert_eq!(
-            drain(&late, bn).last(),
-            Some(&("BTCUSDT".into(), (1.0, 1.0)))
-        );
+        out.publish(&mut market, 100 * PERIOD_US).unwrap();
+        // A late reader can also receive the retained frame for a different symbol.
+        assert!(drain(&late, bn).contains(&("BTCUSDT".into(), (1.0, 1.0))));
         assert_eq!(drain(&live, bn).len(), 1);
         late.request("BTCUSDT").unwrap();
-        out.serve_requests(101 * PERIOD_US).unwrap();
-        assert!(drain(&late, bn).is_empty());
+        out.publish(&mut market, 101 * PERIOD_US).unwrap();
+        assert_eq!(drain(&late, bn).len(), 3);
+        drain(&live, bn);
         drop(out);
         let _restarted = Output::new(&node, bn).unwrap();
         let reset = live.updates.receive().unwrap().unwrap();

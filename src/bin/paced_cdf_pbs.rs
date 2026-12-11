@@ -39,18 +39,28 @@ fn main() -> Result<()> {
                 next_request = Instant::now() + Duration::from_secs(1);
             }
             while let Some(sample) = client.updates.receive()? {
-                if let Frame::Curve(key, curve) = decode(sample.payload(), args.venue)? {
-                    let now = runtime_common::time_util::get_timestamp_us();
-                    if key == symbol && (0..15_000_000).contains(&(now - curve.end_us)) {
+                let now = runtime_common::time_util::get_timestamp_us();
+                match decode(sample.payload(), args.venue)? {
+                    Frame::NoSamples(key, end_us)
+                        if key == symbol && (0..15_000_000).contains(&(now - end_us)) =>
+                    {
+                        println!("{} {key} end_us={end_us} n=0", args.venue.data_pub_slug());
+                        return Ok(());
+                    }
+                    Frame::Curve(key, curve)
+                        if key == symbol && (0..15_000_000).contains(&(now - curve.end_us)) =>
+                    {
                         println!(
-                            "{} {key} end_us={} buy_l1={} sell_l1={}",
+                            "{} {key} end_us={} n={} buy_l1={} sell_l1={}",
                             args.venue.data_pub_slug(),
                             curve.end_us,
+                            curve.sample_count(),
                             curve.cross_probabilities(Side::Buy, 0.0, 1.0).1,
                             curve.cross_probabilities(Side::Sell, 0.0, 1.0).1
                         );
                         return Ok(());
                     }
+                    _ => {}
                 }
             }
             std::thread::sleep(Duration::from_millis(10));

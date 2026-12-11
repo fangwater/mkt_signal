@@ -1,7 +1,7 @@
 use super::message::{strict_edge, CrossingCdf, N};
 use mkt_parsers::msg::mkt_msg::KlineMsg;
 use runtime_common::symbol_util::normalize_symbol_for_internal;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use trade_signal::Quote;
 
 use super::{MAX_QUOTE_AGE_US, PERIOD_US};
@@ -21,51 +21,68 @@ struct CrossSample {
 }
 
 impl RecentBars {
-    fn ready(&self, current: i64) -> bool {
-        self.samples.len() == WINDOW as usize
-            && self
-                .samples
-                .last_key_value()
-                .is_some_and(|(&s, _)| s == current - 1)
-            && self
-                .samples
-                .first_key_value()
-                .is_some_and(|(&s, _)| s == current - WINDOW)
-    }
-
     fn window(&self, current: i64) -> Option<CrossingCdf> {
-        if !self.ready(current) {
-            return None;
-        }
         let mut buy = [0.0; N];
         let mut sell = [0.0; N];
-        for (i, sample) in self.samples.values().enumerate() {
+        let mut count = 0;
+        for (i, (_, sample)) in self.samples.range(current - WINDOW..current).enumerate() {
+            count += 1;
             buy[i] = sample.buy_edge;
             sell[i] = sample.sell_edge;
         }
-        Some(CrossingCdf::from_edges(current * PERIOD_US, buy, sell))
+        (count > 0).then(|| CrossingCdf::from_edges(current * PERIOD_US, count, buy, sell))
     }
 }
 
 #[derive(Default)]
 pub(super) struct Market {
     symbols: HashMap<String, RecentBars>,
-    last_prune: i64,
+    publication_slot: i64,
+    pending: VecDeque<String>,
+    queued: HashSet<String>,
 }
 
 impl Market {
-    fn prune(&mut self, current: i64) {
-        if current - self.last_prune >= WINDOW {
-            self.symbols.retain(|_, b| {
-                b.samples
-                    .last_key_value()
-                    .is_some_and(|(&s, _)| s >= current - WINDOW)
-                    || b.opening_books
-                        .last_key_value()
-                        .is_some_and(|(&s, _)| s >= current - WINDOW)
-            });
-            self.last_prune = current;
+    pub(super) fn schedule_slot(&mut self, slot: i64) {
+        if self.publication_slot != slot {
+            self.publication_slot = slot;
+            self.pending = self.symbols.keys().cloned().collect();
+            self.queued = self.symbols.keys().cloned().collect();
         }
+    }
+
+    pub(super) fn request(&mut self, symbol: &str) {
+        self.track(symbol);
+        if self.symbols.contains_key(symbol) {
+            self.queue(symbol);
+        }
+    }
+
+    fn queue(&mut self, symbol: &str) {
+        if !self.queued.contains(symbol) {
+            self.queued.insert(symbol.to_owned());
+            self.pending.push_back(symbol.to_owned());
+        }
+    }
+
+    pub(super) fn next_update(&mut self) -> Option<String> {
+        let symbol = self.pending.pop_front()?;
+        self.queued.remove(&symbol);
+        Some(symbol)
+    }
+
+    pub(super) fn track(&mut self, symbol: &str) {
+        if (1..=super::message::MAX_SYMBOL).contains(&symbol.len())
+            && !self.symbols.contains_key(symbol)
+        {
+            self.symbols
+                .insert(symbol.to_owned(), RecentBars::default());
+            self.queue(symbol);
+        }
+    }
+
+    pub(super) fn window(&self, symbol: &str, current: i64) -> Option<CrossingCdf> {
+        self.symbols.get(symbol)?.window(current)
     }
 
     pub(super) fn observe_quote(&mut self, symbol: &str, quote: Quote, seen_us: i64, start: i64) {
@@ -74,11 +91,9 @@ impl Market {
         if !(current - WINDOW..=current + 1).contains(&slot) {
             return;
         }
-        self.prune(current);
-        let bars = if let Some(bars) = self.symbols.get_mut(symbol) {
-            bars
-        } else {
-            self.symbols.entry(symbol.to_owned()).or_default()
+        self.track(symbol);
+        let Some(bars) = self.symbols.get_mut(symbol) else {
+            return;
         };
         if bars.samples.contains_key(&slot) {
             return;
@@ -95,7 +110,7 @@ impl Market {
         }
     }
 
-    pub(super) fn observe(&mut self, bar: &KlineMsg, now_us: i64) -> Option<(String, CrossingCdf)> {
+    pub(super) fn observe(&mut self, bar: &KlineMsg, now_us: i64) -> Option<String> {
         let period_ms = PERIOD_US / 1000;
         let current = now_us / PERIOD_US;
         let slot = bar.timestamp / period_ms;
@@ -110,11 +125,11 @@ impl Market {
         {
             return None;
         }
-        self.prune(current);
         let symbol = normalize_symbol_for_internal(&bar.symbol);
         if !(1..=super::message::MAX_SYMBOL).contains(&symbol.len()) {
             return None;
         }
+        self.track(&symbol);
         let bars = self.symbols.get_mut(&symbol)?;
         let book = bars.opening_books.remove(&slot)?;
         let (bid, ask) = (book.bid, book.ask);
@@ -137,7 +152,8 @@ impl Market {
                 sell_edge: strict_edge(ask, bar.high_price - ask),
             },
         );
-        Some((symbol, bars.window(current)?))
+        self.queue(&symbol);
+        Some(symbol)
     }
 }
 
@@ -217,7 +233,13 @@ mod tests {
         assert_eq!(bars.cross_probabilities(Side::Buy, 0.0, 0.01), (0.55, 0.55));
         // Duplicate candle cannot change a counted sample. Next closure evicts the oldest one.
         market.observe(&wire_bar(99, 1.0, 1000.0), 100 * PERIOD_US);
-        assert!(!market.symbols["BTCUSDT"].ready(101));
+        assert_eq!(
+            market.symbols["BTCUSDT"]
+                .window(101)
+                .unwrap()
+                .sample_count(),
+            19
+        );
         record(&mut market, 100, 100.0, 101.0, 100.0, 101.0);
         let bars = market.symbols["BTCUSDT"].window(101).unwrap();
         assert_eq!(bars.cross_probabilities(Side::Buy, 3.0, 0.01), (0.15, 0.50));
@@ -244,14 +266,14 @@ mod tests {
         market.observe_quote(key, book(90.0, 91.0, start - 2), start + 200_000, start);
         market.observe(&wire_bar(slot, 98.0, 103.0), start + PERIOD_US);
         assert!(market.symbols[key].samples.is_empty());
-        // Candle with an absent book in the middle prevents a 20-slot window.
+        // A missing opening book removes just that slot from the denominator.
         for i in 81..=100 {
             if i != 90 {
                 record(&mut market, i, 100.0, 101.0, 99.0, 102.0);
             }
         }
         market.observe(&wire_bar(90, 98.0, 103.0), 101 * PERIOD_US);
-        assert!(!market.symbols[key].ready(101));
+        assert_eq!(market.symbols[key].window(101).unwrap().sample_count(), 19);
     }
 
     #[test]
