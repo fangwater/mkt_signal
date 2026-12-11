@@ -41,7 +41,7 @@ Exec 对每个原生合约市场独立检查 CDF 订阅。收到该市场当前�
 
 ### 最近五分钟的严格穿价率
 
-取同市场同币最近连续 20 根已收盘 15 秒成交 K 线，每根等权配对独立 CDF 发布进程在该段开始前最后看到的买一 Bᵢ、卖一 Aᵢ。历史样本只用段内最低成交价 Lᵢ、最高成交价 Hᵢ 和段首盘口。CDF 发布器从同市场 BBO 通道读到报价时记录可见时间，只接受段首前已可见、双边价格及挂量有效、行情时间不晚于可见时间且距段首至多 1 秒的盘口。最后一条若失效就剔除该段。恰在段首或之后才收到的盘口不能回填。20 段随时间滚动，同一市场和币的所有 Exec 订阅者使用同一份样本。
+取同市场同币最近连续 20 根已收盘 15 秒成交 K 线。对起点为 T 的线，按交易所行情事件时间在 [T−1 秒，T) 取时间戳最大的盘口，配对其买一 Bᵢ、卖一 Aᵢ 与 [T，T+15 秒) 的最低成交价 Lᵢ、最高成交价 Hᵢ。相同事件时间按行情到达顺序取最后一条。双边价格与挂量须有效，最后一条失效则该段缺样。CDF 收到已收盘的 K 线时使用届时已经读到的盘口；允许段首之后到达的段首前事件，已生成的样本保持不可变。盘口与成交来自同一市场。实盘决策从实际收到已发布曲线时开始，回测也应遵守该可用时间。
 
 令 τ 为当前交易所 tick，k 为旧单相对当前同侧 L1 向外相差的整数 tick 数。按同一 tick 价距 kτ 将旧报价放回每段的段首盘口。对任何 k≥0，
 
@@ -134,7 +134,7 @@ Exec 对每个原生合约市场独立检查 CDF 订阅。收到该市场当前�
 
 el01 部署 Binance U 本位合约（`binance-futures`）和 OKX 合约（`okex-futures`），每个市场一份。OKX 的现有盘口进程提供 SBE `bbo-tbt`。本机的 SBE 成交订阅返回 64003（实盘 `trades` 要求 VIP4），因此独立 K 线采集器设置 `SPREAD_PBS_OKX_KLINE_TRANSPORT=json`，订阅公开 `trades`。常规成交帧按原始字节解码，其他字段布局走 JSON 兼容解析。两条路径均按成交标识去重，用成交时间与价格聚合 15 秒高低价。CDF 从本机 IPC 读取段首盘口与成交 K 线。验收应订阅当前时间槽的实际曲线；仅收到 K 线或启动复位帧时，连续 20 段可能尚未满足。
 
-每个原生合约市场运行一份 `paced_cdf_pbs`，同机各个 Exec 账户共享。它读取 `spread_pbs/<盘口市场>/ask_bid_spread` 和 `dat_pbs/<合约市场>/kline_15s`，在本进程的接收时刻配对段首盘口。Binance USDⓈ-M 与 COIN-M 共用 `binance-futures` 盘口通道，按原生合约过滤，各用自己的 K 线和 CDF 通道。OKX 合约使用 `okex-futures`。统一账户的现货路由照常工作。
+每个原生合约市场运行一份 `paced_cdf_pbs`，同机各个 Exec 账户共享。它读取 `spread_pbs/<盘口市场>/ask_bid_spread` 和 `dat_pbs/<合约市场>/kline_15s`，按交易所事件时间配对段首盘口。Binance USDⓈ-M 与 COIN-M 共用 `binance-futures` 盘口通道，按原生合约过滤，各用自己的 K 线和 CDF 通道。OKX 合约使用 `okex-futures`。统一账户的现货路由照常工作。
 
 在成交行情进程启用 `SPREAD_PBS_ENABLE_KLINE=true` 与 `SPREAD_PBS_KLINE_SECONDS=15`，提供同市场 BBO。market 与 bookticker 可分进程。部署脚本将独立二进制和管理脚本放入各自的合约行情目录，例如 `~/spread_pbs/okex-futures/`。在该目录运行 `./scripts/paced_cdf_pbs.sh start`，停止使用 `./scripts/paced_cdf_pbs.sh stop`。二进制入口为 `paced_cdf_pbs --venue okex-futures`，可选 `--core` 或环境变量 `PACED_CDF_CORE`。Exec 启动时自动连接同市场的 CDF 服务。
 

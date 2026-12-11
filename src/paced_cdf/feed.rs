@@ -270,10 +270,10 @@ impl Input {
 }
 
 fn observe_bbo(market: &mut Market, venue: TradingVenue, bytes: &[u8; 128], seen: i64) {
-    let Some(start) = next_book_boundary(seen) else {
+    let Ok(meta) = decode_bbo_meta(bytes) else {
         return;
     };
-    let Ok(meta) = decode_bbo_meta(bytes) else {
+    let Some(start) = next_book_boundary(meta.event_ts_us) else {
         return;
     };
     if meta.symbol.len() + 48 > bytes.len()
@@ -400,6 +400,47 @@ mod tests {
         assert!(subscribed(venue));
         drop(subscriber);
         assert!(!subscribed(venue));
+    }
+
+    #[test]
+    fn delayed_and_clock_leading_books_use_venue_time_for_the_open() {
+        let venue = TradingVenue::BinanceFutures;
+        let name = "BTCUSDT";
+        let mut market = Market::default();
+        for slot in 80..100 {
+            let start = slot * PERIOD_US;
+            let received = if slot % 2 == 0 {
+                start - 20_000
+            } else {
+                start + 700_000
+            };
+            for (event, seen, bid) in [
+                (start - 1, received, 100.0),
+                (start - 2, start + 800_000, 95.0), // older event arrives second
+                (start, start + 800_001, 90.0),     // belongs to the new interval
+            ] {
+                let quote = AskBidSpreadMsg::create(name.into(), event, bid, 1.0, bid + 1.0, 1.0);
+                observe_bbo(&mut market, venue, &packet(&quote.to_bytes()), seen);
+            }
+            let bar = KlineMsg::create_with_count(
+                name.into(),
+                100.0,
+                101.0,
+                99.5,
+                100.0,
+                1.0,
+                start / 1000,
+                1,
+            );
+            let result = market.observe(&bar, start + PERIOD_US);
+            if slot == 99 {
+                let (_, cdf) = result.unwrap();
+                assert_eq!(
+                    cdf.cross_probabilities(order_common::Side::Buy, 0.0, 1.0),
+                    (1.0, 1.0)
+                );
+            }
+        }
     }
 
     // Use the production input reader and both binary output ports on isolated shared memory.

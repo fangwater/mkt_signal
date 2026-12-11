@@ -11,7 +11,7 @@ const WINDOW: i64 = N as i64;
 struct RecentBars {
     // Immutable completed samples, and the opening books waiting for their candle.
     samples: BTreeMap<i64, CrossSample>,
-    opening_books: BTreeMap<i64, (f64, f64)>,
+    opening_books: BTreeMap<i64, Quote>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -70,33 +70,28 @@ impl Market {
 
     pub(super) fn observe_quote(&mut self, symbol: &str, quote: Quote, seen_us: i64, start: i64) {
         let slot = start / PERIOD_US;
-        self.prune(seen_us / PERIOD_US);
-        let valid = quote.ts >= start - MAX_QUOTE_AGE_US
-            && quote.ts <= seen_us
-            && quote.bid.is_finite()
-            && quote.ask.is_finite()
-            && quote.ask > quote.bid
-            && quote.bid > 0.0
-            && quote.bid_qty.is_finite()
-            && quote.ask_qty.is_finite()
-            && quote.bid_qty > 0.0
-            && quote.ask_qty > 0.0;
-        if !valid {
-            if let Some(bars) = self.symbols.get_mut(symbol) {
-                bars.opening_books.remove(&slot);
-            }
+        let current = seen_us / PERIOD_US;
+        if !(current - WINDOW..=current + 1).contains(&slot) {
             return;
         }
+        self.prune(current);
         let bars = if let Some(bars) = self.symbols.get_mut(symbol) {
             bars
         } else {
             self.symbols.entry(symbol.to_owned()).or_default()
         };
-        if let Some(book) = bars.opening_books.get_mut(&slot) {
-            *book = (quote.bid, quote.ask);
+        if bars.samples.contains_key(&slot) {
+            return;
+        }
+        if let Some(last) = bars.opening_books.get_mut(&slot) {
+            // At equal venue timestamps retain feed order. A later invalid
+            // quote also wins; never resurrect an older, valid book.
+            if quote.ts >= last.ts {
+                *last = quote;
+            }
         } else {
-            bars.opening_books.retain(|s, _| *s >= slot - WINDOW - 1);
-            bars.opening_books.insert(slot, (quote.bid, quote.ask));
+            bars.opening_books.retain(|s, _| *s >= current - WINDOW);
+            bars.opening_books.insert(slot, quote);
         }
     }
 
@@ -121,7 +116,19 @@ impl Market {
             return None;
         }
         let bars = self.symbols.get_mut(&symbol)?;
-        let (bid, ask) = bars.opening_books.remove(&slot)?;
+        let book = bars.opening_books.remove(&slot)?;
+        let (bid, ask) = (book.bid, book.ask);
+        if !(bid > 0.0
+            && bid.is_finite()
+            && ask > bid
+            && ask.is_finite()
+            && book.bid_qty > 0.0
+            && book.bid_qty.is_finite()
+            && book.ask_qty > 0.0
+            && book.ask_qty.is_finite())
+        {
+            return None;
+        }
         bars.samples.retain(|s, _| *s >= current - WINDOW);
         bars.samples.insert(
             slot,
@@ -134,10 +141,13 @@ impl Market {
     }
 }
 
-pub(super) fn next_book_boundary(seen_us: i64) -> Option<i64> {
-    // A quote observed at the boundary cannot be used for the window starting there.
-    let until = PERIOD_US - seen_us.rem_euclid(PERIOD_US);
-    (until <= MAX_QUOTE_AGE_US).then(|| seen_us + until)
+pub(super) fn next_book_boundary(event_us: i64) -> Option<i64> {
+    // The opening quote is strictly before the boundary on the venue clock.
+    let until = PERIOD_US - event_us.rem_euclid(PERIOD_US);
+    if event_us <= 0 || until > MAX_QUOTE_AGE_US {
+        return None;
+    }
+    event_us.checked_add(until)
 }
 
 #[cfg(test)]
@@ -214,7 +224,7 @@ mod tests {
     }
 
     #[test]
-    fn latest_visible_quote_at_a_boundary_can_invalidate_but_never_backfill() {
+    fn last_event_before_open_wins_regardless_of_transport_order() {
         let mut market = Market::default();
         let slot = 80;
         let start = slot * PERIOD_US;
@@ -223,20 +233,15 @@ mod tests {
         assert_eq!(next_book_boundary(start), None);
         assert_eq!(next_book_boundary(start + 1), None);
         let key = "BTCUSDT";
-        let seen = start - 10;
-        market.observe_quote(key, book(100.0, 101.0, seen), seen, start);
-        for q in [
-            book(0.0, 101.0, seen),
-            book(100.0, 101.0, start - MAX_QUOTE_AGE_US - 1),
-            book(100.0, 101.0, start + 1),
-        ] {
-            market.observe_quote(key, q, seen + 1, start);
-            assert!(!market.symbols[key].opening_books.contains_key(&slot));
-            market.observe_quote(key, book(102.0, 103.0, seen + 2), seen + 2, start);
-        }
-        let mut no_liquidity = book(102.0, 103.0, seen + 3);
-        no_liquidity.ask_qty = 0.0;
-        market.observe_quote(key, no_liquidity, seen + 3, start);
+        // Exchange clock leads local receipt, then an older event arrives after open.
+        market.observe_quote(key, book(105.0, 106.0, start - 1), start - 50_000, start);
+        market.observe_quote(key, book(95.0, 96.0, start - 2), start + 100_000, start);
+        assert_eq!(market.symbols[key].opening_books[&slot].bid, 105.0);
+        // A tie uses arrival order, including an invalid book.
+        let mut invalid = book(104.0, 105.0, start - 1);
+        invalid.ask_qty = 0.0;
+        market.observe_quote(key, invalid, start + 150_000, start);
+        market.observe_quote(key, book(90.0, 91.0, start - 2), start + 200_000, start);
         market.observe(&wire_bar(slot, 98.0, 103.0), start + PERIOD_US);
         assert!(market.symbols[key].samples.is_empty());
         // Candle with an absent book in the middle prevents a 20-slot window.
