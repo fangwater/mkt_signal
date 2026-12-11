@@ -468,6 +468,10 @@ enum BatchPhase {
     CancellingForRequote,
     CancellingForTarget,
     ReadyToSubmit,
+    PacedPostOnlyRetry {
+        rejected_id: i64,
+        rejected_at_us: i64,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -520,7 +524,7 @@ fn estimate_active_batch_completion_ts_us(
             );
             now_ts_us.saturating_add(later_maker_attempts.saturating_mul(timeout_us))
         }
-        BatchPhase::ReadyToSubmit => {
+        BatchPhase::ReadyToSubmit | BatchPhase::PacedPostOnlyRetry { .. } => {
             let maker_attempts = i64::from(
                 config
                     .max_maker_requotes
@@ -2883,7 +2887,7 @@ impl BatchExecStrategy {
                 now_ts.saturating_add(i64::from(self.config.maker_timeout_ms) * 1_000)
             };
         }
-        if !retry_post_only {
+        if !retry_post_only && !matches!(batch.phase, BatchPhase::PacedPostOnlyRetry { .. }) {
             self.next_batch_at_us = now_ts
                 .saturating_add(i64::from(self.config.batch_interval_ms).saturating_mul(1_000));
         }
@@ -3028,6 +3032,17 @@ impl BatchExecStrategy {
                 );
                 continue;
             }
+            if let Some(BatchPhase::PacedPostOnlyRetry {
+                rejected_id,
+                rejected_at_us,
+            }) = self.batches.get(&batch_seq).map(|batch| batch.phase)
+            {
+                info!(
+                    "BatchExecStrategy: paced post-only resubmitted strategy_id={} symbol={} batch={} rejected_id={} new_id={} qty_base={} price={} retry_us={}",
+                    self.strategy_id, self.symbol, batch_seq, rejected_id, client_order_id,
+                    plan.qty_base, plan.price, now_ts.saturating_sub(rejected_at_us)
+                );
+            }
             self.schedule_order_query_watchdog(
                 client_order_id,
                 PendingOrderQueryReason::OrderWatchdog,
@@ -3042,7 +3057,9 @@ impl BatchExecStrategy {
         };
         batch.child_order_ids.extend(sent_ids);
         if batch.child_order_ids.is_empty() {
-            batch.phase = BatchPhase::ReadyToSubmit;
+            if !matches!(batch.phase, BatchPhase::PacedPostOnlyRetry { .. }) {
+                batch.phase = BatchPhase::ReadyToSubmit;
+            }
             return;
         }
         batch.phase = BatchPhase::Live;
@@ -3414,7 +3431,10 @@ impl BatchExecStrategy {
                 batch.phase = BatchPhase::CancellingForRequote;
                 cancel_siblings_for_requote = !batch.child_order_ids.is_empty();
             }
-            if batch.child_order_ids.is_empty() && !has_orphaned_sibling {
+            if batch.child_order_ids.is_empty()
+                && !has_orphaned_sibling
+                && !matches!(batch.phase, BatchPhase::PacedPostOnlyRetry { .. })
+            {
                 if self.config.algorithm == ExecAlgorithm::PacedTwap
                     || batch.phase == BatchPhase::CancellingForTarget
                     || batch.remaining_base_qty <= QTY_EPS
@@ -3736,17 +3756,20 @@ impl HedgeOrderReconcileCommon for BatchExecStrategy {
                 code_desc
             );
         }
+        let paced = self.config.algorithm == ExecAlgorithm::PacedTwap;
+        let paced_retry = paced
+            && retry_post_only_immediately
+            && self.mark_paced_post_only_retry(client_order_id, get_timestamp_us());
         if let Some(meta) = self.child_orders.get(&client_order_id) {
             if let Some(batch) = self.batches.get_mut(&meta.batch_seq) {
-                if retry_post_only_immediately {
-                    if batch.phase == BatchPhase::Live
-                        && meta.order_base_qty - meta.accounted_fill_base_qty > QTY_EPS
-                    {
-                        self.post_only_retry_levels
-                            .insert((meta.batch_seq, meta.level_index));
-                    }
-                } else {
+                if !retry_post_only_immediately {
                     batch.saw_open_reject = true;
+                } else if !paced
+                    && batch.phase == BatchPhase::Live
+                    && meta.order_base_qty - meta.accounted_fill_base_qty > QTY_EPS
+                {
+                    self.post_only_retry_levels
+                        .insert((meta.batch_seq, meta.level_index));
                 }
             }
         }
@@ -3768,7 +3791,7 @@ impl HedgeOrderReconcileCommon for BatchExecStrategy {
             self.next_batch_at_us = i64::MAX;
             self.completion_reason = Some(BatchExecCompletionReason::BorrowUnavailable);
             warn!("BatchExecStrategy: strategy_id={} symbol={} target execution stopped: borrow_unavailable generation={:?}", self.strategy_id, self.symbol, self.borrow_unavailable_generation);
-        } else if retry_post_only_immediately {
+        } else if retry_post_only_immediately && (!paced || paced_retry) {
             self.next_batch_at_us = get_timestamp_us();
             debug!(
                 "BatchExecStrategy: strategy_id={} symbol={} post-only rejection released for immediate retry order_id={}",
@@ -3779,7 +3802,7 @@ impl HedgeOrderReconcileCommon for BatchExecStrategy {
             let _ = manager.borrow_mut().remove(client_order_id);
         }
         if retry_post_only_immediately
-            && !self.post_only_retry_levels.is_empty()
+            && (paced_retry || !self.post_only_retry_levels.is_empty())
             && self.active_target.is_some()
         {
             // Use the normal submission gates; if blocked, the next clock tick
@@ -5325,6 +5348,106 @@ mod tests {
             effective_single_order_usdt: None,
         });
         strategy
+    }
+
+    fn live_paced_maker(now: i64) -> BatchExecStrategy {
+        let mut s = borrowing_reject_strategy();
+        s.config.algorithm = ExecAlgorithm::PacedTwap;
+        s.active_target.as_mut().unwrap().generation_time = now;
+        s.batches.get_mut(&1).unwrap().target_generation = now;
+        s.next_batch_at_us = now + 10_000_000;
+        s
+    }
+
+    fn reject_paced_child(s: &mut BatchExecStrategy, error: i32) {
+        let reply = TradeEngineResponseMessage::new(
+            400,
+            TradeRequestType::BinanceWsNewUMOrder as u32,
+            Exchange::Binance as u32,
+            101,
+            error,
+        );
+        s.handle_hedge_open_failed(&reply, "open rejected", 101);
+    }
+
+    #[test]
+    fn paced_post_only_retry_preserves_only_rejected_remainder_across_quota_wait() {
+        let now = get_timestamp_us();
+        let mut s = live_paced_maker(now);
+        // Account position includes the 0.25 already filled. A reduce-only
+        // constraint had shortened this child from the original batch quantity.
+        s.child_orders.get_mut(&101).unwrap().order_base_qty = 0.875;
+        OrderRateLimiter::record(OrderRateBucket::Exec, 101, now);
+        assert!(s.check_order_rate(now, 590, 1));
+        reject_paced_child(&mut s, -5022);
+        let phase = s.batches[&1].phase;
+        assert!(matches!(
+            phase,
+            BatchPhase::PacedPostOnlyRetry {
+                rejected_id: 101,
+                ..
+            }
+        ));
+        assert!(s.batches[&1].child_order_ids.is_empty() && s.child_orders.is_empty());
+        assert!(s.next_batch_at_us <= get_timestamp_us());
+        assert_eq!(s.committed_batch_signed_qty(), 0.625);
+        assert_eq!(s.paced_retry_lots(1, Side::Buy, 1750, 0.001), 625);
+        // A duplicate response cannot revive the child, count a new release or
+        // reset its retry time. No more than the current target is resubmitted.
+        reject_paced_child(&mut s, -5022);
+        assert_eq!(s.batches[&1].phase, phase);
+        let mut other = s.batches[&1].clone();
+        other.phase = BatchPhase::CancellingForRequote;
+        other.remaining_base_qty = 1.25;
+        s.batches.insert(2, other);
+        assert_eq!(s.paced_retry_lots(1, Side::Buy, 1750, 0.001), 500);
+        assert_eq!(s.paced_retry_lots(1, Side::Sell, 1750, 0.001), 0);
+        assert!(s.check_order_rate(now + 9_999_999, 590, 1));
+        assert!(!s.check_order_rate(now + 10_000_000, 590, 1));
+        assert_eq!(s.batches[&1].phase, phase);
+        s.begin_cancel_batch(1, BatchPhase::CancellingForTarget);
+        assert!(!s.batches.contains_key(&1));
+    }
+
+    #[test]
+    fn paced_post_only_retry_expires_without_cancel_and_ignores_retired_makers() {
+        let now = get_timestamp_us();
+        let mut s = live_paced_maker(now);
+        reject_paced_child(&mut s, -5022);
+        assert!(s.has_execution_in_flight());
+        s.drain_paced_makers(s.paced_deadline().unwrap());
+        assert!(!s.has_execution_in_flight());
+        for reason in [
+            "deadline",
+            "target",
+            "config",
+            "cdf_cancel",
+            "cancel_requested",
+            "taker",
+            "other_error",
+        ] {
+            let mut s = live_paced_maker(now);
+            match reason {
+                "deadline" => s.active_target.as_mut().unwrap().generation_time = now - 300_000_000,
+                "target" => s.batches.get_mut(&1).unwrap().target_generation -= 1,
+                "config" => s.config_transition_in_progress = true,
+                "cdf_cancel" => {
+                    s.batches.get_mut(&1).unwrap().phase = BatchPhase::CancellingForRequote
+                }
+                "cancel_requested" => s.child_orders.get_mut(&101).unwrap().cancel_requested = true,
+                "taker" => s.batches.get_mut(&1).unwrap().use_taker = true,
+                _ => {}
+            }
+            reject_paced_child(
+                &mut s,
+                if reason == "other_error" {
+                    -2019
+                } else {
+                    -5022
+                },
+            );
+            assert!(!s.has_execution_in_flight(), "{reason}");
+        }
     }
 
     #[test]

@@ -314,6 +314,24 @@ impl BatchExecStrategy {
         let minimum = (min_qty / lot).round().max(1.0) as i64;
         let maximum = floor_lots(cap_usdt(&self.symbol) / sizing, lot);
         let remaining = floor_lots(delta.abs(), lot);
+        // This slice already consumed a release slot. Retry it before granting
+        // another, even if its previous send was within the current slot.
+        if !taking {
+            if let Some(seq) = self.batches.iter().find_map(|(&seq, b)| {
+                matches!(b.phase, BatchPhase::PacedPostOnlyRetry { .. }).then_some(seq)
+            }) {
+                let lots = self
+                    .paced_retry_lots(seq, side, remaining, lot)
+                    .min(maximum);
+                if lots < minimum {
+                    self.batches.remove(&seq);
+                } else {
+                    self.batches.get_mut(&seq).unwrap().remaining_base_qty = lots as f64 * lot;
+                    self.submit_batch(seq, now);
+                }
+                return;
+            }
+        }
         if remaining < minimum {
             if self.batches.is_empty() {
                 self.record_exchange_minimum();
@@ -376,6 +394,61 @@ impl BatchExecStrategy {
                 }
             }
         }
+    }
+
+    /// A confirmed post-only reject never rested. Preserve the original release
+    /// until it can be posted again or its parent is retired.
+    pub(super) fn mark_paced_post_only_retry(&mut self, rejected_id: i64, now: i64) -> bool {
+        if self.pending_target.is_some()
+            || self.config_transition_in_progress
+            || self.paced_deadline().is_none_or(|end| now >= end)
+        {
+            return false;
+        }
+        let Some(meta) = self.child_orders.get(&rejected_id) else {
+            return false;
+        };
+        let Some(batch) = self.batches.get_mut(&meta.batch_seq) else {
+            return false;
+        };
+        let unfilled =
+            (meta.order_base_qty - meta.accounted_fill_base_qty).min(batch.remaining_base_qty);
+        if meta.cancel_requested
+            || batch.use_taker
+            || batch.phase != BatchPhase::Live
+            || batch.child_order_ids.len() != 1
+            || unfilled <= QTY_EPS
+            || self
+                .active_target
+                .as_ref()
+                .is_none_or(|t| t.generation_time != batch.target_generation)
+        {
+            return false;
+        }
+        batch.remaining_base_qty = unfilled;
+        batch
+            .remaining_qty_by_level
+            .insert(meta.level_index, unfilled);
+        batch.phase = BatchPhase::PacedPostOnlyRetry {
+            rejected_id,
+            rejected_at_us: now,
+        };
+        true
+    }
+
+    pub(super) fn paced_retry_lots(&self, seq: u64, side: Side, remaining: i64, lot: f64) -> i64 {
+        let batch = &self.batches[&seq];
+        if batch.side != side {
+            return 0;
+        }
+        let reserved_elsewhere: f64 = self
+            .batches
+            .iter()
+            .filter(|(id, b)| **id != seq && b.side == side)
+            .map(|(_, b)| b.remaining_base_qty)
+            .sum();
+        let free = remaining - (reserved_elsewhere / lot).round() as i64;
+        floor_lots(batch.remaining_base_qty, lot).min(free.max(0))
     }
 
     fn send_paced_batch(&mut self, now: i64, side: Side, quantity: f64, taking: bool) {
