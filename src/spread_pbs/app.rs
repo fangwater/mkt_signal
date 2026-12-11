@@ -882,8 +882,8 @@ impl SpreadPbsApp {
                 .transpose()?;
             let publisher = TradeOutputs::new(
                 &self.publishers,
-                venue_slug,
-                publish_roots.dat_root(),
+                venue,
+                &publish_roots,
                 enable_trade,
                 period,
                 get_timestamp_us(),
@@ -4292,12 +4292,13 @@ mod tests {
 
     #[tokio::test]
     async fn kline_outputs_deduplicate_trade_frames_and_keep_raw_optional() {
+        let directory = tempfile::tempdir().unwrap();
         tokio::task::LocalSet::new()
-            .run_until(check_kline_ipc())
+            .run_until(check_kline_ipc(directory.path()))
             .await;
     }
 
-    async fn check_kline_ipc() {
+    async fn check_kline_ipc(directory: &std::path::Path) {
         use crate::spread_pbs::binance::BinanceAdapter;
         use iceoryx2::prelude::{ipc, NodeBuilder, SemanticString, ServiceName};
         use mkt_parsers::msg::mkt_msg::KlineMsg;
@@ -4320,23 +4321,14 @@ mod tests {
                 true,
             ),
         ] {
-            let directory = tempfile::tempdir().unwrap();
             let mut config = iceoryx2::config::Config::default();
             config.global.set_root_path(
-                &iceoryx2::prelude::Path::new(directory.path().as_os_str().as_encoded_bytes())
-                    .unwrap(),
+                &iceoryx2::prelude::Path::new(directory.as_os_str().as_encoded_bytes()).unwrap(),
             );
             let pool = SpreadPbsPublisherPool::with_test_config(config.clone());
             let root = SpreadPbsPublishRoots::test();
-            let outputs = TradeOutputs::new(
-                &pool,
-                venue.data_pub_slug(),
-                root.dat_root(),
-                raw_enabled,
-                Some(period),
-                0,
-            )
-            .unwrap();
+            let outputs =
+                TradeOutputs::new(&pool, venue, &root, raw_enabled, Some(period), 0).unwrap();
             let node = NodeBuilder::new()
                 .config(&config)
                 .create::<ipc::Service>()
@@ -4433,7 +4425,15 @@ mod tests {
         );
         let pool = SpreadPbsPublisherPool::with_test_config(config);
         let bbo = Rc::new(pool.bbo_for("binance-futures", &root).unwrap());
-        let trade = TradeOutputs::new(&pool, "binance-futures", &root, true, None, 0).unwrap();
+        let trade = TradeOutputs::new(
+            &pool,
+            TradingVenue::BinanceFutures,
+            &SpreadPbsPublishRoots::new(&root, &root).unwrap(),
+            true,
+            None,
+            0,
+        )
+        .unwrap();
         let depth = Rc::new(pool.incremental_for("binance-futures", &root).unwrap());
         let adapter: Rc<dyn VenueAdapter> =
             Rc::new(BinanceAdapter::new(TradingVenue::BinanceFutures));

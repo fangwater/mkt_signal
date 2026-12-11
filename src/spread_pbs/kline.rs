@@ -9,7 +9,11 @@ use mkt_parsers::msg::mkt_msg::KlineMsg;
 use runtime_common::time_util::get_timestamp_us;
 
 use super::adapter::RawTradeFrame;
-use super::publisher::{SpreadKlinePublisher, SpreadPbsPublisherPool, SpreadTradePublisher};
+use super::paced_window::WindowFeed;
+use super::publisher::{
+    SpreadKlinePublisher, SpreadPbsPublishRoots, SpreadPbsPublisherPool, SpreadTradePublisher,
+};
+use order_common::TradingVenue;
 
 const SECOND_US: i64 = 1_000_000;
 const CLOSE_GRACE_US: i64 = SECOND_US;
@@ -181,24 +185,25 @@ impl Candles {
 
 pub(super) struct TradeOutputs {
     raw: Option<SpreadTradePublisher>,
+    window: Option<RefCell<WindowFeed>>,
     kline: Option<(SpreadKlinePublisher, RefCell<Candles>)>,
 }
 
 impl TradeOutputs {
     pub(super) fn new(
         pool: &SpreadPbsPublisherPool,
-        venue: &str,
-        root: &str,
+        venue: TradingVenue,
+        roots: &SpreadPbsPublishRoots,
         publish_raw: bool,
         period: Option<Period>,
         now_us: i64,
     ) -> Result<Rc<Self>> {
         let raw = publish_raw
-            .then(|| pool.trade_for(venue, root))
+            .then(|| pool.trade_for(venue.data_pub_slug(), roots.dat_root()))
             .transpose()?;
         let kline = period
             .map(|period| {
-                pool.kline_for(venue, root, period)
+                pool.kline_for(venue.data_pub_slug(), roots.dat_root(), period)
                     .map(|publisher| (publisher, RefCell::new(Candles::new(period, now_us))))
             })
             .transpose()?;
@@ -206,7 +211,16 @@ impl TradeOutputs {
             raw.is_some() || kline.is_some(),
             "trade stream requires an output"
         );
-        let out = Rc::new(Self { raw, kline });
+        let window = if matches!(period, Some(Period::S15)) {
+            Some(RefCell::new(WindowFeed::new(
+                pool.window_node()?,
+                venue,
+                roots,
+            )?))
+        } else {
+            None
+        };
+        let out = Rc::new(Self { raw, kline, window });
         if out.kline.is_some() {
             let weak = Rc::downgrade(&out);
             tokio::task::spawn_local(async move {
@@ -228,8 +242,16 @@ impl TradeOutputs {
 
     fn flush_closed(&self, now_us: i64) -> Result<()> {
         if let Some((publisher, bars)) = &self.kline {
-            bars.borrow_mut()
-                .flush(now_us, |bar| publisher.publish(bar))?;
+            bars.borrow_mut().flush(now_us, |bar| {
+                publisher.publish(bar)?;
+                if let Some(feed) = &self.window {
+                    feed.borrow_mut().observe(bar, now_us);
+                }
+                Ok(())
+            })?;
+        }
+        if let Some(feed) = &self.window {
+            feed.borrow_mut().flush(now_us)?;
         }
         Ok(())
     }

@@ -1164,6 +1164,14 @@ impl SpreadPbsPublisherPool {
         pool
     }
 
+    pub(super) fn window_node(&self) -> Result<Node<ipc::Service>> {
+        let mut builder = NodeBuilder::new();
+        if let Some(config) = &self.small.node_config {
+            builder = builder.config(config);
+        }
+        Ok(builder.create::<ipc::Service>()?)
+    }
+
     pub(super) fn kline_for(
         &self,
         venue_slug: &str,
