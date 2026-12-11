@@ -17,6 +17,7 @@ pub mod factor_pub;
 pub mod fr_signal_dashboard;
 pub mod market_maker;
 pub mod mkt_pub;
+pub mod paced_cdf;
 pub mod parser;
 pub mod pre_trade;
 pub mod rolling_metrics;

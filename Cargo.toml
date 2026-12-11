@@ -74,6 +74,10 @@ name = "dat_pbs"
 path = "src/bin/dat_pbs.rs"
 
 [[bin]]
+name = "paced_cdf_pbs"
+path = "src/bin/paced_cdf_pbs.rs"
+
+[[bin]]
 name = "spread_pbs"
 path = "src/bin/spread_pbs.rs"
 

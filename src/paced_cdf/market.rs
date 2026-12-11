@@ -1,16 +1,11 @@
-//! Closed trade candles paired with the opening L1 observed by the market publisher.
-mod feed;
-pub(super) use feed::WindowFeed;
-pub(crate) use feed::{snapshot_service, subscribe};
+use super::message::{strict_edge, CrossingCdf, N};
 use mkt_parsers::msg::mkt_msg::KlineMsg;
-use order_common::Side;
 use runtime_common::symbol_util::normalize_symbol_for_internal;
 use std::collections::{BTreeMap, HashMap};
 use trade_signal::Quote;
 
-pub(crate) const PERIOD_US: i64 = 15_000_000;
-const WINDOW: i64 = 20;
-pub(crate) const MAX_QUOTE_AGE_US: i64 = 1_000_000;
+use super::{MAX_QUOTE_AGE_US, PERIOD_US};
+const WINDOW: i64 = N as i64;
 
 #[derive(Default)]
 struct RecentBars {
@@ -19,12 +14,10 @@ struct RecentBars {
     opening_books: BTreeMap<i64, (f64, f64)>,
 }
 
-#[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, Copy)]
 struct CrossSample {
-    bid: f64,
-    ask: f64,
-    low: f64,
-    high: f64,
+    buy_edge: f64,
+    sell_edge: f64,
 }
 
 impl RecentBars {
@@ -40,53 +33,22 @@ impl RecentBars {
                 .is_some_and(|(&s, _)| s == current - WINDOW)
     }
 
-    fn window(&self, current: i64) -> Option<CrossWindow> {
+    fn window(&self, current: i64) -> Option<CrossingCdf> {
         if !self.ready(current) {
             return None;
         }
-        let mut samples = self.samples.values().copied();
-        Some(CrossWindow(std::array::from_fn(|_| {
-            samples.next().expect("complete window")
-        })))
-    }
-}
-
-#[derive(Debug, serde::Serialize, serde::Deserialize)]
-pub(crate) struct CrossWindow([CrossSample; WINDOW as usize]);
-
-impl CrossWindow {
-    pub(crate) fn cross_probabilities(
-        &self,
-        side: Side,
-        distance_ticks: f64,
-        tick: f64,
-    ) -> (f64, f64) {
-        let offset = distance_ticks * tick;
-        let mut keep = 0;
-        let mut repost = 0;
-        for sample in &self.0 {
-            let (anchor, excursion) = match side {
-                Side::Buy => (sample.bid, sample.bid - sample.low),
-                Side::Sell => (sample.ask, sample.high - sample.ask),
-            };
-            let roundoff = 4.0 * f64::EPSILON * anchor;
-            if excursion > roundoff {
-                repost += 1;
-                // Cancel floating point noise when an old price is touched exactly.
-                if excursion - offset > roundoff {
-                    keep += 1;
-                }
-            }
+        let mut buy = [0.0; N];
+        let mut sell = [0.0; N];
+        for (i, sample) in self.samples.values().enumerate() {
+            buy[i] = sample.buy_edge;
+            sell[i] = sample.sell_edge;
         }
-        (
-            f64::from(keep) / WINDOW as f64,
-            f64::from(repost) / WINDOW as f64,
-        )
+        Some(CrossingCdf::from_edges(current * PERIOD_US, buy, sell))
     }
 }
 
 #[derive(Default)]
-struct Market {
+pub(super) struct Market {
     symbols: HashMap<String, RecentBars>,
     last_prune: i64,
 }
@@ -106,7 +68,7 @@ impl Market {
         }
     }
 
-    fn observe_quote(&mut self, symbol: &str, quote: Quote, seen_us: i64, start: i64) {
+    pub(super) fn observe_quote(&mut self, symbol: &str, quote: Quote, seen_us: i64, start: i64) {
         let slot = start / PERIOD_US;
         self.prune(seen_us / PERIOD_US);
         let valid = quote.ts >= start - MAX_QUOTE_AGE_US
@@ -138,7 +100,7 @@ impl Market {
         }
     }
 
-    fn observe(&mut self, bar: &KlineMsg, now_us: i64) {
+    pub(super) fn observe(&mut self, bar: &KlineMsg, now_us: i64) -> Option<(String, CrossingCdf)> {
         let period_ms = PERIOD_US / 1000;
         let current = now_us / PERIOD_US;
         let slot = bar.timestamp / period_ms;
@@ -151,69 +113,37 @@ impl Market {
             || bar.low_price <= 0.0
             || bar.high_price < bar.low_price
         {
-            return;
+            return None;
         }
         self.prune(current);
-        let Some(bars) = self
-            .symbols
-            .get_mut(&normalize_symbol_for_internal(&bar.symbol))
-        else {
-            return;
-        };
-        let Some((bid, ask)) = bars.opening_books.remove(&slot) else {
-            return;
-        };
+        let symbol = normalize_symbol_for_internal(&bar.symbol);
+        if !(1..=super::message::MAX_SYMBOL).contains(&symbol.len()) {
+            return None;
+        }
+        let bars = self.symbols.get_mut(&symbol)?;
+        let (bid, ask) = bars.opening_books.remove(&slot)?;
         bars.samples.retain(|s, _| *s >= current - WINDOW);
         bars.samples.insert(
             slot,
             CrossSample {
-                bid,
-                ask,
-                low: bar.low_price,
-                high: bar.high_price,
+                buy_edge: strict_edge(bid, bid - bar.low_price),
+                sell_edge: strict_edge(ask, bar.high_price - ask),
             },
         );
+        Some((symbol, bars.window(current)?))
     }
 }
 
-fn next_book_boundary(seen_us: i64) -> Option<i64> {
+pub(super) fn next_book_boundary(seen_us: i64) -> Option<i64> {
     // A quote observed at the boundary cannot be used for the window starting there.
     let until = PERIOD_US - seen_us.rem_euclid(PERIOD_US);
     (until <= MAX_QUOTE_AGE_US).then(|| seen_us + until)
 }
 
-#[derive(Default, serde::Serialize, serde::Deserialize)]
-pub(crate) struct Snapshot {
-    // The sample slots are [end_slot - WINDOW, end_slot), oldest first.
-    end_slot: i64,
-    symbols: HashMap<String, CrossWindow>,
-}
-
-impl Snapshot {
-    pub(crate) fn get(&self, symbol: &str, now_us: i64) -> Option<&CrossWindow> {
-        if self.end_slot != now_us / PERIOD_US {
-            return None;
-        }
-        self.symbols.get(symbol)
-    }
-}
-
-impl Market {
-    fn snapshot(&mut self, current: i64) -> Snapshot {
-        self.prune(current);
-        Snapshot {
-            end_slot: current,
-            symbols: self
-                .symbols
-                .iter()
-                .filter_map(|(symbol, bars)| Some((symbol.clone(), bars.window(current)?)))
-                .collect(),
-        }
-    }
-}
 #[cfg(test)]
 mod tests {
     use super::*;
+    use order_common::Side;
 
     fn wire_bar(slot: i64, low: f64, high: f64) -> KlineMsg {
         let bar = KlineMsg::create_with_count(
@@ -336,9 +266,80 @@ mod tests {
         market.observe(&wire_bar(99, 99.0, f64::NAN), now);
         assert!(market.symbols["BTCUSDT"].samples.is_empty());
         market.observe(&wire_bar(99, 98.0, 102.0), now);
-        assert_eq!(market.symbols["BTCUSDT"].samples[&99].bid, 99.0);
+        assert_eq!(
+            market.symbols["BTCUSDT"].samples[&99].buy_edge,
+            strict_edge(99.0, 1.0)
+        );
         assert!(KlineMsg::from_bytes(&[0; 128]).is_err());
         let payload = wire_bar(99, 99.0, 101.0).to_bytes();
         assert!(KlineMsg::from_bytes(&payload[..payload.len() - 1]).is_err());
+    }
+
+    // BTCUSDT, Shanghai [2026-12-03 08:00:15, 08:05:15). Archive hashes in
+    // the execution study's paced_twap_opening_l1_20261203_1207.json.
+    #[test]
+    fn archived_btc_cdf_roundtrip_matches_integer_tick_counts() {
+        use crate::paced_cdf::message::{decode, Frame};
+        use order_common::TradingVenue;
+        // Opening bid/ask in venue ticks, trade low/high in cents.
+        let rows: [(i64, i64, i64, i64); 20] = [
+            (589275, 589276, 5890830, 5893400),
+            (589288, 589289, 5892210, 5894240),
+            (589364, 589365, 5892010, 5893650),
+            (589201, 589202, 5892010, 5895400),
+            (589539, 589540, 5895190, 5896770),
+            (589660, 589661, 5896000, 5897400),
+            (589739, 589740, 5897390, 5898360),
+            (589839, 589840, 5897990, 5898600),
+            (589859, 589860, 5898590, 5899200),
+            (589919, 589920, 5898600, 5899800),
+            (589979, 589980, 5896210, 5899800),
+            (589943, 589944, 5898470, 5900200),
+            (590019, 590020, 5900190, 5901940),
+            (590099, 590100, 5901000, 5903980),
+            (590360, 590361, 5903400, 5904200),
+            (590419, 590420, 5903400, 5904200),
+            (590419, 590420, 5904190, 5907000),
+            (590699, 590700, 5906400, 5908000),
+            (590640, 590641, 5905800, 5906980),
+            (590697, 590698, 5906000, 5907800),
+        ];
+        let first = 1796256015000000 / PERIOD_US;
+        let mut market = Market::default();
+        for (i, (bid, ask, low, high)) in rows.iter().copied().enumerate() {
+            record(
+                &mut market,
+                first + i as i64,
+                bid as f64 * 0.1,
+                ask as f64 * 0.1,
+                low as f64 * 0.01,
+                high as f64 * 0.01,
+            );
+        }
+        let cdf = market.symbols["BTCUSDT"].window(first + 20).unwrap();
+        let venue = TradingVenue::BinanceFutures;
+        let bytes = cdf.encode(venue, "BTCUSDT").unwrap();
+        let Frame::Curve("BTCUSDT", cdf) = decode(&bytes, venue).unwrap() else {
+            panic!("missing BTC curve")
+        };
+        assert_eq!(bytes.len(), 16 + 7 + 8 * (14 + 17));
+        for k in [0, 1, 10, 25, 50, 100] {
+            let buys = rows
+                .iter()
+                .filter(|(bid, _, low, _)| (bid - k) * 10 > *low)
+                .count();
+            let sells = rows
+                .iter()
+                .filter(|(_, ask, _, high)| (ask + k) * 10 < *high)
+                .count();
+            assert_eq!(
+                cdf.cross_probabilities(Side::Buy, k as f64, 0.1),
+                (buys as f64 / 20.0, 0.70)
+            );
+            assert_eq!(
+                cdf.cross_probabilities(Side::Sell, k as f64, 0.1),
+                (sells as f64 / 20.0, 0.85)
+            );
+        }
     }
 }

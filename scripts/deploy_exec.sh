@@ -22,7 +22,7 @@ while [[ $# -gt 0 ]]; do
     --skip-build) SKIP_BUILD=1; shift ;;
     -h|--help)
       echo "Usage: scripts/deploy_exec.sh --env-name <nameNN> --venue <binance-futures|binance-coin-futures|okex-futures|bybit-futures|bitget-futures> [--exec-backend <native|rapidx>] [--viz-port <port>] [--config-port <port>] [--scripts-only|--skip-build]"
-      echo "Deploys the complete Exec runtime plus matching spread_pbs markets (OKX: SWAP and USDT cash); nothing is started."
+      echo "Deploys the complete Exec runtime plus matching spread_pbs markets and a shared futures paced_cdf_pbs; nothing is started."
       echo "Backend: new environments default to native; existing environments use env.sh."
       echo "--scripts-only prepares scripts/config; --skip-build also installs prebuilt release binaries."
       echo "Default ports: U/OKX 01 -> 10041/18161; COIN-M 01 -> 10141/18261."
@@ -117,7 +117,7 @@ if [[ $DO_BUILD -eq 1 ]]; then
       --bin exec-pre-trade \
       --bin trade_engine \
       --bin "$ACCOUNT_MONITOR_BIN" \
-      --bin spread_pbs)
+      --bin spread_pbs --bin paced_cdf_pbs)
     (cd "$ROOT_DIR" && cargo build --release -p trade_signal --bin trade_signal)
     (cd "$ROOT_DIR" && cargo build --release -p viz_server --bin viz_server)
     (cd "$ROOT_DIR" && cargo build --release -p persist_manager --features runtime --bin persist_manager)
@@ -128,6 +128,7 @@ if [[ $DO_BUILD -eq 1 ]]; then
   install -m 755 "${ROOT_DIR}/target/release/${ACCOUNT_MONITOR_BIN}" "${TARGET_DIR}/${ACCOUNT_MONITOR_DEST}"
   install -m 755 "${ROOT_DIR}/target/release/persist_manager" "${TARGET_DIR}/persist_manager"
   install -m 755 "${ROOT_DIR}/target/release/viz_server" "${TARGET_DIR}/viz_server"
+  install -m 755 "${ROOT_DIR}/target/release/paced_cdf_pbs" "${SPREAD_ROOT}/${VENUE}/paced_cdf_pbs"
   for spread_venue in "${SPREAD_VENUES[@]}"; do
     install -m 755 "${ROOT_DIR}/target/release/spread_pbs" "${SPREAD_ROOT}/${spread_venue}/spread_pbs"
   done
@@ -156,6 +157,7 @@ for spread_venue in "${SPREAD_VENUES[@]}"; do
     install -m 755 "${ROOT_DIR}/scripts/spread_pbs/${file}" "${SPREAD_ROOT}/${spread_venue}/scripts/${file}"
   done
 done
+install -m 755 "${ROOT_DIR}/scripts/spread_pbs/paced_cdf_pbs.sh" "${SPREAD_ROOT}/${VENUE}/scripts/paced_cdf_pbs.sh"
 if [[ ! -f "${TARGET_DIR}/config/iceoryx2.toml" ]]; then
   install -m 644 "${ROOT_DIR}/config/iceoryx2.toml" "${TARGET_DIR}/config/iceoryx2.toml"
 fi

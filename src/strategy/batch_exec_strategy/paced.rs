@@ -1,7 +1,8 @@
 //! Fill-paced L1 execution. One integer-lot allowance per due timer.
 use super::*;
 
-use crate::pre_trade::exec_paced_kline::{self, PERIOD_US as REVIEW_US};
+use crate::paced_cdf::{MAX_QUOTE_AGE_US, PERIOD_US as REVIEW_US};
+use crate::pre_trade::exec_paced_cdf;
 
 const RELEASE_US: i64 = 10_000_000;
 const MINUTE_US: i64 = 60_000_000;
@@ -217,13 +218,28 @@ impl PacedState {
 fn fresh(quote: &Quote, now: i64) -> bool {
     quote.ts > 0
         && quote.ts <= now
-        && now - quote.ts <= exec_paced_kline::MAX_QUOTE_AGE_US
+        && now - quote.ts <= MAX_QUOTE_AGE_US
         && quote.ask.is_finite()
         && quote.ask > quote.bid
         && quote.bid > 0.0
 }
 
 impl BatchExecStrategy {
+    pub(crate) fn on_paced_cdf(&mut self, now: i64) {
+        if self.config.algorithm == ExecAlgorithm::PacedTwap
+            && self.alive_flag
+            && !self.batches.is_empty()
+            && self.paced.last_review != Some(now / REVIEW_US)
+            && self
+                .paced_deadline()
+                .is_some_and(|end| end - now >= REVIEW_US)
+        {
+            // Re-enter through the ordinary clock so scheduling, account limits and
+            // cancel-confirmation barriers apply equally to timers and CDF updates.
+            self.handle_period_clock(now);
+        }
+    }
+
     pub(super) fn paced_deadline(&self) -> Option<i64> {
         let target = self.active_target.as_ref()?;
         Some(
@@ -342,19 +358,18 @@ impl BatchExecStrategy {
         if review && end - now >= REVIEW_US {
             // The shared publisher closes each bar after the slot boundary. A clock
             // before its arrival must not consume this slot's review opportunity.
-            let candidates =
-                exec_paced_kline::with_window(self.exec_venue, &self.symbol, now, |bars| {
-                    let manager = MonitorChannel::instance().order_manager();
-                    let orders = manager.borrow();
-                    self.paced_requote_candidates(
-                        &orders,
-                        side,
-                        top,
-                        opposite,
-                        limits.price_tick,
-                        |distance| bars.cross_probabilities(side, distance, limits.price_tick),
-                    )
-                });
+            let candidates = exec_paced_cdf::with_cdf(self.exec_venue, &self.symbol, now, |cdf| {
+                let manager = MonitorChannel::instance().order_manager();
+                let orders = manager.borrow();
+                self.paced_requote_candidates(
+                    &orders,
+                    side,
+                    top,
+                    opposite,
+                    limits.price_tick,
+                    |distance| cdf.cross_probabilities(side, distance, limits.price_tick),
+                )
+            });
             if let Some(candidates) = candidates {
                 self.paced.last_review = Some(now / REVIEW_US);
                 for seq in candidates {

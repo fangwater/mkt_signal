@@ -9,7 +9,6 @@ use mkt_parsers::msg::mkt_msg::KlineMsg;
 use runtime_common::time_util::get_timestamp_us;
 
 use super::adapter::RawTradeFrame;
-use super::paced_window::WindowFeed;
 use super::publisher::{
     SpreadKlinePublisher, SpreadPbsPublishRoots, SpreadPbsPublisherPool, SpreadTradePublisher,
 };
@@ -185,7 +184,6 @@ impl Candles {
 
 pub(super) struct TradeOutputs {
     raw: Option<SpreadTradePublisher>,
-    window: Option<RefCell<WindowFeed>>,
     kline: Option<(SpreadKlinePublisher, RefCell<Candles>)>,
 }
 
@@ -211,16 +209,7 @@ impl TradeOutputs {
             raw.is_some() || kline.is_some(),
             "trade stream requires an output"
         );
-        let window = if venue.is_futures() && matches!(period, Some(Period::S15)) {
-            Some(RefCell::new(WindowFeed::new(
-                pool.window_node()?,
-                venue,
-                roots,
-            )?))
-        } else {
-            None
-        };
-        let out = Rc::new(Self { raw, kline, window });
+        let out = Rc::new(Self { raw, kline });
         if out.kline.is_some() {
             let weak = Rc::downgrade(&out);
             tokio::task::spawn_local(async move {
@@ -242,16 +231,8 @@ impl TradeOutputs {
 
     fn flush_closed(&self, now_us: i64) -> Result<()> {
         if let Some((publisher, bars)) = &self.kline {
-            bars.borrow_mut().flush(now_us, |bar| {
-                publisher.publish(bar)?;
-                if let Some(feed) = &self.window {
-                    feed.borrow_mut().observe(bar, now_us);
-                }
-                Ok(())
-            })?;
-        }
-        if let Some(feed) = &self.window {
-            feed.borrow_mut().flush(now_us)?;
+            bars.borrow_mut()
+                .flush(now_us, |bar| publisher.publish(bar))?;
         }
         Ok(())
     }

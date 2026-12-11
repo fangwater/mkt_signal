@@ -23,7 +23,6 @@ mod kline;
 pub mod latency;
 pub mod okex;
 pub mod okex_derivatives;
-pub(crate) mod paced_window;
 pub mod publisher;
 pub mod rapidx;
 pub mod ws;

@@ -29,7 +29,7 @@ class ExecDeployTests(unittest.TestCase):
         release.mkdir(parents=True)
         for name in (
             "exec-pre-trade", "trade_signal", "trade_engine", "persist_manager",
-            "viz_server", "spread_pbs", "binance_account_monitor",
+            "viz_server", "spread_pbs", "paced_cdf_pbs", "binance_account_monitor",
             "okex_account_monitor", "rapidx_account_monitor", "bybit_account_monitor", "bitget_account_monitor",
         ):
             (release / name).write_text(f"artifact:{name}\n", encoding="utf-8")
@@ -90,6 +90,8 @@ class ExecDeployTests(unittest.TestCase):
             self.assertEqual((target / "spread_pbs").read_text(), "artifact:spread_pbs\n")
             self.assertTrue((target / "scripts/start_spread_pbs.sh").is_file())
             self.assertTrue((target / "scripts/stop_spread_pbs.sh").is_file())
+            self.assertEqual((target / "paced_cdf_pbs").exists(), venue == "okex-futures")
+            self.assertEqual((target / "scripts/paced_cdf_pbs.sh").exists(), venue == "okex-futures")
         self.assertFalse((self.deploy_root / "spread_pbs/binance-margin").exists())
         self.assertIn("Processes were not started", result.stdout)
 
