@@ -1,4 +1,4 @@
-//! Versioned little-endian empirical CDF. Repeated edges retain their multiplicity.
+//! Little-endian empirical CDF of strict price-crossing distances. Repeated edges retain their multiplicity.
 use super::PERIOD_US;
 use anyhow::{ensure, Result};
 use order_common::{Side, TradingVenue};
@@ -7,6 +7,7 @@ pub(super) const N: usize = 20;
 // A counted 128-byte KlineMsg allows at most 64 bytes for its symbol.
 pub(crate) const MAX_SYMBOL: usize = 64;
 const HEADER: usize = 16;
+const MAGIC: &[u8; 4] = b"XCDF";
 pub(super) const MAX_BYTES: usize = HEADER + MAX_SYMBOL + 2 * N * 8;
 
 /// First representable offset for which the original strict comparison fails.
@@ -68,7 +69,7 @@ impl CrossingCdf {
         let buy = &self.buy[self.buy.partition_point(|&edge| edge == 0.0)..];
         let sell = &self.sell[self.sell.partition_point(|&edge| edge == 0.0)..];
         let mut bytes = Vec::with_capacity(HEADER + symbol.len() + 8 * (buy.len() + sell.len()));
-        bytes.extend_from_slice(b"CDF1");
+        bytes.extend_from_slice(MAGIC);
         bytes.extend_from_slice(&[
             venue.to_u8(),
             symbol.len() as u8,
@@ -86,7 +87,7 @@ impl CrossingCdf {
 
 pub(super) fn reset_frame(venue: TradingVenue) -> [u8; HEADER] {
     let mut bytes = [0; HEADER];
-    bytes[..4].copy_from_slice(b"CDF1");
+    bytes[..4].copy_from_slice(MAGIC);
     bytes[4] = venue.to_u8();
     bytes
 }
@@ -98,7 +99,7 @@ pub enum Frame<'a> {
 
 pub fn decode(bytes: &[u8], venue: TradingVenue) -> Result<Frame<'_>> {
     ensure!(
-        bytes.len() >= HEADER && &bytes[..4] == b"CDF1" && bytes[4] == venue.to_u8(),
+        bytes.len() >= HEADER && &bytes[..4] == MAGIC && bytes[4] == venue.to_u8(),
         "invalid CDF header or venue"
     );
     if bytes == reset_frame(venue) {
@@ -188,7 +189,7 @@ mod tests {
         let cdf = CrossingCdf::from_edges(100 * PERIOD_US, buy, [0.0; N]);
         let bytes = cdf.encode(venue, "BTCUSDT").unwrap();
         assert_eq!(bytes.len(), 16 + 7 + 24);
-        assert_eq!(&bytes[..8], b"CDF1\x01\x07\x03\x00");
+        assert_eq!(&bytes[..8], b"XCDF\x01\x07\x03\x00");
         assert_eq!(&bytes[23..31], &1.0f64.to_le_bytes());
         let Frame::Curve("BTCUSDT", copy) = decode(&bytes, venue).unwrap() else {
             panic!("expected BTC")

@@ -174,7 +174,7 @@ mod tests {
     }
 
     fn frame(symbol: &str, slot: u64, byte: u8) -> Vec<u8> {
-        let mut bytes = b"CDF1".to_vec();
+        let mut bytes = b"XCDF".to_vec();
         bytes.extend_from_slice(&[TradingVenue::OkexFutures.to_u8(), symbol.len() as u8, 1, 0]);
         bytes.extend_from_slice(&(slot * PERIOD_US as u64).to_le_bytes());
         bytes.extend_from_slice(symbol.as_bytes());
