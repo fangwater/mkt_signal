@@ -18,7 +18,7 @@ use crate::pre_trade::taker_decision_model::PreTradeTakerDecisionModel;
 use crate::pre_trade::trade_eng_channel::TradeEngHub;
 use crate::pre_trade::unimmr_force_close::UnimmrForceClose;
 use crate::pre_trade::unimmr_open_lock::UnimmrOpenLock;
-use crate::strategy::{OrphanStrategyManager, StrategyManager};
+use crate::strategy::{OrphanStrategyManager, Strategy, StrategyManager};
 use account_common::BinanceAccountMode;
 use anyhow::{Context, Result};
 use bytes::Bytes;
@@ -227,16 +227,49 @@ fn drive_strategy_manager_period_clock_rc_limit(
     let mut inspected = 0usize;
     for _ in 0..iterations {
         let strategy_opt = { strategy_mgr.borrow_mut().take_next_queued() };
-        let Some(mut strategy) = strategy_opt else {
+        let Some(strategy) = strategy_opt else {
             break;
         };
         inspected += 1;
-        strategy.handle_period_clock(now);
-        if strategy.is_active() {
-            strategy_mgr.borrow_mut().insert(strategy);
-        }
+        drive_strategy_clock(strategy_mgr, strategy, now);
     }
     inspected
+}
+
+fn drive_strategy_clock(
+    manager: &RefCell<StrategyManager>,
+    mut strategy: Box<dyn Strategy>,
+    now: i64,
+) {
+    // Order and risk callbacks can read the registry while the strategy is running.
+    strategy.handle_period_clock(now);
+    if strategy.is_active() {
+        manager.borrow_mut().insert(strategy);
+    }
+}
+
+pub(super) fn drive_symbol_strategy_clocks(
+    manager: &RefCell<StrategyManager>,
+    symbol: &str,
+    ids: &mut Vec<i32>,
+    now: i64,
+    due: impl Fn(&dyn Strategy) -> bool,
+) {
+    manager
+        .borrow()
+        .copy_ids_for_normalized_symbol_into(symbol, ids);
+    for &id in ids.iter() {
+        let strategy = {
+            let mut registry = manager.borrow_mut();
+            if !registry.get(id).is_some_and(&due) {
+                continue;
+            }
+            registry.take(id)
+        };
+        if let Some(strategy) = strategy {
+            drive_strategy_clock(manager, strategy, now);
+        }
+    }
 }
 
 fn drive_orphan_manager_period_clock_rc(
@@ -1405,6 +1438,29 @@ mod tests {
         fn symbol(&self) -> Option<&str> {
             Some("BTCUSDT")
         }
+    }
+
+    #[test]
+    fn paced_cdf_symbol_clock_allows_reentrant_risk_lookup_and_only_runs_due_ids() {
+        let manager = Rc::new(RefCell::new(StrategyManager::new()));
+        let hits = Rc::new(Cell::new(0));
+        for id in [101, 102] {
+            manager.borrow_mut().insert(Box::new(ReentrantTickStrategy {
+                id,
+                manager: manager.clone(),
+                tick_hits: hits.clone(),
+                active: true,
+            }));
+        }
+        let mut ids = Vec::new();
+        for symbol in ["ETHUSDT", "BTCUSDT", "BTCUSDT"] {
+            super::drive_symbol_strategy_clocks(&manager, symbol, &mut ids, 1, |s| {
+                s.get_id() == 101
+            });
+        }
+        assert_eq!(hits.get(), 1);
+        assert!(!manager.borrow().contains(101));
+        assert!(manager.borrow().contains(102));
     }
 
     #[test]

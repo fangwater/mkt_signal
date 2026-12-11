@@ -1,6 +1,8 @@
 //! The CDF frame updates the local lookup table and wakes matching active strategies.
 use crate::paced_cdf::{connect, decode, supported, Client, CrossingCdf, Frame, PERIOD_US};
 use crate::pre_trade::monitor_channel::MonitorChannel;
+use crate::pre_trade::runner::drive_symbol_strategy_clocks;
+use crate::strategy::batch_exec_strategy::BatchExecStrategy;
 use anyhow::Result;
 use iceoryx2::{port::port_identifiers::UniquePublisherId, prelude::*};
 use order_common::TradingVenue;
@@ -132,6 +134,7 @@ pub(crate) async fn receive(venue: TradingVenue, builder: NodeBuilder) -> Result
         "Exec subscribed to paced_cdf_pbs/{}/cdf_15s",
         venue.data_pub_slug()
     );
+    let mut ids = Vec::new();
     loop {
         for _ in 0..256 {
             let Some(sample) = client.updates.receive()? else {
@@ -146,10 +149,13 @@ pub(crate) async fn receive(venue: TradingVenue, builder: NodeBuilder) -> Result
                         feed.cache.apply(frame, now)
                     });
                     if let Some(symbol) = changed {
-                        MonitorChannel::instance()
-                            .strategy_mgr()
-                            .borrow_mut()
-                            .on_paced_cdf(venue, symbol, now);
+                        let manager = MonitorChannel::instance().strategy_mgr();
+                        drive_symbol_strategy_clocks(&manager, symbol, &mut ids, now, |strategy| {
+                            strategy
+                                .as_any()
+                                .downcast_ref::<BatchExecStrategy>()
+                                .is_some_and(|exec| exec.paced_review_due(venue, now))
+                        });
                     }
                 }
                 Err(err) => log::warn!("invalid paced CDF on {venue:?}: {err:#}"),

@@ -1057,22 +1057,6 @@ impl StrategyManager {
         strategy_id
     }
 
-    pub(crate) fn on_paced_cdf(&mut self, venue: TradingVenue, symbol: &str, now: i64) {
-        let Some(ids) = self.symbol_index.get(symbol) else {
-            return;
-        };
-        for id in ids {
-            if let Some(exec) = self
-                .strategies
-                .get_mut(id)
-                .and_then(|s| s.as_any_mut().downcast_mut::<BatchExecStrategy>())
-                .filter(|s| s.exec_venue() == venue)
-            {
-                exec.on_paced_cdf(now);
-            }
-        }
-    }
-
     pub fn observe_exec_market_trade(
         &mut self,
         venue: order_common::TradingVenue,

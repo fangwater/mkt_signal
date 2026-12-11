@@ -225,19 +225,15 @@ fn fresh(quote: &Quote, now: i64) -> bool {
 }
 
 impl BatchExecStrategy {
-    pub(crate) fn on_paced_cdf(&mut self, now: i64) {
-        if self.config.algorithm == ExecAlgorithm::PacedTwap
+    pub(crate) fn paced_review_due(&self, venue: TradingVenue, now: i64) -> bool {
+        self.exec_venue == venue
+            && self.config.algorithm == ExecAlgorithm::PacedTwap
             && self.alive_flag
             && !self.batches.is_empty()
             && self.paced.last_review != Some(now / REVIEW_US)
             && self
                 .paced_deadline()
                 .is_some_and(|end| end - now >= REVIEW_US)
-        {
-            // Re-enter through the ordinary clock so scheduling, account limits and
-            // cancel-confirmation barriers apply equally to timers and CDF updates.
-            self.handle_period_clock(now);
-        }
     }
 
     pub(super) fn paced_deadline(&self) -> Option<i64> {
