@@ -5,8 +5,12 @@ use crate::spread_pbs::publisher::{DEFAULT_DAT_SERVICE_ROOT, DEFAULT_SPREAD_SERV
 use crate::spread_pbs::zmq_forward::decode_bbo_meta;
 use anyhow::{ensure, Context, Result};
 use iceoryx2::{
-    port::{publisher::Publisher, subscriber::Subscriber},
+    port::{
+        port_identifiers::UniquePublisherId, publisher::Publisher, subscriber::Subscriber,
+        update_connections::UpdateConnections,
+    },
     prelude::*,
+    service::port_factory::publish_subscribe::PortFactory as PubSubService,
 };
 use mkt_parsers::msg::mkt_msg::{AskBidSpreadMsg, KlineMsg};
 use order_common::TradingVenue;
@@ -33,10 +37,34 @@ fn name(venue: TradingVenue, channel: &str) -> Result<ServiceName> {
 // The request port carries only a zero-padded UTF-8 symbol. Requests are idempotent.
 pub struct Client {
     pub updates: Sub<[u8]>,
+    live: PubSubService<ipc::Service, [u8], ()>,
     requests: Pub<[u8; MAX_SYMBOL]>,
 }
 
 impl Client {
+    // Admission is infrequent. Check the actual writer of the received frame, including
+    // node liveness after an ungraceful exit that left its IPC registration behind.
+    pub(crate) fn publisher_alive(&self, origin: UniquePublisherId) -> bool {
+        let mut writer = None;
+        self.live.dynamic_config().list_publishers(|p| {
+            if p.publisher_id == origin {
+                writer = Some(p.node_id);
+            }
+            CallbackProgression::Continue
+        });
+        let Some(writer) = writer else { return false };
+        let mut alive = false;
+        let result = self.live.nodes(|state| {
+            if *state.node_id() == writer {
+                alive = matches!(state, NodeState::Alive(_));
+                CallbackProgression::Stop
+            } else {
+                CallbackProgression::Continue
+            }
+        });
+        result.is_ok() && alive
+    }
+
     pub fn request(&self, symbol: &str) -> Result<()> {
         ensure!(
             (1..=MAX_SYMBOL).contains(&symbol.len()),
@@ -63,7 +91,11 @@ pub fn connect(node: &Node<ipc::Service>, venue: TradingVenue) -> Result<Client>
         .publish_subscribe::<[u8; MAX_SYMBOL]>()
         .open()?;
     let requests = service.publisher_builder().create()?;
-    Ok(Client { updates, requests })
+    Ok(Client {
+        updates,
+        requests,
+        live,
+    })
 }
 
 struct Output {
@@ -156,6 +188,10 @@ impl Output {
     }
 
     fn serve_requests(&mut self, now: i64) -> Result<()> {
+        // Deliver retained Reset (cold) or Curve (warm) when Exec joins an idle feed.
+        if let Err(err) = self.publisher.update_connections() {
+            log::debug!("paced CDF connection update will retry: {err:?}");
+        }
         self.advance(now);
         for _ in 0..REQUEST_BUFFER {
             let Some(sample) = self.requests.receive()? else {
@@ -302,14 +338,75 @@ mod tests {
         bytes
     }
 
-    // Use the production input reader and both binary output ports on isolated shared memory.
-    #[test]
-    fn warm_refresh_live_update_restart_and_market_isolation() {
-        let dir = tempfile::tempdir().unwrap();
+    fn isolated_config(dir: &tempfile::TempDir) -> iceoryx2::config::Config {
         let mut cfg = iceoryx2::config::Config::default();
         cfg.global.set_root_path(
             &iceoryx2::prelude::Path::new(dir.path().as_os_str().as_encoded_bytes()).unwrap(),
         );
+        // POSIX shared-memory names use the prefix independently of the file root.
+        let prefix = format!(
+            "paced_{}_",
+            dir.path().file_name().unwrap().to_string_lossy()
+        );
+        cfg.global.prefix = FileName::new(prefix.as_bytes()).unwrap();
+        cfg
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn exec_subscription_requires_a_frame_from_the_live_venue_publisher() {
+        use crate::pre_trade::exec_paced_cdf::{receive, subscribed};
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = isolated_config(&dir);
+        let node = NodeBuilder::new()
+            .config(&cfg)
+            .create::<ipc::Service>()
+            .unwrap();
+        let venue = TradingVenue::BinanceFutures;
+        let mut out = Output::new(&node, venue).unwrap();
+        let mut subscriber = Box::pin(receive(venue, NodeBuilder::new().config(&cfg)));
+        let wait_for_confirmation = || async {
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while !subscribed(venue) {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+            })
+            .await
+            .expect("Exec should confirm the live writer");
+        };
+        tokio::select! {
+            biased;
+            result = &mut subscriber => panic!("subscriber exited: {result:?}"),
+            _ = std::future::ready(()) => (),
+        }
+        // Creating a subscriber handle alone has not delivered the retained startup frame.
+        assert!(!subscribed(venue));
+        out.serve_requests(PERIOD_US).unwrap();
+        tokio::select! {
+            result = &mut subscriber => panic!("subscriber exited: {result:?}"),
+            _ = wait_for_confirmation() => (),
+        }
+        assert!(subscribed(venue)); // cold publisher, no candles or symbols yet
+        assert!(!subscribed(TradingVenue::OkexFutures));
+        assert!(!subscribed(TradingVenue::BinanceMargin));
+        drop(out);
+        assert!(!subscribed(venue)); // Exec still owns both IPC ports
+        let mut replacement = Output::new(&node, venue).unwrap();
+        assert!(!subscribed(venue)); // old frame does not qualify the new process
+        replacement.serve_requests(PERIOD_US).unwrap();
+        tokio::select! {
+            result = &mut subscriber => panic!("subscriber exited: {result:?}"),
+            _ = wait_for_confirmation() => (),
+        }
+        assert!(subscribed(venue));
+        drop(subscriber);
+        assert!(!subscribed(venue));
+    }
+
+    // Use the production input reader and both binary output ports on isolated shared memory.
+    #[test]
+    fn warm_refresh_live_update_restart_and_market_isolation() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = isolated_config(&dir);
         let node = NodeBuilder::new()
             .config(&cfg)
             .create::<ipc::Service>()

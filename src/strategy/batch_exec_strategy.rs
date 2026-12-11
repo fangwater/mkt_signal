@@ -1333,7 +1333,7 @@ impl BatchExecStrategy {
         self.current_target().map(|target| target.qty)
     }
 
-    fn current_target(&self) -> Option<BatchExecTarget> {
+    pub(crate) fn current_target(&self) -> Option<BatchExecTarget> {
         self.pending_target
             .as_ref()
             .map(|target| target.target)

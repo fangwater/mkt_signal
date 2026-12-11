@@ -6,11 +6,12 @@ use crate::pre_trade::exec_position_ledger::{
     other_family_positions, outgoing_switch_symbols, ExecPositionLedger, BNB_RESERVE_STRATEGY,
     BNB_RESERVE_SYMBOL,
 };
-use crate::pre_trade::PersistChannel;
+use crate::pre_trade::{exec_paced_cdf, PersistChannel};
 use crate::strategy::batch_exec_strategy::{
     BatchExecConfig, BatchExecConfigOverride, BatchExecStrategy, BatchExecTarget,
     BATCH_EXEC_POSITION_CLOSE_STRATEGY_NAME,
 };
+use crate::strategy::pov::ExecAlgorithm;
 use crate::strategy::StrategyManager;
 use account_common::BinanceAccountMode;
 use anyhow::{Context, Result};
@@ -227,6 +228,72 @@ impl BatchExecRedisValue {
     }
 }
 
+struct LoadedConfig {
+    name: String,
+    key: String,
+    payload: BatchExecRedisValue,
+    targets: BTreeMap<String, BatchExecTarget>,
+    overrides: BTreeMap<String, BatchExecConfigOverride>,
+}
+
+fn defer_unsubscribed_paced(
+    loaded: &mut Vec<LoadedConfig>,
+    waiting: &mut BTreeSet<String>,
+    subscribed: impl FnOnce() -> bool,
+) {
+    let ready = std::cell::LazyCell::new(subscribed);
+    loaded.retain(|row| {
+        let needs_cdf = row.payload.config.algorithm == ExecAlgorithm::PacedTwap
+            || row
+                .overrides
+                .values()
+                .any(|cfg| cfg.algorithm == Some(ExecAlgorithm::PacedTwap));
+        if needs_cdf && !*ready {
+            waiting.insert(row.name.clone());
+            return false;
+        }
+        true
+    });
+}
+
+// A deferred owner keeps its persisted balance even before it has a live strategy.
+fn reserve_unrepresented_positions(
+    reserved: &mut BTreeMap<String, f64>,
+    ledger: &ExecPositionLedger,
+    venue: TradingVenue,
+    manager: &StrategyManager,
+    waiting: &BTreeSet<String>,
+) {
+    for name in waiting
+        .iter()
+        .map(String::as_str)
+        .chain(std::iter::once(BATCH_EXEC_POSITION_CLOSE_STRATEGY_NAME))
+    {
+        let Some(positions) = ledger.positions.get(name) else {
+            continue;
+        };
+        for symbol in positions.keys() {
+            // Reserve accounting already combines this balance and its legacy close dust.
+            if symbol == BNB_RESERVE_SYMBOL && ledger.has_bnb_reserve(venue) {
+                continue;
+            }
+            if manager
+                .find_batch_exec_strategy_id_for_normalized_symbol(name, symbol, venue)
+                .is_some()
+            {
+                continue;
+            }
+            if let Some(qty) = ledger.get_for_venue(venue, name, symbol) {
+                *reserved.entry(symbol.clone()).or_default() += qty;
+            }
+        }
+    }
+}
+
+fn valid_reserve_target(target: BatchExecTarget) -> bool {
+    !target.clear && target.qty <= 0.0 && target.signal == 0
+}
+
 pub struct BatchExecConfigReloader {
     client: RedisClient,
     venue: TradingVenue,
@@ -236,6 +303,7 @@ pub struct BatchExecConfigReloader {
     leverage_retry_after: BTreeMap<String, std::time::Instant>,
     leverage_blocked_symbols: BTreeSet<String>,
     snapshots: BTreeMap<String, BatchExecRedisValue>,
+    waiting_for_cdf: BTreeSet<String>,
     position_ledger: Option<BatchExecPositionLedger>,
     preserves_bnb_reserve: bool,
     pending_removals: BTreeSet<String>,
@@ -827,6 +895,7 @@ impl BatchExecConfigReloader {
             leverage_retry_after: BTreeMap::new(),
             leverage_blocked_symbols: BTreeSet::new(),
             snapshots: BTreeMap::new(),
+            waiting_for_cdf: BTreeSet::new(),
             position_ledger: None,
             preserves_bnb_reserve: false,
             pending_removals: BTreeSet::new(),
@@ -1399,8 +1468,13 @@ impl BatchExecConfigReloader {
         symbols: &BTreeSet<String>,
     ) -> usize {
         let mut applied = 0usize;
+        let cdf_ready = std::cell::LazyCell::new(|| exec_paced_cdf::subscribed(self.venue));
         for symbol in symbols {
             if self.preserves_bnb_reserve && symbol == BNB_RESERVE_SYMBOL {
+                continue;
+            }
+            let config = self.close_config_for_symbol(symbol);
+            if config.algorithm == ExecAlgorithm::PacedTwap && !*cdf_ready {
                 continue;
             }
             let strategy_id = strategy_mgr
@@ -1409,7 +1483,7 @@ impl BatchExecConfigReloader {
                     BATCH_EXEC_POSITION_CLOSE_STRATEGY_NAME,
                     symbol,
                     self.venue,
-                    self.close_config_for_symbol(symbol),
+                    config,
                 );
             let strategy = { strategy_mgr.borrow_mut().take(strategy_id) };
             if let Some(mut strategy) = strategy {
@@ -1728,6 +1802,20 @@ impl BatchExecConfigReloader {
             switches,
         )
         .await?;
+        let reserved_positions = || {
+            let mut reserved = other_positions.clone();
+            if let Some(ledger) = &self.position_ledger {
+                reserve_unrepresented_positions(
+                    &mut reserved,
+                    ledger,
+                    self.venue,
+                    &strategy_mgr.borrow(),
+                    &self.waiting_for_cdf,
+                );
+            }
+            reserved
+        };
+        let mut reserved = reserved_positions();
         let internal_cross_legs = self.net_opposite_unexecuted_targets(strategy_mgr, now_ts);
         if internal_cross_legs > 0 {
             info!("BatchExec internal cross applied: legs={internal_cross_legs}");
@@ -1789,7 +1877,7 @@ impl BatchExecConfigReloader {
             }
             let account_position_qty = family_account_qty(
                 monitor.get_position_qty(symbol, self.venue),
-                &other_positions,
+                &reserved,
                 symbol,
             );
             let allocated_qty: f64 = group.iter().map(|candidate| candidate.position_qty).sum();
@@ -1818,6 +1906,7 @@ impl BatchExecConfigReloader {
         }
         if !missing_close_symbols.is_empty() {
             self.ensure_position_close_strategies(strategy_mgr, &missing_close_symbols);
+            reserved = reserved_positions();
             candidates = self.collect_position_candidates(strategy_mgr, now_ts);
             groups.clear();
             for candidate in &candidates {
@@ -1836,7 +1925,7 @@ impl BatchExecConfigReloader {
             }
             let account_position_qty = family_account_qty(
                 monitor.get_position_qty(&symbol, self.venue),
-                &other_positions,
+                &reserved,
                 &symbol,
             );
             if self.preserves_bnb_reserve && symbol == BNB_RESERVE_SYMBOL {
@@ -2183,6 +2272,7 @@ impl BatchExecConfigReloader {
             if current.to_family != ExecFamily::BatchExec
                 || current.state != ExecSwitchState::Ready
                 || !active_names.contains(strategy_name)
+                || self.waiting_for_cdf.contains(strategy_name)
                 || !self.snapshots.contains_key(strategy_name)
             {
                 continue;
@@ -2356,9 +2446,7 @@ impl BatchExecConfigReloader {
             }
             if self.preserves_bnb_reserve {
                 if strategy_name == BNB_RESERVE_STRATEGY {
-                    bnb_reserve_has_target = explicit_bnb_target.is_some_and(|target| {
-                        !target.clear && target.qty <= 0.0 && target.signal == 0
-                    });
+                    bnb_reserve_has_target = explicit_bnb_target.is_some_and(valid_reserve_target);
                     if explicit_bnb_target.is_some() && !bnb_reserve_has_target {
                         warn!("BatchExec ignored invalid target for the protected BNB reserve");
                     }
@@ -2377,15 +2465,59 @@ impl BatchExecConfigReloader {
                 runtime_common::exec_market::validate_symbol(self.venue, symbol)
                     .with_context(|| format!("invalid BatchExec market key={key}"))?;
             }
-            loaded.push((
-                strategy_name,
+            loaded.push(LoadedConfig {
+                name: strategy_name,
                 key,
                 payload,
-                normalized_targets,
-                normalized_symbol_overrides,
-            ));
+                targets: normalized_targets,
+                overrides: normalized_symbol_overrides,
+            });
         }
 
+        let mut waiting = BTreeSet::new();
+        defer_unsubscribed_paced(&mut loaded, &mut waiting, || {
+            exec_paced_cdf::subscribed(self.venue)
+        });
+        let required_leverage_symbols = loaded
+            .iter()
+            .flat_map(|row| row.targets.iter())
+            .filter(|(_, target)| target.qty.abs() > POSITION_ALLOCATION_EPS)
+            .map(|(symbol, _)| symbol.clone())
+            .collect::<BTreeSet<_>>();
+        let leverage_retry_symbols = self.leverage_blocked_symbols.clone();
+        self.leverage_blocked_symbols = self
+            .initialize_target_leverages(&required_leverage_symbols)
+            .await;
+
+        self.queue_removed_strategies(strategy_mgr, &removal_requests)
+            .await?;
+
+        // Leverage and removal I/O can yield. Do not install a new config against a
+        // disconnected writer, or admit rows skipped by the leverage preflight.
+        defer_unsubscribed_paced(&mut loaded, &mut waiting, || {
+            exec_paced_cdf::subscribed(self.venue)
+        });
+        for name in waiting.difference(&self.waiting_for_cdf) {
+            warn!("BatchExec config deferred: key={} venue={} paced_twap requires an active paced_cdf_pbs subscription",
+                Self::redis_key(name), self.venue.data_pub_slug());
+        }
+        for name in self.waiting_for_cdf.difference(&waiting) {
+            info!(
+                "BatchExec config no longer deferred for paced_cdf_pbs: key={} venue={}",
+                Self::redis_key(name),
+                self.venue.data_pub_slug()
+            );
+        }
+        let previously_deferred = std::mem::replace(&mut self.waiting_for_cdf, waiting);
+        if self.preserves_bnb_reserve && self.waiting_for_cdf.contains(BNB_RESERVE_STRATEGY) {
+            bnb_reserve_has_target = self
+                .snapshots
+                .get(BNB_RESERVE_STRATEGY)
+                .map(BatchExecRedisValue::normalized_targets)
+                .transpose()?
+                .and_then(|targets| targets.get(BNB_RESERVE_SYMBOL).copied())
+                .is_some_and(valid_reserve_target);
+        }
         if self.preserves_bnb_reserve && !bnb_reserve_has_target {
             let mut manager = strategy_mgr.borrow_mut();
             if let Some(strategy_id) = manager.find_batch_exec_strategy_id_for_normalized_symbol(
@@ -2402,21 +2534,14 @@ impl BatchExecConfigReloader {
             }
         }
 
-        let required_leverage_symbols = loaded
-            .iter()
-            .flat_map(|(_, _, _, targets, _)| targets.iter())
-            .filter(|(_, target)| target.qty.abs() > POSITION_ALLOCATION_EPS)
-            .map(|(symbol, _)| symbol.clone())
-            .collect::<BTreeSet<_>>();
-        let leverage_retry_symbols = self.leverage_blocked_symbols.clone();
-        self.leverage_blocked_symbols = self
-            .initialize_target_leverages(&required_leverage_symbols)
-            .await;
-
-        self.queue_removed_strategies(strategy_mgr, &removal_requests)
-            .await?;
-
-        for (strategy_name, key, payload, targets, symbol_overrides) in loaded {
+        for LoadedConfig {
+            name: strategy_name,
+            key,
+            payload,
+            targets,
+            overrides: symbol_overrides,
+        } in loaded
+        {
             if self.pending_removals.contains(&strategy_name) {
                 continue;
             }
@@ -2491,7 +2616,12 @@ impl BatchExecConfigReloader {
                 if let Some(mut strategy) = strategy {
                     if let Some(exec) = strategy.as_any_mut().downcast_mut::<BatchExecStrategy>() {
                         exec.set_source_updated_at_us(payload.updated_at_us.unwrap_or(0));
-                        if target_changed {
+                        // A leverage-blocked target may be in the old Redis snapshot but
+                        // never have reached the strategy before its subscription went down.
+                        if target_changed
+                            || (previously_deferred.contains(&strategy_name)
+                                && exec.current_target() != Some(target))
+                        {
                             exec.update_target(target, get_timestamp_us(), key.as_bytes().to_vec());
                             applied += 1;
                         }
@@ -2565,8 +2695,23 @@ impl BatchExecConfigReloader {
                 && Self::all_batch_exec_reconciliation_settled(strategy_mgr, self.venue, now_ts)
             {
                 let close_symbols = self.pending_removal_symbols(strategy_mgr);
-                applied += self.remove_pending_strategies(strategy_mgr);
+                // Materialize the receiving owner before retiring the old ledger owner.
                 applied += self.ensure_position_close_strategies(strategy_mgr, &close_symbols);
+                if close_symbols.iter().all(|symbol| {
+                    if self.preserves_bnb_reserve && symbol == BNB_RESERVE_SYMBOL {
+                        return true;
+                    }
+                    strategy_mgr
+                        .borrow()
+                        .find_batch_exec_strategy_id_for_normalized_symbol(
+                            BATCH_EXEC_POSITION_CLOSE_STRATEGY_NAME,
+                            symbol,
+                            self.venue,
+                        )
+                        .is_some()
+                }) {
+                    applied += self.remove_pending_strategies(strategy_mgr);
+                }
             }
             if !self.pending_removals.is_empty() {
                 return Ok(applied);
@@ -2679,6 +2824,86 @@ impl BatchExecConfigReloader {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn raw_redis_documents_defer_paced_default_and_overrides_until_admission() {
+        let rows = || {
+            [
+                ("mixed", "batch", true),
+                ("plain", "batch", false),
+                ("paced", "paced_twap", false),
+            ]
+            .into_iter()
+            .map(|(name, algorithm, override_paced)| {
+                let mut json = serde_json::to_value(BatchExecConfig::default()).unwrap();
+                json["algorithm"] = algorithm.into();
+                json["targets"] = serde_json::json!({"BTCUSDT": 1.0, "ETHUSDT": 2.0});
+                if override_paced {
+                    json["symbol_overrides"] =
+                        serde_json::json!({"BTCUSDT": {"algorithm": "paced_twap"}});
+                }
+                let payload = serde_json::from_value::<BatchExecRedisValue>(json)
+                    .unwrap()
+                    .into_runtime(TradingVenue::BinanceFutures)
+                    .unwrap();
+                LoadedConfig {
+                    name: name.into(),
+                    key: BatchExecConfigReloader::redis_key(name),
+                    targets: payload.normalized_targets().unwrap(),
+                    overrides: payload.normalized_symbol_overrides().unwrap(),
+                    payload,
+                }
+            })
+            .collect::<Vec<_>>()
+        };
+        let mut waiting = BTreeSet::new();
+        let mut cold = rows();
+        defer_unsubscribed_paced(&mut cold, &mut waiting, || false);
+        assert_eq!(
+            cold.iter().map(|r| r.name.as_str()).collect::<Vec<_>>(),
+            ["plain"]
+        );
+        assert_eq!(
+            waiting,
+            BTreeSet::from(["mixed".to_string(), "paced".to_string()])
+        );
+        defer_unsubscribed_paced(&mut cold, &mut waiting, || panic!("no paced document left"));
+        // Fresh reload accepts the latest document. Loss during preflight still blocks commit.
+        let mut retry = rows();
+        waiting.clear();
+        defer_unsubscribed_paced(&mut retry, &mut waiting, || true);
+        assert_eq!(retry.len(), 3);
+        assert!(waiting.is_empty());
+        defer_unsubscribed_paced(&mut retry, &mut waiting, || false);
+        assert_eq!(retry.len(), 1);
+    }
+
+    #[test]
+    fn deferred_cold_owner_keeps_its_signed_balance_out_of_other_strategies_allocations() {
+        let venue = TradingVenue::BinanceFutures;
+        let mut ledger = ExecPositionLedger::empty();
+        ledger.set("waiting", "BTCUSDT", -2.0);
+        ledger.set("running", "BTCUSDT", 5.0);
+        ledger.set(BATCH_EXEC_POSITION_CLOSE_STRATEGY_NAME, "BTCUSDT", 0.5);
+        let other_family = BTreeMap::from([("BTCUSDT".to_string(), 1.0)]);
+        let waiting = BTreeSet::from(["waiting".into()]);
+        let mut manager = StrategyManager::new();
+        let mut reserved = other_family.clone();
+        reserve_unrepresented_positions(&mut reserved, &ledger, venue, &manager, &waiting);
+        assert_eq!(family_account_qty(4.5, &reserved, "BTCUSDT"), 5.0);
+        manager.ensure_batch_exec_strategy("waiting", "BTCUSDT", venue, BatchExecConfig::default());
+        let mut reserved = other_family;
+        reserve_unrepresented_positions(&mut reserved, &ledger, venue, &manager, &waiting);
+        assert_eq!(family_account_qty(4.5, &reserved, "BTCUSDT"), 3.0);
+        ledger.set(BNB_RESERVE_STRATEGY, BNB_RESERVE_SYMBOL, -2.0);
+        ledger.set(
+            BATCH_EXEC_POSITION_CLOSE_STRATEGY_NAME,
+            BNB_RESERVE_SYMBOL,
+            0.0001,
+        );
+        reserve_unrepresented_positions(&mut reserved, &ledger, venue, &manager, &waiting);
+        assert!(!reserved.contains_key(BNB_RESERVE_SYMBOL));
+    }
 
     #[test]
     fn failed_leverage_activation_retries_at_most_once_per_minute_per_symbol() {

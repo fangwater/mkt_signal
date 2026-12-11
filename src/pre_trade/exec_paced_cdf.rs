@@ -2,7 +2,7 @@
 use crate::paced_cdf::{connect, decode, supported, Client, CrossingCdf, Frame, PERIOD_US};
 use crate::pre_trade::monitor_channel::MonitorChannel;
 use anyhow::Result;
-use iceoryx2::prelude::*;
+use iceoryx2::{port::port_identifiers::UniquePublisherId, prelude::*};
 use order_common::TradingVenue;
 use runtime_common::time_util::get_timestamp_us;
 use std::{cell::RefCell, collections::HashMap, rc::Rc, time::Duration};
@@ -58,10 +58,31 @@ impl Cache {
 struct Feed {
     client: Rc<Client>,
     cache: Cache,
+    publisher: Option<UniquePublisherId>,
 }
 
 thread_local! {
     static FEEDS: RefCell<HashMap<TradingVenue, Feed>> = RefCell::default();
+}
+
+// The registry must not outlive its receive loop, including task cancellation.
+struct Subscription(TradingVenue);
+
+impl Drop for Subscription {
+    fn drop(&mut self) {
+        FEEDS.with_borrow_mut(|feeds| feeds.remove(&self.0));
+    }
+}
+
+/// A valid frame from the current live writer confirms this Exec's subscription.
+/// A reset alone suffices while the publisher collects its first 20 samples.
+pub(crate) fn subscribed(venue: TradingVenue) -> bool {
+    FEEDS.with_borrow(|feeds| {
+        feeds.get(&venue).is_some_and(|feed| {
+            feed.publisher
+                .is_some_and(|id| feed.client.publisher_alive(id))
+        })
+    })
 }
 
 pub(crate) fn with_cdf<T>(
@@ -85,8 +106,8 @@ pub(crate) fn with_cdf<T>(
     })
 }
 
-async fn receive(venue: TradingVenue) -> Result<()> {
-    let node = NodeBuilder::new().create::<ipc::Service>()?;
+pub(crate) async fn receive(venue: TradingVenue, builder: NodeBuilder) -> Result<()> {
+    let node = builder.create::<ipc::Service>()?;
     let client = Rc::new(connect(&node, venue)?);
     FEEDS.with_borrow_mut(|feeds| {
         feeds.insert(
@@ -94,9 +115,11 @@ async fn receive(venue: TradingVenue) -> Result<()> {
             Feed {
                 client: Rc::clone(&client),
                 cache: Cache::default(),
+                publisher: None,
             },
         )
     });
+    let _subscription = Subscription(venue);
     log::info!(
         "Exec subscribed to paced_cdf_pbs/{}/cdf_15s",
         venue.data_pub_slug()
@@ -109,8 +132,11 @@ async fn receive(venue: TradingVenue) -> Result<()> {
             let now = get_timestamp_us();
             match decode(sample.payload(), venue) {
                 Ok(frame) => {
-                    let changed = FEEDS
-                        .with_borrow_mut(|feeds| feeds.get_mut(&venue)?.cache.apply(frame, now));
+                    let changed = FEEDS.with_borrow_mut(|feeds| {
+                        let feed = feeds.get_mut(&venue)?;
+                        feed.publisher = Some(sample.origin());
+                        feed.cache.apply(frame, now)
+                    });
                     if let Some(symbol) = changed {
                         MonitorChannel::instance()
                             .strategy_mgr()
@@ -129,10 +155,9 @@ pub fn start(venues: &[TradingVenue]) {
     for venue in venues.iter().copied().filter(|&v| supported(v)) {
         tokio::task::spawn_local(async move {
             loop {
-                if let Err(err) = receive(venue).await {
+                if let Err(err) = receive(venue, NodeBuilder::new()).await {
                     log::debug!("Exec paced CDF unavailable on {venue:?}: {err:#}");
                 }
-                FEEDS.with_borrow_mut(|feeds| feeds.remove(&venue));
                 tokio::time::sleep(Duration::from_secs(1)).await;
             }
         });
