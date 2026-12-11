@@ -1,0 +1,110 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>美股理论净值</title>
+  <link rel="stylesheet" href="./assets/us-stocks.css">
+  <script defer src="./assets/echarts.min.js"></script>
+  <script defer src="./assets/us-stocks-charts.js"></script>
+</head>
+<body data-view="nav">
+  <header class="topbar">
+    <div class="topbar__inner">
+      <div class="brand">
+        <span class="brand__mark" aria-hidden="true">US</span>
+        <div class="brand__text">
+          <span class="brand__name">美股策略观察</span>
+          <span class="brand__context">
+            <code id="strategy" class="brand__strategy">us-stocks-01</code>
+            <span class="brand__sep" aria-hidden="true">·</span>
+            <span>理论净值</span>
+          </span>
+        </div>
+      </div>
+      <div class="topbar__right">
+        <nav class="page-nav" aria-label="美股策略">
+          <a href="./">当前仓位</a>
+          <a href="./kline">K 线与 B/S</a>
+          <a href="./nav" aria-current="page">理论净值</a>
+          <a href="./pb">仓位 PB</a>
+        </nav>
+        <div class="system-state" role="status" aria-live="polite">
+          <span id="state-dot" class="state-dot" aria-hidden="true"></span>
+          <span id="state-text">读取中</span>
+        </div>
+        <button id="refresh-btn" class="refresh" type="button">刷新</button>
+      </div>
+    </div>
+  </header>
+
+  <main class="page">
+    <div class="overview">
+      <div class="overview__main">
+        <h1>组合理论净值（USD）</h1>
+        <p class="page-description">按首个可用完整分钟的开盘价估算成交，按分钟收盘价估值。</p>
+        <div class="overview-meta">
+          <span id="view-meta" class="as-of">正在读取理论净值</span>
+          <a class="overview-link" href="./">返回当前仓位 →</a>
+        </div>
+      </div>
+      <div class="controls">
+        <div id="days" class="filters" role="group" aria-label="时间区间">
+          <button type="button" data-days="1" class="is-active" aria-pressed="true">1 天</button>
+          <button type="button" data-days="7" aria-pressed="false">7 天</button>
+          <button type="button" data-days="30" aria-pressed="false">30 天</button>
+        </div>
+      </div>
+    </div>
+
+    <dl class="metrics" aria-label="理论净值核心指标">
+      <div class="metric">
+        <dt>起始净值</dt>
+        <dd id="initial" class="mono">—</dd>
+        <small>USD · 区间起点</small>
+      </div>
+      <div id="nav-card" class="metric">
+        <dt>最新净值</dt>
+        <dd id="nav" class="mono">—</dd>
+        <small id="nav-sub">USD · 最新分钟</small>
+      </div>
+      <div id="pnl-card" class="metric">
+        <dt>区间盈亏</dt>
+        <dd id="pnl" class="mono">—</dd>
+        <small id="pnl-sub">USD · 含估算费用</small>
+      </div>
+      <div class="metric">
+        <dt>估算费用</dt>
+        <dd id="fees" class="mono">—</dd>
+        <small>USD · 区间累计</small>
+      </div>
+    </dl>
+
+    <div class="stack">
+      <section class="panel" aria-labelledby="chart-heading">
+        <div class="panel-head">
+          <div class="panel-head__title">
+            <h2 id="chart-heading">理论净值曲线</h2>
+            <span id="nav-gaps" class="as-of"></span>
+          </div>
+          <div class="chart-legend" aria-label="图例">
+            <span class="legend-item"><span class="legend-line" aria-hidden="true"></span>理论净值</span>
+            <span class="legend-item"><span class="legend-line legend-line--base" aria-hidden="true"></span>起始净值基准</span>
+          </div>
+        </div>
+        <div id="notice" class="message message--warn" role="status" hidden>
+          <span id="notice-text" class="message__text"></span>
+        </div>
+        <div id="error" class="message" role="status" hidden>
+          <span id="error-text" class="message__text"></span>
+          <button id="retry-btn" class="message__action" type="button">立即重试</button>
+        </div>
+        <div class="chart-frame">
+          <div id="chart" class="chart" role="img" aria-label="组合理论净值曲线"></div>
+          <p id="chart-empty" class="chart-empty" role="status">正在读取理论净值</p>
+        </div>
+      </section>
+    </div>
+  </main>
+</body>
+</html>

@@ -39,8 +39,13 @@ pub fn mean(engine: &Engine, extras: &Extras) -> Option<f64> {
         .into_iter()
         .chain(extras.factor_positions())
         .collect();
-    (!positions.is_empty())
-        .then(|| positions.iter().map(|&p| f64::from(p)).sum::<f64>() / positions.len() as f64)
+    let mut sum = positions.iter().map(|&p| f64::from(p)).sum::<f64>();
+    let mut count = positions.len();
+    if let Some(momentum) = extras.momentum_position() {
+        sum += momentum;
+        count += 1;
+    }
+    (count > 0).then(|| sum / count as f64)
 }
 
 impl Summary {

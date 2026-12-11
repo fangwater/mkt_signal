@@ -14,7 +14,9 @@ Read each account's current value and use **保存账户阈值** to write only i
 `max_leverage` field. Concurrent changes return a conflict and require reloading.
 The account cap is shared across frequencies; separate exchanges have separate
 rows and budgets. Page edits join Delist's existing parameter-change journal.
-On JP the editable scope is explicitly RX01/RX03; both remain at 1x.
+On JP, the page lists RX01, RX02 (`binance_exec_lgq_rx02_27`) and RX03.
+On 2026-12-08 all three accounts reported a 0.4x cap. The Config service
+reads the editable account list from `CTA_EXEC_RISK_SOURCE_IDS` at startup.
 
 After publishing the supporting binary once, changes hot-load on a persistent
 async connection every 250 ms, without restarting Exec. The application log

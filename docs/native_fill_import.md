@@ -4,10 +4,10 @@
 imports audited Binance USD-M ordinary LIMIT/GTX maker and native MARKET/GTC taker REST fills and explicitly
 reviewed mobile reduce-only MARKET taker fills, without
 publishing IPC, querying an exchange, changing a live order, or using the
-forced-close repair identity. Its first reviewed input is the trade03 manifest
-and checklist from 2026-10-23. The trade03 manifest's HBAR exclusion is mandatory for trade03 only. Other
-source manifests must not contain that account's exclusion; they are validated
-against their own binding and same-source historical attribution.
+forced-close repair identity. Its first reviewed input is the jp-meta trade03
+manifest and checklist from 2026-10-23. Its HBAR exclusion remains mandatory for
+the original RocksDB identity and the jp-meta deployment path. The independent
+el01 trade03 uses its own binding and same-store historical attribution.
 Other order types, external clients, venues, partial exchange-history coverage and replicated
 sources are refused rather than guessed.
 
@@ -31,7 +31,9 @@ strategy identity. Order-ID collisions, existing positive raw cumulative fills,
 existing native fills without a matching repair identity and changed audit bytes
 refuse the whole batch. Never rewrite a mobile fill as `chase_exec:*`, use a
 positive invented Exec client ID, or describe it as an exchange forced close.
-UTF-8 alphanumeric venue symbols are accepted for these reviewed external facts.
+UTF-8 alphanumeric venue symbols are accepted when their exact spelling matches
+the signed order, its trades and the checklist. The same evidence and
+attribution checks apply to native and external fills.
 
 Build in the maintained Exec checkout:
 
@@ -58,7 +60,7 @@ This default is read-only. Every run decodes all five native matched/unmatched
 CFs, rechecks unique same-symbol/client-high-bits attribution, the HBAR exclusion,
 and existing repair identities. Any existing positive uniform fill without a
 repair identity refuses the entire batch. Positive raw cumulative reports also
-refuse the batch unless they meet the reviewed, byte-pinned unmatched-report
+refuse the batch unless they meet the reviewed, byte-pinned trade-report
 exception described below. A current LIMIT identity
 must stay positive and `chase_exec:*` / `batch_exec:*` must match unique same-source historical evidence.
 Exact decimal arithmetic validates per-order cumulative quantities, quote sums,
@@ -137,15 +139,19 @@ reconciliation passes the existing allocation tool gates may Manager allocation
 be prepared/applied. This tool does not widen those gates, write PostgreSQL,
 change snapshots, or imply that these 24 fills cover every historical gap.
 
-Reviewed unmatched-report completion also accepts per-fill
-`existing_raw_trade_records` containing the exact `trade_updates_unmatched` key,
+Reviewed trade-report completion also accepts per-fill
+`existing_raw_trade_records` containing the exact `trade_updates` or `trade_updates_unmatched` key,
 value bytes and SHA-256. Production decoders must prove the same source-bound
 client/order identity, venue, side, price, trade time, maker role and exact
 cumulative quantity as the signed REST facts. Those bytes must still exist
 unchanged on every plan and repeat. For these fills only the missing uniform
-record is inserted; the original unmatched report is preserved through import
-and rollback. Undeclared positive raw reports, changed references and matched
-positive reports continue to refuse. The trade03-only HBAR exclusion remains.
+record is inserted; the original report is preserved through import
+and rollback. An already recorded fill still needs its original uniform record
+and matched trade report. If the same fill also has an unmatched trade report,
+pin that report too. It must independently prove the same signed fill, and
+all three records keep their original bytes. Undeclared positive raw reports or
+changed references still refuse the batch. The jp-meta trade03 HBAR exclusion
+remains in force.
 Attribution may use original zero-fill uniform metadata; a unique same-source
 symbol/client-high-bits mapping is still required for named attribution.
 A fill with pinned unmatched trade evidence may also pin its terminal

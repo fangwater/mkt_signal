@@ -182,6 +182,8 @@ pub struct CnSeries<'a> {
     pub spread: SplitSlice<'a, f64>,
     pub relative_spread: SplitSlice<'a, f64>,
     pub bid_vwap5: SplitSlice<'a, f64>,
+    pub book_quantity_entropy5: SplitSlice<'a, f64>,
+    pub book_quantity_imbalance5: SplitSlice<'a, f64>,
     pub total_bid5: SplitSlice<'a, f64>,
     pub total_ask5: SplitSlice<'a, f64>,
     pub top3_bid_volume: SplitSlice<'a, f64>,

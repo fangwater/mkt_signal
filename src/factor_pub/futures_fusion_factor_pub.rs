@@ -30,6 +30,8 @@ mod publisher;
 #[cfg(test)]
 #[path = "cn_features/review_manifest.rs"]
 mod review_manifest;
+#[path = "cn_features/time_series_factors.rs"]
+mod time_series_factors;
 #[path = "cn_features/view.rs"]
 mod view;
 #[path = "cn_features/zscore.rs"]
@@ -271,6 +273,16 @@ pub struct FuturesFactorPlan {
 }
 
 impl FuturesFactorPlan {
+    /// Fixed columns of the published HFQ parquet datasets (IDs 0 through TD_PR_017).
+    pub fn hfq_archive() -> Result<Self> {
+        let names = CnFactorId::ALL[..=CnFactorId::TdPr017.as_index() as usize]
+            .iter()
+            .copied()
+            .map(canonical_cn_name)
+            .collect();
+        Self::from_factor_names(names)
+    }
+
     pub fn from_factor_names(raw_names: Vec<String>) -> Result<Self> {
         if raw_names.is_empty() {
             bail!("at least one cn_features factor is required");
@@ -635,6 +647,67 @@ mod tests {
     }
 
     #[test]
+    fn hourly_raw_formulas_match_research_values_and_first_valid_bars() {
+        // First valid row (zero based) and Python reference at row 262.
+        let expected = [
+            ("bk20_ent_acf240", 240, 0.08433153077310553),
+            ("lv4_imb_signcorr60", 60, 0.02205550925612698),
+            ("fl_mshare_mean90", 89, 0.17084451607527013),
+            ("c_px_vwap_bk20_qty_w240", 239, 0.05435235283064332),
+            ("px_gap_lead15", 16, -0.3813428384256096),
+            ("px_upper_signcorr240", 240, -0.0035707821864241762),
+            ("px_lower_signcorr15", 15, 0.30902545358248723),
+            ("px_cloc_corr60", 60, 0.5419833750102525),
+        ];
+        let plan = FuturesFactorPlan::from_factor_names(
+            expected
+                .iter()
+                .map(|(name, _, _)| format!("cn_features_{name}"))
+                .collect(),
+        )
+        .unwrap();
+        let mut state = FuturesFusionState::default();
+        for i in 0..263 {
+            let mut row = varied_input(i);
+            let open = 101.5 + (i * 7 % 19) as f64;
+            let close = 103. + (i * 13 % 23) as f64;
+            let values = &mut row.trade.values;
+            values[0] = open;
+            values[1] = open.max(close) + (i * 3 % 5) as f64;
+            values[2] = open.min(close) - (i * 5 % 7) as f64;
+            values[3] = close;
+            values[5] = 100. + (i % 23) as f64;
+            values[15] = 10. + (i % 19) as f64;
+            values[23] = 100. + (i * 11 % 21) as f64;
+            let depth = row.depth.as_mut().unwrap();
+            depth.bid_amounts = std::array::from_fn(|j| 1. + ((i * (j + 2) + j) % 17) as f64);
+            depth.ask_amounts = std::array::from_fn(|j| 2. + ((i * (j + 1) + 2 * j) % 13) as f64);
+            state.push_continuous(row).unwrap();
+            let scores = state.factor_values(&plan).unwrap();
+            for (score, (name, first, reference)) in scores.into_iter().zip(expected) {
+                assert_eq!(score.is_some(), i >= first, "{name} at {i}");
+                if i == 262 {
+                    assert!(
+                        (score.unwrap() - reference).abs() < 1e-10,
+                        "{name}: {score:?}"
+                    );
+                }
+            }
+        }
+        // One missing fifth-level price invalidates only formulas that use the book.
+        let mut row = varied_input(263);
+        row.depth.as_mut().unwrap().ask_prices[4] = f64::NAN;
+        state.push_continuous(row).unwrap();
+        let scores = state.factor_values(&plan).unwrap();
+        for i in [0, 1, 3] {
+            assert_eq!(scores[i], None);
+        }
+        for i in [2, 4, 5, 6, 7] {
+            assert!(scores[i].is_some());
+        }
+    }
+
+    #[test]
     fn rejects_any_non_five_depth_shape() {
         for levels in [4, 6, 20] {
             let error = FuturesDepth5::from_slices(
@@ -680,10 +753,10 @@ mod tests {
     }
 
     #[test]
-    fn all_selector_expands_to_every_migrated_factor() {
+    fn all_selector_expands_to_every_registered_factor() {
         let plan = FuturesFactorPlan::from_factor_names(vec![CN_ALL_FACTORS.to_string()]).unwrap();
         assert_eq!(plan.len(), SUPPORTED_FUTURES_FACTOR_COUNT);
-        assert_eq!(plan.len(), 632);
+        assert_eq!(FuturesFactorPlan::hfq_archive().unwrap().len(), 632);
         let names: Vec<&str> = plan.factor_names().collect();
         let unique: HashSet<&str> = names.iter().copied().collect();
         assert_eq!(unique.len(), names.len());

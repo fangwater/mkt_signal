@@ -988,14 +988,20 @@ pub fn liquidity_observations(report: &super::fr_liquidity::LiquidityReport) -> 
             title: format!("FR 流动性行情源 {}", feed.venue),
             problem: Some(!feed.ok),
             detail: if feed.ok {
-                format!("24h 行情源已恢复（覆盖 {} 个币对）", feed.symbol_count)
+                format!(
+                    "现货近 20 日K行情源已恢复（目录 {} 币对，已拉 {} 币）",
+                    feed.symbol_count, feed.fetched_kline_count
+                )
             } else {
-                "24h 公开行情拉取失败，受影响币对暂不判定恢复；详情见 Delist 流动性页与服务日志"
+                "现货公开日K行情拉取失败，受影响币对暂不判定恢复；详情见 Delist 流动性页与服务日志"
                     .into()
             },
         });
     }
     for row in &report.rows {
+        if !row.in_open {
+            continue;
+        }
         let problem = if !row.breach_legs.is_empty() {
             Some(true)
         } else if row.has_unavailable {
@@ -1004,8 +1010,8 @@ pub fn liquidity_observations(report: &super::fr_liquidity::LiquidityReport) -> 
             Some(false)
         };
         let detail = if !row.breach_legs.is_empty() {
-            let mut acc_parts: Vec<String> = row
-                .accounts
+            let open_accs: Vec<_> = row.accounts.iter().filter(|a| a.fwd || a.bwd).collect();
+            let mut acc_parts: Vec<String> = open_accs
                 .iter()
                 .take(6)
                 .map(|a| {
@@ -1018,8 +1024,8 @@ pub fn liquidity_observations(report: &super::fr_liquidity::LiquidityReport) -> 
                     format!("{}({dir})", a.slug)
                 })
                 .collect();
-            if row.accounts.len() > 6 {
-                acc_parts.push(format!("等 {} 个账户", row.accounts.len()));
+            if open_accs.len() > 6 {
+                acc_parts.push(format!("等 {} 个账户", open_accs.len()));
             }
             format!(
                 "{}；涉及 FR Open：{}",
@@ -1027,9 +1033,9 @@ pub fn liquidity_observations(report: &super::fr_liquidity::LiquidityReport) -> 
                 acc_parts.join(", ")
             )
         } else if row.has_unavailable {
-            "部分交易所 24h 行情源拉取失败，无法确认流动性是否恢复".into()
+            "部分交易所现货日K行情源拉取失败，无法确认流动性是否恢复".into()
         } else {
-            "币安与对应上线交易所 24h 现货/合约成交额已满足当前日流动性阈值".into()
+            "币安与对应上线交易所现货近 20 日均成交额（UTC0 截断）已满足当前阈值".into()
         };
         observations.push(Observation {
             key: format!("liquidity/{}/{}", row.exchange, row.symbol),
@@ -1823,7 +1829,7 @@ mod tests {
     #[tokio::test]
     async fn liquidity_breach_alerts_once_ignores_feed_outage_and_recovers_on_removal() {
         use super::super::fr_liquidity::{
-            evaluate, FrOpenAccountData, LiquidityThresholds, VenueTickerBook,
+            evaluate, AvgDailyVolume, FrOpenAccountData, LiquidityThresholds, VenueTickerBook,
         };
         use mkt_signal::common::delist_accounts::{AccountSpec, RedisSite};
 
@@ -1849,28 +1855,26 @@ mod tests {
 
         // 1. ALPINEUSDT breaches Gate spot -> triggers one alert.
         let mut book = VenueTickerBook::default();
-        book.apply_venue(
+        book.apply_spot_volumes(
             "binance",
-            "spot",
-            Ok(BTreeMap::from([("ALPINEUSDT".into(), 2_000_000.0)])),
+            Ok(BTreeMap::from([(
+                "ALPINEUSDT".into(),
+                AvgDailyVolume {
+                    avg_usdt: 2_000_000.0,
+                    days: 20,
+                },
+            )])),
             1000,
         );
-        book.apply_venue(
-            "binance",
-            "futures",
-            Ok(BTreeMap::from([("ALPINEUSDT".into(), 8_000_000.0)])),
-            1000,
-        );
-        book.apply_venue(
+        book.apply_spot_volumes(
             "gate",
-            "spot",
-            Ok(BTreeMap::from([("ALPINEUSDT".into(), 12_000.0)])),
-            1000,
-        );
-        book.apply_venue(
-            "gate",
-            "futures",
-            Ok(BTreeMap::from([("ALPINEUSDT".into(), 3_000_000.0)])),
+            Ok(BTreeMap::from([(
+                "ALPINEUSDT".into(),
+                AvgDailyVolume {
+                    avg_usdt: 12_000.0,
+                    days: 20,
+                },
+            )])),
             1000,
         );
         let open = vec![FrOpenAccountData {
@@ -1892,7 +1896,7 @@ mod tests {
         }
 
         // 2. Repeated breach must not re-alert; Gate spot outage must not fake recovery.
-        book.apply_venue("gate", "spot", Err(anyhow::anyhow!("timeout")), 3000);
+        book.apply_spot_volumes("gate", Err(anyhow::anyhow!("timeout")), 3000);
         let outage = evaluate(&open, &book, &thresholds, true, 3000);
         let obs = notifier.liquidity_observations(&outage).await;
         assert!(obs
@@ -1917,10 +1921,15 @@ mod tests {
             .any(|o| o.key == "liquidity/gate/ALPINEUSDT" && o.problem == Some(false)));
 
         // 4. Clean removal from FR Open list with healthy Redis & feeds -> recovers cleanly.
-        book.apply_venue(
+        book.apply_spot_volumes(
             "gate",
-            "spot",
-            Ok(BTreeMap::from([("BTCUSDT".into(), 500_000_000.0)])),
+            Ok(BTreeMap::from([(
+                "BTCUSDT".into(),
+                AvgDailyVolume {
+                    avg_usdt: 500_000_000.0,
+                    days: 20,
+                },
+            )])),
             5000,
         );
         let removed = vec![FrOpenAccountData {

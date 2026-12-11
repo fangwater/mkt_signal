@@ -12,6 +12,8 @@ pub mod cta_factor_calc;
 pub mod cta_perp;
 mod cta_position_publisher;
 pub mod cta_spread;
+#[cfg(feature = "us-stocks")]
+pub mod cta_us_stocks;
 pub mod depth_pub;
 pub mod factor_pub;
 pub mod fr_signal_dashboard;

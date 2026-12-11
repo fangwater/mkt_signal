@@ -18,8 +18,9 @@ the CN replay.
 
 ## Complete registry
 
-`cn_features_all` expands to all 632 migrated factors. The canonical output
-name is `cn_features_` followed by the lower-case legacy identifier.
+`cn_features_all` expands to all 640 registered factors. Canonical names use
+`cn_features_` followed by the lower-case formula identifier. The published HFQ
+parquet schema retains its original 632 factor columns.
 
 | Family | Count |
 | --- | ---: |
@@ -34,6 +35,14 @@ name is `cn_features_` followed by the lower-case legacy identifier.
 | `TD_CI_001..010` | 10 |
 | `TD_SI_001..013` | 13 |
 | `TD_PR_001..017` | 17 |
+| `bk20_ent_acf240`, `lv4_imb_signcorr60`, `c_px_vwap_bk20_qty_w240` | 3 |
+| `fl_mshare_mean90` | 1 |
+| `px_gap_lead15`, `px_upper_signcorr240`, `px_lower_signcorr15`, `px_cloc_corr60` | 4 |
+
+For these named formulas the window counts input bars. Both `bk20` formulas
+use the five native book levels, and `lv4` reads the fifth level. The domestic
+CTA hourly request examples use the per-product factors endpoint. Each filename
+lists the products that share its rules. [Hourly configuration examples](../config/cta_cn_futures_rules/)
 
 All formulas are dispatched inside `factor_pub::cn_features`. The replay does
 not post-process selected factor IDs or overwrite their results in a

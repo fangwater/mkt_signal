@@ -1,0 +1,16 @@
+[Unit]
+Description=US stocks L2 position signal us-stocks-01
+After=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h/us-stocks-01
+EnvironmentFile=-%h/us-stocks-01/config/postgres.env
+ExecStart=%h/us-stocks-01/cta-us-stocks --config %h/us-stocks-01/config/us_stocks_01.json
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=25
+UMask=0077
+
+[Install]
+WantedBy=default.target

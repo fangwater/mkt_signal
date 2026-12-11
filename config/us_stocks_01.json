@@ -1,0 +1,25 @@
+{
+  "name": "us-stocks-01",
+  "interval": "1min",
+  "l2_topic_prefix": "ib-md-l2-prod",
+  "kline_topic_prefix": "ib-md-trades-1m-prod",
+  "kafka_partition": 0,
+  "kafka_config": "kafka-l2/kcat.conf",
+  "listen": "127.0.0.1:19431",
+  "data_directory": "../data",
+  "instruments": {
+    "AAPL.STK.SMART.USD": 1,
+    "MSFT.STK.SMART.USD": 1,
+    "NVDA.STK.SMART.USD": 1
+  },
+  "active_instruments": ["AAPL.STK.SMART.USD", "MSFT.STK.SMART.USD", "NVDA.STK.SMART.USD"],
+  "depth_levels": 5,
+  "max_quote_age_ms": 15000,
+  "close_delay_ms": 1000,
+  "min_coverage": 0.8,
+  "max_spread_bps": 30.0,
+  "entry_imbalance": 0.20,
+  "exit_imbalance": 0.05,
+  "nav_initial_equity_usd": 100000,
+  "nav_fee_bps": 0
+}

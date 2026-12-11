@@ -10,6 +10,11 @@ use super::app::{
 };
 use super::factor_enum::CnFactorId;
 use super::plan::CnFactorBinding;
+use super::time_series_factors::{
+    compute_bk20_ent_acf240, compute_c_px_vwap_bk20_qty_w240, compute_fl_mshare_mean90,
+    compute_lv4_imb_signcorr60, compute_px_cloc_corr60, compute_px_gap_lead15,
+    compute_px_lower_signcorr15, compute_px_upper_signcorr240,
+};
 
 macro_rules! dispatch_plain {
     ($binding:expr, $depth:expr, $series:expr, { $($variant:ident => $func:ident($arg:ident),)* }) => {
@@ -87,6 +92,14 @@ pub(super) fn compute_supported_plain_factor(
         Factor173 => compute_factor_173(series),
         Factor174 => compute_factor_174(depth),
         Factor177 => compute_factor_177(series),
+        Bk20EntAcf240 => compute_bk20_ent_acf240(series),
+        Lv4ImbSigncorr60 => compute_lv4_imb_signcorr60(series),
+        FlMshareMean90 => compute_fl_mshare_mean90(series),
+        CPxVwapBk20QtyW240 => compute_c_px_vwap_bk20_qty_w240(series),
+        PxGapLead15 => compute_px_gap_lead15(series),
+        PxUpperSigncorr240 => compute_px_upper_signcorr240(series),
+        PxLowerSigncorr15 => compute_px_lower_signcorr15(series),
+        PxClocCorr60 => compute_px_cloc_corr60(series),
     }) {
         return Some(out);
     }

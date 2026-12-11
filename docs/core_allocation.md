@@ -1,6 +1,11 @@
 # 隔离核心分配登记(jp-meta-elvpn / sg)
 
-最后更新于 2026-12-06 22:07 UTC。**部署、迁移、下线任何绑核进程时，请同步更新本表。**
+最后更新于 2026-12-08 03:07 UTC。**部署、迁移、下线任何绑核进程时，请同步更新本表。**
+
+2026-12-08 03:07 UTC，JP 的 `binance_exec_lgq_rx02_27` 已接收 Prep03 的
+1min、5min、15min、1h 四路目标。各绑定 1 份，执行模板为 `lgq_cta_ctaker`。
+四路分别覆盖 24、24、23、5 个标的，逐币核对仓位目标与 Prep03 一致。
+Manager 验收记录位于 `~/crypto_cta_manager/maintenance-backups/rx02-prep03-bindings-20261208T030641Z/`。
 
 2026-12-06 22:04–22:07 UTC，JP Meta 全部 11 路 Crypto Exec 发布 `arbmm 63a4fd8b`
 的 `exec-pre-trade`、Viz 和 pre-trade 启动脚本，按 6、3、2 路分批并发，
@@ -2489,7 +2494,7 @@ CPU 布局:`0-5` housekeeping(OS、SSH、PM2、系统服务),`6-47` 隔离
 | 14 | spread_pbs binance-futures market | 原 depth_pub binance-both 腾出；trade/incremental/derivatives |
 | 15 | persist_manager ×N | 原FR等及okex_exec_trade01/binance_exec_spread01持久化；新账户MM PID421889，旧MM alpha停止 |
 | 16 | spread_pbs gate-bitget-futures-bbo | 独立 Gate / Bitget USDT 合约 BBO；`spp_gate_bitget_futures_bbo`；IPC `futures_bbo` |
-| 17 | cta-prep-binance-futures | PID 2423209，694 项共享计算。Prep01 四频段与 Prep02 三券池共 13 张表启用发布。Prep03 1min 发布至 RX02，其他频段在线计算。 |
+| 17 | cta-prep-binance-futures | PID 2423209，694 项共享计算。Prep01 四频段与 Prep02 三券池共 13 张表启用发布。Prep03 的 1min、5min、15min、1h 均发布至 RX02。 |
 | 18 | cta-factor-spread | PID1140614，Spread01 和 Spread02 各四个频段发布开启，双侧各 1 份，小时项分别 109/109 和 130/130 就绪 |
 | 19 | 空闲 | RX03 旧因子/信号/页面已停止，Exec07 已清仓解绑并移除 Manager 入口 |
 | 20 | exec_volatility_pub(exec_volatility_binance) | 共享Binance现货/永续Vol，PID2865016；独立于RX01生命周期 |

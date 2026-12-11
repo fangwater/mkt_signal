@@ -11,6 +11,7 @@ use super::math::{
     rolling_skew_last, rolling_std_last, rolling_sum_at_opt_from_series,
     rolling_sum_last_with_min_periods, tail_skew_last_opt,
 };
+use super::time_series_factors::book_quantity_entropy_and_imbalance;
 use super::view::{CnSeries, F64SeriesView, OptF64SeriesView, SplitSlice};
 use anyhow::{bail, Context, Result};
 use iceoryx2::port::subscriber::Subscriber;
@@ -503,6 +504,8 @@ pub struct CnCalcState {
     pub spread: VecDeque<f64>,
     pub relative_spread: VecDeque<f64>,
     pub bid_vwap5: VecDeque<f64>,
+    pub book_quantity_entropy5: VecDeque<f64>,
+    pub book_quantity_imbalance5: VecDeque<f64>,
     pub total_bid5: VecDeque<f64>,
     pub total_ask5: VecDeque<f64>,
     pub top3_bid_volume: VecDeque<f64>,
@@ -740,6 +743,8 @@ impl CnCalcState {
             &mut self.spread,
             &mut self.relative_spread,
             &mut self.bid_vwap5,
+            &mut self.book_quantity_entropy5,
+            &mut self.book_quantity_imbalance5,
             &mut self.total_bid5,
             &mut self.total_ask5,
             &mut self.top3_bid_volume,
@@ -815,6 +820,9 @@ impl CnCalcState {
         let top3_ask = depth.sum_ask_amount(3);
         let total_bid5 = depth.sum_bid_amount(CN_DEPTH_LEVELS);
         let total_ask5 = depth.sum_ask_amount(CN_DEPTH_LEVELS);
+        let (entropy, imbalance) = book_quantity_entropy_and_imbalance(depth);
+        push_with_limit(&mut self.book_quantity_entropy5, entropy);
+        push_with_limit(&mut self.book_quantity_imbalance5, imbalance);
         push_with_limit(&mut self.total_bid5, total_bid5);
         push_with_limit(&mut self.total_ask5, total_ask5);
         push_with_limit(&mut self.total_volume5_sum, total_bid5 + total_ask5);
@@ -2048,6 +2056,12 @@ impl CnFactorEngine {
             spread: SplitSlice::from_parts(state.spread.as_slices()),
             relative_spread: SplitSlice::from_parts(state.relative_spread.as_slices()),
             bid_vwap5: SplitSlice::from_parts(state.bid_vwap5.as_slices()),
+            book_quantity_entropy5: SplitSlice::from_parts(
+                state.book_quantity_entropy5.as_slices(),
+            ),
+            book_quantity_imbalance5: SplitSlice::from_parts(
+                state.book_quantity_imbalance5.as_slices(),
+            ),
             total_bid5: SplitSlice::from_parts(state.total_bid5.as_slices()),
             total_ask5: SplitSlice::from_parts(state.total_ask5.as_slices()),
             top3_bid_volume: SplitSlice::from_parts(state.top3_bid_volume.as_slices()),

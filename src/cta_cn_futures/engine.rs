@@ -385,8 +385,8 @@ impl Engine {
         );
         let interval = cfg.interval_kind()?;
         let factor_names = cfg.factor_names();
-        let formula_indices = cfg
-            .rules
+        let scored: Vec<_> = cfg.scored_rules().collect();
+        let formula_indices = scored
             .iter()
             .map(|r| {
                 factor_names
@@ -395,7 +395,10 @@ impl Engine {
             })
             .collect::<Result<_>>()?;
         let plan = if factor_names.is_empty() {
-            ensure!(!cfg.enabled, "empty frequency must be disabled");
+            ensure!(
+                !cfg.enabled || cfg.rules.iter().any(|rule| rule.is_ts_mom()),
+                "empty frequency must be disabled"
+            );
             None
         } else {
             Some(FuturesFactorPlan::from_factor_names(factor_names)?)
@@ -422,8 +425,7 @@ impl Engine {
             plan,
             formula_indices,
             formula: FuturesFusionState::default(),
-            transforms: cfg
-                .rules
+            transforms: scored
                 .iter()
                 .map(|_| Transform::new(&parameters(interval, false), interval))
                 .collect(),
@@ -455,9 +457,8 @@ impl Engine {
         Ok(next)
     }
     pub fn ready(&self) -> bool {
-        !self.cfg.rules.is_empty()
-            && self.latest.len() == self.cfg.rules.len()
-            && self.latest.iter().all(|r| r.ready)
+        let scored = self.cfg.scored_rules().count();
+        scored > 0 && self.latest.len() == scored && self.latest.iter().all(|r| r.ready)
     }
     pub fn observe(
         &mut self,
@@ -516,8 +517,7 @@ impl Engine {
         let mut all_ready = true;
         for ((rule, transform), &formula_index) in self
             .cfg
-            .rules
-            .iter()
+            .scored_rules()
             .zip(&mut self.transforms)
             .zip(&self.formula_indices)
         {
@@ -653,8 +653,7 @@ impl Engine {
             return Vec::new();
         }
         self.cfg
-            .rules
-            .iter()
+            .scored_rules()
             .map(|rule| *self.ledger.flags.get(rule.key()).unwrap_or(&0))
             .collect()
     }

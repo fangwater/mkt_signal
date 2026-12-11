@@ -17,7 +17,11 @@ use std::{
 };
 
 const REPAIRS: &str = "native_fill_repairs";
+/// Maximum lag of a terminal order report event time behind the signed REST updateTime.
+const TERMINAL_EVENT_LAG_US: i64 = 10_000;
 const UNASSIGNED_NATIVE: &str = "external_account_fill:binance_usdm_unassigned";
+const JP_META_TRADE03_ROOT: &str = "/home/ubuntu/binance_exec_trade03";
+const JP_META_TRADE03_DB_IDENTITY: &str = "5c8307f1-22aa-4045-a815-39f0d09325fa";
 const NATIVE_CFS: [&str; 5] = [
     "uniform_orders",
     "trade_updates",
@@ -220,7 +224,7 @@ fn pinned_raw_bytes<'a>(reference: &'a Value, expected_cf: &str) -> Result<(&'a 
     Ok((key, bytes))
 }
 
-// The pinned unmatched trade proves the missing uniform event. Its terminal
+// The pinned trade proves the missing uniform event. An unmatched terminal
 // cancellation report can independently corroborate the final cumulative fill.
 fn preserved_raw(facts: &Value) -> Result<BTreeMap<(String, String), Vec<u8>>> {
     let mut result = BTreeMap::new();
@@ -242,7 +246,11 @@ fn preserved_raw(facts: &Value) -> Result<BTreeMap<(String, String), Vec<u8>>> {
         "external reconstruction cannot reuse Exec raw identity"
     );
     for reference in refs.as_array().context("raw references must be an array")? {
-        let cf = "trade_updates_unmatched";
+        let cf = string(reference, "cf")?;
+        ensure!(
+            matches!(cf, "trade_updates" | "trade_updates_unmatched"),
+            "pinned fill evidence must be a native trade report"
+        );
         let (key, bytes) = pinned_raw_bytes(reference, cf)?;
         let raw = decode_trade_record(&bytes)?;
         ensure!(
@@ -265,7 +273,9 @@ fn preserved_raw(facts: &Value) -> Result<BTreeMap<(String, String), Vec<u8>>> {
     if !terminal.is_null() {
         let cumulative = number(facts, "cumulative_decimal")?;
         ensure!(
-            !result.is_empty()
+            result
+                .keys()
+                .any(|(cf, _): &(String, String)| cf == "trade_updates_unmatched")
                 && order["status"] == "CANCELED"
                 && cumulative == number(order, "executedQty")?,
             "terminal report requires the last proven fill of a canceled order"
@@ -284,7 +294,10 @@ fn preserved_raw(facts: &Value) -> Result<BTreeMap<(String, String), Vec<u8>>> {
                     && raw.trading_venue == TradingVenue::BinanceFutures.as_str()
                     && raw.side == string(order, "side")?
                     && raw.status == OrderStatus::Canceled.as_str()
-                    && raw.event_time == micros(order, "updateTime")?
+                    // The WS event time of the terminal report can trail the REST
+                    // updateTime by a few ms; never precede it.
+                    && (0..=TERMINAL_EVENT_LAG_US)
+                        .contains(&(raw.event_time - micros(order, "updateTime")?))
                     && raw.cumulative_filled_quantity == cumulative,
                 "raw terminal report differs from the signed order"
             );
@@ -299,6 +312,7 @@ fn preserved_raw(facts: &Value) -> Result<BTreeMap<(String, String), Vec<u8>>> {
 
 /// Native records already covering a signed fill in an otherwise incomplete order.
 /// Preserve their original bytes and require the matched cumulative trade report.
+/// Any duplicate unmatched reports are validated independently by preserved_raw.
 fn preserved_native_fill(facts: &Value) -> Result<BTreeMap<(String, String), Vec<u8>>> {
     let row = &facts["manifest_row"];
     let uniform = &row["existing_uniform_record"];
@@ -315,7 +329,7 @@ fn preserved_native_fill(facts: &Value) -> Result<BTreeMap<(String, String), Vec
     let (client, external) = client_identity(order)?;
     let from = string(row, "inferred_original_from_key")?;
     ensure!(
-        !external && named_exec_owner(from) && preserved_raw(facts)?.is_empty(),
+        !external && named_exec_owner(from),
         "existing native fills require named attribution and matched reports"
     );
     let (key, bytes) = pinned_raw_bytes(uniform, "uniform_orders")?;
@@ -334,7 +348,9 @@ fn preserved_native_fill(facts: &Value) -> Result<BTreeMap<(String, String), Vec
                 } else {
                     order_common::OrderType::Limit.as_str()
                 }
-            && u.update_ts == micros(trade, "time")?
+            // Exec stamps the uniform fill with its receive time, which can trail
+            // the exchange trade time by a few ms; never precede it.
+            && (0..=TERMINAL_EVENT_LAG_US).contains(&(u.update_ts - micros(trade, "time")?))
             && u.price == positive(trade, "price")?
             && u.amount_update == positive(trade, "qty")?,
         "existing uniform record does not prove this exact REST fill"
@@ -357,7 +373,7 @@ fn preserved_native_fill(facts: &Value) -> Result<BTreeMap<(String, String), Vec
                 && raw.trading_venue == venue
                 && raw.side == u.side
                 && raw.price == u.price
-                && raw.trade_time == u.update_ts
+                && raw.trade_time == micros(trade, "time")?
                 && raw.cumulative_filled_quantity == number(facts, "cumulative_decimal")?
                 && raw.is_maker == !market,
             "matched report does not prove this exact REST fill"
@@ -385,7 +401,7 @@ fn verify_fill_rows(rows: &[Mutation], facts: &Value) -> Result<()> {
     let t = if reuse {
         let bytes = preserved
             .iter()
-            .find(|((cf, _), _)| cf == "trade_updates_unmatched")
+            .find(|((cf, _), _)| matches!(cf.as_str(), "trade_updates" | "trade_updates_unmatched"))
             .map(|(_, bytes)| bytes)
             .context("pinned raw trade missing")?;
         decode_trade_record(bytes)?
@@ -541,7 +557,7 @@ impl Inputs {
                 symbol.chars().all(|c| {
                     c.is_ascii_uppercase()
                         || c.is_ascii_digit()
-                        || (external && !c.is_ascii() && c.is_alphanumeric())
+                        || (!c.is_ascii() && c.is_alphanumeric())
                 }) && !symbol.is_empty(),
                 "invalid symbol"
             );
@@ -728,10 +744,13 @@ impl Inputs {
             );
         }
         let excluded = &manifest["excluded_hbar"];
-        // This exclusion belongs to the reviewed trade03 input, not every
-        // independent account. Never require another source's fill identity.
+        // jp-meta's reviewed exclusion follows its store or deployment path.
+        // el01 has an independent account with the same source label.
+        let requires_hbar = b.source_id == "binance_exec_trade03"
+            && (b.db_identity == JP_META_TRADE03_DB_IDENTITY
+                || b.env_root == Path::new(JP_META_TRADE03_ROOT));
         ensure!(
-            b.source_id != "binance_exec_trade03" || !excluded.is_null(),
+            !requires_hbar || !excluded.is_null(),
             "HBAR exclusion evidence missing"
         );
         if !excluded.is_null() {
@@ -1129,6 +1148,56 @@ impl Inputs {
             present,
         })
     }
+    /// Read-only listing of every raw report (matched or unmatched trade/order CF) whose client ID or
+    /// (symbol, exchange order ID) belongs to a checklist order, with exact bytes for review/pinning.
+    pub fn raw_evidence(&self) -> Result<Vec<Value>> {
+        let db = self.open(false)?;
+        let orders = self.checklist["orders"]
+            .as_array()
+            .context("checklist orders missing")?;
+        let mut clients = BTreeSet::new();
+        let mut by_order = BTreeSet::new();
+        for o in orders {
+            clients.insert(integer(o, "client_order_id")?);
+            by_order.insert((
+                string(o, "symbol")?.to_owned(),
+                integer(o, "exchange_order_id")?,
+            ));
+        }
+        let mut out = Vec::new();
+        for name in NATIVE_CFS.iter().filter(|n| **n != "uniform_orders") {
+            let cf = db.cf_handle(name).context("native CF missing")?;
+            for item in db.iterator_cf(cf, IteratorMode::Start) {
+                let (key, value) = item?;
+                let key = std::str::from_utf8(&key)?.to_owned();
+                let decoded = if name.starts_with("trade_") {
+                    let r = decode_trade_record(&value)?;
+                    json!({"client_order_id":r.client_order_id,"order_id":r.order_id,"symbol":r.symbol,
+                        "venue":r.trading_venue,"side":r.side,"price":r.price,"trade_time_us":r.trade_time,
+                        "cumulative":r.cumulative_filled_quantity,"maker":r.is_maker})
+                } else {
+                    let r = decode_order_record(&value)?;
+                    json!({"client_order_id":r.client_order_id,"order_id":r.order_id,"symbol":r.symbol,
+                        "venue":r.trading_venue,"side":r.side,"price":r.price,"event_time_us":r.event_time,
+                        "quantity":r.quantity,"cumulative":r.cumulative_filled_quantity,"status":r.status,
+                        "raw_status":r.raw_status,"execution_type":r.execution_type,
+                        "raw_execution_type":r.raw_execution_type,"order_type":r.order_type,
+                        "time_in_force":r.time_in_force})
+                };
+                let client = decoded["client_order_id"].as_i64().unwrap_or_default();
+                let order = (
+                    decoded["symbol"].as_str().unwrap_or_default().to_owned(),
+                    decoded["order_id"].as_i64().unwrap_or_default(),
+                );
+                if clients.contains(&client) || by_order.contains(&order) {
+                    out.push(json!({"cf":name,"key":key,"value_hex":hex::encode(&value),
+                        "value_sha256":sha(&value),"decoded":decoded}));
+                }
+            }
+        }
+        Ok(out)
+    }
+
     pub fn run(&self, apply: bool, backup: Option<&Path>) -> Result<Outcome> {
         let now = chrono::Utc::now().timestamp_micros();
         let mut db = self.open(apply)?;
@@ -1561,6 +1630,14 @@ mod tests {
             )
             .unwrap();
         }
+        let mut duplicate_trade = serde_json::to_value(&existing[1]).unwrap();
+        duplicate_trade["cf"] = json!("trade_updates_unmatched");
+        db.put_cf(
+            db.cf_handle("trade_updates_unmatched").unwrap(),
+            &existing[1].key,
+            mutation_bytes(&existing[1]).unwrap(),
+        )
+        .unwrap();
         let before = native_rows(&db);
         drop(db);
         assert!(f
@@ -1579,6 +1656,7 @@ mod tests {
             .unwrap();
         row["existing_uniform_record"] = serde_json::to_value(&existing[0]).unwrap();
         row["existing_trade_records"] = json!([existing[1]]);
+        row["existing_raw_trade_records"] = json!([duplicate_trade]);
         let inputs = Inputs::from_bytes(
             &serde_json::to_vec(&f.input.binding).unwrap(),
             &serde_json::to_vec(&manifest).unwrap(),
@@ -1598,21 +1676,85 @@ mod tests {
     }
 
     #[test]
+    fn existing_uniform_fill_may_trail_the_trade_time_by_its_receive_lag() {
+        let f = fixture();
+        let db = f.input.open(true).unwrap();
+        let plan = f.input.plan(&db, 1_799_000_000_000_000).unwrap();
+        drop(db);
+        let (_, facts, existing) = plan
+            .identities
+            .iter()
+            .find(|(_, facts, rows)| {
+                facts["manifest_row"]["existing_raw_trade_records"].is_null() && rows.len() == 2
+            })
+            .unwrap();
+        assert_eq!(
+            (existing[0].cf.as_str(), existing[1].cf.as_str()),
+            ("uniform_orders", "trade_updates")
+        );
+        let ukey: i64 = existing[0].key.parse().unwrap();
+        let ubytes = mutation_bytes(&existing[0]).unwrap();
+        let tbytes = mutation_bytes(&existing[1]).unwrap();
+        let decoded = persist_common::uniform_fill::decode(&ubytes).unwrap();
+        let symbol = facts["exchange_trade"]["symbol"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let trade_us = micros(&facts["exchange_trade"], "time").unwrap();
+        let check = |lag: i64| {
+            let mut record = decoded.record.clone();
+            record.update_ts = trade_us + lag;
+            let bytes = native_codec::append_bbo_spread(
+                native_codec::serialize_uniform_order(
+                    &record,
+                    ukey,
+                    &symbol,
+                    record.amount_init,
+                    record.amount_update,
+                ),
+                "",
+            )
+            .unwrap();
+            let mut facts = facts.clone();
+            facts["manifest_row"]["existing_uniform_record"] = json!({"cf":"uniform_orders",
+                "key":existing[0].key,"value_hex":hex::encode(&bytes),"value_sha256":sha(&bytes)});
+            facts["manifest_row"]["existing_trade_records"] = json!([{"cf":"trade_updates",
+                "key":existing[1].key,"value_hex":hex::encode(&tbytes),"value_sha256":sha(&tbytes)}]);
+            preserved_native_fill(&facts).is_ok()
+        };
+        assert!(check(0));
+        assert!(check(1_000));
+        assert!(!check(-1_000));
+        assert!(!check(11_000));
+    }
+
+    #[test]
     fn explicitly_unassigned_native_fills_keep_the_exchange_client_id() {
         let f = fixture();
         let binding = serde_json::to_vec(&f.input.binding).unwrap();
         let mut manifest = f.input.manifest.clone();
+        let mut checklist = f.input.checklist.clone();
+        let order = &mut checklist["orders"][0];
+        let order_id = integer(&order["exchange_order"], "orderId")
+            .unwrap()
+            .to_string();
+        let symbol = json!("牛来USDT");
+        order["symbol"] = symbol.clone();
+        order["exchange_order"]["symbol"] = symbol.clone();
+        for trade in order["exchange_trades"].as_array_mut().unwrap() {
+            trade["symbol"] = symbol.clone();
+        }
         for row in manifest["rows"].as_array_mut().unwrap() {
+            if row["identity"][3] == order_id {
+                row["identity"][1] = symbol.clone();
+            }
             row["inferred_original_from_key"] = json!(UNASSIGNED_NATIVE);
             row["attribution_kind"] = json!("signed_account_unassigned");
         }
+        let checklist = serde_json::to_vec(&checklist).unwrap();
         manifest["from_key_counts"] = json!({(UNASSIGNED_NATIVE):24});
         let load = |value: &Value| {
-            Inputs::from_bytes(
-                &binding,
-                &serde_json::to_vec(value).unwrap(),
-                CHECKLIST.as_bytes(),
-            )
+            Inputs::from_bytes(&binding, &serde_json::to_vec(value).unwrap(), &checklist)
         };
         assert!(load(&manifest).is_err());
         manifest["allow_unassigned_native"] = json!(true);
@@ -1642,6 +1784,10 @@ mod tests {
             let order =
                 decode_uniform_order_record(&mutation_bytes(&audit.rows[0]).unwrap()).unwrap();
             assert_eq!(order.from_key, UNASSIGNED_NATIVE);
+            assert_eq!(
+                order.symbol,
+                string(&facts["exchange_trade"], "symbol").unwrap()
+            );
             assert_eq!(
                 order.client_order_id,
                 client_identity(&facts["exchange_order"]).unwrap().0
@@ -1728,6 +1874,54 @@ mod tests {
         assert_eq!(result.source_id, "binance_exec_trade04");
         assert_eq!(result.add_fills, 24);
         assert_eq!(result.excluded_fills, 0);
+    }
+
+    #[test]
+    fn hbar_requirement_distinguishes_trade03_deployments() {
+        let f = fixture();
+        let mut manifest = f.input.manifest.clone();
+        manifest.as_object_mut().unwrap().remove("excluded_hbar");
+        let manifest = serde_json::to_vec(&manifest).unwrap();
+        let load = |binding: &Binding| {
+            Inputs::from_bytes(
+                &serde_json::to_vec(binding).unwrap(),
+                &manifest,
+                CHECKLIST.as_bytes(),
+            )
+        };
+
+        let db = f.input.open(true).unwrap();
+        db.delete_cf(
+            db.cf_handle("uniform_orders").unwrap(),
+            "00000000000000000010",
+        )
+        .unwrap();
+        db.delete_cf(
+            db.cf_handle("trade_updates").unwrap(),
+            "00000000000000000011",
+        )
+        .unwrap();
+        drop(db);
+        let result = load(&f.input.binding).unwrap().run(false, None).unwrap();
+        assert_eq!(result.add_fills, 24);
+        assert_eq!(result.excluded_fills, 0);
+
+        let mut original = f.input.binding.clone();
+        original.db_identity = JP_META_TRADE03_DB_IDENTITY.into();
+        assert!(load(&original)
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("HBAR exclusion evidence missing"));
+
+        original.db_identity = f.input.binding.db_identity.clone();
+        original.env_root = JP_META_TRADE03_ROOT.into();
+        original.db_path = original.env_root.join("data/persist_manager");
+        assert!(load(&original)
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("HBAR exclusion evidence missing"));
     }
 
     #[test]
@@ -1830,7 +2024,13 @@ mod tests {
     }
 
     #[test]
-    fn pinned_unmatched_report_adds_only_uniform_and_survives_rollback() {
+    fn pinned_trade_report_adds_only_uniform_and_survives_rollback() {
+        for cf in ["trade_updates", "trade_updates_unmatched"] {
+            verify_pinned_trade_report_repair(cf);
+        }
+    }
+
+    fn verify_pinned_trade_report_repair(cf: &str) {
         let f = fixture();
         let mut manifest = f.input.manifest.clone();
         let row = &manifest["rows"][0];
@@ -1861,12 +2061,7 @@ mod tests {
         let key = "00000000000000000040";
         let bytes = native_codec::serialize_trade_update(&raw, 40, &raw.symbol, raw.cumulative);
         let db = DB::open_cf(&Options::default(), &f.input.binding.db_path, NATIVE_CFS).unwrap();
-        db.put_cf(
-            db.cf_handle("trade_updates_unmatched").unwrap(),
-            key,
-            &bytes,
-        )
-        .unwrap();
+        db.put_cf(db.cf_handle(cf).unwrap(), key, &bytes).unwrap();
         let before = native_rows(&db);
         drop(db);
         assert!(
@@ -1874,7 +2069,7 @@ mod tests {
             "unreviewed positive raw must still refuse"
         );
         manifest["rows"][0]["existing_raw_trade_records"] = json!([{
-            "cf":"trade_updates_unmatched", "key":key,
+            "cf":cf, "key":key,
             "value_hex":hex::encode(&bytes), "value_sha256":sha(&bytes)}]);
         let input = Inputs::from_bytes(
             &serde_json::to_vec(&f.input.binding).unwrap(),
@@ -1890,9 +2085,7 @@ mod tests {
         assert_eq!(input.run(false, None).unwrap().present_fills, 24);
         let db = input.open(false).unwrap();
         assert_eq!(
-            db.get_cf(db.cf_handle("trade_updates_unmatched").unwrap(), key)
-                .unwrap()
-                .unwrap(),
+            db.get_cf(db.cf_handle(cf).unwrap(), key).unwrap().unwrap(),
             bytes
         );
         drop(db);
@@ -1912,8 +2105,7 @@ mod tests {
         .is_err());
         let families = DB::list_cf(&Options::default(), &f.input.binding.db_path).unwrap();
         let db = DB::open_cf(&Options::default(), &f.input.binding.db_path, families).unwrap();
-        db.delete_cf(db.cf_handle("trade_updates_unmatched").unwrap(), key)
-            .unwrap();
+        db.delete_cf(db.cf_handle(cf).unwrap(), key).unwrap();
         drop(db);
         assert!(
             input.run(false, None).is_err(),
@@ -1984,8 +2176,13 @@ mod tests {
         facts["manifest_row"]["existing_raw_trade_records"] =
             json!([pinned("trade_updates_unmatched", 40, &trade_bytes)]);
         assert_eq!(preserved_raw(&facts).unwrap().len(), 2);
-        facts["exchange_order"]["updateTime"] =
-            json!(micros(&facts["exchange_order"], "updateTime").unwrap() / 1000 + 1);
+        let update_ms = micros(&facts["exchange_order"], "updateTime").unwrap() / 1000;
+        facts["exchange_order"]["updateTime"] = json!(update_ms + 1);
+        assert!(preserved_raw(&facts).is_err());
+        // A terminal WS event may trail the REST updateTime by a few ms, never lead it.
+        facts["exchange_order"]["updateTime"] = json!(update_ms - 1);
+        assert_eq!(preserved_raw(&facts).unwrap().len(), 2);
+        facts["exchange_order"]["updateTime"] = json!(update_ms - 11);
         assert!(preserved_raw(&facts).is_err());
     }
 

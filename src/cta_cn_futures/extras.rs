@@ -29,6 +29,8 @@ pub struct Extras {
     slots: BTreeMap<Interval, Slot>,
     /// The v3 product position, formed from every frequency's factors.
     summary: super::summary::Summary,
+    momentum_key: Option<super::momentum::Key>,
+    momentum_position: Option<f64>,
 }
 impl Extras {
     pub(super) fn discard_partial_bars(&mut self) {
@@ -150,7 +152,29 @@ impl Extras {
         Ok(Self {
             slots,
             summary: super::summary::Summary::new(root)?,
+            momentum_key: None,
+            momentum_position: None,
         })
+    }
+    pub fn momentum_position(&self) -> Option<f64> {
+        self.momentum_position
+    }
+    pub fn momentum_key(&self) -> Option<super::momentum::Key> {
+        self.momentum_key
+    }
+    /// Stores a completed daily vote. `None` means the factor has no signal.
+    pub fn set_momentum(&mut self, key: super::momentum::Key, position: Option<f64>) {
+        self.momentum_key = Some(key);
+        self.momentum_position = position;
+    }
+    /// The tape could not be read. Remember the day so it is not retried on
+    /// every tick, and keep the vote already in the product average.
+    pub fn momentum_failed(&mut self, key: super::momentum::Key) {
+        self.momentum_key = Some(key);
+    }
+    pub fn clear_momentum(&mut self) {
+        self.momentum_key = None;
+        self.momentum_position = None;
     }
     pub fn summary(&self) -> &super::summary::Summary {
         &self.summary

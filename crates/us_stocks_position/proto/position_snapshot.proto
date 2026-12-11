@@ -1,0 +1,40 @@
+syntax = "proto3";
+
+package us_stocks_position;
+
+// 美股分钟仓位表的只读查询服务。
+service PositionSnapshots {
+  // 拉取最新一分钟的全量仓位表。首张表生成前返回 UNAVAILABLE。
+  rpc GetLatest(GetLatestRequest) returns (PositionSnapshot);
+}
+
+// 空请求。调用时直接发送空消息 {}。
+message GetLatestRequest {}
+
+// 同一个策略在一个分钟边界生成的完整仓位表。
+message PositionSnapshot {
+  // 策略实例名，例如 us-stocks-01。与 bar_end_us 共同标识一张表。
+  string strategy_name = 1;
+  // 分钟右边界，UTC Unix 微秒。窗口为 [bar_end_us - 60 秒, bar_end_us)。
+  int64 bar_end_us = 2;
+  // 本服务发布这张内存仓位表的时间，UTC Unix 微秒。
+  int64 published_us = 3;
+  // 所有配置合约的本分钟目标均有效时为 true。各行也可独立判断。
+  bool ready = 4;
+  // 全量合约行，包含空仓、沿用目标和尚无目标的合约。
+  repeated PositionRow rows = 5;
+}
+
+// 一个合约的绝对目标仓位及其有效状态。
+message PositionRow {
+  // 完整合约标识，例如 AAPL.STK.SMART.USD。消费端用它定位合约。
+  string instrument = 1;
+  // 带符号的绝对目标股数。正数为多头，负数为空头，显式 0 为空仓。
+  // 字段缺失表示尚无目标，应保留其缺失状态。
+  optional sint64 target_shares = 2;
+  // 目标的决策时间，UTC Unix 微秒。沿用目标保留原决策时间。
+  // 尚无目标时此字段缺失。
+  optional int64 decision_us = 3;
+  // 本行有本分钟的有效目标时为 true。沿用目标或尚无目标时为 false。
+  bool ready = 4;
+}

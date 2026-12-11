@@ -128,7 +128,7 @@ button { cursor: pointer; }
 
 /* KPI Grid */
 .kpi-grid {
-  display: grid; grid-template-columns: repeat(4, minmax(0, 1fr));
+  display: grid; grid-template-columns: repeat(5, minmax(0, 1fr));
   gap: 12px; margin-bottom: 16px;
 }
 .kpi {
@@ -212,6 +212,51 @@ button { cursor: pointer; }
   margin-top: 12px; padding-top: 10px; border-top: 1px solid var(--border);
   display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap;
 }
+.batch-bar {
+  margin-top: 12px; padding: 9px 12px; border-radius: 4px;
+  border: 1px dashed var(--border-strong); background: var(--paper);
+  display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
+  font-size: 12px; color: var(--ink-2);
+}
+.batch-bar label { display: inline-flex; align-items: center; gap: 6px; font-weight: 600; }
+.batch-bar .th-input { width: 124px; height: 28px; }
+.batch-bar .batch-btns { display: inline-flex; gap: 6px; flex-wrap: wrap; }
+.closeout-bar {
+  padding: 9px 16px; border-bottom: 1px solid var(--border);
+  background: var(--red-bg); color: var(--ink);
+  display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap;
+  font-size: 12.5px;
+}
+.closeout-bar.is-ok { background: var(--green-bg); }
+.closeout-bar strong { font-family: var(--mono); }
+.closeout-bar .co-red { color: var(--red); font-weight: 700; }
+.closeout-bar .co-green { color: var(--green); font-weight: 700; }
+.pct-wrap { display: inline-flex; align-items: center; justify-content: flex-end; gap: 6px; }
+.pct-bar {
+  width: 56px; height: 5px; background: var(--border); border-radius: 3px;
+  overflow: hidden; display: inline-block; vertical-align: middle;
+}
+.pct-bar > i { display: block; height: 100%; background: var(--red); }
+.pct-bar.is-zero > i { background: var(--green); }
+table.academic tbody tr.row-selected { background: var(--blue-bg); }
+table.academic tbody tr.row-selected:hover { background: #e0edff; }
+table.academic tfoot td {
+  padding: 8px 10px; background: var(--paper);
+  border-top: 1.5px solid var(--rule-dark); font-weight: 700;
+}
+.filter-check {
+  display: inline-flex; align-items: center; gap: 5px;
+  font-size: 12px; font-weight: 600; color: var(--ink-2);
+  padding: 0 6px; cursor: pointer; user-select: none;
+}
+.dir-tag.pos-only {
+  background: var(--amber-bg); color: var(--amber); border-color: var(--amber-bd);
+}
+.pos-val { font-family: var(--mono); font-weight: 700; font-size: 12.5px; white-space: nowrap; }
+.pos-val.is-breach { color: var(--red); }
+.pos-sub { font-family: var(--mono); font-size: 10.5px; color: var(--ink-3); margin-top: 2px; white-space: nowrap; }
+.acc-chip .chip-pos { color: var(--ink); font-weight: 600; margin-left: 4px; }
+.btn-xs { padding: 3px 8px; font-size: 11px; }
 .th-status { font-size: 12px; color: var(--ink-2); }
 .th-status.dirty { color: var(--amber); font-weight: 600; }
 .th-status.saved { color: var(--green); font-weight: 600; }
@@ -348,7 +393,7 @@ table.academic tbody tr.row-unavail { background: rgba(180, 83, 9, 0.025); }
   background: var(--surface-2); border-radius: 2px; color: var(--ink);
 }
 
-@media (max-width: 1060px) {
+@media (max-width: 1180px) {
   .kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .th-grid { grid-template-columns: 1fr; }
   .health-grid { grid-template-columns: 1fr; }
@@ -388,8 +433,8 @@ table.academic tbody tr.row-unavail { background: rgba(180, 83, 9, 0.025); }
 <main class="wrap">
   <section class="page-head">
     <div>
-      <h1>FR 流动性监控</h1>
-      <p id="subtitle">全量 FR Open 币对 · 币安及对应上线交易所现货/合约日成交额（USDT）阈值检查</p>
+      <h1>FR 现货流动性监控</h1>
+      <p id="subtitle">全量 FR 币对 · 币安及对应上线交易所现货近 20 日均成交额（UTC 00:00 截断）阈值检查与预计平仓估算</p>
     </div>
   </section>
   <div id="banner" class="notice-banner" hidden></div>
@@ -400,18 +445,23 @@ table.academic tbody tr.row-unavail { background: rgba(180, 83, 9, 0.025); }
       <div class="kpi-val is-red" id="kpi-breach">–</div>
       <div class="kpi-sub" id="kpi-breach-sub">正在读取…</div>
     </div>
+    <div class="kpi red">
+      <div class="kpi-label">预计平仓金额（单边）</div>
+      <div class="kpi-val is-red" id="kpi-closeout">–</div>
+      <div class="kpi-sub" id="kpi-closeout-sub">正在读取账户持仓快照…</div>
+    </div>
     <div class="kpi amber">
-      <div class="kpi-label">对应上线交易所不满足</div>
+      <div class="kpi-label">对应上线所现货不满足</div>
       <div class="kpi-val" id="kpi-ex-breach">–</div>
-      <div class="kpi-sub" id="kpi-ex-sub">现货 / 合约日成交额低于设定值</div>
+      <div class="kpi-sub" id="kpi-ex-sub">非币安上线所现货 20 日均低于阈值</div>
     </div>
     <div class="kpi blue">
-      <div class="kpi-label">币安参考不满足</div>
+      <div class="kpi-label">币安现货参考不满足</div>
       <div class="kpi-val" id="kpi-bn-breach">–</div>
-      <div class="kpi-sub" id="kpi-bn-sub">含未上线币安现货或合约的币对</div>
+      <div class="kpi-sub" id="kpi-bn-sub">含未上线币安现货的币对</div>
     </div>
     <div class="kpi">
-      <div class="kpi-label">行情数据源与更新时间</div>
+      <div class="kpi-label">现货行情与持仓源</div>
       <div class="kpi-val" id="kpi-feeds">–</div>
       <div class="kpi-sub" id="kpi-feeds-sub">等待首次加载…</div>
     </div>
@@ -419,47 +469,55 @@ table.academic tbody tr.row-unavail { background: rgba(180, 83, 9, 0.025); }
 
   <section class="card" aria-label="流动性阈值设定">
     <div class="card-head">
-      <h2 class="card-title">日流动性阈值设定 <span class="badge b-gray">单位：USDT / 24h</span></h2>
+      <h2 class="card-title">现货 20 日均流动性阈值设定 <span class="badge b-gray">单位：USDT / 日均（UTC0 截断）</span></h2>
       <span class="muted mono" id="th-updated" style="font-size:11.5px"></span>
     </div>
     <div class="card-body">
       <div class="th-grid">
         <div class="th-box">
           <div class="th-box-title">
-            <span>币安参考阈值（适用全部 FR 币对）</span>
-            <span class="badge b-blue">Binance</span>
+            <span>币安现货参考阈值（适用全部 FR 币对）</span>
+            <span class="badge b-blue">Binance 大所</span>
           </div>
           <div class="field-row">
-            <label for="th-bn-spot">币安现货日阈值</label>
+            <label for="th-bn-spot">币安现货日均阈值</label>
             <input class="th-input" id="th-bn-spot" type="number" min="0" step="50000" />
             <span class="th-hint" id="hint-bn-spot">–</span>
           </div>
-          <div class="field-row">
-            <label for="th-bn-fut">币安合约日阈值</label>
-            <input class="th-input" id="th-bn-fut" type="number" min="0" step="100000" />
-            <span class="th-hint" id="hint-bn-fut">–</span>
-          </div>
           <p class="th-note">
-            所有交易所的 FR Open 币对均校验币安现货与币安合约 24h 成交额；若某币种未在币安上线且对应阈值 &gt; 0，则判定为“币安未上线（不满足）”。将阈值设为 <code>0</code> 可关闭该腿校验。
+            仅校验现货近 20 个完整 UTC 自然日（截至当日 00:00 UTC）的日均成交额，不校验合约。若某币种未在币安现货上线且阈值 &gt; 0，判定为“币安现货未上线”；设为 <code>0</code> 可关闭该腿校验。
           </p>
         </div>
 
         <div class="th-box">
           <div class="th-box-title">
-            <span>对应上线交易所阈值（按交易腿分别设定）</span>
-            <span class="muted" style="font-weight:400;font-size:11px">币安盘直接复用左侧币安阈值</span>
+            <span>对应上线交易所现货阈值</span>
+            <span class="muted" style="font-weight:400;font-size:11px">默认：大所 30万U · 小所 25万U（币安盘复用左侧）</span>
           </div>
           <table class="th-mini-table">
             <thead>
               <tr>
                 <th>上线交易所</th>
                 <th class="num">Open 币对</th>
-                <th class="num">现货日阈值 (USDT)</th>
-                <th class="num">合约日阈值 (USDT)</th>
+                <th class="num">现货 20 日均阈值 (USDT)</th>
               </tr>
             </thead>
             <tbody id="th-exchange-rows"></tbody>
           </table>
+        </div>
+      </div>
+
+      <div class="batch-bar">
+        <span><strong>快速试算填入</strong>（仅本地实时预览，不会自动保存）：</span>
+        <label>大所现货 (BN/OKX/Bybit)
+          <input class="th-input" id="batch-major-spot" type="number" min="0" step="50000" value="300000" />
+        </label>
+        <label>小所现货 (Gate/Bitget)
+          <input class="th-input" id="batch-small-spot" type="number" min="0" step="50000" value="250000" />
+        </label>
+        <div class="batch-btns">
+          <button class="btn" id="btn-batch-all" type="button" title="按大所(Binance/OKX/Bybit)与小所(Gate/Bitget)分别填入现货阈值">按大小所填入</button>
+          <button class="btn" id="btn-batch-bn-only" type="button" title="仅按币安现货阈值校验，非币安上线所阈值置 0">仅填币安参考</button>
         </div>
       </div>
 
@@ -470,6 +528,41 @@ table.academic tbody tr.row-unavail { background: rgba(180, 83, 9, 0.025); }
           <button class="btn btn-primary" id="btn-save-th" type="button" disabled>保存阈值</button>
         </div>
       </div>
+    </div>
+  </section>
+
+  <section class="card" aria-label="按账户预计平仓估算">
+    <div class="card-head">
+      <h2 class="card-title">
+        按账户预计平仓估算
+        <span class="badge b-gray">单边 max(|现货|, |合约|)</span>
+        <span class="badge b-amber" id="closeout-preview-badge" hidden>预览阈值试算中</span>
+      </h2>
+      <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+        <span class="muted" id="closeout-meta" style="font-size:11.5px"></span>
+        <button class="btn btn-xs" id="btn-toggle-closeout" type="button">收起</button>
+      </div>
+    </div>
+    <div class="table-wrap" id="closeout-table-wrap">
+      <table class="academic">
+        <thead>
+          <tr>
+            <th>账户</th>
+            <th>交易所</th>
+            <th>持仓快照</th>
+            <th class="num">当前总持仓（单边）</th>
+            <th class="num">需平仓币数</th>
+            <th class="num">预计平仓金额（单边）</th>
+            <th class="num">占账户总仓位</th>
+            <th class="num">预计双边流水（现+合）</th>
+            <th>明细</th>
+          </tr>
+        </thead>
+        <tbody id="closeout-tbody">
+          <tr><td colspan="9" class="empty-cell">正在加载各 FR 账户实时持仓快照…</td></tr>
+        </tbody>
+        <tfoot id="closeout-tfoot"></tfoot>
+      </table>
     </div>
   </section>
 
@@ -496,34 +589,36 @@ table.academic tbody tr.row-unavail { background: rgba(180, 83, 9, 0.025); }
       <select class="filter-select" id="filter-reason" aria-label="按不满足腿筛选">
         <option value="">全部校验项</option>
         <option value="exchange_spot">上线所现货不满足</option>
-        <option value="exchange_futures">上线所合约不满足</option>
         <option value="binance_spot">币安现货不满足</option>
-        <option value="binance_futures">币安合约不满足</option>
-        <option value="binance_missing">币安现货或合约未上线</option>
+        <option value="binance_missing">币安现货未上线</option>
         <option value="unavailable">数据源拉取异常</option>
       </select>
       <div class="filter-spacer">
+        <label class="filter-check" title="仅显示当前持仓名义金额 >= 1 USDT 的币对">
+          <input type="checkbox" id="filter-positioned" />
+          仅看有持仓
+        </label>
         <input class="filter-input" id="filter-search" placeholder="搜索币对或账户，如 ALPINE" autocomplete="off" />
         <button class="btn" id="btn-csv" type="button">导出 CSV</button>
       </div>
     </div>
+    <div id="account-closeout-bar" class="closeout-bar" hidden></div>
     <div class="table-wrap">
       <table class="academic">
         <thead>
           <tr>
             <th class="sortable" data-sort="symbol">币对<span class="sort-mark"></span></th>
             <th class="sortable" data-sort="exchange">上线所<span class="sort-mark"></span></th>
-            <th>关联 FR Open 账户</th>
-            <th class="num sortable" data-sort="ex_spot">上线所现货 · 24h<span class="sort-mark"></span></th>
-            <th class="num sortable" data-sort="ex_fut">上线所合约 · 24h<span class="sort-mark"></span></th>
-            <th class="num sortable" data-sort="bn_spot">币安现货 · 24h<span class="sort-mark"></span></th>
-            <th class="num sortable" data-sort="bn_fut">币安合约 · 24h<span class="sort-mark"></span></th>
+            <th>关联 FR 账户</th>
+            <th class="num sortable" data-sort="position_usdt">当前持仓（单边）<span class="sort-mark"></span></th>
+            <th class="num sortable" data-sort="ex_spot">上线所现货 · 20日均<span class="sort-mark"></span></th>
+            <th class="num sortable" data-sort="bn_spot">币安现货 · 20日均<span class="sort-mark"></span></th>
             <th class="num sortable" data-sort="worst_ratio">最低达标比<span class="sort-mark"></span></th>
             <th>判定与不满足项</th>
           </tr>
         </thead>
         <tbody id="pair-tbody">
-          <tr><td colspan="9" class="empty-cell">正在加载 FR Open 币对与各交易所 24h 成交额…</td></tr>
+          <tr><td colspan="8" class="empty-cell">正在加载 FR 币对与各交易所现货近 20 日均成交额…</td></tr>
         </tbody>
       </table>
     </div>
@@ -543,10 +638,10 @@ table.academic tbody tr.row-unavail { background: rgba(180, 83, 9, 0.025); }
                 <th class="num">FR 账户</th>
                 <th class="num">Open 币对</th>
                 <th class="num">不满足</th>
+                <th class="num">当前总持仓</th>
+                <th class="num">预计平仓（单边）</th>
                 <th class="num">所内现货</th>
-                <th class="num">所内合约</th>
                 <th class="num">币安现货</th>
-                <th class="num">币安合约</th>
               </tr>
             </thead>
             <tbody id="ex-summary-tbody"></tbody>
@@ -556,7 +651,7 @@ table.academic tbody tr.row-unavail { background: rgba(180, 83, 9, 0.025); }
 
       <div class="card">
         <div class="card-head">
-          <h2 class="card-title">各交易所 24h 行情源状态</h2>
+          <h2 class="card-title">各交易所现货 20 日K行情源状态</h2>
         </div>
         <div class="table-wrap">
           <table class="academic">
@@ -564,7 +659,7 @@ table.academic tbody tr.row-unavail { background: rgba(180, 83, 9, 0.025); }
               <tr>
                 <th>交易所 / 市场</th>
                 <th>状态</th>
-                <th class="num">覆盖币对</th>
+                <th class="num">目录 / 已拉日K</th>
                 <th>最近抓取（北京）</th>
                 <th>说明</th>
               </tr>
@@ -586,10 +681,13 @@ table.academic tbody tr.row-unavail { background: rgba(180, 83, 9, 0.025); }
               <th>账户</th>
               <th>交易所</th>
               <th>Redis 状态</th>
+              <th>持仓快照</th>
               <th class="num">正套 (fwd)</th>
               <th class="num">反套 (bwd)</th>
               <th class="num">合计去重</th>
               <th class="num">不满足币对</th>
+              <th class="num">当前总持仓</th>
+              <th class="num">预计平仓（单边）</th>
               <th class="num">数据源异常</th>
             </tr>
           </thead>
@@ -602,10 +700,12 @@ table.academic tbody tr.row-unavail { background: rgba(180, 83, 9, 0.025); }
   <footer class="footnote">
     <strong>统计口径与数据来源：</strong>
     FR Open 币对实时读取各活跃资金费账户在 Redis 中的 <code>{slug}:fr_fwd_trade_symbols:*</code>（正套）与 <code>{slug}:fr_bwd_trade_symbols:*</code>（反套）并集；
-    日流动性为各交易所公开 24h Ticker 的 24 小时滚动成交额（USDT）：
-    Binance 使用 <code>quoteVolume</code>，Gate 现货使用 <code>quote_volume</code>、合约使用 <code>volume_24h_quote</code>，Bitget 使用 <code>usdtVolume</code>，Bybit 使用 <code>turnover24h</code>，OKX 现货使用 <code>volCcy24h</code>、USDT 永续合约使用 <code>volCcy24h × last</code>。
-    对 <code>PEPEUSDT</code> 与 <code>1000PEPEUSDT</code> 类千倍合约，在精确匹配未命中时自动执行 <code>1000</code> 前缀对齐并在单元格标注 <code>≈</code> 实际匹配合约。
-    行情接口异常时单列为“数据源异常”，不会误判为 0 USDT 成交额。
+    实时持仓来自各 FR 账户本地 Viz 快照（<code>pre_trade_exposure</code>），预计平仓金额按单边持仓规模 <code>max(|现货|, |合约|)</code> 汇总（排除 &lt; 1 USDT 碎仓；双边流水按 <code>|现货| + |合约|</code> 计算）。
+    对已移出 Open 名单但仍持有未平仓位的币种，会标记为“非Open持仓”并计入预计平仓金额，不会触发 FR Open 告警。
+    现货流动性口径为<strong>最近 20 个完整 UTC 自然日（UTC 00:00 截断，严格剔除当日未收盘日 K）的现货日均成交额（USDT）</strong>，不统计合约：
+    Binance 使用 <code>/api/v3/klines?interval=1d</code> 的 <code>quoteAssetVolume</code>，Gate 使用 <code>/api/v4/spot/candlesticks?interval=1d</code> 的 <code>quote_volume</code>，Bitget 使用 <code>/api/v2/spot/market/candles?granularity=1Dutc</code> 的 <code>usdtVolume</code>，Bybit 使用 <code>/v5/market/kline?category=spot&amp;interval=D</code> 的 <code>turnover</code>，OKX 使用 <code>/api/v5/market/candles?bar=1Dutc</code> 的 <code>volCcyQuote</code>。
+    上市不足 20 日的币种按实际完整 UTC 天数求均值并在单元格标注天数；对 <code>1000*</code> 合约前缀币种在现货精确匹配未命中时自动去除 <code>1000</code> 对齐并标注 <code>≈</code>。
+    行情接口异常时单列为“源异常”，不会误判为 0 USDT 成交额。
   </footer>
 </main>
 
@@ -613,6 +713,7 @@ table.academic tbody tr.row-unavail { background: rgba(180, 83, 9, 0.025); }
 "use strict";
 
 const EXCHANGES_ORDER = ["gate", "bitget", "bybit", "okex"];
+const SMALL_EXCHANGES = new Set(["gate", "bitget"]);
 const EX_LABEL = { binance: "Binance", gate: "Gate", bitget: "Bitget", bybit: "Bybit", okex: "OKX" };
 
 const state = {
@@ -624,7 +725,9 @@ const state = {
   filterAccount: "",
   filterDir: "",
   filterReason: "",
+  filterPositionedOnly: false,
   filterSearch: "",
+  closeoutCollapsed: false,
   sortKey: "worst_ratio",
   sortAsc: true,
   refreshing: false,
@@ -668,18 +771,26 @@ function fmtRatio(r) {
   return (r * 100).toFixed(1) + "%";
 }
 
+function fmtUtcDate(ms) {
+  if (!ms) return "–";
+  const d = new Date(ms);
+  if (isNaN(d)) return "–";
+  return d.toISOString().slice(0, 10) + " 00:00 UTC";
+}
+
 function cloneThresholds(t) {
   const exchanges = {};
   for (const ex of EXCHANGES_ORDER) {
-    const src = (t.exchanges && t.exchanges[ex]) || { spot_min_usdt: 500000, futures_min_usdt: 2000000 };
+    const fallback = SMALL_EXCHANGES.has(ex)
+      ? { spot_min_usdt: 250000 }
+      : { spot_min_usdt: 300000 };
+    const src = (t.exchanges && t.exchanges[ex]) || fallback;
     exchanges[ex] = {
       spot_min_usdt: Number(src.spot_min_usdt) || 0,
-      futures_min_usdt: Number(src.futures_min_usdt) || 0,
     };
   }
   return {
     binance_spot_min_usdt: Number(t.binance_spot_min_usdt) || 0,
-    binance_futures_min_usdt: Number(t.binance_futures_min_usdt) || 0,
     exchanges,
     updated_ms: t.updated_ms || 0,
   };
@@ -688,11 +799,10 @@ function cloneThresholds(t) {
 function thresholdsEqual(a, b) {
   if (!a || !b) return true;
   if (a.binance_spot_min_usdt !== b.binance_spot_min_usdt) return false;
-  if (a.binance_futures_min_usdt !== b.binance_futures_min_usdt) return false;
   for (const ex of EXCHANGES_ORDER) {
     const ax = a.exchanges[ex], bx = b.exchanges[ex];
     if (!ax || !bx) return false;
-    if (ax.spot_min_usdt !== bx.spot_min_usdt || ax.futures_min_usdt !== bx.futures_min_usdt) return false;
+    if (ax.spot_min_usdt !== bx.spot_min_usdt) return false;
   }
   return true;
 }
@@ -704,7 +814,7 @@ function reevalLeg(orig, threshold, feedOk) {
   if (!feedOk || orig.status === "unavailable") {
     return { ...orig, threshold_usdt: threshold, status: enabled ? "unavailable" : "disabled", ratio: null };
   }
-  if (orig.volume_24h_usdt == null) {
+  if (orig.avg_daily_volume_usdt == null) {
     return {
       ...orig,
       threshold_usdt: threshold,
@@ -715,11 +825,11 @@ function reevalLeg(orig, threshold, feedOk) {
   if (!enabled) {
     return { ...orig, threshold_usdt: 0, status: "disabled", ratio: null };
   }
-  const ratio = orig.volume_24h_usdt / threshold;
+  const ratio = orig.avg_daily_volume_usdt / threshold;
   return {
     ...orig,
     threshold_usdt: threshold,
-    status: orig.volume_24h_usdt >= threshold ? "ok" : "below",
+    status: orig.avg_daily_volume_usdt >= threshold ? "ok" : "below",
     ratio,
   };
 }
@@ -730,9 +840,11 @@ function isUnavail(leg) { return leg && leg.status === "unavailable"; }
 function legBreachLabel(name, leg) {
   if (!leg) return "";
   if (leg.status === "missing") return `${name}未上线`;
-  if (leg.status === "below") return `${name} ${fmtUsdt(leg.volume_24h_usdt)} < ${fmtUsdt(leg.threshold_usdt)}`;
+  if (leg.status === "below") return `${name} ${fmtUsdt(leg.avg_daily_volume_usdt)} < ${fmtUsdt(leg.threshold_usdt)}`;
   return "";
 }
+
+const POSITION_MIN_USDT = 1.0;
 
 function computeEvaluatedView(report, thresholds) {
   const feedOkMap = {};
@@ -749,14 +861,21 @@ function computeEvaluatedView(report, thresholds) {
       non_compliant_pairs: 0,
       unavailable_pairs: 0,
       exchange_spot_breaches: 0,
-      exchange_futures_breaches: 0,
       binance_spot_breaches: 0,
-      binance_futures_breaches: 0,
+      total_position_usdt: 0,
+      closeout_usdt: 0,
     };
   }
   const accMap = {};
   for (const a of report.accounts || []) {
-    accMap[a.slug] = { ...a, breach_count: 0, unavailable_count: 0 };
+    accMap[a.slug] = {
+      ...a,
+      breach_count: 0,
+      unavailable_count: 0,
+      breach_position_symbol_count: 0,
+      closeout_usdt: 0,
+      closeout_two_leg_usdt: 0,
+    };
   }
   const summary = {
     total_pairs: 0,
@@ -764,24 +883,30 @@ function computeEvaluatedView(report, thresholds) {
     compliant_pairs: 0,
     unavailable_pairs: 0,
     exchange_spot_breaches: 0,
-    exchange_futures_breaches: 0,
     binance_spot_breaches: 0,
-    binance_futures_breaches: 0,
     affected_accounts: 0,
     total_accounts: report.summary.total_accounts,
     redis_failed_accounts: report.summary.redis_failed_accounts,
+    snapshot_ok_accounts: report.summary.snapshot_ok_accounts || 0,
+    snapshot_failed_accounts: report.summary.snapshot_failed_accounts || 0,
+    total_position_usdt: 0,
+    closeout_usdt: 0,
+    closeout_two_leg_usdt: 0,
+    total_position_symbols: 0,
+    closeout_position_symbols: 0,
     healthy_feeds: report.summary.healthy_feeds,
     total_feeds: report.summary.total_feeds,
   };
 
   const rows = (report.rows || []).map((row) => {
+    const in_open = row.in_open !== undefined ? !!row.in_open : !!(row.has_fwd || row.has_bwd);
+    const position_usdt = Number(row.position_usdt) || 0;
+    const two_leg_position_usdt = Number(row.two_leg_position_usdt) || 0;
     const bn_spot = reevalLeg(row.binance_spot, thresholds.binance_spot_min_usdt, feedOk("binance", "spot"));
-    const bn_fut = reevalLeg(row.binance_futures, thresholds.binance_futures_min_usdt, feedOk("binance", "futures"));
-    let ex_spot = null, ex_fut = null;
+    let ex_spot = null;
     if (row.exchange !== "binance") {
-      const exTh = thresholds.exchanges[row.exchange] || { spot_min_usdt: 0, futures_min_usdt: 0 };
+      const exTh = thresholds.exchanges[row.exchange] || { spot_min_usdt: 0 };
       ex_spot = reevalLeg(row.exchange_spot, exTh.spot_min_usdt, feedOk(row.exchange, "spot"));
-      ex_fut = reevalLeg(row.exchange_futures, exTh.futures_min_usdt, feedOk(row.exchange, "futures"));
     }
     const breach_legs = [];
     const breach_reasons = [];
@@ -802,44 +927,66 @@ function computeEvaluatedView(report, thresholds) {
       }
     };
     check("exchange_spot", `${exName}现货`, ex_spot);
-    check("exchange_futures", `${exName}合约`, ex_fut);
     check("binance_spot", "币安现货", bn_spot);
-    check("binance_futures", "币安合约", bn_fut);
 
     const compliant = breach_legs.length === 0 && !has_unavailable;
     const exEntry = exMap[row.exchange] || (exMap[row.exchange] = {
       exchange: row.exchange, account_count: 0, total_pairs: 0, non_compliant_pairs: 0,
-      unavailable_pairs: 0, exchange_spot_breaches: 0, exchange_futures_breaches: 0,
-      binance_spot_breaches: 0, binance_futures_breaches: 0,
+      unavailable_pairs: 0, exchange_spot_breaches: 0, binance_spot_breaches: 0,
+      total_position_usdt: 0, closeout_usdt: 0,
     });
-    exEntry.total_pairs += 1;
-    summary.total_pairs += 1;
+    if (position_usdt >= POSITION_MIN_USDT) {
+      summary.total_position_usdt += position_usdt;
+      summary.total_position_symbols += 1;
+      exEntry.total_position_usdt += position_usdt;
+    }
+    if (in_open) {
+      exEntry.total_pairs += 1;
+      summary.total_pairs += 1;
+    }
     if (breach_legs.length > 0) {
-      summary.non_compliant_pairs += 1;
-      exEntry.non_compliant_pairs += 1;
-      if (isBreach(ex_spot)) { summary.exchange_spot_breaches += 1; exEntry.exchange_spot_breaches += 1; }
-      if (isBreach(ex_fut)) { summary.exchange_futures_breaches += 1; exEntry.exchange_futures_breaches += 1; }
-      if (isBreach(bn_spot)) { summary.binance_spot_breaches += 1; exEntry.binance_spot_breaches += 1; }
-      if (isBreach(bn_fut)) { summary.binance_futures_breaches += 1; exEntry.binance_futures_breaches += 1; }
+      if (in_open) {
+        summary.non_compliant_pairs += 1;
+        exEntry.non_compliant_pairs += 1;
+        if (isBreach(ex_spot)) { summary.exchange_spot_breaches += 1; exEntry.exchange_spot_breaches += 1; }
+        if (isBreach(bn_spot)) { summary.binance_spot_breaches += 1; exEntry.binance_spot_breaches += 1; }
+      }
+      if (position_usdt >= POSITION_MIN_USDT) {
+        summary.closeout_usdt += position_usdt;
+        summary.closeout_two_leg_usdt += two_leg_position_usdt;
+        summary.closeout_position_symbols += 1;
+        exEntry.closeout_usdt += position_usdt;
+      }
       for (const a of row.accounts) {
-        if (accMap[a.slug]) accMap[a.slug].breach_count += 1;
+        const stat = accMap[a.slug];
+        if (!stat) continue;
+        if (a.fwd || a.bwd) stat.breach_count += 1;
+        const ap = Number(a.position_usdt) || 0;
+        if (ap >= POSITION_MIN_USDT) {
+          stat.breach_position_symbol_count += 1;
+          stat.closeout_usdt += ap;
+          stat.closeout_two_leg_usdt += Math.abs(Number(a.spot_usdt) || 0) + Math.abs(Number(a.futures_usdt) || 0);
+        }
       }
     } else if (has_unavailable) {
-      summary.unavailable_pairs += 1;
-      exEntry.unavailable_pairs += 1;
-      for (const a of row.accounts) {
-        if (accMap[a.slug]) accMap[a.slug].unavailable_count += 1;
+      if (in_open) {
+        summary.unavailable_pairs += 1;
+        exEntry.unavailable_pairs += 1;
+        for (const a of row.accounts) {
+          if ((a.fwd || a.bwd) && accMap[a.slug]) accMap[a.slug].unavailable_count += 1;
+        }
       }
-    } else {
+    } else if (in_open) {
       summary.compliant_pairs += 1;
     }
 
     return {
       ...row,
+      in_open,
+      position_usdt,
+      two_leg_position_usdt,
       binance_spot: bn_spot,
-      binance_futures: bn_fut,
       exchange_spot: ex_spot,
-      exchange_futures: ex_fut,
       compliant,
       has_unavailable,
       worst_ratio,
@@ -849,11 +996,37 @@ function computeEvaluatedView(report, thresholds) {
   });
 
   const accounts = Object.values(accMap).sort((a, b) => a.slug.localeCompare(b.slug));
-  summary.affected_accounts = accounts.filter((a) => a.breach_count > 0).length;
+  summary.affected_accounts = accounts.filter((a) => a.breach_count > 0 || a.breach_position_symbol_count > 0).length;
   const exchanges = Object.values(exMap).sort((a, b) =>
     b.non_compliant_pairs - a.non_compliant_pairs || a.exchange.localeCompare(b.exchange)
   );
   return { summary, exchanges, accounts, rows };
+}
+
+function rowPositionForView(row) {
+  if (state.filterAccount) {
+    const a = (row.accounts || []).find((x) => x.slug === state.filterAccount);
+    if (!a) return { position_usdt: 0, spot_usdt: 0, futures_usdt: 0, two_leg_usdt: 0 };
+    const spot = Number(a.spot_usdt) || 0;
+    const fut = Number(a.futures_usdt) || 0;
+    return {
+      position_usdt: Number(a.position_usdt) || 0,
+      spot_usdt: spot,
+      futures_usdt: fut,
+      two_leg_usdt: Math.abs(spot) + Math.abs(fut),
+    };
+  }
+  let spot = 0, fut = 0;
+  for (const a of row.accounts || []) {
+    spot += Number(a.spot_usdt) || 0;
+    fut += Number(a.futures_usdt) || 0;
+  }
+  return {
+    position_usdt: Number(row.position_usdt) || 0,
+    spot_usdt: spot,
+    futures_usdt: fut,
+    two_leg_usdt: Number(row.two_leg_position_usdt) || 0,
+  };
 }
 
 function renderThresholdEditor(evaluated) {
@@ -862,11 +1035,7 @@ function renderThresholdEditor(evaluated) {
   if ($("th-bn-spot").value === "" || document.activeElement !== $("th-bn-spot")) {
     $("th-bn-spot").value = d.binance_spot_min_usdt;
   }
-  if ($("th-bn-fut").value === "" || document.activeElement !== $("th-bn-fut")) {
-    $("th-bn-fut").value = d.binance_futures_min_usdt;
-  }
   $("hint-bn-spot").textContent = d.binance_spot_min_usdt > 0 ? `${fmtUsdt(d.binance_spot_min_usdt)} U` : "不检查";
-  $("hint-bn-fut").textContent = d.binance_futures_min_usdt > 0 ? `${fmtUsdt(d.binance_futures_min_usdt)} U` : "不检查";
 
   const counts = {};
   for (const ex of evaluated.exchanges) counts[ex.exchange] = ex.total_pairs;
@@ -875,19 +1044,14 @@ function renderThresholdEditor(evaluated) {
   if (!tbody.children.length) {
     tbody.innerHTML = EXCHANGES_ORDER.map((ex) => {
       const cfg = d.exchanges[ex];
+      const tier = SMALL_EXCHANGES.has(ex) ? "小所" : "大所";
       return `<tr>
-        <td><strong>${esc(EX_LABEL[ex])}</strong> <span class="muted mono" style="font-size:11px">${esc(ex)}</span></td>
+        <td><strong>${esc(EX_LABEL[ex])}</strong> <span class="muted" style="font-size:11px">${tier}</span></td>
         <td class="num" id="th-cnt-${ex}">${counts[ex] ?? 0}</td>
         <td class="num">
           <div class="th-input-wrap">
             <input class="th-input" data-ex="${ex}" data-leg="spot_min_usdt" type="number" min="0" step="50000" value="${cfg.spot_min_usdt}" />
             <span class="th-hint" id="hint-${ex}-spot" style="min-width:62px"></span>
-          </div>
-        </td>
-        <td class="num">
-          <div class="th-input-wrap">
-            <input class="th-input" data-ex="${ex}" data-leg="futures_min_usdt" type="number" min="0" step="100000" value="${cfg.futures_min_usdt}" />
-            <span class="th-hint" id="hint-${ex}-fut" style="min-width:62px"></span>
           </div>
         </td>
       </tr>`;
@@ -902,17 +1066,14 @@ function renderThresholdEditor(evaluated) {
     const cntEl = $(`th-cnt-${ex}`);
     if (cntEl) cntEl.textContent = counts[ex] ?? 0;
     const spotInp = tbody.querySelector(`input[data-ex="${ex}"][data-leg="spot_min_usdt"]`);
-    const futInp = tbody.querySelector(`input[data-ex="${ex}"][data-leg="futures_min_usdt"]`);
     if (spotInp && document.activeElement !== spotInp) spotInp.value = cfg.spot_min_usdt;
-    if (futInp && document.activeElement !== futInp) futInp.value = cfg.futures_min_usdt;
-    const sh = $(`hint-${ex}-spot`), fh = $(`hint-${ex}-fut`);
+    const sh = $(`hint-${ex}-spot`);
     if (sh) sh.textContent = cfg.spot_min_usdt > 0 ? `${fmtUsdt(cfg.spot_min_usdt)} U` : "不检查";
-    if (fh) fh.textContent = cfg.futures_min_usdt > 0 ? `${fmtUsdt(cfg.futures_min_usdt)} U` : "不检查";
   }
 
   $("th-updated").textContent = state.report.thresholds.updated_ms
     ? `上次保存：${fmtTime(state.report.thresholds.updated_ms)}`
-    : "使用默认阈值（尚未自定义保存）";
+    : "使用默认阈值（大所 30万U / 小所 25万U）";
   updateThresholdButtons();
 }
 
@@ -920,10 +1081,10 @@ function validateDraft() {
   const d = state.draft;
   if (!d) return false;
   const okNum = (v) => typeof v === "number" && Number.isFinite(v) && v >= 0 && v <= 1e13;
-  if (!okNum(d.binance_spot_min_usdt) || !okNum(d.binance_futures_min_usdt)) return false;
+  if (!okNum(d.binance_spot_min_usdt)) return false;
   for (const ex of EXCHANGES_ORDER) {
     const cfg = d.exchanges[ex];
-    if (!cfg || !okNum(cfg.spot_min_usdt) || !okNum(cfg.futures_min_usdt)) return false;
+    if (!cfg || !okNum(cfg.spot_min_usdt)) return false;
   }
   return true;
 }
@@ -958,7 +1119,6 @@ function onThresholdInput() {
     return bad ? NaN : v;
   };
   state.draft.binance_spot_min_usdt = parseInp($("th-bn-spot"));
-  state.draft.binance_futures_min_usdt = parseInp($("th-bn-fut"));
   $("th-exchange-rows").querySelectorAll("input").forEach((inp) => {
     state.draft.exchanges[inp.dataset.ex][inp.dataset.leg] = parseInp(inp);
   });
@@ -971,8 +1131,12 @@ function renderLegCell(leg, isSameAsBinance) {
   }
   if (!leg) return `<td class="num leg-cell"><span class="muted">–</span></td>`;
   const cls = isBreach(leg) ? "leg-breach" : isUnavail(leg) ? "leg-unavail" : "";
+  const lookback = (state.report && state.report.lookback_days) || 20;
   const alias = leg.matched_symbol
-    ? `<span class="alias-note" title="通过千倍合约别名匹配">≈ ${esc(leg.matched_symbol)}</span>`
+    ? `<span class="alias-note" title="通过去 1000 前缀别名匹配现货">≈ ${esc(leg.matched_symbol)}</span>`
+    : "";
+  const daysNote = leg.sample_days != null && leg.sample_days < lookback
+    ? `<span class="alias-note" title="近 ${lookback} 个完整 UTC 日内实际有效日K数">${leg.sample_days}日均</span>`
     : "";
   if (leg.status === "unavailable") {
     return `<td class="num leg-cell ${cls}"><span class="badge b-amber">源异常</span></td>`;
@@ -981,18 +1145,19 @@ function renderLegCell(leg, isSameAsBinance) {
     return `<td class="num leg-cell ${cls}"><span class="badge b-red">未上线</span><div class="leg-sub">阈值 ${esc(fmtUsdt(leg.threshold_usdt))}</div></td>`;
   }
   if (leg.status === "disabled") {
-    const val = leg.volume_24h_usdt != null ? esc(fmtUsdt(leg.volume_24h_usdt)) : "未上线";
-    return `<td class="num leg-cell"><div class="leg-val muted" title="${esc(fmtUsdtExact(leg.volume_24h_usdt))}">${val}</div><div class="leg-sub">未设阈值</div>${alias}</td>`;
+    const val = leg.avg_daily_volume_usdt != null ? esc(fmtUsdt(leg.avg_daily_volume_usdt)) : "未上线";
+    return `<td class="num leg-cell"><div class="leg-val muted" title="${esc(fmtUsdtExact(leg.avg_daily_volume_usdt))}">${val}</div><div class="leg-sub">未设阈值</div>${daysNote}${alias}</td>`;
   }
   const pct = Math.min(100, Math.max(2, (leg.ratio || 0) * 100));
   const red = leg.status === "below";
-  return `<td class="num leg-cell ${cls}" title="24h成交额: ${esc(fmtUsdtExact(leg.volume_24h_usdt))} / 阈值: ${esc(fmtUsdtExact(leg.threshold_usdt))}">
-    <div class="leg-val ${red ? "is-red" : "is-green"}">${esc(fmtUsdt(leg.volume_24h_usdt))}</div>
+  const daysLabel = leg.sample_days != null ? `${leg.sample_days}日均` : `${lookback}日均`;
+  return `<td class="num leg-cell ${cls}" title="${daysLabel}现货成交额: ${esc(fmtUsdtExact(leg.avg_daily_volume_usdt))} / 阈值: ${esc(fmtUsdtExact(leg.threshold_usdt))}">
+    <div class="leg-val ${red ? "is-red" : "is-green"}">${esc(fmtUsdt(leg.avg_daily_volume_usdt))}</div>
     <div class="leg-sub">
       <span>${esc(fmtRatio(leg.ratio))}</span>
       <span class="ratio-bar ${red ? "is-red" : ""}"><i style="width:${pct.toFixed(0)}%"></i></span>
     </div>
-    ${alias}
+    ${daysNote}${alias}
   </td>`;
 }
 
@@ -1022,12 +1187,15 @@ function getFilteredRows(evaluated) {
   }
   if (state.filterReason) {
     if (state.filterReason === "binance_missing") {
-      rows = rows.filter((r) => r.binance_spot.status === "missing" || r.binance_futures.status === "missing");
+      rows = rows.filter((r) => r.binance_spot.status === "missing");
     } else if (state.filterReason === "unavailable") {
       rows = rows.filter((r) => r.has_unavailable);
     } else {
       rows = rows.filter((r) => r.breach_legs.includes(state.filterReason));
     }
+  }
+  if (state.filterPositionedOnly) {
+    rows = rows.filter((r) => rowPositionForView(r).position_usdt >= POSITION_MIN_USDT);
   }
   const q = state.filterSearch.trim().toLowerCase();
   if (q) {
@@ -1043,18 +1211,17 @@ function getFilteredRows(evaluated) {
   const volOf = (leg) => {
     if (!leg) return Infinity;
     if (leg.status === "missing") return -1;
-    if (leg.volume_24h_usdt == null) return Infinity;
-    return leg.volume_24h_usdt;
+    if (leg.avg_daily_volume_usdt == null) return Infinity;
+    return leg.avg_daily_volume_usdt;
   };
   return [...rows].sort((a, b) => {
     let cmp = 0;
     switch (state.sortKey) {
       case "symbol": cmp = a.symbol.localeCompare(b.symbol); break;
       case "exchange": cmp = a.exchange.localeCompare(b.exchange) || a.symbol.localeCompare(b.symbol); break;
+      case "position_usdt": cmp = rowPositionForView(a).position_usdt - rowPositionForView(b).position_usdt; break;
       case "ex_spot": cmp = volOf(a.exchange_spot || a.binance_spot) - volOf(b.exchange_spot || b.binance_spot); break;
-      case "ex_fut": cmp = volOf(a.exchange_futures || a.binance_futures) - volOf(b.exchange_futures || b.binance_futures); break;
       case "bn_spot": cmp = volOf(a.binance_spot) - volOf(b.binance_spot); break;
-      case "bn_fut": cmp = volOf(a.binance_futures) - volOf(b.binance_futures); break;
       case "worst_ratio":
       default: {
         const ar = a.worst_ratio == null ? Infinity : a.worst_ratio;
@@ -1067,6 +1234,108 @@ function getFilteredRows(evaluated) {
   });
 }
 
+function selectAccountForCloseout(slug) {
+  if (state.filterAccount === slug) {
+    state.filterAccount = "";
+  } else {
+    state.filterAccount = slug;
+    if (state.tab === "health") state.tab = "breach";
+    state.filterPositionedOnly = true;
+    state.sortKey = "position_usdt";
+    state.sortAsc = false;
+    const chk = $("filter-positioned");
+    if (chk) chk.checked = true;
+  }
+  renderAll();
+  if (state.filterAccount) {
+    const el = $("panel-pairs");
+    if (el) el.scrollIntoView({ behavior: "smooth", block: "start" });
+  }
+}
+
+function renderCloseoutTable(evaluated) {
+  const s = evaluated.summary;
+  const badge = $("closeout-preview-badge");
+  if (badge) badge.hidden = !state.dirty;
+  const meta = $("closeout-meta");
+  if (meta) {
+    const pct = s.total_position_usdt > 0 ? ((s.closeout_usdt / s.total_position_usdt) * 100).toFixed(1) : "0.0";
+    meta.textContent = `在线持仓快照 ${s.snapshot_ok_accounts}/${s.total_accounts} 账户 · 全盘合计需平 ${fmtUsdt(s.closeout_usdt)} U（占 ${pct}%）`;
+  }
+  const wrap = $("closeout-table-wrap");
+  if (wrap) wrap.hidden = state.closeoutCollapsed;
+  const toggleBtn = $("btn-toggle-closeout");
+  if (toggleBtn) toggleBtn.textContent = state.closeoutCollapsed ? "展开" : "收起";
+
+  const tbody = $("closeout-tbody");
+  const tfoot = $("closeout-tfoot");
+  const accounts = evaluated.accounts || [];
+  if (!accounts.length) {
+    tbody.innerHTML = `<tr><td colspan="9" class="empty-cell">暂无活跃 FR 账户</td></tr>`;
+    tfoot.innerHTML = "";
+    return;
+  }
+  tbody.innerHTML = accounts.map((a) => {
+    const selected = state.filterAccount === a.slug;
+    const ratio = a.total_position_usdt > 0 ? a.closeout_usdt / a.total_position_usdt : 0;
+    const pctStr = a.snapshot_ok ? `${(ratio * 100).toFixed(1)}%` : "–";
+    const pctBarW = Math.min(100, Math.max(a.closeout_usdt > 0 ? 2 : 0, ratio * 100));
+    const snapBadge = a.snapshot_ok
+      ? `<span class="badge b-green" title="快照时间：${esc(fmtTime(a.snapshot_ms))}">正常</span>`
+      : `<span class="badge b-amber" title="${esc(a.snapshot_error || "无 Viz 快照配置")}">不可用</span>`;
+    const closeCls = a.closeout_usdt > 0 ? "is-red" : "is-green";
+    return `<tr class="${selected ? "row-selected" : ""}">
+      <td><strong class="mono">${esc(a.slug)}</strong>${a.alias && a.alias !== a.slug ? ` <span class="muted" style="font-size:11px">${esc(a.alias)}</span>` : ""}</td>
+      <td><span class="badge b-blue">${esc(EX_LABEL[a.exchange] || a.exchange)}</span></td>
+      <td>${snapBadge}</td>
+      <td class="num" title="${a.snapshot_ok ? esc(fmtUsdtExact(a.total_position_usdt)) : ""}">
+        ${a.snapshot_ok ? `<div class="mono" style="font-weight:600">${esc(fmtUsdt(a.total_position_usdt))} U</div><div class="pos-sub">${a.position_symbol_count} 币</div>` : `<span class="muted">–</span>`}
+      </td>
+      <td class="num mono">${a.snapshot_ok ? `<span style="color:${a.breach_position_symbol_count > 0 ? "var(--red)" : "var(--green)"};font-weight:700">${a.breach_position_symbol_count}</span> / ${a.position_symbol_count}` : "–"}</td>
+      <td class="num" title="${a.snapshot_ok ? esc(fmtUsdtExact(a.closeout_usdt)) : ""}">
+        ${a.snapshot_ok ? `<span class="leg-val ${closeCls}">${esc(fmtUsdt(a.closeout_usdt))} U</span>` : `<span class="muted">–</span>`}
+      </td>
+      <td class="num">
+        ${a.snapshot_ok
+          ? `<div class="pct-wrap"><span class="mono" style="font-weight:600">${pctStr}</span><span class="pct-bar ${a.closeout_usdt > 0 ? "" : "is-zero"}"><i style="width:${pctBarW.toFixed(0)}%"></i></span></div>`
+          : `<span class="muted">–</span>`}
+      </td>
+      <td class="num mono" title="${a.snapshot_ok ? esc(fmtUsdtExact(a.closeout_two_leg_usdt)) : ""}">
+        ${a.snapshot_ok ? `${esc(fmtUsdt(a.closeout_two_leg_usdt))} U` : "–"}
+      </td>
+      <td>
+        <button type="button" class="btn btn-xs ${selected ? "btn-primary" : ""}" data-select-acc="${esc(a.slug)}">${selected ? "已选中" : "查看明细"}</button>
+      </td>
+    </tr>`;
+  }).join("");
+  tbody.querySelectorAll("button[data-select-acc]").forEach((btn) => {
+    btn.addEventListener("click", () => selectAccountForCloseout(btn.dataset.selectAcc));
+  });
+
+  const okAccounts = accounts.filter((a) => a.snapshot_ok);
+  const sumTotal = okAccounts.reduce((acc, a) => acc + (a.total_position_usdt || 0), 0);
+  const sumPosSyms = okAccounts.reduce((acc, a) => acc + (a.position_symbol_count || 0), 0);
+  const sumBreachSyms = okAccounts.reduce((acc, a) => acc + (a.breach_position_symbol_count || 0), 0);
+  const sumClose = okAccounts.reduce((acc, a) => acc + (a.closeout_usdt || 0), 0);
+  const sumClose2 = okAccounts.reduce((acc, a) => acc + (a.closeout_two_leg_usdt || 0), 0);
+  const sumPct = sumTotal > 0 ? `${((sumClose / sumTotal) * 100).toFixed(1)}%` : "0.0%";
+  tfoot.innerHTML = okAccounts.length
+    ? `<tr>
+        <td colspan="3">合计（${okAccounts.length} 个持仓快照正常账户）</td>
+        <td class="num mono">${esc(fmtUsdt(sumTotal))} U <span class="muted" style="font-weight:400">(${sumPosSyms} 持仓项)</span></td>
+        <td class="num mono">${sumBreachSyms} / ${sumPosSyms}</td>
+        <td class="num mono" style="color:${sumClose > 0 ? "var(--red)" : "var(--green)"}">${esc(fmtUsdt(sumClose))} U</td>
+        <td class="num mono">${sumPct}</td>
+        <td class="num mono">${esc(fmtUsdt(sumClose2))} U</td>
+        <td>${state.filterAccount ? `<button type="button" class="btn btn-xs" id="btn-clear-acc-tfoot">显示全部</button>` : ""}</td>
+      </tr>`
+    : "";
+  const clearFoot = $("btn-clear-acc-tfoot");
+  if (clearFoot) {
+    clearFoot.addEventListener("click", () => { state.filterAccount = ""; renderAll(); });
+  }
+}
+
 function renderAll() {
   if (!state.report || !state.draft) return;
   const evaluated = computeEvaluatedView(state.report, state.draft);
@@ -1076,8 +1345,8 @@ function renderAll() {
   const warnings = [];
   if (!state.report.nav_accounts_current) warnings.push("NAV 策略名单尚未同步完成或已过期，账户列表可能不完整。");
   if (s.redis_failed_accounts > 0) warnings.push(`${s.redis_failed_accounts} 个 FR 账户读取 Redis Open 名单失败（详见“账户与数据源”）。`);
-  if (s.total_feeds === 0) warnings.push("交易所 24h 行情正在首次拉取，请稍候或点击“立即刷新行情”。");
-  else if (s.healthy_feeds < s.total_feeds) warnings.push(`${s.total_feeds - s.healthy_feeds}/${s.total_feeds} 个交易所行情源拉取失败，受影响币对已标记为“源异常”而非 0 成交额。`);
+  if (s.total_feeds === 0) warnings.push("交易所现货 20 日K行情正在首次拉取，请稍候或点击“立即刷新行情”。");
+  else if (s.healthy_feeds < s.total_feeds) warnings.push(`${s.total_feeds - s.healthy_feeds}/${s.total_feeds} 个交易所现货行情源拉取失败，受影响币对已标记为“源异常”而非 0 成交额。`);
   const banner = $("banner");
   if (warnings.length) {
     banner.hidden = false;
@@ -1093,27 +1362,37 @@ function renderAll() {
   const pct = s.total_pairs ? ((s.non_compliant_pairs / s.total_pairs) * 100).toFixed(1) : "0.0";
   $("kpi-breach-sub").textContent = `占比 ${pct}% · 涉及 ${s.affected_accounts}/${s.total_accounts} 个 FR 账户` + (s.unavailable_pairs ? ` · 另 ${s.unavailable_pairs} 对源异常` : "");
 
-  $("kpi-ex-breach").textContent = `现货 ${s.exchange_spot_breaches} · 合约 ${s.exchange_futures_breaches}`;
-  $("kpi-ex-breach").className = "kpi-val " + ((s.exchange_spot_breaches + s.exchange_futures_breaches) > 0 ? "is-amber" : "is-green");
-  $("kpi-ex-sub").textContent = "非币安上线交易所对应现货/合约腿不满足数";
+  const closeoutPct = s.total_position_usdt > 0 ? ((s.closeout_usdt / s.total_position_usdt) * 100).toFixed(1) : "0.0";
+  $("kpi-closeout").textContent = s.snapshot_ok_accounts > 0 ? `${fmtUsdt(s.closeout_usdt)} U` : "–";
+  $("kpi-closeout").className = "kpi-val " + (s.closeout_usdt > 0 ? "is-red" : "is-green");
+  $("kpi-closeout-sub").textContent = s.snapshot_ok_accounts > 0
+    ? `占总持仓 ${closeoutPct}%（${fmtUsdt(s.total_position_usdt)} U）· 双边 ${fmtUsdt(s.closeout_two_leg_usdt)} U`
+    : "尚未获取到 FR 账户持仓快照";
 
-  $("kpi-bn-breach").textContent = `现货 ${s.binance_spot_breaches} · 合约 ${s.binance_futures_breaches}`;
-  $("kpi-bn-breach").className = "kpi-val " + ((s.binance_spot_breaches + s.binance_futures_breaches) > 0 ? "is-red" : "is-green");
-  $("kpi-bn-sub").textContent = "币安现货/合约低于阈值或未上线计数";
+  $("kpi-ex-breach").textContent = `${s.exchange_spot_breaches} 对`;
+  $("kpi-ex-breach").className = "kpi-val " + (s.exchange_spot_breaches > 0 ? "is-amber" : "is-green");
+  $("kpi-ex-sub").textContent = "非币安上线所现货 20 日均低于阈值";
 
-  $("kpi-feeds").textContent = `${s.healthy_feeds} / ${s.total_feeds}`;
+  $("kpi-bn-breach").textContent = `${s.binance_spot_breaches} 对`;
+  $("kpi-bn-breach").className = "kpi-val " + (s.binance_spot_breaches > 0 ? "is-red" : "is-green");
+  $("kpi-bn-sub").textContent = "币安现货 20 日均低于阈值或未上线";
+
+  $("kpi-feeds").textContent = `现货 ${s.healthy_feeds}/${s.total_feeds} · 持仓 ${s.snapshot_ok_accounts}/${s.total_accounts}`;
   $("kpi-feeds").className = "kpi-val " + (s.total_feeds > 0 && s.healthy_feeds === s.total_feeds ? "is-green" : "is-amber");
+  const cutoffStr = state.report.cutoff_utc0_ms ? `截至 ${fmtUtcDate(state.report.cutoff_utc0_ms)}` : "";
   $("kpi-feeds-sub").textContent = state.report.tickers_updated_ms
-    ? `行情更新 ${fmtAgo(state.report.tickers_updated_ms)}（${fmtTime(state.report.tickers_updated_ms)}）`
-    : "等待首次行情拉取";
+    ? `${cutoffStr} · 更新 ${fmtAgo(state.report.tickers_updated_ms)}`
+    : "等待首次现货日K拉取";
 
-  // Threshold editor
+  // Threshold editor & per-account closeout table
   renderThresholdEditor(evaluated);
+  renderCloseoutTable(evaluated);
 
   // Tabs
-  const breachTotal = s.non_compliant_pairs + s.unavailable_pairs;
-  $("tab-breach").textContent = `不满足阈值 (${breachTotal})`;
-  $("tab-all").textContent = `全部 FR Open (${s.total_pairs})`;
+  const breachRowsCount = evaluated.rows.filter((r) => r.breach_legs.length > 0 || r.has_unavailable).length;
+  const allRowsCount = evaluated.rows.length;
+  $("tab-breach").textContent = `不满足阈值 (${breachRowsCount})`;
+  $("tab-all").textContent = `全部币对 (${allRowsCount})`;
   document.querySelectorAll(".nav-tabs button").forEach((b) => {
     b.classList.toggle("active", b.dataset.tab === state.tab);
   });
@@ -1121,10 +1400,15 @@ function renderAll() {
   $("panel-health").hidden = state.tab !== "health";
 
   // Exchange filter pills
+  const exRowCounts = {};
+  for (const r of evaluated.rows) {
+    if (state.tab === "breach" && r.breach_legs.length === 0 && !r.has_unavailable) continue;
+    exRowCounts[r.exchange] = (exRowCounts[r.exchange] || 0) + 1;
+  }
   const pills = [
-    `<button type="button" class="pill ${state.filterExchange === "" ? "active" : ""}" data-ex="">全部<span class="cnt">${state.tab === "breach" ? breachTotal : s.total_pairs}</span></button>`,
+    `<button type="button" class="pill ${state.filterExchange === "" ? "active" : ""}" data-ex="">全部<span class="cnt">${state.tab === "breach" ? breachRowsCount : allRowsCount}</span></button>`,
     ...evaluated.exchanges.map((ex) => {
-      const cnt = state.tab === "breach" ? (ex.non_compliant_pairs + ex.unavailable_pairs) : ex.total_pairs;
+      const cnt = exRowCounts[ex.exchange] || 0;
       return `<button type="button" class="pill ${state.filterExchange === ex.exchange ? "active" : ""}" data-ex="${esc(ex.exchange)}">${esc(EX_LABEL[ex.exchange] || ex.exchange)}<span class="cnt">${cnt}</span></button>`;
     }),
   ];
@@ -1137,10 +1421,41 @@ function renderAll() {
   const accSelect = $("filter-account");
   const prevAcc = state.filterAccount;
   accSelect.innerHTML = `<option value="">全部 FR 账户 (${evaluated.accounts.length})</option>` +
-    evaluated.accounts.map((a) =>
-      `<option value="${esc(a.slug)}">${esc(a.slug)} · ${esc(EX_LABEL[a.exchange] || a.exchange)}（不满足 ${a.breach_count}/${a.open_count}）</option>`
-    ).join("");
+    evaluated.accounts.map((a) => {
+      const coText = a.snapshot_ok ? `需平 ${fmtUsdt(a.closeout_usdt)}U · ` : "";
+      return `<option value="${esc(a.slug)}">${esc(a.slug)} · ${esc(EX_LABEL[a.exchange] || a.exchange)}（${coText}不满足 ${a.breach_count}/${a.open_count}）</option>`;
+    }).join("");
   accSelect.value = prevAcc;
+
+  // Selected-account closeout focus bar
+  const accBar = $("account-closeout-bar");
+  const selectedAcc = state.filterAccount
+    ? evaluated.accounts.find((a) => a.slug === state.filterAccount)
+    : null;
+  if (selectedAcc) {
+    accBar.hidden = false;
+    accBar.className = "closeout-bar" + (selectedAcc.closeout_usdt > 0 ? "" : " is-ok");
+    if (selectedAcc.snapshot_ok) {
+      const apct = selectedAcc.total_position_usdt > 0
+        ? ((selectedAcc.closeout_usdt / selectedAcc.total_position_usdt) * 100).toFixed(1)
+        : "0.0";
+      accBar.innerHTML = `<div>
+        当前筛选账户 <strong>${esc(selectedAcc.slug)}</strong> (${esc(EX_LABEL[selectedAcc.exchange] || selectedAcc.exchange)})：
+        总持仓 <strong>${esc(fmtUsdt(selectedAcc.total_position_usdt))} U</strong>（${selectedAcc.position_symbol_count} 币） ·
+        需平仓 <strong class="${selectedAcc.closeout_usdt > 0 ? "co-red" : "co-green"}">${esc(fmtUsdt(selectedAcc.closeout_usdt))} U</strong>（${selectedAcc.breach_position_symbol_count} 币，占 ${apct}%；双边流水 ${esc(fmtUsdt(selectedAcc.closeout_two_leg_usdt))} U）
+      </div>
+      <button type="button" class="btn btn-xs" id="btn-clear-acc-bar">清除账户筛选</button>`;
+    } else {
+      accBar.innerHTML = `<div>
+        当前筛选账户 <strong>${esc(selectedAcc.slug)}</strong>：持仓快照不可用（${esc(selectedAcc.snapshot_error || "未配置 Viz 快照")}），仅展示 Open 流动性校验。
+      </div>
+      <button type="button" class="btn btn-xs" id="btn-clear-acc-bar">清除账户筛选</button>`;
+    }
+    const clr = $("btn-clear-acc-bar");
+    if (clr) clr.addEventListener("click", () => { state.filterAccount = ""; renderAll(); });
+  } else {
+    accBar.hidden = true;
+  }
 
   // Sort indicators
   document.querySelectorAll("table.academic thead th.sortable").forEach((th) => {
@@ -1160,19 +1475,32 @@ function renderAll() {
 
   const tbody = $("pair-tbody");
   if (!filtered.length) {
-    tbody.innerHTML = `<tr><td colspan="9" class="empty-cell">${
-      state.tab === "breach" && s.total_pairs > 0 && breachTotal === 0
-        ? "全部 FR Open 币对均满足当前日流动性阈值。"
+    tbody.innerHTML = `<tr><td colspan="8" class="empty-cell">${
+      state.tab === "breach" && allRowsCount > 0 && breachRowsCount === 0
+        ? "全部币对均满足当前现货 20 日均流动性阈值。"
         : "当前筛选条件下无匹配币对。"
     }</td></tr>`;
   } else {
     tbody.innerHTML = filtered.map((r) => {
       const rowCls = r.breach_legs.length > 0 ? "row-breach" : r.has_unavailable ? "row-unavail" : "";
-      const dirs = (r.has_fwd ? `<span class="dir-tag">正</span>` : "") + (r.has_bwd ? `<span class="dir-tag">反</span>` : "");
+      const dirs = r.in_open
+        ? (r.has_fwd ? `<span class="dir-tag">正</span>` : "") + (r.has_bwd ? `<span class="dir-tag">反</span>` : "")
+        : `<span class="dir-tag pos-only" title="已不在 FR Open 名单中，但账户仍有持仓">非Open持仓</span>`;
       const accs = r.accounts.map((a) => {
-        const d = a.fwd && a.bwd ? "正/反" : a.fwd ? "正" : "反";
-        return `<span class="acc-chip" title="${esc(a.alias)}">${esc(a.slug)}<small>${d}</small></span>`;
+        const d = a.fwd && a.bwd ? "正/反" : a.fwd ? "正" : a.bwd ? "反" : "持仓";
+        const posBadge = (Number(a.position_usdt) || 0) >= POSITION_MIN_USDT
+          ? `<span class="chip-pos">${esc(fmtUsdt(a.position_usdt))}</span>`
+          : "";
+        return `<span class="acc-chip" title="${esc(a.alias)}${a.position_usdt >= POSITION_MIN_USDT ? ` | 单边持仓 ${fmtUsdtExact(a.position_usdt)}` : ""}">${esc(a.slug)}<small>${d}</small>${posBadge}</span>`;
       }).join("");
+      const posInfo = rowPositionForView(r);
+      const hasPos = posInfo.position_usdt >= POSITION_MIN_USDT;
+      const posCellHtml = hasPos
+        ? `<td class="num" title="单边: ${esc(fmtUsdtExact(posInfo.position_usdt))} | 现货: ${esc(fmtUsdtExact(posInfo.spot_usdt))} | 合约: ${esc(fmtUsdtExact(posInfo.futures_usdt))}">
+            <div class="pos-val ${r.breach_legs.length > 0 ? "is-breach" : ""}">${esc(fmtUsdt(posInfo.position_usdt))} U</div>
+            <div class="pos-sub">现 ${esc(fmtUsdt(Math.abs(posInfo.spot_usdt)))} · 合 ${esc(fmtUsdt(Math.abs(posInfo.futures_usdt)))}</div>
+          </td>`
+        : `<td class="num"><span class="muted">0</span></td>`;
       const isBn = r.exchange === "binance";
       const ratioCls = r.worst_ratio != null && r.worst_ratio < 1 ? "is-red" : "is-green";
       let statusHtml = "";
@@ -1187,10 +1515,9 @@ function renderAll() {
         <td><span class="sym-main">${esc(r.symbol)}</span><span class="dir-tags">${dirs}</span></td>
         <td><span class="badge b-blue">${esc(EX_LABEL[r.exchange] || r.exchange)}</span></td>
         <td><div class="acc-list">${accs}</div></td>
+        ${posCellHtml}
         ${renderLegCell(r.exchange_spot, isBn)}
-        ${renderLegCell(r.exchange_futures, isBn)}
         ${renderLegCell(r.binance_spot, false)}
-        ${renderLegCell(r.binance_futures, false)}
         <td class="num"><span class="leg-val ${ratioCls}">${esc(fmtRatio(r.worst_ratio))}</span></td>
         <td>${statusHtml}</td>
       </tr>`;
@@ -1203,16 +1530,16 @@ function renderAll() {
     <td class="num">${ex.account_count}</td>
     <td class="num">${ex.total_pairs}</td>
     <td class="num" style="color:${ex.non_compliant_pairs > 0 ? "var(--red)" : "var(--green)"};font-weight:700">${ex.non_compliant_pairs}</td>
+    <td class="num mono">${esc(fmtUsdt(ex.total_position_usdt))} U</td>
+    <td class="num mono" style="color:${ex.closeout_usdt > 0 ? "var(--red)" : "var(--green)"};font-weight:700">${esc(fmtUsdt(ex.closeout_usdt))} U</td>
     <td class="num">${ex.exchange === "binance" ? "–" : ex.exchange_spot_breaches}</td>
-    <td class="num">${ex.exchange === "binance" ? "–" : ex.exchange_futures_breaches}</td>
     <td class="num">${ex.binance_spot_breaches}</td>
-    <td class="num">${ex.binance_futures_breaches}</td>
   </tr>`).join("") || `<tr><td colspan="8" class="empty-cell">暂无 FR 账户数据</td></tr>`;
 
   $("feeds-tbody").innerHTML = (state.report.feeds || []).map((f) => `<tr>
-    <td class="mono">${esc(EX_LABEL[f.exchange] || f.exchange)} · ${f.market === "spot" ? "现货" : "永续合约"}</td>
+    <td class="mono">${esc(EX_LABEL[f.exchange] || f.exchange)} · 现货 1D(UTC0)</td>
     <td>${f.ok ? `<span class="badge b-green">正常</span>` : `<span class="badge b-red">失败</span>`}</td>
-    <td class="num">${f.symbol_count}</td>
+    <td class="num mono">${f.symbol_count} / ${f.fetched_kline_count || 0}</td>
     <td class="mono" style="font-size:11.5px">${esc(fmtTime(f.fetched_ms))}</td>
     <td class="muted" style="font-size:11.5px;max-width:260px;overflow-wrap:anywhere">${esc(f.error || "OK")}</td>
   </tr>`).join("") || `<tr><td colspan="5" class="empty-cell">等待首次拉取</td></tr>`;
@@ -1221,12 +1548,15 @@ function renderAll() {
     <td><strong class="mono">${esc(a.slug)}</strong> <span class="muted" style="font-size:11.5px">${a.alias !== a.slug ? esc(a.alias) : ""}</span></td>
     <td><span class="badge b-blue">${esc(EX_LABEL[a.exchange] || a.exchange)}</span></td>
     <td>${a.redis_ok ? `<span class="badge b-green">正常</span>` : `<span class="badge b-red" title="${esc(a.redis_error || "")}">失败</span>`}</td>
+    <td>${a.snapshot_ok ? `<span class="badge b-green" title="${esc(fmtTime(a.snapshot_ms))}">正常</span>` : `<span class="badge b-amber" title="${esc(a.snapshot_error || "")}">不可用</span>`}</td>
     <td class="num">${a.fwd_count}</td>
     <td class="num">${a.bwd_count}</td>
     <td class="num">${a.open_count}</td>
     <td class="num" style="color:${a.breach_count > 0 ? "var(--red)" : "var(--green)"};font-weight:700">${a.breach_count}</td>
+    <td class="num mono">${a.snapshot_ok ? `${esc(fmtUsdt(a.total_position_usdt))} U` : "–"}</td>
+    <td class="num mono" style="color:${a.closeout_usdt > 0 ? "var(--red)" : "var(--green)"};font-weight:700">${a.snapshot_ok ? `${esc(fmtUsdt(a.closeout_usdt))} U` : "–"}</td>
     <td class="num">${a.unavailable_count}</td>
-  </tr>`).join("") || `<tr><td colspan="8" class="empty-cell">暂无活跃 FR 账户</td></tr>`;
+  </tr>`).join("") || `<tr><td colspan="11" class="empty-cell">暂无活跃 FR 账户</td></tr>`;
 }
 
 function exportCsv() {
@@ -1234,11 +1564,10 @@ function exportCsv() {
   const evaluated = computeEvaluatedView(state.report, state.draft);
   const rows = getFilteredRows(evaluated);
   const header = [
-    "symbol", "exchange", "directions", "accounts",
-    "exchange_spot_24h_usdt", "exchange_spot_threshold_usdt", "exchange_spot_status",
-    "exchange_futures_24h_usdt", "exchange_futures_threshold_usdt", "exchange_futures_status",
-    "binance_spot_24h_usdt", "binance_spot_threshold_usdt", "binance_spot_status",
-    "binance_futures_24h_usdt", "binance_futures_threshold_usdt", "binance_futures_status",
+    "symbol", "exchange", "in_open", "directions", "accounts",
+    "position_usdt", "spot_usdt", "futures_usdt", "two_leg_position_usdt",
+    "exchange_spot_20d_avg_usdt", "exchange_spot_days", "exchange_spot_threshold_usdt", "exchange_spot_status",
+    "binance_spot_20d_avg_usdt", "binance_spot_days", "binance_spot_threshold_usdt", "binance_spot_status",
     "worst_ratio", "breach_reasons"
   ];
   const cell = (v) => `"${String(v ?? "").replace(/"/g, '""')}"`;
@@ -1246,14 +1575,13 @@ function exportCsv() {
   for (const r of rows) {
     const dirs = [r.has_fwd ? "fwd" : "", r.has_bwd ? "bwd" : ""].filter(Boolean).join("+");
     const accs = r.accounts.map((a) => a.slug).join(";");
+    const pos = rowPositionForView(r);
     const es = r.exchange_spot || {};
-    const ef = r.exchange_futures || {};
     lines.push([
-      r.symbol, r.exchange, dirs, accs,
-      es.volume_24h_usdt ?? "", es.threshold_usdt ?? "", es.status ?? "",
-      ef.volume_24h_usdt ?? "", ef.threshold_usdt ?? "", ef.status ?? "",
-      r.binance_spot.volume_24h_usdt ?? "", r.binance_spot.threshold_usdt, r.binance_spot.status,
-      r.binance_futures.volume_24h_usdt ?? "", r.binance_futures.threshold_usdt, r.binance_futures.status,
+      r.symbol, r.exchange, r.in_open ? "true" : "false", dirs, accs,
+      pos.position_usdt.toFixed(2), pos.spot_usdt.toFixed(2), pos.futures_usdt.toFixed(2), pos.two_leg_usdt.toFixed(2),
+      es.avg_daily_volume_usdt ?? "", es.sample_days ?? "", es.threshold_usdt ?? "", es.status ?? "",
+      r.binance_spot.avg_daily_volume_usdt ?? "", r.binance_spot.sample_days ?? "", r.binance_spot.threshold_usdt, r.binance_spot.status,
       r.worst_ratio != null ? r.worst_ratio.toFixed(4) : "",
       r.breach_reasons.join(" | "),
     ].map(cell).join(","));
@@ -1293,7 +1621,6 @@ async function saveThresholds() {
   try {
     const payload = {
       binance_spot_min_usdt: state.draft.binance_spot_min_usdt,
-      binance_futures_min_usdt: state.draft.binance_futures_min_usdt,
       exchanges: state.draft.exchanges,
     };
     const resp = await fetch("/delist/api/fr-liquidity/thresholds", {
@@ -1343,9 +1670,37 @@ async function triggerRefresh() {
   }
 }
 
+function applyBatchPreview(includeNonBinance) {
+  if (!state.draft) return;
+  const majorSpot = Number($("batch-major-spot").value);
+  const smallSpot = Number($("batch-small-spot").value);
+  const okNum = (v) => Number.isFinite(v) && v >= 0 && v <= 1e13;
+  if (!okNum(majorSpot) || !okNum(smallSpot)) {
+    updateThresholdButtons("批量试算输入的阈值非法（须为 >= 0 的有限数字）。", "err");
+    return;
+  }
+  state.draft.binance_spot_min_usdt = majorSpot;
+  for (const ex of EXCHANGES_ORDER) {
+    if (!includeNonBinance) {
+      state.draft.exchanges[ex] = { spot_min_usdt: 0 };
+    } else if (SMALL_EXCHANGES.has(ex)) {
+      state.draft.exchanges[ex] = { spot_min_usdt: smallSpot };
+    } else {
+      state.draft.exchanges[ex] = { spot_min_usdt: majorSpot };
+    }
+  }
+  document.querySelectorAll(".th-input.invalid").forEach((el) => el.classList.remove("invalid"));
+  renderAll();
+}
+
 // Event wiring
 $("th-bn-spot").addEventListener("input", onThresholdInput);
-$("th-bn-fut").addEventListener("input", onThresholdInput);
+$("btn-batch-all").addEventListener("click", () => applyBatchPreview(true));
+$("btn-batch-bn-only").addEventListener("click", () => applyBatchPreview(false));
+$("btn-toggle-closeout").addEventListener("click", () => {
+  state.closeoutCollapsed = !state.closeoutCollapsed;
+  renderAll();
+});
 $("btn-save-th").addEventListener("click", saveThresholds);
 $("btn-reset-th").addEventListener("click", () => {
   if (!state.report) return;
@@ -1370,6 +1725,7 @@ document.querySelectorAll(".nav-tabs button").forEach((btn) => {
 $("filter-account").addEventListener("change", (e) => { state.filterAccount = e.target.value; renderAll(); });
 $("filter-dir").addEventListener("change", (e) => { state.filterDir = e.target.value; renderAll(); });
 $("filter-reason").addEventListener("change", (e) => { state.filterReason = e.target.value; renderAll(); });
+$("filter-positioned").addEventListener("change", (e) => { state.filterPositionedOnly = e.target.checked; renderAll(); });
 $("filter-search").addEventListener("input", (e) => { state.filterSearch = e.target.value; renderAll(); });
 document.querySelectorAll("table.academic thead th.sortable").forEach((th) => {
   th.addEventListener("click", () => {

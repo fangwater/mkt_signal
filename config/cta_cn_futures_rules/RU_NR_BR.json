@@ -1,0 +1,32 @@
+{
+  "frequencies": {
+    "1h": {
+      "enabled": true,
+      "position_algorithm": "v2",
+      "entry": {
+        "factor_long_quantile": 0.9,
+        "factor_short_quantile": 0.1,
+        "nq_change_enabled": true,
+        "nq_long_quantile": 0.5,
+        "nq_short_quantile": 0.5
+      },
+      "exits": {
+        "factor_exit_quantile_long": 0.3,
+        "factor_exit_quantile_short": 0.7
+      },
+      "rules": [
+        {
+          "factor": "px_lower_signcorr15",
+          "sign": -1,
+          "NQ": "关"
+        },
+        {
+          "factor": "px_upper_signcorr240",
+          "sign": -1,
+          "NQ": "关"
+        }
+      ]
+    }
+  },
+  "dry_run": true
+}

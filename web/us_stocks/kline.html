@@ -1,0 +1,114 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>美股 K 线与 B/S</title>
+  <link rel="stylesheet" href="./assets/us-stocks.css">
+  <script defer src="./assets/echarts.min.js"></script>
+  <script defer src="./assets/us-stocks-charts.js"></script>
+</head>
+<body data-view="kline">
+  <header class="topbar">
+    <div class="topbar__inner">
+      <div class="brand">
+        <span class="brand__mark" aria-hidden="true">US</span>
+        <div class="brand__text">
+          <span class="brand__name">美股策略观察</span>
+          <span class="brand__context">
+            <code id="strategy" class="brand__strategy">us-stocks-01</code>
+            <span class="brand__sep" aria-hidden="true">·</span>
+            <span>逐股复盘</span>
+          </span>
+        </div>
+      </div>
+      <div class="topbar__right">
+        <nav class="page-nav" aria-label="美股策略">
+          <a href="./">当前仓位</a>
+          <a href="./kline" aria-current="page">K 线与 B/S</a>
+          <a href="./nav">理论净值</a>
+          <a href="./pb">仓位 PB</a>
+        </nav>
+        <div class="system-state" role="status" aria-live="polite">
+          <span id="state-dot" class="state-dot" aria-hidden="true"></span>
+          <span id="state-text">读取中</span>
+        </div>
+        <button id="refresh-btn" class="refresh" type="button">刷新</button>
+      </div>
+    </div>
+  </header>
+
+  <main class="page">
+    <div class="overview">
+      <div class="overview__main">
+        <h1>逐股 1 分钟 K 线与 B/S</h1>
+        <div class="overview-meta">
+          <span id="view-meta" class="as-of">正在读取合约目录</span>
+        </div>
+      </div>
+      <div class="controls">
+        <label class="control-field" for="instrument">
+          <span>合约</span>
+          <select id="instrument" aria-label="选择合约"></select>
+        </label>
+        <div id="days" class="filters" role="group" aria-label="时间区间">
+          <button type="button" data-days="1" class="is-active" aria-pressed="true">1 天</button>
+          <button type="button" data-days="7" aria-pressed="false">7 天</button>
+          <button type="button" data-days="30" aria-pressed="false">30 天</button>
+        </div>
+      </div>
+    </div>
+
+    <div class="stack">
+      <section class="panel" aria-labelledby="chart-heading">
+        <div class="panel-head">
+          <div class="panel-head__title">
+            <h2 id="chart-heading">1 分钟 K 线</h2>
+            <span id="kline-summary" class="as-of"></span>
+          </div>
+          <div class="chart-legend" aria-label="图例">
+            <span class="legend-item"><span class="legend-dot legend-dot--buy" aria-hidden="true">B</span>买入信号</span>
+            <span class="legend-item"><span class="legend-dot legend-dot--sell" aria-hidden="true">S</span>卖出信号</span>
+          </div>
+        </div>
+        <div id="error" class="message" role="status" hidden>
+          <span id="error-text" class="message__text"></span>
+          <button id="retry-btn" class="message__action" type="button">立即重试</button>
+        </div>
+        <div class="chart-frame">
+          <div id="chart" class="chart" role="img" aria-label="美股分钟 K 线及买卖信号"></div>
+          <p id="chart-empty" class="chart-empty" role="status">正在读取 K 线</p>
+        </div>
+      </section>
+
+      <section class="panel" aria-labelledby="signals-heading">
+        <div class="panel-head">
+          <div class="panel-head__title">
+            <h2 id="signals-heading">B/S 信号</h2>
+            <span id="signals-count" class="as-of"></span>
+          </div>
+          <div class="panel-meta">
+            <span class="as-of">点击任意信号可在上方 K 线定位</span>
+          </div>
+        </div>
+        <div class="table-scroll">
+          <table>
+            <thead>
+              <tr>
+                <th scope="col">信号时间（UTC）</th>
+                <th scope="col">方向</th>
+                <th scope="col" class="quantity">变动股数</th>
+                <th scope="col" class="quantity">目标股数</th>
+                <th scope="col" class="quantity">信号分钟收盘价</th>
+              </tr>
+            </thead>
+            <tbody id="signals">
+              <tr><td colspan="5" class="empty">等待信号</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+    </div>
+  </main>
+</body>
+</html>

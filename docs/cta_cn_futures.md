@@ -1,9 +1,16 @@
 # 国内期货 CTA 目标手数进程
 
-最后更新：2026-11-25
+最后更新：2026-12-08
 
-国内 CTA 按 `cta-cn_futures-01 / 02 / ...` 实例隔离；当前 `01` 位于 `/home/fanghaizhou/cta-cn_futures-01`，由环境脚本包装
-PM2 管理。01 的小时配置共覆盖 23 个品种、196 条规则：
+国内 CTA 按实例隔离。`01` 位于 `/home/fanghaizhou/cta-cn_futures-01`，通过环境脚本由 PM2 管理。
+
+2026-12-08，创元 `01` 通过环境的 `cta_cn_futures_ctl.py` 上线了两套小时规则。
+A、B、M、Y、OI、RM 各追加 13 条，RU、NR、BR 各追加 2 条，共 8 个新公式、84 条品种规则。
+Y 保留原有的 `baseline_095`，现有 14 条。9 个品种均使用 1h 逐规则 v2、品种合成 v3，每个品种每个方向 1 手。
+此次上线后配置共 36 个品种，25 个在线。创元账户在国内期货 Manager 登记 36 个组、46 个成员，组数上限为 64。
+当前名单以环境的 `ctl list` 为准。[油脂油料规则](../config/cta_cn_futures_rules/A_B_M_Y_OI_RM.json) · [橡胶规则](../config/cta_cn_futures_rules/RU_NR_BR.json)
+
+2026 年 11 月的 01 小时配置覆盖 23 个品种、196 条规则：
 
 | 交易所 | 品种 |
 |---|---|

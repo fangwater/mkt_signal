@@ -7,6 +7,7 @@ mod extras;
 mod hfq;
 mod history;
 mod live;
+mod momentum;
 mod panel;
 mod publication;
 mod recovery;
@@ -127,6 +128,7 @@ fn summarize(
         .or((!held.is_empty()).then_some(held.as_str()))
         .unwrap_or(contract)
         .to_owned();
+    let ts_mom = extras.momentum_position();
     let summary = extras.summary_mut();
     if !summary.decide(mean, &contract, chrono::Utc::now().timestamp_millis()) {
         return Ok(false);
@@ -134,7 +136,8 @@ fn summarize(
     summary.persist()?;
     println!(
         "{}",
-        json!({"type":"summary_decision","symbol":cfg.symbol,"mean":mean,"summary":summary.view()})
+        json!({"type":"summary_decision","symbol":cfg.symbol,"mean":mean,
+            "ts_mom_3d":ts_mom,"summary":summary.view()})
     );
     Ok(true)
 }
@@ -1120,6 +1123,81 @@ fn publication_status(
     }
 }
 
+/// Reads the daily momentum when its tape is new, without blocking the two
+/// worker threads. Returns whether the vote stored in the product average changed.
+async fn pump_momentum(
+    cfg: &Config,
+    trading_day: u32,
+    extras: &mut extras::Extras,
+    job: &mut Option<(momentum::Key, tokio::task::JoinHandle<Result<Option<f64>>>)>,
+    next_check: &mut tokio::time::Instant,
+) -> bool {
+    let before = extras.momentum_position();
+    let Some(sign) = cfg.ts_mom_sign() else {
+        if let Some((_, task)) = job.take() {
+            task.abort();
+        }
+        extras.clear_momentum();
+        return extras.momentum_position() != before;
+    };
+    let finished = job.as_ref().is_some_and(|(_, task)| task.is_finished());
+    if !finished && tokio::time::Instant::now() < *next_check {
+        return false;
+    }
+    *next_check = tokio::time::Instant::now() + Duration::from_secs(1);
+    let tape = momentum::latest_tape(&cfg.symbol, trading_day);
+    let key = momentum::Key {
+        trading_day,
+        complete_day: tape.as_ref().map_or(0, |tape| tape.day),
+        mtime_ms: tape.as_ref().map_or(0, |tape| tape.mtime_ms),
+        sign,
+    };
+    if job.as_ref().is_some_and(|(job_key, _)| *job_key != key) {
+        if let Some((_, task)) = job.take() {
+            task.abort();
+        }
+    }
+    if let Some((job_key, task)) = job.take_if(|(_, task)| task.is_finished()) {
+        if job_key == key {
+            match task.await {
+                Ok(Ok(position)) => {
+                    extras.set_momentum(key, position);
+                    eprintln!(
+                        "ts_mom_3d {} through {} position {}",
+                        cfg.symbol,
+                        key.complete_day,
+                        position
+                            .map(|value| format!("{value:+.1}"))
+                            .unwrap_or_else(|| "flat".to_owned())
+                    );
+                }
+                Ok(Err(error)) => {
+                    eprintln!("ts_mom_3d {} unavailable: {error:#}", cfg.symbol);
+                    extras.momentum_failed(key);
+                }
+                Err(error) => {
+                    eprintln!("ts_mom_3d {} task stopped: {error}", cfg.symbol);
+                    extras.momentum_failed(key);
+                }
+            }
+        }
+    }
+    if tape.is_none() {
+        if extras.momentum_key() != Some(key) {
+            extras.set_momentum(key, None);
+        }
+        return extras.momentum_position() != before;
+    }
+    if job.is_none() && extras.momentum_key() != Some(key) {
+        let symbol = cfg.symbol.clone();
+        *job = Some((
+            key,
+            tokio::task::spawn_blocking(move || momentum::position(&symbol, key)),
+        ));
+    }
+    extras.momentum_position() != before
+}
+
 async fn run_worker(worker: Worker) -> Result<()> {
     let Worker {
         mut cfg,
@@ -1157,8 +1235,24 @@ async fn run_worker(worker: Worker) -> Result<()> {
     let mut next_dominant = tokio::time::Instant::now() + Duration::from_secs(60);
     let mut tick = tokio::time::interval(Duration::from_millis(100));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut mom_job: Option<(momentum::Key, tokio::task::JoinHandle<Result<Option<f64>>>)> = None;
+    let mut mom_next = tokio::time::Instant::now();
     loop {
         tick.tick().await;
+        let mom_changed = {
+            let extras = stream
+                .extras
+                .as_mut()
+                .context("missing minute frequency states")?;
+            pump_momentum(
+                &cfg,
+                current.trading_day,
+                extras,
+                &mut mom_job,
+                &mut mom_next,
+            )
+            .await
+        };
         if !stream.aligned {
             if let Some(job) = parameter_job.take() {
                 job.abort();
@@ -1580,7 +1674,9 @@ async fn run_worker(worker: Worker) -> Result<()> {
             let extras = stream.extras.as_mut().context("missing frequency states")?;
             let frequency_decided = engine.ledger.last_decision_ms != decision_before
                 || extras.last_live_decision() != extra_before;
-            if ((ready && (minute_closed || frequency_decided)) || saved_decision.is_some())
+            if ((ready && (minute_closed || frequency_decided))
+                || saved_decision.is_some()
+                || mom_changed)
                 && summarize(&cfg, &engine, extras, &current.contract)?
                 && saved_decision.is_none()
             {
@@ -1626,6 +1722,10 @@ async fn run_worker(worker: Worker) -> Result<()> {
             .as_ref()
             .filter(|extras| extras.summary().enabled())
             .map(|extras| extras.summary().view()));
+        report["ts_mom_3d"] = json!(stream
+            .extras
+            .as_ref()
+            .and_then(|extras| extras.momentum_position()));
         report["phase"] = json!(stream.phase(
             loaded,
             market_context.as_ref(),

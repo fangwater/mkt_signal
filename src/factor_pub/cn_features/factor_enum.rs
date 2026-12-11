@@ -1,4 +1,4 @@
-//! Fusion factor index/name mapping generated from final_factor_pool_update20260123.py
+//! Stable domestic futures factor IDs. Append new IDs after the existing entries.
 
 use std::fmt;
 
@@ -637,12 +637,20 @@ pub enum CnFactorId {
     TdPr015 = 629,
     TdPr016 = 630,
     TdPr017 = 631,
+    Bk20EntAcf240 = 632,
+    Lv4ImbSigncorr60 = 633,
+    FlMshareMean90 = 634,
+    CPxVwapBk20QtyW240 = 635,
+    PxGapLead15 = 636,
+    PxUpperSigncorr240 = 637,
+    PxLowerSigncorr15 = 638,
+    PxClocCorr60 = 639,
 }
 
-pub const CN_FACTOR_COUNT: usize = 632;
+pub const CN_FACTOR_COUNT: usize = 640;
 
 impl CnFactorId {
-    pub const ALL: [Self; 632] = [
+    pub const ALL: [Self; CN_FACTOR_COUNT] = [
         Self::Factor001,
         Self::Factor002,
         Self::Factor003,
@@ -1275,6 +1283,14 @@ impl CnFactorId {
         Self::TdPr015,
         Self::TdPr016,
         Self::TdPr017,
+        Self::Bk20EntAcf240,
+        Self::Lv4ImbSigncorr60,
+        Self::FlMshareMean90,
+        Self::CPxVwapBk20QtyW240,
+        Self::PxGapLead15,
+        Self::PxUpperSigncorr240,
+        Self::PxLowerSigncorr15,
+        Self::PxClocCorr60,
     ];
 
     #[inline]
@@ -1921,6 +1937,14 @@ impl CnFactorId {
             Self::TdPr015 => "TD_PR_015",
             Self::TdPr016 => "TD_PR_016",
             Self::TdPr017 => "TD_PR_017",
+            Self::Bk20EntAcf240 => "bk20_ent_acf240",
+            Self::Lv4ImbSigncorr60 => "lv4_imb_signcorr60",
+            Self::FlMshareMean90 => "fl_mshare_mean90",
+            Self::CPxVwapBk20QtyW240 => "c_px_vwap_bk20_qty_w240",
+            Self::PxGapLead15 => "px_gap_lead15",
+            Self::PxUpperSigncorr240 => "px_upper_signcorr240",
+            Self::PxLowerSigncorr15 => "px_lower_signcorr15",
+            Self::PxClocCorr60 => "px_cloc_corr60",
         }
     }
 
@@ -2558,6 +2582,14 @@ impl CnFactorId {
             "TD_PR_015" => Some(Self::TdPr015),
             "TD_PR_016" => Some(Self::TdPr016),
             "TD_PR_017" => Some(Self::TdPr017),
+            "bk20_ent_acf240" => Some(Self::Bk20EntAcf240),
+            "lv4_imb_signcorr60" => Some(Self::Lv4ImbSigncorr60),
+            "fl_mshare_mean90" => Some(Self::FlMshareMean90),
+            "c_px_vwap_bk20_qty_w240" => Some(Self::CPxVwapBk20QtyW240),
+            "px_gap_lead15" => Some(Self::PxGapLead15),
+            "px_upper_signcorr240" => Some(Self::PxUpperSigncorr240),
+            "px_lower_signcorr15" => Some(Self::PxLowerSigncorr15),
+            "px_cloc_corr60" => Some(Self::PxClocCorr60),
             _ => None,
         }
     }

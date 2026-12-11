@@ -32,6 +32,7 @@ members = [
     "crates/symbol_utils",
     "crates/trade_engine",
     "crates/trade_signal",
+    "crates/us_stocks_position",
     "crates/viz_common",
     "crates/viz_server",
 ]
@@ -293,6 +294,11 @@ name = "cta-cn-futures"
 path = "src/bin/cta_cn_futures.rs"
 
 [[bin]]
+name = "cta-us-stocks"
+path = "src/bin/cta_us_stocks.rs"
+required-features = ["us-stocks"]
+
+[[bin]]
 name = "cta-factor-config"
 path = "src/bin/cta_factor_config.rs"
 
@@ -373,6 +379,7 @@ trade_signal = { path = "crates/trade_signal" }
 trade_engine = { path = "crates/trade_engine" }
 order_common = { path = "crates/order_common" }
 signal_common = { path = "crates/signal_common" }
+us_stocks_position = { path = "crates/us_stocks_position", optional = true }
 runtime_common = { path = "crates/runtime_common" }
 async_log = { path = "crates/async_log" }
 symbol_utils = { path = "crates/symbol_utils" }
@@ -459,6 +466,7 @@ arc-swap = "1.7"
 
 
 [features]
+us-stocks = ["dep:us_stocks_position", "axum/http2", "rdkafka/ssl", "rdkafka/zstd"]
 default = []
 model-ort = ["dep:mkt_model_runtime"]
 

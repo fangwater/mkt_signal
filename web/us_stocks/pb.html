@@ -1,0 +1,627 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>仓位 Protobuf</title>
+  <link rel="stylesheet" href="./assets/us-stocks.css">
+  <style>
+    .pb-layout {
+      display: grid;
+      grid-template-columns: minmax(0, 1.55fr) minmax(290px, 0.85fr);
+      gap: 16px;
+      margin-top: 16px;
+      align-items: start;
+    }
+
+    .pb-aside {
+      display: flex;
+      flex-direction: column;
+      gap: 16px;
+      min-width: 0;
+      position: sticky;
+      top: 70px;
+    }
+
+    .pb-actions {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+
+    .pb-btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
+      min-height: 30px;
+      padding: 4px 11px;
+      border: 1px solid var(--line-strong);
+      border-radius: 4px;
+      background: var(--surface);
+      color: var(--ink);
+      font-size: 12px;
+      font-weight: 600;
+      text-decoration: none;
+      white-space: nowrap;
+      transition: border-color 0.12s ease, background-color 0.12s ease, color 0.12s ease;
+    }
+
+    .pb-btn:hover:not(:disabled) {
+      border-color: var(--rule);
+      background: var(--paper);
+    }
+
+    .pb-btn--primary {
+      background: var(--rule);
+      border-color: var(--rule);
+      color: #ffffff;
+    }
+
+    .pb-btn--primary:hover:not(:disabled) {
+      background: #273244;
+      border-color: #273244;
+      color: #ffffff;
+    }
+
+    .pb-btn:disabled {
+      opacity: 0.5;
+      cursor: not-allowed;
+    }
+
+    .pb-copy-status {
+      font-size: 11.5px;
+      font-weight: 600;
+      color: var(--quiet);
+      white-space: nowrap;
+    }
+
+    .pb-copy-status[data-tone="good"] {
+      color: var(--good);
+    }
+
+    .pb-copy-status[data-tone="bad"] {
+      color: var(--danger);
+    }
+
+    /* Schema Code Viewer */
+    .code-scroll {
+      overflow-x: auto;
+      -webkit-overflow-scrolling: touch;
+      background: var(--paper);
+    }
+
+    .code-scroll:focus-visible {
+      outline: 2px solid var(--blue);
+      outline-offset: -2px;
+    }
+
+    .code-viewer {
+      display: flex;
+      align-items: stretch;
+      min-width: max-content;
+    }
+
+    .code-gutter,
+    .code-pre {
+      margin: 0;
+      font-family: var(--mono);
+      font-size: 12.5px;
+      line-height: 1.65;
+      tab-size: 2;
+      white-space: pre;
+    }
+
+    .code-gutter {
+      position: sticky;
+      left: 0;
+      z-index: 1;
+      padding: 14px 12px 14px 14px;
+      text-align: right;
+      color: var(--quiet);
+      background: var(--paper);
+      border-right: 1px solid var(--line);
+      user-select: none;
+      -webkit-user-select: none;
+      font-variant-numeric: tabular-nums;
+      flex: 0 0 auto;
+    }
+
+    .code-pre {
+      padding: 14px 18px 14px 16px;
+      color: var(--ink);
+      flex: 1 0 auto;
+    }
+
+    .code-pre code {
+      font-family: inherit;
+      font-size: inherit;
+    }
+
+    .code-state {
+      padding: 28px 18px;
+      color: var(--quiet);
+      text-align: center;
+      font-size: 12.5px;
+      background: var(--paper);
+    }
+
+    .code-state--error {
+      color: var(--danger);
+    }
+
+    /* Conservative Protobuf Syntax Tokens */
+    .tok-comment {
+      color: #52665a;
+    }
+
+    .tok-kw {
+      color: #1d4ed8;
+      font-weight: 600;
+    }
+
+    .tok-type {
+      color: #0f6266;
+    }
+
+    .tok-str {
+      color: #9a4a0c;
+    }
+
+    .tok-num {
+      color: #9a3412;
+    }
+
+    .tok-punct {
+      color: #6b7280;
+    }
+
+    /* Integration Details & Semantics */
+    .info-list {
+      margin: 0;
+      padding: 0;
+    }
+
+    .info-row {
+      display: grid;
+      grid-template-columns: 88px minmax(0, 1fr);
+      gap: 6px 12px;
+      padding: 9px 15px;
+      border-bottom: 1px solid var(--line);
+      align-items: baseline;
+    }
+
+    .info-row:last-child {
+      border-bottom: 0;
+    }
+
+    .info-row dt {
+      margin: 0;
+      color: var(--quiet);
+      font-size: 12px;
+      font-weight: 600;
+    }
+
+    .info-row dd {
+      margin: 0;
+      color: var(--ink);
+      font-size: 12.5px;
+      min-width: 0;
+      overflow-wrap: anywhere;
+    }
+
+    .inline-code {
+      display: inline;
+      padding: 1px 5px;
+      border: 1px solid var(--line);
+      border-radius: 3px;
+      background: var(--paper);
+      color: var(--ink);
+      font-family: var(--mono);
+      font-size: 11.5px;
+    }
+
+    .rules-list {
+      margin: 0;
+      padding: 12px 15px 14px 31px;
+      display: flex;
+      flex-direction: column;
+      gap: 9px;
+      color: var(--ink-2);
+      font-size: 12.5px;
+      line-height: 1.6;
+    }
+
+    .rules-list li strong {
+      color: var(--ink);
+    }
+
+    @media (max-width: 980px) {
+      .pb-layout {
+        grid-template-columns: 1fr;
+      }
+
+      .pb-aside {
+        position: static;
+      }
+    }
+
+    @media (max-width: 640px) {
+      .pb-btn {
+        min-height: 36px;
+        padding: 6px 12px;
+      }
+
+      .code-gutter,
+      .code-pre {
+        font-size: 12px;
+        line-height: 1.6;
+      }
+
+      .code-gutter {
+        padding: 12px 9px 12px 10px;
+      }
+
+      .code-pre {
+        padding: 12px 14px 12px 12px;
+      }
+
+      .info-row {
+        grid-template-columns: 1fr;
+        gap: 3px;
+        padding: 9px 12px;
+      }
+
+      .rules-list {
+        padding: 11px 12px 13px 28px;
+      }
+    }
+  </style>
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar__inner">
+      <div class="brand">
+        <span class="brand__mark" aria-hidden="true">US</span>
+        <div class="brand__text">
+          <span class="brand__name">美股策略观察</span>
+          <span class="brand__context">
+            <code class="brand__strategy">us-stocks-01</code>
+            <span class="brand__sep" aria-hidden="true">·</span>
+            <span>仓位协议</span>
+          </span>
+        </div>
+      </div>
+      <div class="topbar__right">
+        <nav class="page-nav" aria-label="美股策略">
+          <a href="./">当前仓位</a>
+          <a href="./kline">K 线与 B/S</a>
+          <a href="./nav">理论净值</a>
+          <a href="./pb" aria-current="page">仓位 PB</a>
+        </nav>
+      </div>
+    </div>
+  </header>
+
+  <main class="page">
+    <div class="overview">
+      <div class="overview__main">
+        <h1>仓位 Protobuf</h1>
+      </div>
+    </div>
+
+    <div class="pb-layout">
+      <section class="panel" aria-labelledby="schema-heading">
+        <div class="panel-head">
+          <div class="panel-head__title">
+            <h2 id="schema-heading" class="mono">position_snapshot.proto</h2>
+            <span id="proto-meta" class="as-of">加载中…</span>
+          </div>
+          <div class="pb-actions">
+            <span id="copy-status" class="pb-copy-status" role="status" aria-live="polite"></span>
+            <button id="copy-btn" class="pb-btn pb-btn--primary" type="button" disabled>复制 .proto</button>
+            <a class="pb-btn" href="./position_snapshot.proto" download="position_snapshot.proto">下载 .proto</a>
+          </div>
+        </div>
+
+        <div id="proto-error" class="message" role="alert" hidden>
+          <span id="proto-error-text" class="message__text"></span>
+          <button id="proto-retry" class="message__action" type="button">重新加载</button>
+        </div>
+
+        <div id="proto-loading" class="code-state" role="status" aria-live="polite">正在加载 position_snapshot.proto…</div>
+
+        <div id="code-scroll" class="code-scroll" tabindex="0" aria-label="position_snapshot.proto 源码" hidden>
+          <div class="code-viewer">
+            <pre id="proto-gutter" class="code-gutter" aria-hidden="true"></pre>
+            <pre class="code-pre"><code id="proto-code"></code></pre>
+          </div>
+        </div>
+      </section>
+
+      <aside class="pb-aside" aria-label="执行侧对接说明">
+        <section class="panel" aria-labelledby="endpoint-heading">
+          <div class="panel-head">
+            <div class="panel-head__title">
+              <h2 id="endpoint-heading">对接信息</h2>
+            </div>
+          </div>
+          <dl class="info-list">
+            <div class="info-row">
+              <dt>协议方向</dt>
+              <dd>执行侧主动读取 <code class="inline-code">us-stocks-01</code> 只读仓位快照</dd>
+            </div>
+            <div class="info-row">
+              <dt>gRPC 方法</dt>
+              <dd><code class="inline-code">/us_stocks_position.PositionSnapshots/GetLatest</code></dd>
+            </div>
+            <div class="info-row">
+              <dt>请求 / 返回</dt>
+              <dd>空请求 <code class="inline-code">GetLatestRequest</code> → <code class="inline-code">PositionSnapshot</code></dd>
+            </div>
+            <div class="info-row">
+              <dt>HTTP 接口</dt>
+              <dd><code class="inline-code">GET /api/positions</code> 同样返回最新快照</dd>
+            </div>
+            <div class="info-row">
+              <dt>快照范围</dt>
+              <dd>最新一分钟全量合约行（含空仓、沿用与尚无目标）</dd>
+            </div>
+            <div class="info-row">
+              <dt>时间单位</dt>
+              <dd>UTC Unix 微秒（<code class="inline-code">int64</code>）</dd>
+            </div>
+          </dl>
+        </section>
+
+        <section class="panel" aria-labelledby="semantics-heading">
+          <div class="panel-head">
+            <div class="panel-head__title">
+              <h2 id="semantics-heading">读取与语义</h2>
+            </div>
+          </div>
+          <ul class="rules-list">
+            <li>按 <code class="inline-code">strategy_name</code> + <code class="inline-code">bar_end_us</code> 去重，仅采用新鲜且整表 <code class="inline-code">ready=true</code> 的快照；首表生成前 gRPC 返回 <code class="inline-code">UNAVAILABLE</code>。</li>
+            <li><code class="inline-code">target_shares</code> 为带符号绝对目标股数（正多、负空），显式 <code class="inline-code">0</code> 为空仓，字段缺失表示尚无目标。</li>
+            <li>沿用目标（保留原 <code class="inline-code">decision_us</code>）或尚无目标时行 <code class="inline-code">ready=false</code>；本分钟目标有效时行 <code class="inline-code">ready=true</code>。</li>
+            <li>以 <code class="inline-code">instrument</code> 定位合约，单分钟窗口为 <code class="inline-code">[bar_end_us - 60s, bar_end_us)</code>。</li>
+          </ul>
+        </section>
+      </aside>
+    </div>
+  </main>
+
+  <script>
+    'use strict';
+
+    const PROTO_URL = './position_snapshot.proto';
+    const byId = id => document.getElementById(id);
+
+    const KEYWORDS = new Set([
+      'syntax', 'package', 'import', 'option', 'service', 'rpc', 'returns',
+      'message', 'enum', 'oneof', 'optional', 'repeated', 'map', 'reserved'
+    ]);
+    const SCALAR_TYPES = new Set([
+      'double', 'float', 'int32', 'int64', 'uint32', 'uint64',
+      'sint32', 'sint64', 'fixed32', 'fixed64', 'sfixed32', 'sfixed64',
+      'bool', 'string', 'bytes'
+    ]);
+    const TOKEN_RE = /"(?:[^"\\]|\\.)*"|\b[A-Za-z_][A-Za-z0-9_]*\b|\b\d+\b|[{}();=,.<>[\]]/g;
+
+    let rawProto = '';
+    let copyResetTimer = null;
+
+    function makeToken(className, text) {
+      const span = document.createElement('span');
+      span.className = className;
+      span.textContent = text;
+      return span;
+    }
+
+    function findCommentStart(line) {
+      let inString = false;
+      let escaped = false;
+      for (let i = 0; i < line.length - 1; i += 1) {
+        const ch = line[i];
+        if (inString) {
+          if (escaped) {
+            escaped = false;
+          } else if (ch === '\\') {
+            escaped = true;
+          } else if (ch === '"') {
+            inString = false;
+          }
+        } else if (ch === '"') {
+          inString = true;
+        } else if (ch === '/' && line[i + 1] === '/') {
+          return i;
+        }
+      }
+      return -1;
+    }
+
+    function appendCodeSegment(fragment, text) {
+      TOKEN_RE.lastIndex = 0;
+      let lastIndex = 0;
+      let match;
+      while ((match = TOKEN_RE.exec(text)) !== null) {
+        if (match.index > lastIndex) {
+          fragment.appendChild(document.createTextNode(text.slice(lastIndex, match.index)));
+        }
+        const token = match[0];
+        if (token[0] === '"') {
+          fragment.appendChild(makeToken('tok-str', token));
+        } else if (KEYWORDS.has(token)) {
+          fragment.appendChild(makeToken('tok-kw', token));
+        } else if (SCALAR_TYPES.has(token)) {
+          fragment.appendChild(makeToken('tok-type', token));
+        } else if (/^\d+$/.test(token)) {
+          fragment.appendChild(makeToken('tok-num', token));
+        } else if (token.length === 1 && '{}();=,.<>[]'.includes(token)) {
+          fragment.appendChild(makeToken('tok-punct', token));
+        } else {
+          fragment.appendChild(document.createTextNode(token));
+        }
+        lastIndex = TOKEN_RE.lastIndex;
+      }
+      if (lastIndex < text.length) {
+        fragment.appendChild(document.createTextNode(text.slice(lastIndex)));
+      }
+    }
+
+    function renderProto(text) {
+      const normalized = text.replace(/\r\n?/g, '\n');
+      const lines = normalized.endsWith('\n')
+        ? normalized.slice(0, -1).split('\n')
+        : normalized.split('\n');
+
+      const codeFrag = document.createDocumentFragment();
+      const gutterLines = [];
+
+      for (let i = 0; i < lines.length; i += 1) {
+        gutterLines.push(String(i + 1));
+        const line = lines[i];
+        const commentIdx = findCommentStart(line);
+        if (commentIdx === -1) {
+          appendCodeSegment(codeFrag, line);
+        } else {
+          if (commentIdx > 0) {
+            appendCodeSegment(codeFrag, line.slice(0, commentIdx));
+          }
+          codeFrag.appendChild(makeToken('tok-comment', line.slice(commentIdx)));
+        }
+        if (i < lines.length - 1) {
+          codeFrag.appendChild(document.createTextNode('\n'));
+        }
+      }
+
+      byId('proto-gutter').textContent = gutterLines.join('\n');
+      byId('proto-code').replaceChildren(codeFrag);
+
+      byId('proto-meta').textContent = '';
+    }
+
+    function setCopyStatus(text, tone = '') {
+      const node = byId('copy-status');
+      node.textContent = text;
+      node.dataset.tone = tone;
+    }
+
+    function setErrorState(message) {
+      const errorBox = byId('proto-error');
+      const errorText = byId('proto-error-text');
+      const loading = byId('proto-loading');
+      errorText.textContent = message;
+      errorBox.hidden = false;
+      byId('code-scroll').hidden = true;
+      loading.textContent = '未能加载 position_snapshot.proto，请检查服务状态后重试。';
+      loading.className = 'code-state code-state--error';
+      loading.hidden = false;
+      byId('proto-meta').textContent = '加载失败';
+      byId('copy-btn').disabled = true;
+    }
+
+    async function loadProto() {
+      const errorBox = byId('proto-error');
+      const loading = byId('proto-loading');
+      const scrollBox = byId('code-scroll');
+      const copyBtn = byId('copy-btn');
+
+      errorBox.hidden = true;
+      scrollBox.hidden = true;
+      loading.textContent = '正在加载 position_snapshot.proto…';
+      loading.className = 'code-state';
+      loading.hidden = false;
+      byId('proto-meta').textContent = '加载中…';
+      copyBtn.disabled = true;
+
+      try {
+        const response = await fetch(PROTO_URL, {cache: 'no-cache'});
+        if (!response.ok) {
+          throw new Error('HTTP ' + response.status);
+        }
+        const text = await response.text();
+        if (!text.trim()) {
+          throw new Error('返回内容为空');
+        }
+        rawProto = text;
+        renderProto(rawProto);
+        loading.hidden = true;
+        scrollBox.hidden = false;
+        copyBtn.disabled = false;
+      } catch (err) {
+        rawProto = '';
+        const reason = err && err.message ? err.message : '网络异常';
+        setErrorState('无法获取 ' + PROTO_URL + '（' + reason + '）');
+      }
+    }
+
+    async function copyText(text) {
+      if (window.isSecureContext && navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+        try {
+          await navigator.clipboard.writeText(text);
+          return true;
+        } catch (_) {
+          // Fall back to execCommand below
+        }
+      }
+
+      const prevFocus = document.activeElement;
+      const area = document.createElement('textarea');
+      area.value = text;
+      area.setAttribute('aria-hidden', 'true');
+      area.style.position = 'fixed';
+      area.style.top = '0';
+      area.style.left = '0';
+      area.style.width = '1px';
+      area.style.height = '1px';
+      area.style.padding = '0';
+      area.style.border = '0';
+      area.style.opacity = '0';
+      area.style.fontSize = '16px';
+      document.body.appendChild(area);
+
+      let ok = false;
+      try {
+        area.focus({preventScroll: true});
+        area.select();
+        area.setSelectionRange(0, text.length);
+        ok = document.execCommand('copy');
+      } catch (_) {
+        ok = false;
+      } finally {
+        area.remove();
+        if (prevFocus && typeof prevFocus.focus === 'function') {
+          prevFocus.focus({preventScroll: true});
+        }
+      }
+      return ok;
+    }
+
+    byId('copy-btn').addEventListener('click', async () => {
+      if (!rawProto) return;
+      clearTimeout(copyResetTimer);
+      const btn = byId('copy-btn');
+      const ok = await copyText(rawProto);
+      if (ok) {
+        btn.textContent = '已复制';
+        setCopyStatus('已复制到剪贴板', 'good');
+      } else {
+        btn.textContent = '复制失败';
+        setCopyStatus('复制失败，请手动选中或下载', 'bad');
+      }
+      copyResetTimer = setTimeout(() => {
+        btn.textContent = '复制 .proto';
+        setCopyStatus('', '');
+      }, 2600);
+    });
+
+    byId('proto-retry').addEventListener('click', () => {
+      loadProto();
+    });
+
+    loadProto();
+  </script>
+</body>
+</html>

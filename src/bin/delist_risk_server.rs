@@ -1176,17 +1176,31 @@ async fn main() -> Result<()> {
                 return;
             }
         };
+        // Wait briefly at startup for NAV strategy catalog to load so the initial 20d kline fetch
+        // covers all active FR accounts immediately.
+        for _ in 0..20 {
+            if !liquidity_state.accounts.read().await.is_empty() {
+                break;
+            }
+            time::sleep(Duration::from_millis(500)).await;
+        }
         let mut interval = time::interval(Duration::from_secs(liquidity_interval_secs));
         interval.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
         loop {
             interval.tick().await;
             let _guard = liquidity_state.fr_liquidity_refresh_lock.lock().await;
-            let book = fr_liquidity::fetch_all_venue_tickers(&client).await;
+            let book = refresh_fr_liquidity_book(&liquidity_state, &client, false).await;
             let ok_count = book.feeds.values().filter(|f| f.ok).count();
             let total_count = book.feeds.len();
-            if ok_count < total_count {
+            let kline_count: usize = book.feeds.values().map(|f| f.fetched_kline_count).sum();
+            let failed_klines: usize = book.feeds.values().map(|f| f.failed_kline_count).sum();
+            if ok_count < total_count || failed_klines > 0 {
                 warn!(
-                    "FR liquidity 24h tickers refreshed: {ok_count}/{total_count} venues healthy"
+                    "FR liquidity 20d spot volumes refreshed: venues={ok_count}/{total_count} klines={kline_count} failed_klines={failed_klines}"
+                );
+            } else {
+                info!(
+                    "FR liquidity 20d spot volumes refreshed: venues={ok_count}/{total_count} klines={kline_count}"
                 );
             }
             *liquidity_state.fr_liquidity_tickers.write().await = book;
@@ -2163,12 +2177,16 @@ async fn fr_liquidity_page() -> Html<&'static str> {
 
 async fn build_fr_liquidity_report(state: &AppState) -> fr_liquidity::LiquidityReport {
     let account_specs = state.accounts.read().await.clone();
-    let open_accounts = fr_liquidity::load_fr_open_symbols(&account_specs, &state.jp_redis).await;
+    let (open_accounts, account_positions) = tokio::join!(
+        fr_liquidity::load_fr_open_symbols(&account_specs, &state.jp_redis),
+        fr_liquidity::load_fr_positions(&account_specs, &state.snapshots),
+    );
     let tickers = state.fr_liquidity_tickers.read().await.clone();
     let thresholds = state.fr_liquidity_thresholds.read().await.clone();
     let nav_current = nav_accounts_ready(state).await;
-    let mut report = fr_liquidity::evaluate(
+    let mut report = fr_liquidity::evaluate_with_positions(
         &open_accounts,
+        &account_positions,
         &tickers,
         &thresholds,
         nav_current,
@@ -2246,6 +2264,21 @@ async fn update_fr_liquidity_thresholds(
     Json(report).into_response()
 }
 
+async fn refresh_fr_liquidity_book(
+    state: &AppState,
+    client: &reqwest::Client,
+    force_refresh: bool,
+) -> fr_liquidity::VenueTickerBook {
+    let account_specs = state.accounts.read().await.clone();
+    let (open_accounts, account_positions) = tokio::join!(
+        fr_liquidity::load_fr_open_symbols(&account_specs, &state.jp_redis),
+        fr_liquidity::load_fr_positions(&account_specs, &state.snapshots),
+    );
+    let targets = fr_liquidity::collect_target_symbols(&open_accounts, &account_positions);
+    let previous = state.fr_liquidity_tickers.read().await.clone();
+    fr_liquidity::fetch_all_spot_volumes(client, &targets, Some(&previous), force_refresh).await
+}
+
 async fn refresh_fr_liquidity(State(state): State<AppState>) -> Response {
     let _guard = state.fr_liquidity_refresh_lock.lock().await;
     let now_ms = Utc::now().timestamp_millis();
@@ -2263,7 +2296,7 @@ async fn refresh_fr_liquidity(State(state): State<AppState>) -> Response {
                 .into_response();
         }
     };
-    let book = fr_liquidity::fetch_all_venue_tickers(&client).await;
+    let book = refresh_fr_liquidity_book(&state, &client, true).await;
     *state.fr_liquidity_tickers.write().await = book;
     let report = build_fr_liquidity_report(&state).await;
     observe_fr_liquidity(&state, Some(&report)).await;

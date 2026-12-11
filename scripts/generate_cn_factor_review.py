@@ -450,24 +450,22 @@ def audit_rust_routes(source_names: list[str]) -> None:
             raise RuntimeError(f"unknown CnFactorId variants in {label} dispatcher: {unknown}")
         routes[label] = [variant_to_name[variant] for variant in route]
 
+    source_set = set(source_names)
     for label, expected_count in EXPECTED_RUST_ROUTE_COUNTS.items():
         _assert_unique(f"{label} route", routes[label])
-        if len(routes[label]) != expected_count:
+        source_count = len(source_set.intersection(routes[label]))
+        if source_count != expected_count:
             raise RuntimeError(
-                f"expected {expected_count} {label} routes, found {len(routes[label])}"
+                f"expected {expected_count} source factors in {label}, found {source_count}"
             )
 
     ownership = Counter(name for route in routes.values() for name in route)
     duplicate_owners = sorted(name for name, count in ownership.items() if count != 1)
-    source_set = set(source_names)
     rust_set = set(rust_names)
-    if rust_set != source_set:
-        raise RuntimeError(
-            "CnFactorId/source factor mismatch: "
-            f"source_only={sorted(source_set - rust_set)}, rust_only={sorted(rust_set - source_set)}"
-        )
-    missing = sorted(source_set - set(ownership))
-    extra = sorted(set(ownership) - source_set)
+    if source_set - rust_set:
+        raise RuntimeError(f"source factors missing from CnFactorId: {sorted(source_set - rust_set)}")
+    missing = sorted(rust_set - set(ownership))
+    extra = sorted(set(ownership) - rust_set)
     if duplicate_owners or missing or extra:
         raise RuntimeError(
             "Rust factor route ownership mismatch: "

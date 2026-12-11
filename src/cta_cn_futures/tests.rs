@@ -11,6 +11,34 @@ fn config() -> Config {
     ))
     .unwrap()
 }
+#[test]
+fn hourly_product_rule_files_build_through_the_factor_configuration_api() {
+    let base = config();
+    let cases: &[(&str, &[&str], usize)] = &[
+        (
+            include_str!("../../config/cta_cn_futures_rules/A_B_M_Y_OI_RM.json"),
+            &["A", "B", "M", "Y", "OI", "RM"],
+            13,
+        ),
+        (
+            include_str!("../../config/cta_cn_futures_rules/RU_NR_BR.json"),
+            &["RU", "NR", "BR"],
+            2,
+        ),
+    ];
+    for &(body, symbols, rule_count) in cases {
+        let request: super::api::FactorsRequest = serde_json::from_str(body).unwrap();
+        assert!(request.dry_run);
+        for symbol in symbols {
+            let product = base.new_product(symbol).unwrap();
+            let candidate = super::api::build(&product, &request.frequencies, false).unwrap();
+            assert_eq!(candidate.rules.len(), rule_count);
+            assert!(candidate.rules.iter().all(|r| r.symbol == *symbol));
+            Engine::new(&candidate, Ledger::default()).unwrap();
+        }
+    }
+}
+
 fn minute(i: i64) -> MinuteBar {
     let close = 200_000. + (i as f64 * 0.13).sin() * 500. + i as f64 * 0.1;
     MinuteBar {

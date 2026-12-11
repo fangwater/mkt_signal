@@ -142,6 +142,9 @@ fn one_lot() -> i32 {
 fn enabled_by_default() -> bool {
     true
 }
+/// Daily three-day time-series momentum. It is not a cn_features formula:
+/// the product position takes its five-day sign average as one extra vote.
+pub const TS_MOM_3D: &str = "ts_mom_3d";
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Rule {
@@ -162,6 +165,10 @@ impl Rule {
         format!("cn_features_{}", self.factor.to_ascii_lowercase())
     }
 
+    pub fn is_ts_mom(&self) -> bool {
+        self.factor.eq_ignore_ascii_case(TS_MOM_3D)
+    }
+
     pub fn gates(&self) -> Result<Option<(f64, f64)>> {
         if matches!(self.nq.as_str(), "关" | "关闭") {
             return Ok(None);
@@ -177,12 +184,41 @@ impl Rule {
 }
 impl Config {
     pub fn factor_names(&self) -> Vec<String> {
-        self.rules
-            .iter()
+        self.scored_rules()
             .map(Rule::formula_name)
             .collect::<BTreeSet<_>>()
             .into_iter()
             .collect()
+    }
+
+    /// Catalog rules. `ts_mom_3d` is decided from the daily tape, not a z-score.
+    pub fn scored_rules(&self) -> impl Iterator<Item = &Rule> {
+        self.rules.iter().filter(|rule| !rule.is_ts_mom())
+    }
+
+    /// Sign of the daily momentum rule when this product is on the roster and
+    /// the frequency that carries the rule is enabled. One product, one vote.
+    pub fn ts_mom_sign(&self) -> Option<i8> {
+        if !self.active() {
+            return None;
+        }
+        if self.enabled {
+            if let Some(rule) = self.rules.iter().find(|rule| rule.is_ts_mom()) {
+                return Some(rule.sign);
+            }
+        }
+        self.frequencies.values().find_map(|frequency| {
+            frequency
+                .enabled
+                .then(|| {
+                    frequency
+                        .rules
+                        .iter()
+                        .find(|rule| rule.is_ts_mom())
+                        .map(|rule| rule.sign)
+                })
+                .flatten()
+        })
     }
 
     pub fn strategy_group(&self) -> Result<String> {
@@ -487,10 +523,9 @@ impl Config {
             rule.gates()
                 .with_context(|| format!("rule {} has invalid NQ {:?}", rule.key(), rule.nq))?;
         }
-        if !cfg.rules.is_empty() {
-            crate::factor_pub::cn_features::FuturesFactorPlan::from_factor_names(
-                cfg.factor_names(),
-            )?;
+        let names = cfg.factor_names();
+        if !names.is_empty() {
+            crate::factor_pub::cn_features::FuturesFactorPlan::from_factor_names(names)?;
         }
         for key in cfg.frequencies.keys() {
             ensure!(

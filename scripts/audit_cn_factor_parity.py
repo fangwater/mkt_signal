@@ -124,7 +124,7 @@ def load_python_source():
     return module
 
 
-def rust_values() -> dict[tuple[int, str], float]:
+def rust_values(source_names: set[str]) -> dict[tuple[int, str], float]:
     result = subprocess.run(
         [
             "cargo",
@@ -146,8 +146,9 @@ def rust_values() -> dict[tuple[int, str], float]:
         if not line.startswith("CN_FACTOR_AUDIT\t"):
             continue
         _, checkpoint, name, value = line.split("\t")
-        values[(int(checkpoint), name)] = float(value)
-    if len(values) != 632 * len(CHECKPOINTS):
+        if name in source_names:
+            values[(int(checkpoint), name)] = float(value)
+    if len(values) != len(source_names) * len(CHECKPOINTS):
         raise RuntimeError(f"expected 1896 Rust audit values, found {len(values)}")
     return values
 
@@ -165,7 +166,7 @@ def main() -> int:
 
     frame = deterministic_frame()
     source = load_python_source()
-    rust = rust_values()
+    rust = rust_values(set(names))
     mismatches = []
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", RuntimeWarning)

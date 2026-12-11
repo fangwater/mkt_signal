@@ -103,7 +103,7 @@ fn main() -> Result<()> {
     if start > end {
         bail!("start after end");
     }
-    let plan = FuturesFactorPlan::from_factor_names(vec!["cn_features_all".into()])?;
+    let plan = FuturesFactorPlan::hfq_archive()?;
     let factor_names: Vec<String> = plan.factor_names().map(ToOwned::to_owned).collect();
     let filter = args.product.as_ref().map(|text| {
         text.split(',')

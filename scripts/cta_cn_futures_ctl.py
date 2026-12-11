@@ -169,7 +169,7 @@ cta-cn_futures-01 操作手册
                                     写配置、启动并预热；新品种处于下线状态
   ctl status SC                    等 phase 不再是 warming
   ctl online SC                    上线后自动在 Manager 建组、成员和 token
-  注意：Manager 每个账户最多 32 个组、128 个成员。
+  注意：Manager 每个账户最多 64 个组、128 个成员。
 
 整份配置
   ctl config get whole.json        导出（格式与 put 相同）

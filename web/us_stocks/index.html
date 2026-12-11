@@ -1,0 +1,433 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>美股仓位信号</title>
+  <link rel="stylesheet" href="./assets/us-stocks.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar__inner">
+      <div class="brand">
+        <span class="brand__mark" aria-hidden="true">US</span>
+        <div class="brand__text">
+          <span class="brand__name">美股策略观察</span>
+          <span class="brand__context">
+            <code id="strategy" class="brand__strategy">us-stocks-01</code>
+            <span class="brand__sep" aria-hidden="true">·</span>
+            <span>实时目标</span>
+          </span>
+        </div>
+      </div>
+      <div class="topbar__right">
+        <nav class="page-nav" aria-label="美股策略">
+          <a href="./" aria-current="page">当前仓位</a>
+          <a href="./kline">K 线与 B/S</a>
+          <a href="./nav">理论净值</a>
+          <a href="./pb">仓位 PB</a>
+        </nav>
+        <div class="system-state" role="status" aria-live="polite">
+          <span id="state-dot" class="state-dot" aria-hidden="true"></span>
+          <span id="state-text">等待快照</span>
+        </div>
+        <button id="refresh-btn" class="refresh" type="button">刷新</button>
+      </div>
+    </div>
+  </header>
+
+  <main class="page">
+    <div class="overview">
+      <div class="overview__main">
+        <h1>当前仓位与变更</h1>
+        <div class="overview-meta">
+          <span class="as-of">快照分钟 <time id="minute">—</time> UTC</span>
+          <span id="ready" class="badge" role="status">等待快照</span>
+          <a class="overview-link" href="./nav">查看理论净值 →</a>
+        </div>
+      </div>
+      <div class="panel-meta">
+        <span id="last-poll" class="as-of">每 2.5s 自动刷新</span>
+      </div>
+    </div>
+
+    <section class="metrics" aria-label="当前仓位摘要">
+      <div id="kpi-ready-card" class="metric">
+        <span class="metric__label">合约就绪</span>
+        <strong id="kpi-ready" class="metric__value">—</strong>
+        <small id="kpi-ready-note" class="metric__note">等待第一张分钟仓位表</small>
+      </div>
+      <div class="metric">
+        <span class="metric__label">方向分布</span>
+        <strong id="kpi-exposure" class="metric__value metric__value--compact">—</strong>
+        <small id="kpi-exposure-note" class="metric__note">多 / 空 / 空仓 0 统计</small>
+      </div>
+      <div class="metric">
+        <span class="metric__label">总绝对目标股数</span>
+        <strong id="kpi-gross" class="metric__value">—</strong>
+        <small id="kpi-gross-note" class="metric__note">已决策合约合计</small>
+      </div>
+      <div id="kpi-pg-card" class="metric">
+        <span class="metric__label">PostgreSQL 入库</span>
+        <strong id="kpi-pg" class="metric__value metric__value--compact">连接中</strong>
+        <small id="kpi-pg-note" class="metric__note">等待入库状态</small>
+      </div>
+    </section>
+
+    <div class="split-grid">
+      <section class="panel" aria-labelledby="snapshot-heading">
+        <div class="panel-head">
+          <div class="panel-head__title">
+            <h2 id="snapshot-heading">分钟仓位表</h2>
+            <span id="snapshot-count" class="as-of"></span>
+          </div>
+          <div class="panel-meta">
+            <span class="as-of">点击合约查看 1m K 线</span>
+          </div>
+        </div>
+        <div id="feed-error" class="message" role="status" hidden>
+          <span id="feed-error-text" class="message__text"></span>
+          <button id="feed-retry" class="message__action" type="button">立即重试</button>
+        </div>
+        <div class="table-scroll">
+          <table>
+            <thead>
+              <tr>
+                <th scope="col">合约</th>
+                <th scope="col" class="quantity">目标股数</th>
+                <th scope="col">决策时间（UTC）</th>
+                <th scope="col">状态</th>
+              </tr>
+            </thead>
+            <tbody id="positions">
+              <tr><td class="empty" colspan="4">等待第一张分钟仓位表</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <section class="panel" aria-labelledby="history-heading">
+        <div class="panel-head">
+          <div class="panel-head__title">
+            <h2 id="history-heading">仓位变更</h2>
+            <span id="history-count" class="as-of"></span>
+          </div>
+          <div class="panel-meta">
+            <span id="pending" class="badge" data-tone="warn" hidden></span>
+            <span id="database" class="badge" role="status">连接中</span>
+          </div>
+        </div>
+        <div id="database-error" class="message message--warn" role="status" hidden>
+          <span id="database-error-text" class="message__text"></span>
+        </div>
+        <div class="table-scroll">
+          <table>
+            <thead>
+              <tr>
+                <th scope="col">快照时间（UTC）</th>
+                <th scope="col">合约</th>
+                <th scope="col" class="quantity">目标股数</th>
+              </tr>
+            </thead>
+            <tbody id="history">
+              <tr><td class="empty" colspan="3">暂无已入库的仓位变更</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+    </div>
+  </main>
+
+  <script>
+    'use strict';
+
+    const byId = id => document.getElementById(id);
+    const fmtInt = new Intl.NumberFormat('en-US');
+    const time = us => us == null ? '—' : new Date(Number(us) / 1000).toISOString().slice(0, 19).replace('T', ' ');
+    const clockUtc = () => new Date().toISOString().slice(11, 19);
+
+    let pollTimer = null;
+    let activeController = null;
+    let requestSeq = 0;
+
+    function badge(node, text, tone = '') {
+      node.textContent = text;
+      node.dataset.tone = tone;
+      return node;
+    }
+
+    function setSystemState(text, tone = '') {
+      byId('state-dot').dataset.tone = tone;
+      byId('state-text').textContent = text;
+    }
+
+    function setBanner(id, text) {
+      const box = byId(id);
+      const textNode = byId(id + '-text');
+      textNode.textContent = text || '';
+      box.hidden = !text;
+    }
+
+    function cell(row, value, style = '') {
+      const node = row.insertCell();
+      if (style) node.className = style;
+      node.textContent = value;
+      return node;
+    }
+
+    function tickerCell(row, instrument) {
+      const node = row.insertCell();
+      node.className = 'mono';
+      const link = document.createElement('a');
+      link.className = 'ticker-link';
+      link.href = './kline?instrument=' + encodeURIComponent(instrument);
+      link.textContent = instrument;
+      node.append(link);
+      return node;
+    }
+
+    function quantityCell(row, target) {
+      const node = row.insertCell();
+      node.className = 'quantity';
+      const wrap = document.createElement('span');
+      wrap.className = 'qty-wrap';
+
+      if (target == null) {
+        node.dataset.sign = 'none';
+        const tag = document.createElement('span');
+        tag.className = 'qty-tag qty-tag--none';
+        tag.textContent = '无目标';
+        wrap.append(tag);
+      } else if (target === 0) {
+        node.dataset.sign = 'flat';
+        const num = document.createElement('span');
+        num.textContent = '0';
+        const tag = document.createElement('span');
+        tag.className = 'qty-tag qty-tag--flat';
+        tag.textContent = '空仓';
+        wrap.append(num, tag);
+      } else {
+        node.dataset.sign = target > 0 ? 'long' : 'short';
+        wrap.textContent = (target > 0 ? '+' : '-') + fmtInt.format(Math.abs(target));
+      }
+
+      node.append(wrap);
+      return node;
+    }
+
+    function empty(body, columns, text) {
+      const row = document.createElement('tr');
+      const node = cell(row, text, 'empty');
+      node.colSpan = columns;
+      body.replaceChildren(row);
+    }
+
+    function showCurrent(snapshot, sourceError) {
+      const body = byId('positions');
+      const readyCard = byId('kpi-ready-card');
+      if (!snapshot) {
+        byId('minute').textContent = '—';
+        badge(byId('ready'), '等待快照', '');
+        byId('snapshot-count').textContent = '';
+        readyCard.dataset.tone = '';
+        byId('kpi-ready').textContent = '—';
+        byId('kpi-ready-note').textContent = '等待第一张分钟仓位表';
+        byId('kpi-exposure').textContent = '—';
+        byId('kpi-exposure-note').textContent = '多 / 空 / 空仓 0 统计';
+        byId('kpi-gross').textContent = '—';
+        byId('kpi-gross-note').textContent = '已决策合约合计';
+        setSystemState(sourceError ? '数据源异常' : '等待快照', sourceError ? 'warn' : '');
+        empty(body, 4, '等待第一张分钟仓位表');
+        return;
+      }
+
+      const list = Array.isArray(snapshot.rows) ? snapshot.rows : [];
+      byId('minute').textContent = time(snapshot.bar_end_us);
+      badge(byId('ready'), snapshot.ready ? '全部就绪' : '仓位待就绪', snapshot.ready ? 'good' : 'warn');
+      byId('snapshot-count').textContent = list.length ? list.length + ' 只合约' : '0 只合约';
+
+      let readyCount = 0;
+      let longCount = 0;
+      let shortCount = 0;
+      let flatCount = 0;
+      let noneCount = 0;
+      let longShares = 0;
+      let shortShares = 0;
+
+      for (const pos of list) {
+        if (pos.ready) readyCount += 1;
+        if (pos.target_shares == null) {
+          noneCount += 1;
+        } else if (pos.target_shares > 0) {
+          longCount += 1;
+          longShares += pos.target_shares;
+        } else if (pos.target_shares < 0) {
+          shortCount += 1;
+          shortShares += Math.abs(pos.target_shares);
+        } else {
+          flatCount += 1;
+        }
+      }
+
+      readyCard.dataset.tone = snapshot.ready ? 'good' : 'warn';
+      byId('kpi-ready').textContent = list.length ? readyCount + ' / ' + list.length : '0';
+      byId('kpi-ready-note').textContent = snapshot.ready
+        ? '全部合约已按最新分钟就绪'
+        : (list.length - readyCount) + ' 项待就绪或沿用上次目标';
+
+      const parts = ['多 ' + longCount, '空 ' + shortCount, '平 ' + flatCount];
+      byId('kpi-exposure').textContent = list.length ? parts.join(' · ') : '—';
+      byId('kpi-exposure-note').textContent = noneCount
+        ? '另有 ' + noneCount + ' 项无目标'
+        : '所有合约均已有明确目标';
+
+      const decided = longCount + shortCount + flatCount;
+      const gross = longShares + shortShares;
+      byId('kpi-gross').textContent = decided ? fmtInt.format(gross) + ' 股' : '—';
+      byId('kpi-gross-note').textContent = decided
+        ? '多 +' + fmtInt.format(longShares) + ' / 空 -' + fmtInt.format(shortShares)
+        : '暂无已决策股数';
+
+      if (sourceError) {
+        setSystemState('数据源异常', 'warn');
+      } else if (snapshot.ready) {
+        setSystemState('实时正常 · 全部就绪', 'good');
+      } else {
+        setSystemState('仓位待就绪', 'warn');
+      }
+
+      if (!list.length) {
+        empty(body, 4, '当前快照暂无合约');
+        return;
+      }
+
+      const rows = list.map(position => {
+        const row = document.createElement('tr');
+        tickerCell(row, position.instrument);
+        quantityCell(row, position.target_shares);
+        const dt = cell(row, time(position.decision_us), position.decision_us == null ? 'mono time-muted' : 'mono');
+        if (position.decision_us == null) dt.title = '尚无决策时间';
+        const status = document.createElement('span');
+        status.className = 'badge';
+        const statusText = position.ready
+          ? '就绪'
+          : position.target_shares == null ? '待决策' : '沿用上次目标';
+        badge(status, statusText, position.ready ? 'good' : 'warn');
+        row.insertCell().append(status);
+        return row;
+      });
+      body.replaceChildren(...rows);
+    }
+
+    function showHistory(storage) {
+      const body = byId('history');
+      const status = byId('database');
+      const pgCard = byId('kpi-pg-card');
+      const pendingNode = byId('pending');
+      const changes = Array.isArray(storage?.recent_changes) ? storage.recent_changes : [];
+
+      if (!storage || !storage.configured) {
+        badge(status, 'PostgreSQL 未配置', 'warn');
+        pgCard.dataset.tone = 'warn';
+        byId('kpi-pg').textContent = '未配置';
+      } else if (storage.connected) {
+        badge(status, 'PostgreSQL 已连接', 'good');
+        pgCard.dataset.tone = storage.pending_changes ? 'warn' : 'good';
+        byId('kpi-pg').textContent = '已连接';
+      } else {
+        badge(status, 'PostgreSQL 重试中', 'warn');
+        pgCard.dataset.tone = 'warn';
+        byId('kpi-pg').textContent = '重试中';
+      }
+
+      const pendingCount = storage?.pending_changes || 0;
+      if (pendingCount) {
+        pendingNode.textContent = '待写入 ' + pendingCount;
+        pendingNode.hidden = false;
+      } else {
+        pendingNode.textContent = '';
+        pendingNode.hidden = true;
+      }
+
+      const totalRows = changes.reduce((sum, snap) => sum + (snap.rows ? snap.rows.length : 0), 0);
+      byId('history-count').textContent = changes.length ? changes.length + ' 次快照 · ' + totalRows + ' 条' : '';
+      byId('kpi-pg-note').textContent = pendingCount
+        ? '最近 ' + changes.length + ' 次变更 · 待写入 ' + pendingCount
+        : '最近 ' + changes.length + ' 次已入库变更';
+
+      setBanner('database-error', storage?.last_error);
+
+      if (!changes.length) {
+        empty(body, 3, '暂无已入库的仓位变更');
+        return;
+      }
+
+      const rows = changes.flatMap(snapshot => {
+        const snapRows = Array.isArray(snapshot.rows) ? snapshot.rows : [];
+        return snapRows.map((position, index) => {
+          const row = document.createElement('tr');
+          if (index === 0) {
+            row.className = 'group-start';
+            cell(row, time(snapshot.bar_end_us), 'mono');
+          } else {
+            const cont = cell(row, '↳', 'mono time-cont');
+            cont.setAttribute('aria-label', '同上快照时间');
+          }
+          tickerCell(row, position.instrument);
+          quantityCell(row, position.target_shares);
+          return row;
+        });
+      });
+
+      if (!rows.length) {
+        empty(body, 3, '暂无已入库的仓位变更');
+        return;
+      }
+      body.replaceChildren(...rows);
+    }
+
+    function scheduleNext() {
+      clearTimeout(pollTimer);
+      pollTimer = setTimeout(() => refresh(false), 2500);
+    }
+
+    async function refresh(manual = false) {
+      clearTimeout(pollTimer);
+      const seq = ++requestSeq;
+      if (activeController) activeController.abort();
+      const controller = new AbortController();
+      activeController = controller;
+      const timeoutId = setTimeout(() => controller.abort(), 4000);
+      const refreshBtn = byId('refresh-btn');
+      if (manual) refreshBtn.disabled = true;
+
+      try {
+        const response = await fetch('./api/positions', {cache: 'no-store', signal: controller.signal});
+        if (!response.ok) throw new Error('HTTP ' + response.status);
+        const view = await response.json();
+        if (seq !== requestSeq) return;
+        byId('strategy').textContent = view.strategy_name || 'us-stocks-01';
+        showCurrent(view.snapshot, view.source_error);
+        showHistory(view.storage);
+        setBanner('feed-error', view.source_error);
+        byId('last-poll').textContent = '更新于 ' + clockUtc() + ' UTC · 每 2.5s';
+      } catch (error) {
+        if (seq !== requestSeq) return;
+        badge(byId('ready'), '读取失败', 'bad');
+        setSystemState('仓位服务不可用', 'bad');
+        setBanner('feed-error', '仓位服务暂时不可用（' + (error?.name === 'AbortError' ? '请求超时' : (error?.message || '网络异常')) + '）');
+      } finally {
+        clearTimeout(timeoutId);
+        if (seq === requestSeq) {
+          refreshBtn.disabled = false;
+          scheduleNext();
+        }
+      }
+    }
+
+    byId('refresh-btn').addEventListener('click', () => refresh(true));
+    byId('feed-retry').addEventListener('click', () => refresh(true));
+    refresh(false);
+  </script>
+</body>
+</html>
