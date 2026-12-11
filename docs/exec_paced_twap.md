@@ -132,6 +132,8 @@ Exec 对每个原生合约市场独立检查 CDF 订阅。收到该市场当前�
 
 ### 独立的合约 CDF 发布器
 
+el01 的部署范围为 Binance U 本位合约（`binance-futures`）和 OKX 合约（`okex-futures`），每个市场一份。OKX 复用原生 `spread_pbs` 的 `public-sbe` 连接方式，由行情进程使用已配置的账户凭据鉴权，订阅 `trades` 和 `bbo-tbt`。成交按撮合时间聚合为 15 秒 K 线，盘口提供段首可见的买一、卖一。`paced_cdf_pbs` 从本机 IPC 读取这两路输入，账户凭据只用于上游行情鉴权。对同一挂价和同一完整时间段，买侧最低成交价、卖侧最高成交价足以判定是否发生过严格穿价。
+
 每个原生合约市场运行一份 `paced_cdf_pbs`，同机各个 Exec 账户共享。它读取 `spread_pbs/<盘口市场>/ask_bid_spread` 和 `dat_pbs/<合约市场>/kline_15s`，在本进程的接收时刻配对段首盘口。Binance USDⓈ-M 与 COIN-M 共用 `binance-futures` 盘口通道，按原生合约过滤，各用自己的 K 线和 CDF 通道。OKX 合约使用 `okex-futures`。统一账户的现货路由照常工作。
 
 在成交行情进程启用 `SPREAD_PBS_ENABLE_KLINE=true` 与 `SPREAD_PBS_KLINE_SECONDS=15`，提供同市场 BBO。market 与 bookticker 可分进程。部署脚本将独立二进制和管理脚本放入各自的合约行情目录，例如 `~/spread_pbs/okex-futures/`。在该目录运行 `./scripts/paced_cdf_pbs.sh start`，停止使用 `./scripts/paced_cdf_pbs.sh stop`。二进制入口为 `paced_cdf_pbs --venue okex-futures`，可选 `--core` 或环境变量 `PACED_CDF_CORE`。Exec 启动时自动连接同市场的 CDF 服务。
