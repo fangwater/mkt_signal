@@ -133,6 +133,7 @@ pub struct SpreadPbsApp {
     bybit_role: BybitRole,
     market_data_provider: MarketDataProvider,
     futures_bbo_only: bool,
+    kline_only: bool,
 }
 
 /// Selects the public data source independently from the native execution venue.
@@ -530,6 +531,7 @@ impl SpreadPbsApp {
             bybit_role: BybitRole::Full,
             market_data_provider: MarketDataProvider::Native,
             futures_bbo_only: false,
+            kline_only: false,
         }
     }
 
@@ -542,6 +544,7 @@ impl SpreadPbsApp {
             bybit_role: BybitRole::Full,
             market_data_provider: MarketDataProvider::Native,
             futures_bbo_only: false,
+            kline_only: false,
         }
     }
 
@@ -558,6 +561,7 @@ impl SpreadPbsApp {
             bybit_role: BybitRole::Full,
             market_data_provider: MarketDataProvider::Native,
             futures_bbo_only: false,
+            kline_only: false,
         }
     }
 
@@ -575,6 +579,7 @@ impl SpreadPbsApp {
             bybit_role,
             market_data_provider: MarketDataProvider::Native,
             futures_bbo_only: false,
+            kline_only: false,
         }
     }
 
@@ -584,7 +589,25 @@ impl SpreadPbsApp {
         self
     }
 
+    /// Standalone 15-second candles for venues whose existing BBO process is shared.
+    pub fn paced_klines(config: Config, roots: SpreadPbsPublishRoots) -> Result<Self> {
+        anyhow::ensure!(
+            matches!(
+                config.venue,
+                TradingVenue::BinanceFutures | TradingVenue::OkexFutures
+            ),
+            "paced klines require binance-futures or okex-futures"
+        );
+        let mut app = Self::new_with_publish_roots(config, roots);
+        app.binance_futures_role = BinanceFuturesRole::Market;
+        app.kline_only = true;
+        Ok(app)
+    }
+
     fn stream_policy(&self) -> (bool, bool) {
+        if self.kline_only {
+            return (false, true);
+        }
         if self.futures_bbo_only {
             (true, false)
         } else {
@@ -737,22 +760,26 @@ impl SpreadPbsApp {
         adapter.seed_symbols(&initial_symbols);
         let mut current_symbols: HashSet<String> = initial_symbols.iter().cloned().collect();
         let (funding_symbols_tx, funding_symbols_rx) = watch::channel(initial_symbols.clone());
-        let enable_trade = env_enabled_or(ENV_ENABLE_TRADE, self.config.data_types.enable_trade);
-        let enable_incremental = env_enabled_or(
-            ENV_ENABLE_INCREMENTAL,
-            self.config.data_types.enable_incremental,
-        );
-        let enable_derivatives = env_enabled_or(
-            ENV_ENABLE_DERIVATIVES,
-            self.config.data_types.enable_derivatives,
-        );
+        let enable_trade = !self.kline_only
+            && env_enabled_or(ENV_ENABLE_TRADE, self.config.data_types.enable_trade);
+        let enable_incremental = !self.kline_only
+            && env_enabled_or(
+                ENV_ENABLE_INCREMENTAL,
+                self.config.data_types.enable_incremental,
+            );
+        let enable_derivatives = !self.kline_only
+            && env_enabled_or(
+                ENV_ENABLE_DERIVATIVES,
+                self.config.data_types.enable_derivatives,
+            );
         let is_binance_futures_market_role =
             is_binance_futures_venue(venue) && binance_futures_role == BinanceFuturesRole::Market;
         let (bbo_enabled, replacement_enabled) = self.stream_policy();
-        let enable_kline = env_enabled_or(
-            "SPREAD_PBS_ENABLE_KLINE",
-            self.config.data_types.enable_kline,
-        );
+        let enable_kline = self.kline_only
+            || env_enabled_or(
+                "SPREAD_PBS_ENABLE_KLINE",
+                self.config.data_types.enable_kline,
+            );
         let direct_trade_enabled = replacement_enabled
             && (enable_trade || enable_kline)
             && direct_trade_replacement_enabled(venue, market_data_provider);
@@ -873,13 +900,17 @@ impl SpreadPbsApp {
             None
         };
         let trade_publisher = if direct_trade_enabled {
-            let period = enable_kline
-                .then(|| {
-                    KlinePeriod::parse(
-                        &env::var("SPREAD_PBS_KLINE_SECONDS").unwrap_or_else(|_| "60".into()),
-                    )
-                })
-                .transpose()?;
+            let period = if self.kline_only {
+                Some(KlinePeriod::S15)
+            } else {
+                enable_kline
+                    .then(|| {
+                        KlinePeriod::parse(
+                            &env::var("SPREAD_PBS_KLINE_SECONDS").unwrap_or_else(|_| "60".into()),
+                        )
+                    })
+                    .transpose()?
+            };
             let publisher = TradeOutputs::new(
                 &self.publishers,
                 venue,
@@ -4170,6 +4201,31 @@ mod tests {
                 ),
                 ["BTCUSDT", "ETHUSDT"],
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn paced_klines_only_accepts_requested_contract_markets_and_skips_bbo() {
+        for venue in [
+            TradingVenue::BinanceFutures,
+            TradingVenue::OkexFutures,
+            TradingVenue::OkexMargin,
+            TradingVenue::BinanceCoinFutures,
+        ] {
+            let config = Config::load_config("config/mkt_cfg.yaml", venue)
+                .await
+                .unwrap();
+            let app = SpreadPbsApp::paced_klines(config, SpreadPbsPublishRoots::test());
+            if matches!(
+                venue,
+                TradingVenue::BinanceFutures | TradingVenue::OkexFutures
+            ) {
+                let app = app.unwrap();
+                assert_eq!(app.stream_policy(), (false, true));
+                assert!(app.kline_only);
+            } else {
+                assert!(app.is_err());
+            }
         }
     }
 

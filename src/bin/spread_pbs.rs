@@ -29,6 +29,10 @@ struct Args {
     #[arg(long)]
     test: bool,
 
+    /// Subscribe only to native contract trades and publish closed 15-second candles.
+    #[arg(long, conflicts_with_all = ["binance_futures_role", "bybit_role", "market_data_provider"])]
+    kline_only: bool,
+
     /// Binance futures only: full, market, or bookticker.
     #[arg(long, value_parser = parse_binance_futures_role, default_value = "full")]
     binance_futures_role: BinanceFuturesRole,
@@ -49,7 +53,14 @@ async fn main() -> Result<()> {
         args.venue,
         SpreadVenueSelection::Single(TradingVenue::BinanceFutures)
     ) {
-        tmpfs_log::init(args.binance_futures_role.as_str(), args.test)?;
+        tmpfs_log::init(
+            if args.kline_only {
+                "kline"
+            } else {
+                args.binance_futures_role.as_str()
+            },
+            args.test,
+        )?;
     } else {
         env_logger::init();
     }
@@ -83,6 +94,17 @@ async fn main() -> Result<()> {
     } else {
         SpreadPbsPublishRoots::production()
     };
+    if args.kline_only {
+        let SpreadVenueSelection::Single(
+            venue @ (TradingVenue::BinanceFutures | TradingVenue::OkexFutures),
+        ) = args.venue
+        else {
+            bail!("--kline-only requires --venue binance-futures or okex-futures");
+        };
+        let config = Config::load_config(&config_str, venue).await?;
+        let app = SpreadPbsApp::paced_klines(config, publish_roots)?;
+        return tokio::task::LocalSet::new().run_until(app.run()).await;
+    }
     let raw_symbols = std::env::var("SPREAD_PBS_SYMBOLS").ok();
     let configs = load_selected_configs(
         &config_str,

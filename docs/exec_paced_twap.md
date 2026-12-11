@@ -138,6 +138,8 @@ el01 的部署范围为 Binance U 本位合约（`binance-futures`）和 OKX 合
 
 在成交行情进程启用 `SPREAD_PBS_ENABLE_KLINE=true` 与 `SPREAD_PBS_KLINE_SECONDS=15`，提供同市场 BBO。market 与 bookticker 可分进程。部署脚本将独立二进制和管理脚本放入各自的合约行情目录，例如 `~/spread_pbs/okex-futures/`。在该目录运行 `./scripts/paced_cdf_pbs.sh start`，停止使用 `./scripts/paced_cdf_pbs.sh stop`。二进制入口为 `paced_cdf_pbs --venue okex-futures`，可选 `--core` 或环境变量 `PACED_CDF_CORE`。Exec 启动时自动连接同市场的 CDF 服务。
 
+现有盘口进程未订阅成交时，可在单独的合约目录用 `./scripts/paced_cdf_pbs.sh start-klines` 启动 `spread_pbs --kline-only`。该进程仅订阅指定合约市场的成交并发布 15 秒线。设置 `PACED_KLINE_CORE` 指定采集核心，可用 `market.env.sh` 引用原生行情环境。窗口就绪后，`./paced_cdf_pbs --venue okex-futures --sample BTCUSDT` 可核验当前窗口的双侧穿价率。
+
 **实时更新**走 `paced_cdf_pbs/<venue>/cdf_15s`（iceoryx2 字节切片）。每条更新携带一个合约的 `CrossingCdf`，即买卖两侧严格击穿价距的经验分布，固定分母为 20。买侧距离取段首买一减最低价，卖侧取最高价减段首卖一。发布器将每个正向价差转为严格击穿条件失效的首个浮点价距，保留原比较使用的 `4 × f64::EPSILON × 段首同侧价` 容差。断点按原报价货币单位存储，小到大排列，同值保留重数。消失在零距离的样本计入分母，线上只传正断点。
 
 | 字节偏移 | 类型 | 内容 |
