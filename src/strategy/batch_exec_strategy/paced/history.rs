@@ -34,12 +34,9 @@ impl Range {
 struct Bar {
     slot: i64,
     trades: Range,
-    after_delay: Range,
     bid: f64,
     ask: f64,
     quote_us: i64,
-    arrival_bid: f64,
-    arrival_ask: f64,
 }
 
 #[derive(Default)]
@@ -75,11 +72,7 @@ impl History {
         if ts <= 0 || !price.is_finite() || price <= 0.0 {
             return;
         }
-        let bar = self.bar_mut(ts / REVIEW_US);
-        bar.trades.add(price);
-        if ts % REVIEW_US >= 2_000_000 {
-            bar.after_delay.add(price);
-        }
+        self.bar_mut(ts / REVIEW_US).trades.add(price);
     }
     pub(in super::super) fn quote(&mut self, now: i64, q: Quote) {
         if !fresh(&q, now) {
@@ -89,10 +82,6 @@ impl History {
         bar.bid = q.bid;
         bar.ask = q.ask;
         bar.quote_us = q.ts;
-        if (1_000_000..2_000_000).contains(&(now % REVIEW_US)) {
-            bar.arrival_bid = q.bid;
-            bar.arrival_ask = q.ask;
-        }
     }
 
     fn scale(&self, start: i64, tick: f64) -> Option<f64> {
@@ -152,20 +141,14 @@ impl History {
             if price <= 0.0 {
                 continue;
             }
-            let mut hold = Range::default();
-            let mut repost = Range::default();
+            let mut path = Range::default();
             let mut complete = true;
             for i in start..start + horizon {
                 let Some(bar) = self.get(i).filter(|b| b.trades.low > 0.0) else {
                     complete = false;
                     break;
                 };
-                hold.merge(bar.trades);
-                repost.merge(if i == start {
-                    bar.after_delay
-                } else {
-                    bar.trades
-                });
+                path.merge(bar.trades);
             }
             if !complete {
                 continue;
@@ -175,16 +158,12 @@ impl History {
             let w = historical.min(relative) / historical.max(relative);
             weight += w;
             let threshold = (distance * scale / current / tick).round().max(1.0);
-            if (sign * (price - hold.extreme(side)) / tick).round() > threshold {
+            // Both quotes are evaluated from the same historical decision-time BBO.
+            let excursion = sign * (price - path.extreme(side));
+            if (excursion / tick).round() > threshold {
                 keep += w;
             }
-            let arrival = self.get(start).expect("complete sample");
-            let passive = arrival.arrival_bid > 0.0
-                && match side {
-                    Side::Buy => price < arrival.arrival_ask,
-                    Side::Sell => price > arrival.arrival_bid,
-                };
-            if passive && repost.low > 0.0 && sign * (price - repost.extreme(side)) > tick * 0.5 {
+            if excursion > tick * 0.5 {
                 replace += w;
             }
         }
@@ -207,27 +186,25 @@ mod tests {
             let mut h = History::default();
             for slot in 0..=60 {
                 let ts = slot * REVIEW_US;
-                h.trade(ts + 2_000_000, 100.);
-                let bid = 100.;
-                let ask = 101.;
-                for t in [ts + 1_500_000, ts + REVIEW_US - 1] {
-                    h.quote(
-                        t,
-                        Quote {
-                            bid,
-                            ask,
-                            ts: t,
-                            ..Default::default()
-                        },
-                    );
-                }
+                h.trade(ts + REVIEW_US - 1, top);
+                let t = ts + REVIEW_US - 1;
+                h.quote(
+                    t,
+                    Quote {
+                        bid: 100.,
+                        ask: 101.,
+                        ts: t,
+                        ..Default::default()
+                    },
+                );
             }
             // Baseline scale is one tick; no future sample may enter.
             let now = 60 * REVIEW_US;
-            h.trade(now + 2_500_000, extreme);
-            h.trade(40 * REVIEW_US + 2_500_000, touch);
+            h.trade(now, extreme);
+            h.trade(40 * REVIEW_US, touch);
             assert!(!h.improves(now, now + REVIEW_US, side, old, top, opp, 1.));
-            h.trade(20 * REVIEW_US + 2_500_000, extreme);
+            // This is the only strict cross; it occurs at the window open.
+            h.trade(20 * REVIEW_US, extreme);
             assert!(h.improves(now, now + REVIEW_US, side, old, top, opp, 1.));
             assert!(!h.improves(now, now + REVIEW_US - 1, side, old, top, opp, 1.));
             assert!(!h.improves(now, now + REVIEW_US, side, top, top, opp, 1.));
