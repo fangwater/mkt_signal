@@ -4964,6 +4964,28 @@ mod tests {
     }
 
     #[test]
+    fn simultaneous_paced_cancels_free_only_each_confirmed_unfilled_balance() {
+        let mut s = strategy_with_orphan_batch(&[(11, 0, 1., 0.), (12, 0, 1., 0.)]);
+        s.config.algorithm = ExecAlgorithm::PacedTwap;
+        let first = s.batches.get_mut(&1).unwrap();
+        first.remaining_base_qty = 1.;
+        let second = first.clone();
+        s.batches.insert(2, second);
+        s.orphaned_child_orders.get_mut(&12).unwrap().batch_seq = 2;
+        for seq in [1, 2] {
+            s.begin_cancel_batch(seq, BatchPhase::CancellingForRequote);
+        }
+        assert_eq!(s.unallocated_qty_for_target(2.), 0.);
+        assert!(s.apply_exec_orphan_terminal(&orphan_terminal(12, 0.25)));
+        assert_eq!(s.unallocated_qty_for_target(2.), 0.75);
+        assert_eq!(s.committed_batch_signed_qty(), 1.);
+        assert!(!s.apply_exec_orphan_terminal(&orphan_terminal(12, 0.25)));
+        assert!(s.apply_exec_orphan_terminal(&orphan_terminal(11, 0.5)));
+        assert_eq!(s.unallocated_qty_for_target(2.), 1.25);
+        assert!(!s.has_execution_in_flight());
+    }
+
+    #[test]
     fn paced_deadline_waits_for_every_terminal_and_nets_late_fills() {
         let mut s = strategy_with_orphan_batch(&[(11, 0, 1., 0.2), (12, 1, 1., 0.)]);
         s.config.algorithm = ExecAlgorithm::PacedTwap;

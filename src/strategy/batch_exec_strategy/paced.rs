@@ -1,7 +1,7 @@
 //! Fill-paced L1 execution. One integer-lot allowance per due timer.
 use super::*;
 
-use crate::pre_trade::exec_paced_kline::{self, RecentBars, PERIOD_US as REVIEW_US};
+use crate::pre_trade::exec_paced_kline::{self, PERIOD_US as REVIEW_US};
 
 const RELEASE_US: i64 = 10_000_000;
 const MINUTE_US: i64 = 60_000_000;
@@ -42,6 +42,7 @@ struct Schedule {
     count: i64,
     granted: i64,
     last_grant: Option<i64>,
+    last_maker_send: Option<i64>,
     lead_us: i64,
 }
 
@@ -66,6 +67,7 @@ impl Schedule {
             count: slots.min(lots / minimum),
             granted: 0,
             last_grant: None,
+            last_maker_send: None,
             lead_us: 0,
         })
     }
@@ -100,6 +102,51 @@ impl Schedule {
 
     fn allowance(&self) -> i64 {
         (i128::from(self.granted) * i128::from(self.lots) / i128::from(self.count)) as i64
+    }
+
+    /// Inverse of a time slot's floor-rounded start; called within [start, end).
+    fn current_slot(&self, now: i64) -> i64 {
+        let elapsed = i128::from(now - self.start);
+        (((elapsed + 1) * i128::from(self.slots) - 1) / i128::from(self.end - self.start)) as i64
+    }
+
+    /// Pool confirmed uncommitted quantity across the remaining time slots. The
+    /// cumulative parent allowance still decides how much may actually be posted.
+    fn maker_lots(
+        &self,
+        now: i64,
+        budget: i64,
+        remaining: i64,
+        reserved: i64,
+        minimum: i64,
+        maximum: i64,
+    ) -> i64 {
+        let free = remaining - reserved;
+        let available = (budget - reserved).min(maximum);
+        if !(self.start..self.end).contains(&now) || available < minimum || free < minimum {
+            return 0;
+        }
+        let slot = self.current_slot(now);
+        let half_spacing = (self.end - self.start) / self.slots / 2;
+        if self
+            .last_maker_send
+            .is_some_and(|last| self.current_slot(last) >= slot || now - last < half_spacing)
+        {
+            return 0;
+        }
+        let slices = (self.slots - slot).min(free / minimum);
+        let size = ceil_div(free, slices).min(available);
+        // Leave a legal last order when possible. If the whole balance fits in
+        // just one order, wait for the parent to release the rest of its allowance.
+        if size < free && free - size < minimum {
+            if free / minimum >= 2 {
+                return free - minimum;
+            }
+            if free <= maximum {
+                return 0;
+            }
+        }
+        size
     }
 
     fn progress_time(&self, completed: i64) -> i64 {
@@ -261,8 +308,9 @@ impl BatchExecStrategy {
             }
             return;
         }
-        let mut available = remaining;
-        if !taking {
+        let (lots, review) = if taking {
+            (remaining.min(maximum), false)
+        } else {
             let Some((budget, review)) = self.paced.maker_budget(
                 now,
                 end,
@@ -273,28 +321,53 @@ impl BatchExecStrategy {
             ) else {
                 return;
             };
-            available = budget;
-            if review && end - now >= REVIEW_US {
-                // The shared publisher closes each bar after the slot boundary. A clock
-                // before its arrival must not consume this slot's review opportunity.
-                let decision =
-                    exec_paced_kline::with_window(self.exec_venue, &self.symbol, now, |bars| {
-                        self.paced_requote_candidate(bars, side, top, opposite, limits.price_tick)
-                    });
-                if let Some(candidate) = decision {
-                    self.paced.last_review = Some(now / REVIEW_US);
-                    if let Some(seq) = candidate {
-                        self.begin_cancel_batch(seq, BatchPhase::CancellingForRequote);
+            // Cancel-pending orders stay reserved; every terminal and actual fill is
+            // reflected here before constructing one new L1 order for this time slot.
+            let reserved = (self.committed_batch_signed_qty().abs() / lot).round() as i64;
+            let schedule = self
+                .paced
+                .schedule
+                .as_ref()
+                .expect("maker budget requires a schedule");
+            (
+                schedule.maker_lots(now, budget, remaining, reserved, minimum, maximum),
+                review,
+            )
+        };
+        // A due release has priority over discretionary cancellations at the
+        // same clock when the account has only one request left.
+        if lots >= minimum && !self.order_rate_limited() {
+            self.send_paced_batch(now, side, lots as f64 * lot, taking);
+        }
+        if review && end - now >= REVIEW_US {
+            // The shared publisher closes each bar after the slot boundary. A clock
+            // before its arrival must not consume this slot's review opportunity.
+            let candidates =
+                exec_paced_kline::with_window(self.exec_venue, &self.symbol, now, |bars| {
+                    let manager = MonitorChannel::instance().order_manager();
+                    let orders = manager.borrow();
+                    self.paced_requote_candidates(
+                        &orders,
+                        side,
+                        top,
+                        opposite,
+                        limits.price_tick,
+                        |distance| bars.cross_probabilities(side, distance, limits.price_tick),
+                    )
+                });
+            if let Some(candidates) = candidates {
+                self.paced.last_review = Some(now / REVIEW_US);
+                for seq in candidates {
+                    if self.order_rate_limited() {
+                        break;
                     }
+                    self.begin_cancel_batch(seq, BatchPhase::CancellingForRequote);
                 }
             }
-            // Reservations include cancelling orders until their terminal reports.
-            available -= (self.committed_batch_signed_qty().abs() / lot).round() as i64;
         }
-        let lots = available.min(maximum);
-        if lots < minimum || self.order_rate_limited() {
-            return;
-        }
+    }
+
+    fn send_paced_batch(&mut self, now: i64, side: Side, quantity: f64, taking: bool) {
         let target = self
             .active_target
             .as_ref()
@@ -302,7 +375,7 @@ impl BatchExecStrategy {
         let batch = BatchState {
             target_generation: target.generation_time,
             side,
-            remaining_base_qty: lots as f64 * lot,
+            remaining_base_qty: quantity,
             maker_requotes: 0,
             use_taker: taking,
             phase: BatchPhase::ReadyToSubmit,
@@ -318,40 +391,56 @@ impl BatchExecStrategy {
         self.completion_reason = None;
         self.submit_batch(seq, now);
         // Failed dispatch has no exchange reservation. Re-size on the next clock.
-        if self
-            .batches
-            .get(&seq)
-            .is_some_and(|b| b.phase == BatchPhase::ReadyToSubmit)
-        {
-            self.batches.remove(&seq);
+        if let Some(batch) = self.batches.get(&seq) {
+            if batch.phase == BatchPhase::ReadyToSubmit {
+                self.batches.remove(&seq);
+            } else if !taking && batch.phase == BatchPhase::Live {
+                self.paced
+                    .schedule
+                    .as_mut()
+                    .expect("maker order requires a schedule")
+                    .last_maker_send = Some(now);
+            }
         }
     }
 
-    fn paced_requote_candidate(
+    fn paced_requote_candidates(
         &self,
-        bars: &RecentBars,
+        orders: &OrderManager,
         side: Side,
         top: f64,
         opposite: f64,
         tick: f64,
-    ) -> Option<u64> {
-        if self.batches.values().any(|b| b.phase != BatchPhase::Live) {
-            return None;
-        }
-        let manager = MonitorChannel::instance().order_manager();
-        let (seq, old) = self.batches.iter().find_map(|(&seq, b)| {
-            let id = b.child_order_ids.first()?;
-            let order = manager.borrow().get(*id)?;
-            let distance = if side == Side::Buy {
-                top - order.price
-            } else {
-                order.price - top
-            };
-            (b.side == side && !b.use_taker && distance >= tick * 0.5).then_some((seq, order.price))
-        })?;
-        let distance_ticks = ((top - old).abs() / tick).round();
-        let (keep, replace) = bars.cross_probabilities(side, distance_ticks, tick);
-        worthwhile_requote(side, old, top, opposite, keep, replace).then_some(seq)
+        mut probabilities: impl FnMut(f64) -> (f64, f64),
+    ) -> Vec<u64> {
+        let mut by_price = BTreeMap::new();
+        self.batches
+            .iter()
+            .filter_map(|(&seq, batch)| {
+                if batch.phase != BatchPhase::Live || batch.side != side || batch.use_taker {
+                    return None;
+                }
+                let order = orders.get(*batch.child_order_ids.first()?)?;
+                let old = order.price;
+                let distance = if side == Side::Buy {
+                    top - old
+                } else {
+                    old - top
+                };
+                if order.status.is_terminal()
+                    || !old.is_finite()
+                    || old <= 0.0
+                    || distance < tick * 0.5
+                {
+                    return None;
+                }
+                let reprice = by_price.entry(old.to_bits()).or_insert_with(|| {
+                    let (keep, replace) = probabilities((distance / tick).round());
+                    worthwhile_requote(side, old, top, opposite, keep, replace)
+                });
+                reprice.then_some(seq)
+            })
+            .collect()
     }
 }
 
@@ -377,6 +466,138 @@ fn worthwhile_requote(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn review_scores_each_live_price_once_and_finds_all_worthwhile_batches() {
+        let venue = TradingVenue::BinanceFutures;
+        let mut strategy = BatchExecStrategy::new(
+            7,
+            "test",
+            "ETHUSDT",
+            venue,
+            BatchExecConfig {
+                algorithm: ExecAlgorithm::PacedTwap,
+                ..Default::default()
+            },
+        );
+        let mut orders = OrderManager::new(None);
+        let live = BatchPhase::Live;
+        // The oldest candidate has no gain. Other batches at repeated prices
+        // must still be evaluated even while a previous cancel is outstanding.
+        for (seq, old, phase, taking, side) in [
+            (1, 99.98, live, false, Side::Buy),
+            (2, 99.95, live, false, Side::Buy),
+            (3, 99.95, live, false, Side::Buy),
+            (4, 99.96, BatchPhase::CancellingForRequote, false, Side::Buy),
+            (5, 99.94, live, false, Side::Buy),
+            (6, 99.99, live, false, Side::Buy),
+            (7, 99.93, live, true, Side::Buy),
+            (8, 99.92, live, false, Side::Sell),
+        ] {
+            let id = seq as i64;
+            orders.create_order(
+                venue,
+                id,
+                OrderType::Limit,
+                "ETHUSDT".into(),
+                side,
+                1.,
+                old,
+                false,
+                1.,
+            );
+            strategy.batches.insert(
+                seq,
+                BatchState {
+                    target_generation: 1,
+                    side,
+                    remaining_base_qty: 1.,
+                    maker_requotes: 0,
+                    use_taker: taking,
+                    phase,
+                    child_order_ids: [id].into(),
+                    remaining_qty_by_level: Default::default(),
+                    expires_at_us: 0,
+                    from_key: Vec::new(),
+                    saw_open_reject: false,
+                    stale_paused: false,
+                },
+            );
+        }
+        let mut checked = Vec::new();
+        let result =
+            strategy.paced_requote_candidates(&orders, Side::Buy, 99.99, 100.01, 0.01, |ticks| {
+                checked.push(ticks);
+                (if ticks == 1. { 0.5 } else { 0.1 }, 0.5)
+            });
+        assert_eq!(result, [2, 3, 5]);
+        assert_eq!(checked, [1., 4., 5.]);
+    }
+
+    #[test]
+    fn confirmed_requote_remainders_share_future_slots_and_late_fills_reduce_budget() {
+        let second = 1_000_000;
+        let mut plan = Schedule::new(0, 300 * second, 300, 1, 100).unwrap();
+        for slot in 0..=12 {
+            plan.grant(slot * 10 * second);
+        }
+        let t = 120 * second;
+        assert_eq!(plan.allowance(), 130);
+        // 100 filled, 30 awaiting cancel. Five fill before terminal reports.
+        assert_eq!(plan.maker_lots(t, 30, 200, 30, 1, 100), 0);
+        assert_eq!(plan.maker_lots(t, 25, 195, 25, 1, 100), 0);
+        // Confirmations arrive together: only 25 lots are authorized. The
+        // uncovered 195 lots have 18 remaining slots, so this order is 11.
+        let lots = plan.maker_lots(t, 25, 195, 0, 1, 100);
+        assert_eq!(lots, 11);
+        plan.last_maker_send = Some(t);
+        assert_eq!(plan.maker_lots(t + 200_000, 25, 195, lots, 1, 100), 0);
+        let mut remaining = 195 - lots;
+        for i in 13..30 {
+            let now = i * 10 * second;
+            plan.grant(now);
+            let budget = plan.allowance() - (300 - remaining);
+            let next = plan.maker_lots(now, budget, remaining, 0, 1, 100);
+            assert!((10..=11).contains(&next));
+            remaining -= next;
+            plan.last_maker_send = Some(now);
+        }
+        assert_eq!(remaining, 0);
+        // A late send either side of a slot boundary must not produce a burst.
+        plan.last_maker_send = Some(129 * second + 900_000);
+        assert_eq!(plan.maker_lots(130 * second, 30, 170, 0, 1, 100), 0);
+        assert_eq!(plan.maker_lots(135 * second, 30, 170, 0, 1, 100), 10);
+    }
+
+    #[test]
+    fn maker_sizing_preserves_normal_partitions_minima_and_fast_cap_slots() {
+        let end = 300_000_007;
+        for (minimum, maximum) in [(1, 100), (10, 12), (15, 200)] {
+            for lots in minimum..1000 {
+                let Some(mut plan) = Schedule::new(0, end, lots, minimum, maximum) else {
+                    continue;
+                };
+                let mut posted = 0;
+                for j in 0..plan.count {
+                    let now = plan.slot_time(j);
+                    plan.grant(now);
+                    let slice =
+                        plan.maker_lots(now, plan.allowance(), lots, posted, minimum, maximum);
+                    assert!(
+                        (minimum..=maximum).contains(&slice),
+                        "lots={lots}, j={j}, slice={slice}"
+                    );
+                    posted += slice;
+                    plan.last_maker_send = Some(now);
+                }
+                assert_eq!(posted, lots);
+            }
+        }
+        let plan = Schedule::new(0, end, 60, 10, 12).unwrap();
+        assert_eq!(plan.maker_lots(end - 1, 20, 20, 0, 10, 11), 10);
+        assert_eq!(plan.maker_lots(end - 1, 10, 12, 0, 10, 12), 0);
+        assert_eq!(plan.maker_lots(end - 1, 12, 12, 0, 10, 12), 12);
+    }
 
     #[test]
     fn crossing_gain_must_cover_the_old_price_concession() {
