@@ -20,7 +20,7 @@ pub(crate) fn with_window<T>(
 }
 
 pub fn start(venues: &[TradingVenue]) {
-    for &venue in venues {
+    for venue in venues.iter().copied().filter(TradingVenue::is_futures) {
         tokio::task::spawn_local(async move {
             let path = snapshot_service(DEFAULT_DAT_SERVICE_ROOT, venue);
             loop {
@@ -63,5 +63,16 @@ pub fn start(venues: &[TradingVenue]) {
                 tokio::time::sleep(Duration::from_secs(1)).await;
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cash_venues_need_no_subscriber_runtime() {
+        // A subscriber task would require an active LocalSet, even with no publisher present.
+        start(&[TradingVenue::OkexMargin, TradingVenue::BinanceMargin]);
     }
 }

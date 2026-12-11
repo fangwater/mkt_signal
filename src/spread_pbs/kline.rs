@@ -211,7 +211,7 @@ impl TradeOutputs {
             raw.is_some() || kline.is_some(),
             "trade stream requires an output"
         );
-        let window = if matches!(period, Some(Period::S15)) {
+        let window = if venue.is_futures() && matches!(period, Some(Period::S15)) {
             Some(RefCell::new(WindowFeed::new(
                 pool.window_node()?,
                 venue,

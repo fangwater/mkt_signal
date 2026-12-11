@@ -204,9 +204,8 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn okx_exec_receives_separate_retained_windows_for_swap_and_spot() {
-        use crate::spread_pbs::okex::normalize_okex_symbol;
-        use runtime_common::{exec_market::runtime_venues, execution_backend::ExecBackend};
+    async fn okx_spot_keeps_its_candles_and_only_swaps_publish_paced_windows() {
+        use crate::spread_pbs::kline::{Period, TradeOutputs};
 
         let dir = tempfile::tempdir().unwrap();
         tokio::task::LocalSet::new()
@@ -214,69 +213,33 @@ mod tests {
                 let pool = isolated_pool(dir.path());
                 let roots = SpreadPbsPublishRoots::test();
                 let reader = pool.window_node().unwrap();
-                let now = 100 * PERIOD_US;
-                let mut publishers = Vec::new();
-                let venues = runtime_venues(TradingVenue::OkexFutures, ExecBackend::Native);
-                assert_eq!(
-                    venues,
-                    [TradingVenue::OkexFutures, TradingVenue::OkexMargin]
-                );
-                for venue in venues {
-                    let (instrument, low, high, slug) = match venue {
-                        TradingVenue::OkexFutures => ("BTC-USDT-SWAP", 99.0, 101.0, "okex-futures"),
-                        TradingVenue::OkexMargin => ("BTC-USDT", 100.0, 102.0, "okex-margin"),
-                        _ => unreachable!(),
-                    };
-                    let symbol = normalize_okex_symbol(instrument);
-                    assert_eq!(symbol, "BTCUSDT");
-                    let mut feed =
-                        WindowFeed::new(pool.window_node().unwrap(), venue, &roots).unwrap();
-                    let bbo = pool
-                        .bbo_for(venue.data_pub_slug(), roots.spread_root())
-                        .unwrap();
-                    let bbo_name =
-                        ServiceName::new(&format!("spread_pbs_test/{slug}/ask_bid_spread"))
-                            .unwrap();
-                    let quotes = open_bbo(&reader, &bbo_name).unwrap();
-                    for slot in 80..100 {
-                        let start = slot * PERIOD_US;
-                        bbo.publish_bbo(&symbol, start - 10, 100.0, 1.0, 101.0, 1.0)
-                            .unwrap();
-                        drain_bbo(&quotes, &feed.market, venue, || start - 1).unwrap();
-                        let bar = KlineMsg::create_with_count(
-                            symbol.clone(),
-                            100.0,
-                            high,
-                            low,
-                            100.0,
-                            1.0,
-                            start / 1000,
-                            1,
-                        );
-                        feed.observe(&bar, start + PERIOD_US);
-                    }
-                    feed.flush(now).unwrap();
-                    publishers.push((venue, feed, slug));
-                }
-                for (venue, feed, slug) in &mut publishers {
-                    let path = snapshot_service(roots.dat_root(), *venue);
-                    assert_eq!(path, format!("dat_pbs_test/{slug}/paced_window_15s"));
-                    let sub = subscribe(&reader, &path).unwrap();
-                    feed.flush(now).unwrap();
-                    let snapshot =
-                        Snapshot::decode(sub.receive().unwrap().unwrap().payload()).unwrap();
-                    let window = snapshot.get("BTCUSDT", now).unwrap();
-                    let (buy, sell) = if *venue == TradingVenue::OkexFutures {
-                        (1.0, 0.0)
-                    } else {
-                        (0.0, 1.0)
-                    };
-                    assert_eq!(window.cross_probabilities(Side::Buy, 0.0, 0.1), (buy, buy));
-                    assert_eq!(
-                        window.cross_probabilities(Side::Sell, 0.0, 0.1),
-                        (sell, sell)
-                    );
-                }
+                // Exercise the same market setup for both legs of a unified OKX account.
+                let _cash = TradeOutputs::new(
+                    &pool,
+                    TradingVenue::OkexMargin,
+                    &roots,
+                    false,
+                    Some(Period::S15),
+                    0,
+                )
+                .unwrap();
+                let _swap = TradeOutputs::new(
+                    &pool,
+                    TradingVenue::OkexFutures,
+                    &roots,
+                    false,
+                    Some(Period::S15),
+                    0,
+                )
+                .unwrap();
+                let cash_candles = ServiceName::new("dat_pbs_test/okex-margin/kline_15s").unwrap();
+                assert!(reader
+                    .service_builder(&cash_candles)
+                    .publish_subscribe::<[u8; 128]>()
+                    .open()
+                    .is_ok());
+                assert!(subscribe(&reader, "dat_pbs_test/okex-futures/paced_window_15s").is_ok());
+                assert!(subscribe(&reader, "dat_pbs_test/okex-margin/paced_window_15s").is_err());
             })
             .await;
     }

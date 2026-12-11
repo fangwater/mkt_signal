@@ -130,6 +130,8 @@
 
 启用时，在行情端打开 K 线并设置 `SPREAD_PBS_KLINE_SECONDS=15`，同时提供同市场的 BBO。拆分 market 和 bookticker 两个角色时，由 market 读取 bookticker 的 BBO 通道并发布快照。更新 Exec 和 15 秒行情发布器后，Exec 的订阅日志应出现 `dat_pbs/<venue>/paced_window_15s`。标准 K 线通道仍供其他消费者使用；已有分钟线消费者时应保留其分钟通道。如有 POV 或其他逐笔消费者，保留 `data_types.enable_trade`。
 
-OKX 统一账户的 Exec 自动订阅永续 `dat_pbs/okex-futures/paced_window_15s` 和现货 `dat_pbs/okex-margin/paced_window_15s`。在两个市场的行情发布配置中启用 15 秒 K 线和各自的 BBO。原生 OKX 通过 SBE `trades` 按撮合时间聚合成交，通过 `bbo-tbt` 提供盘口。`BTC-USDT-SWAP` 和 `BTC-USDT` 的内部币对键同为 `BTCUSDT`，每个市场独立维护自己的样本和就绪状态。
+穿价窗口仅在合约市场发布和订阅。OKX 统一账户的 Exec 启动时订阅 `dat_pbs/okex-futures/paced_window_15s`。合约行情进程启用 15 秒 K 线及 BBO 后，使用 SBE `trades` 的撮合时间聚合成交，用 `bbo-tbt` 配对段首盘口。现货可以独立发布普通 K 线。
+
+窗口按币滚动，传输按市场打包。每条快照含该市场全部就绪币各 20 段的四个 64 位价格。当前编码的有效载荷为 16 字节加每币 `648 + 币对名称字节数` 字节。以 7 字节币对名估算，40 币约 26 KB，500 币约 328 KB。消息走本机共享内存，每个 Exec 收到后独立解码。
 
 离线核对使用上海时间 [2026-12-03 08:00:15，08:05:15) 的 BTCUSDT 段首盘口和成交 K 线。把 20 段样本按行情归档记录的接收时刻配对，生成快照再解码，买一和卖一的严格击穿频数分别为 14/20、17/20；向外 25 个 tick 分别为 12/20、16/20。买卖两侧在 0、1、10、25、50、100 个 tick 的结果与直接按整数价格计数一致。该核对验证给定输入下的计算，实盘使用行情进程实际读取盘口的时刻。
