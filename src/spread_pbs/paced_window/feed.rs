@@ -195,25 +195,101 @@ mod tests {
     use crate::spread_pbs::publisher::SpreadPbsPublisherPool;
     use order_common::Side;
 
+    fn isolated_pool(dir: &std::path::Path) -> SpreadPbsPublisherPool {
+        let mut config = iceoryx2::config::Config::default();
+        config.global.set_root_path(
+            &iceoryx2::prelude::Path::new(dir.as_os_str().as_encoded_bytes()).unwrap(),
+        );
+        SpreadPbsPublisherPool::with_test_config(config)
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn okx_exec_receives_separate_retained_windows_for_swap_and_spot() {
+        use crate::spread_pbs::okex::normalize_okex_symbol;
+        use runtime_common::{exec_market::runtime_venues, execution_backend::ExecBackend};
+
+        let dir = tempfile::tempdir().unwrap();
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let pool = isolated_pool(dir.path());
+                let roots = SpreadPbsPublishRoots::test();
+                let reader = pool.window_node().unwrap();
+                let now = 100 * PERIOD_US;
+                let mut publishers = Vec::new();
+                let venues = runtime_venues(TradingVenue::OkexFutures, ExecBackend::Native);
+                assert_eq!(
+                    venues,
+                    [TradingVenue::OkexFutures, TradingVenue::OkexMargin]
+                );
+                for venue in venues {
+                    let (instrument, low, high, slug) = match venue {
+                        TradingVenue::OkexFutures => ("BTC-USDT-SWAP", 99.0, 101.0, "okex-futures"),
+                        TradingVenue::OkexMargin => ("BTC-USDT", 100.0, 102.0, "okex-margin"),
+                        _ => unreachable!(),
+                    };
+                    let symbol = normalize_okex_symbol(instrument);
+                    assert_eq!(symbol, "BTCUSDT");
+                    let mut feed =
+                        WindowFeed::new(pool.window_node().unwrap(), venue, &roots).unwrap();
+                    let bbo = pool
+                        .bbo_for(venue.data_pub_slug(), roots.spread_root())
+                        .unwrap();
+                    let bbo_name =
+                        ServiceName::new(&format!("spread_pbs_test/{slug}/ask_bid_spread"))
+                            .unwrap();
+                    let quotes = open_bbo(&reader, &bbo_name).unwrap();
+                    for slot in 80..100 {
+                        let start = slot * PERIOD_US;
+                        bbo.publish_bbo(&symbol, start - 10, 100.0, 1.0, 101.0, 1.0)
+                            .unwrap();
+                        drain_bbo(&quotes, &feed.market, venue, || start - 1).unwrap();
+                        let bar = KlineMsg::create_with_count(
+                            symbol.clone(),
+                            100.0,
+                            high,
+                            low,
+                            100.0,
+                            1.0,
+                            start / 1000,
+                            1,
+                        );
+                        feed.observe(&bar, start + PERIOD_US);
+                    }
+                    feed.flush(now).unwrap();
+                    publishers.push((venue, feed, slug));
+                }
+                for (venue, feed, slug) in &mut publishers {
+                    let path = snapshot_service(roots.dat_root(), *venue);
+                    assert_eq!(path, format!("dat_pbs_test/{slug}/paced_window_15s"));
+                    let sub = subscribe(&reader, &path).unwrap();
+                    feed.flush(now).unwrap();
+                    let snapshot =
+                        Snapshot::decode(sub.receive().unwrap().unwrap().payload()).unwrap();
+                    let window = snapshot.get("BTCUSDT", now).unwrap();
+                    let (buy, sell) = if *venue == TradingVenue::OkexFutures {
+                        (1.0, 0.0)
+                    } else {
+                        (0.0, 1.0)
+                    };
+                    assert_eq!(window.cross_probabilities(Side::Buy, 0.0, 0.1), (buy, buy));
+                    assert_eq!(
+                        window.cross_probabilities(Side::Sell, 0.0, 0.1),
+                        (sell, sell)
+                    );
+                }
+            })
+            .await;
+    }
+
     #[tokio::test(flavor = "current_thread")]
     async fn late_subscriber_gets_all_symbols_and_live_replaces_the_same_window() {
         let dir = tempfile::tempdir().unwrap();
         tokio::task::LocalSet::new()
             .run_until(async {
-                let mut config = iceoryx2::config::Config::default();
-                config.global.set_root_path(
-                    &iceoryx2::prelude::Path::new(dir.path().as_os_str().as_encoded_bytes())
-                        .unwrap(),
-                );
-                let node = || {
-                    NodeBuilder::new()
-                        .config(&config)
-                        .create::<ipc::Service>()
-                        .unwrap()
-                };
+                let pool = isolated_pool(dir.path());
+                let node = || pool.window_node().unwrap();
                 let roots = SpreadPbsPublishRoots::test();
                 let venue = TradingVenue::BinanceFutures;
-                let pool = SpreadPbsPublisherPool::with_test_config(config.clone());
                 let bbo = pool
                     .bbo_for(venue.data_pub_slug(), roots.spread_root())
                     .unwrap();
