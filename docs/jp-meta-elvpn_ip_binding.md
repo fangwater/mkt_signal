@@ -1,6 +1,10 @@
 # jp-meta-elvpn IP 绑定
 
-最后更新于 2026-12-08 03:07 UTC。**分配、改写 `trade_engine.toml local_ips`、新开或下线任何用独立 source IP 的环境时，请同步更新本文件。**
+最后更新于 2026-12-11 09:21 UTC。**分配、改写 `trade_engine.toml local_ips`、新开或下线任何用独立 source IP 的环境时，请同步更新本文件。**
+
+2026-12-11 09:20 UTC，JP 的 `binance_fr_arb01`（`ltp048_virtual`）启用 Binance PM FR 实盘。
+交易引擎沿用两槽 `172.31.35.231`。验收时交易引擎和账户监控至 Binance 的连接
+均使用该源地址。[启用记录](core_allocation.md)
 
 2026-12-04 15:11 UTC，`binance_exec_lgq_rx02_27` 经 Manager 启用 Prep03 1min 实盘。
 RapidX 交易继续绑定 `172.31.35.228`（`ens41` 表 100）。Exec Viz / Config 监听回环
@@ -1171,7 +1175,7 @@ curl --interface <private-ip> https://checkip.amazonaws.com
 | `172.31.35.228` | `13.115.227.29` | 已使用 / 固定 | 套利；SSH/默认出口。`binance-cta-rx01`、`okex-intra-arb01`；RX01/03分别接Exec06/07，Exec02–04的首地址；新 `binance_exec_spread01` 为81857独立只读环境。旧trade08/RX02停止，IOTA尾仓未动；trade05已归档 |
 | `172.31.35.229` | `52.193.90.33` | 已使用 | `okex_exec_trade01 local_ips[0]`；不同子账户 `okex_mm_83777`、`binance_exec_sbh11 local_ips[0]`、`binance_exec_sbh12 local_ips[0]` 共用 |
 | `172.31.35.230` | `54.238.72.43` | 已使用 | `okex_exec_trade01 local_ips[1]`；不同子账户 `okex_mm_83777`、`binance_exec_sbh11 local_ips[1]`、`binance_exec_sbh12 local_ips[1]` 共用 |
-| `172.31.35.231` | `52.69.78.134` | 已使用 / 固定 | 资金费率。`binance_fr_arb01`（冷部署）、`binance_fr_arb02`–`04`、`gate_fr_arb01`/`03`/`04`/`05`（01/03/04于11-12恢复含signal的全部服务，05继续停止）、`bitget_fr_arb01`/`02`/`03`；Bitget 01于11-12发布，02/03保持原版运行 |
+| `172.31.35.231` | `52.69.78.134` | 已使用 / 固定 | 资金费率。`binance_fr_arb01`–`04`、`gate_fr_arb01`/`03`/`04`/`05`（01/03/04于11-12恢复含signal的全部服务，05继续停止）、`bitget_fr_arb01`/`02`/`03`；Bitget 01于11-12发布，02/03保持原版运行 |
 | `172.31.35.232` | `54.238.97.67` | 已使用 | `gate_fr_arb02`（11-12恢复含signal的全部服务）、`bybit_fr_arb01` 和 `bybit_fr_arb02`（冷部署）的 `local_ips[0]` |
 | `172.31.35.233` | `54.64.165.84` | 已使用 | `gate_fr_arb02`（11-12恢复含signal的全部服务）、`bybit_fr_arb01` 和 `bybit_fr_arb02`（冷部署）的 `local_ips[1]` |
 | `172.31.35.234` | `54.64.228.233` | 已配置 | Exec `trade02`、`trade03`、`trade04` `local_ips[1]` |
@@ -1247,7 +1251,7 @@ okex_mm_83777                172.31.35.229, 172.31.35.230   UID55641106514457853
 okex_exec_trade01            172.31.35.229, 172.31.35.230   LTOKEx656（UID577437828112804477），Spread01/02各四频段每表1份
 binance_exec_spread01        172.31.35.228, 172.31.35.228   81857独立source，Spread01/02各四频段每表1份
 okex-binance-cta-spread-rx01  两腿由独立Exec交易             旧signal/publisher/config停止，旧配置410；新Spread计算及发布开启
-binance_fr_arb01             172.31.35.231, 172.31.35.231   ltp048_virtual；冷部署
+binance_fr_arb01             172.31.35.231, 172.31.35.231   ltp048_virtual，12-11启用 Binance PM FR 实盘
 binance_fr_arb02             172.31.35.231, 172.31.35.231
 binance_fr_arb03             172.31.35.231, 172.31.35.231
 binance_fr_arb04             172.31.35.231, 172.31.35.231
