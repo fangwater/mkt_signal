@@ -46,8 +46,11 @@ const GATE_FUNDING_RATE_SMOOTHING_SAMPLES: usize = 12;
 const BYBIT_INTRA_BBO_STALE_GATE_US: i64 = 3000;
 const BINANCE_INTRA_BBO_STALE_GATE_US: i64 = 2000;
 
+type BboObserver = fn(TradingVenue, &str, Quote, i64);
+
 // Thread-local 单例存储
 thread_local! {
+    static BBO_OBSERVER: Cell<Option<BboObserver>> = const { Cell::new(None) };
     static MKT_CHANNEL: RefCell<Option<MktChannelInner>> = const { RefCell::new(None) };
     /// 当前进程对 intra BBO 触发应用的 stale gate（µs）。0 = 关闭。
     /// 由 init_singleton_with_mode 在判断 venue pair 后写入。
@@ -425,14 +428,19 @@ fn process_askbid_payload(
         ask_amount,
     );
 
+    let quote = Quote {
+        bid: bid_price,
+        bid_qty: bid_amount,
+        ask: ask_price,
+        ask_qty: ask_amount,
+        ts: timestamp,
+    };
     let quote_updated = {
         let mut quotes_map = quotes.borrow_mut();
         if let Some(venue_quotes) = quotes_map.get_mut(&feed_venue) {
-            if let Some(quote) = venue_quotes.get_mut(symbol.as_ref()) {
-                quote.update(bid_price, bid_amount, ask_price, ask_amount, timestamp);
+            if let Some(entry) = venue_quotes.get_mut(symbol.as_ref()) {
+                *entry = quote;
             } else {
-                let mut quote = Quote::default();
-                quote.update(bid_price, bid_amount, ask_price, ask_amount, timestamp);
                 venue_quotes.insert(symbol.as_ref().to_owned(), quote);
             }
             true
@@ -443,6 +451,9 @@ fn process_askbid_payload(
 
     if quote_updated {
         let sym = symbol.as_ref();
+        if let Some(observe) = BBO_OBSERVER.get() {
+            observe(feed_venue, sym, quote, get_timestamp_us());
+        }
         *stats_total_msgs += 1;
         stats_last_symbol.clear();
         stats_last_symbol.push_str(sym);
@@ -506,6 +517,12 @@ struct MktChannelInner {
 }
 
 impl MktChannel {
+    /// Observe updates on the existing local BBO cache, including invalidations.
+    /// The last argument is when the quote became visible in this process (UTC µs).
+    pub fn set_bbo_observer(observer: fn(TradingVenue, &str, Quote, i64)) {
+        BBO_OBSERVER.set(Some(observer));
+    }
+
     /// 获取全局单例实例
     pub fn instance() -> Self {
         MktChannel
@@ -1387,6 +1404,15 @@ mod tests {
 
     #[test]
     fn zero_bbo_replaces_previous_tradable_quote() {
+        thread_local! { static OBSERVED: RefCell<Vec<(f64, i64)>> = const { RefCell::new(Vec::new()) }; }
+        MktChannel::set_bbo_observer(|venue, symbol, quote, seen| {
+            assert_eq!(
+                (venue, symbol),
+                (TradingVenue::HyperliquidFutures, "BTCUSDC")
+            );
+            assert!(seen >= quote.ts);
+            OBSERVED.with_borrow_mut(|rows| rows.push((quote.bid, quote.ts)));
+        });
         let venue = TradingVenue::HyperliquidFutures;
         let quotes = Rc::new(RefCell::new(HashMap::from([(venue, HashMap::new())])));
         let mut dirty_symbols = HashMap::new();
@@ -1415,6 +1441,8 @@ mod tests {
         assert_eq!((quote.bid, quote.bid_qty), (0.0, 0.0));
         assert_eq!((quote.ask, quote.ask_qty), (0.0, 0.0));
         assert_eq!(quote.ts, 110);
+        BBO_OBSERVER.set(None);
+        OBSERVED.with_borrow(|rows| assert_eq!(rows.as_slice(), &[(99.0, 100), (0.0, 110)]));
     }
 
     #[test]

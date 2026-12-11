@@ -170,7 +170,7 @@ impl PacedState {
 fn fresh(quote: &Quote, now: i64) -> bool {
     quote.ts > 0
         && quote.ts <= now
-        && now - quote.ts <= 1_000_000
+        && now - quote.ts <= exec_paced_kline::MAX_QUOTE_AGE_US
         && quote.ask.is_finite()
         && quote.ask > quote.bid
         && quote.bid > 0.0
@@ -349,8 +349,8 @@ impl BatchExecStrategy {
             };
             (b.side == side && !b.use_taker && distance >= tick * 0.5).then_some((seq, order.price))
         })?;
-        let mid = (top + opposite) / 2.0;
-        let (keep, replace) = bars.cross_probabilities(side, mid, old, top);
+        let distance_ticks = ((top - old).abs() / tick).round();
+        let (keep, replace) = bars.cross_probabilities(side, distance_ticks, tick);
         worthwhile_requote(side, old, top, opposite, keep, replace).then_some(seq)
     }
 }
