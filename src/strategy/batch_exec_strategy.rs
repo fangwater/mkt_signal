@@ -1289,10 +1289,6 @@ impl BatchExecStrategy {
         base_qty: f64,
         price: f64,
     ) {
-        if self.config.algorithm == ExecAlgorithm::PacedTwap {
-            self.paced.history.trade(timestamp_us, price);
-            return;
-        }
         if self.config.algorithm != ExecAlgorithm::Pov
             || self.config_transition_in_progress
             || self.pending_target.is_some()
@@ -3986,9 +3982,6 @@ impl Strategy for BatchExecStrategy {
         self.handle_order_query_watchdogs();
         self.cancel_batches_when_target_no_longer_needs_them();
         if self.config.algorithm == ExecAlgorithm::PacedTwap {
-            if let Some(quote) = MktChannel::instance().get_quote(&self.symbol, self.exec_venue) {
-                self.paced.history.quote(now_ts, quote);
-            }
             self.drain_paced_makers(now_ts);
         } else {
             self.handle_batch_timeouts(now_ts);

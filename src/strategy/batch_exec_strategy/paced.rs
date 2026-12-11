@@ -1,11 +1,9 @@
 //! Fill-paced L1 execution. One integer-lot allowance per due timer.
 use super::*;
 
-mod history;
-use history::History;
+use crate::pre_trade::exec_paced_kline::{self, RecentBars, PERIOD_US as REVIEW_US};
 
 const RELEASE_US: i64 = 10_000_000;
-const REVIEW_US: i64 = 15_000_000;
 const MINUTE_US: i64 = 60_000_000;
 
 pub(super) const fn default_minutes() -> u32 {
@@ -114,7 +112,6 @@ impl Schedule {
 #[derive(Default)]
 pub(super) struct PacedState {
     schedule: Option<Schedule>,
-    pub(super) history: History,
     last_review: Option<i64>,
     last_completed: i64,
 }
@@ -153,9 +150,6 @@ impl PacedState {
         schedule.grant(now);
         let review =
             schedule.progress_time(completed) < now && self.last_review != Some(now / REVIEW_US);
-        if review {
-            self.last_review = Some(now / REVIEW_US);
-        }
         Some((
             (schedule.allowance() - completed).clamp(0, remaining),
             review,
@@ -280,8 +274,19 @@ impl BatchExecStrategy {
                 return;
             };
             available = budget;
-            if review {
-                self.review_paced_order(now, end, side, top, opposite, limits.price_tick);
+            if review && end - now >= REVIEW_US {
+                // The shared publisher closes each bar after the slot boundary. A clock
+                // before its arrival must not consume this slot's review opportunity.
+                let decision =
+                    exec_paced_kline::with_window(self.exec_venue, &self.symbol, now, |bars| {
+                        self.paced_requote_candidate(bars, side, top, opposite, limits.price_tick)
+                    });
+                if let Some(candidate) = decision {
+                    self.paced.last_review = Some(now / REVIEW_US);
+                    if let Some(seq) = candidate {
+                        self.begin_cancel_batch(seq, BatchPhase::CancellingForRequote);
+                    }
+                }
             }
             // Reservations include cancelling orders until their terminal reports.
             available -= (self.committed_batch_signed_qty().abs() / lot).round() as i64;
@@ -322,20 +327,19 @@ impl BatchExecStrategy {
         }
     }
 
-    fn review_paced_order(
-        &mut self,
-        now: i64,
-        end: i64,
+    fn paced_requote_candidate(
+        &self,
+        bars: &RecentBars,
         side: Side,
         top: f64,
         opposite: f64,
         tick: f64,
-    ) {
+    ) -> Option<u64> {
         if self.batches.values().any(|b| b.phase != BatchPhase::Live) {
-            return;
+            return None;
         }
         let manager = MonitorChannel::instance().order_manager();
-        let candidate = self.batches.iter().find_map(|(&seq, b)| {
+        let (seq, old) = self.batches.iter().find_map(|(&seq, b)| {
             let id = b.child_order_ids.first()?;
             let order = manager.borrow().get(*id)?;
             let distance = if side == Side::Buy {
@@ -344,22 +348,57 @@ impl BatchExecStrategy {
                 order.price - top
             };
             (b.side == side && !b.use_taker && distance >= tick * 0.5).then_some((seq, order.price))
-        });
-        if let Some((seq, old)) = candidate {
-            if self
-                .paced
-                .history
-                .improves(now, end, side, old, top, opposite, tick)
-            {
-                self.begin_cancel_batch(seq, BatchPhase::CancellingForRequote);
-            }
-        }
+        })?;
+        let mid = (top + opposite) / 2.0;
+        let (keep, replace) = bars.cross_probabilities(side, mid, old, top);
+        worthwhile_requote(side, old, top, opposite, keep, replace).then_some(seq)
     }
+}
+
+/// Per unit of base quantity. A move that would have crossed the old price also
+/// crosses L1. Repricing gives up the old price on exactly that subset.
+fn worthwhile_requote(
+    side: Side,
+    old: f64,
+    top: f64,
+    opposite: f64,
+    keep: f64,
+    replace: f64,
+) -> bool {
+    const MAKER: f64 = 0.0001;
+    const TAKER: f64 = 0.0003;
+    let sign = if side == Side::Buy { 1.0 } else { -1.0 };
+    let saving_at_top = sign * (opposite - top) + TAKER * opposite - MAKER * top;
+    let price_concession = (sign + MAKER) * (top - old);
+    let edge = (replace - keep) * saving_at_top - keep * price_concession;
+    replace > keep && edge > 4.0 * f64::EPSILON * opposite
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn crossing_gain_must_cover_the_old_price_concession() {
+        for (side, old, top, opposite) in [
+            (Side::Buy, 99.95, 99.99, 100.01),
+            (Side::Sell, 100.05, 100.01, 99.99),
+        ] {
+            assert!(worthwhile_requote(side, old, top, opposite, 0.20, 0.55));
+            assert!(!worthwhile_requote(side, old, top, opposite, 0.20, 0.35));
+            assert!(!worthwhile_requote(side, old, top, opposite, 0.20, 0.20));
+            assert!(!worthwhile_requote(side, old, top, opposite, 0.00, 0.00));
+        }
+        // Buy-side incremental saving and price concession are both 0.040004 per unit.
+        assert!(!worthwhile_requote(
+            Side::Buy,
+            99.95,
+            99.99,
+            100.01,
+            0.20,
+            0.40
+        ));
+    }
 
     #[test]
     fn partitions_only_legal_lots_and_spreads_sparse_targets() {

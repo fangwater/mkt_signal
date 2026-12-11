@@ -22,6 +22,7 @@ pub(crate) mod cqg_routing;
 pub mod event;
 pub mod exec_algorithm_switch;
 pub mod exec_leverage_guard;
+pub mod exec_paced_kline;
 pub mod exec_position_ledger;
 pub mod exec_resample_channel;
 pub mod exec_volatility_channel;

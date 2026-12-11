@@ -1171,6 +1171,7 @@ async fn run_pre_trade(startup_stable: Arc<AtomicBool>) -> Result<()> {
             info!("MonitorChannel initialized successfully");
             if exec_pre_trade {
                 trade_signal::MktChannel::init_bbo_singleton_readonly(open_venue, hedge_venue)?;
+                mkt_signal::pre_trade::exec_paced_kline::start(&exec_venues);
                 mkt_signal::pre_trade::exec_volume_channel::start(&exec_venues);
                 mkt_signal::pre_trade::exec_volatility_channel::start(&exec_venues);
                 info!(

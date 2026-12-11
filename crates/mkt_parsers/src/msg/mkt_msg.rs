@@ -942,6 +942,28 @@ impl KlineMsg {
         }
     }
 
+    /// Decode the counted candle format, including zero-padded spread_pbs IPC samples.
+    pub fn from_bytes(mut data: &[u8]) -> Result<Self> {
+        if data.len() < 8 || data.get_u32_le() != MktMsgType::Kline as u32 {
+            bail!("invalid kline header");
+        }
+        let symbol_len = data.get_u32_le() as usize;
+        if symbol_len == 0 || data.len().saturating_sub(symbol_len) < 7 * 8 {
+            bail!("truncated kline symbol or body");
+        }
+        let (symbol, mut body) = data.split_at(symbol_len);
+        Ok(Self::create_with_count(
+            std::str::from_utf8(symbol)?.to_owned(),
+            body.get_f64_le(),
+            body.get_f64_le(),
+            body.get_f64_le(),
+            body.get_f64_le(),
+            body.get_f64_le(),
+            body.get_i64_le(),
+            body.get_u64_le(),
+        ))
+    }
+
     /// Convert message to bytes
     pub fn to_bytes(&self) -> Bytes {
         // Calculate total size: msg_type(4) + symbol_length(4) + symbol + 5*f64(8*5) + timestamp(8) + count(8)
