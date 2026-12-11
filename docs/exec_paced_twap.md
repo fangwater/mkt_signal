@@ -140,6 +140,10 @@ el01 部署 Binance U 本位合约（`binance-futures`）和 OKX 合约（`okex-
 
 现有盘口进程未订阅成交时，可在单独的合约目录用 `./scripts/paced_cdf_pbs.sh start-klines` 启动 `spread_pbs --kline-only`。该进程仅订阅指定合约市场的成交并发布 15 秒线。设置 `PACED_KLINE_CORE` 指定采集核心，可用 `market.env.sh` 引用原生行情环境。窗口就绪后，`./paced_cdf_pbs --venue okex-futures --sample BTCUSDT` 可核验当前窗口的双侧穿价率。
 
+el01 的共享盘口进程发布买一、卖一，独立的 `spread_pbs --kline-only` 连接交易所收成交。`paced_cdf_pbs` 只读上面两路本机 IPC，将 CDF 发布给 Exec。Binance USDⓈ-M 可在独立采集器环境中设置 `SPREAD_PBS_BINANCE_TRADE_SHARDS` 为成交分组数（1 到 64）。每组两路订阅，按币去重。各组包含的合约并集等于当前采集范围，新增合约也会分组。共享盘口进程有独立的 `SPREAD_PBS_BINANCE_BBO_SHARDS` 设置。
+
+启用分组时，`SPREAD_PBS_BINANCE_WS_RATES` 指向无表头、制表符分隔的三列文件（交易所合约名、同一窗口的盘口更新数、成交笔数）。发布程序使用对应列来平衡每条连接的负载。构建 `cargo build --release --example binance_ws_rates` 后，在行情主机运行 `./binance_ws_rates --periods 20 > rates.tsv.new && mv rates.tsv.new rates.tsv` 可按 20 个完整的 15 秒段重新采样。采集器轮换连接时重读该文件。
+
 **实时更新**走 `paced_cdf_pbs/<venue>/cdf_15s`（iceoryx2 字节切片）。每条更新携带一个合约的 `CrossingCdf`，即买卖两侧严格击穿价距的经验分布，固定分母为 20。买侧距离取段首买一减最低价，卖侧取最高价减段首卖一。发布器将每个正向价差转为严格击穿条件失效的首个浮点价距，保留原比较使用的 `4 × f64::EPSILON × 段首同侧价` 容差。断点按原报价货币单位存储，小到大排列，同值保留重数。消失在零距离的样本计入分母，线上只传正断点。
 
 | 字节偏移 | 类型 | 内容 |
