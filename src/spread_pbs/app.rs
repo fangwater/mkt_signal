@@ -42,6 +42,7 @@ use crate::spread_pbs::ws::{
 use crate::spread_pbs::binance_latency::{BinanceFeedLatency, Channel};
 use crate::spread_pbs::latency::PublicationLatency;
 
+mod binance_rate_shards;
 mod gate_rpi;
 mod hyperliquid_shards;
 
@@ -1068,6 +1069,32 @@ impl SpreadPbsApp {
             parse_okex_notices: is_okex_venue(venue),
             hyperliquid_subscription_budget,
         };
+        if venue == TradingVenue::BinanceFutures
+            && market_data_provider == MarketDataProvider::Native
+            && (self.kline_only || binance_futures_role == BinanceFuturesRole::BookTicker)
+        {
+            if let Some(policy) = binance_rate_shards::RateShards::from_env(self.kline_only)? {
+                anyhow::ensure!(
+                    !binance_futures_mm_ws_race_enabled(venue),
+                    "rate shards require standard Binance public endpoints"
+                );
+                let trades = if self.kline_only {
+                    Some(trade_publisher.clone().context("missing candle output")?)
+                } else {
+                    None
+                };
+                return binance_rate_shards::run(
+                    policy,
+                    ctx,
+                    &self.config,
+                    initial_symbols,
+                    [primary_local_ip, secondary_local_ip],
+                    trades,
+                    shutdown_rx,
+                )
+                .await;
+            }
+        }
         if venue == TradingVenue::BinanceFutures
             && market_data_provider == MarketDataProvider::Native
             && binance_futures_role == BinanceFuturesRole::BookTicker
