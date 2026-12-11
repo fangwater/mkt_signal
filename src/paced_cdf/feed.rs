@@ -322,7 +322,9 @@ pub fn run(venue: TradingVenue) -> Result<()> {
             Ok(())
         })?;
         output.serve_requests(get_timestamp_us())?;
-        std::thread::sleep(Duration::from_millis(2));
+        if node.wait(Duration::from_millis(2)).is_err() {
+            return Ok(()); // Drop the single-writer ports on supervisor shutdown.
+        }
     }
 }
 
