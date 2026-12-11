@@ -39,6 +39,54 @@ pub fn normalize_okex_symbol(symbol: &str) -> String {
     okex_codec::normalize_okex_symbol(symbol)
 }
 
+/// Public JSON trades use the same venue prices when SBE trades require a higher fee tier.
+pub(super) struct OkexPublicTrades;
+
+impl VenueAdapter for OkexPublicTrades {
+    fn name(&self) -> &'static str {
+        "okex-public-trades"
+    }
+    fn ws_url(&self) -> String {
+        super::okex_derivatives::OKEX_PUBLIC_WS_URL.to_owned()
+    }
+    fn build_subscribe(&self, _: &[String]) -> Vec<Value> {
+        Vec::new()
+    }
+    fn build_trade_subscribe(&self, symbols: &[String]) -> Vec<Value> {
+        symbols.chunks(OKEX_SUBSCRIBE_CHUNK).map(|chunk| serde_json::json!({
+            "op": "subscribe",
+            "args": chunk.iter().map(|id| serde_json::json!({"channel":"trades","instId":id})).collect::<Vec<_>>()
+        })).collect()
+    }
+    fn trade_dedup_policy(&self) -> super::TradeDedupPolicy {
+        super::TradeDedupPolicy::RecentIdentity
+    }
+    fn parse_frame(&self, _: &Value, _: &mut dyn FnMut(BboFrame) -> Result<()>) -> Result<()> {
+        Ok(())
+    }
+    fn parse_trade_frame(&self, value: &Value) -> Result<Vec<TradeFrame>> {
+        if value.pointer("/arg/channel").and_then(Value::as_str) != Some("trades") {
+            return Ok(Vec::new());
+        }
+        Ok(okex_codec::parse_trades_json(value)
+            .into_iter()
+            .map(|trade| TradeFrame {
+                symbol: trade.symbol,
+                seq_id: trade.seq_id,
+                trade_id: trade.trade_id,
+                timestamp_us: trade.timestamp_us,
+                match_time_us: trade.timestamp_us,
+                side: trade.side,
+                price: trade.price,
+                amount: trade.amount,
+            })
+            .collect())
+    }
+    fn keepalive(&self) -> Option<KeepaliveSpec> {
+        Some(KeepaliveSpec::text(Duration::from_secs(25), "ping"))
+    }
+}
+
 pub struct OkexAdapter {
     /// instId (e.g. `BTC-USDT-SWAP`) → instIdCode (e.g. 10459)
     sym_to_code: FastHashMap<String, i64>,
@@ -666,6 +714,28 @@ mod tests {
         assert!((f.ask_price - 77623.6).abs() < 1e-9);
         assert!((f.bid_amount - 5.12).abs() < 1e-9);
         assert!((f.ask_amount - 7.89).abs() < 1e-9);
+    }
+
+    #[test]
+    fn public_kline_trades_use_contract_ids_and_match_time() {
+        let feed = OkexPublicTrades;
+        let subs = feed.build_trade_subscribe(&["BTC-USDT-SWAP".into()]);
+        assert_eq!(
+            subs[0]["args"][0],
+            serde_json::json!({"channel":"trades","instId":"BTC-USDT-SWAP"})
+        );
+        let frame = serde_json::json!({"arg":{"channel":"trades"},"data":[{"instId":"BTC-USDT-SWAP","px":"100.5","sz":"2","side":"buy","ts":"1796972595999","tradeId":"11"}]});
+        let trades = feed.parse_trade_frame(&frame).unwrap();
+        assert_eq!(trades.len(), 1);
+        assert_eq!(
+            (
+                &*trades[0].symbol,
+                trades[0].price,
+                trades[0].trade_id,
+                trades[0].match_time_us
+            ),
+            ("BTCUSDT", 100.5, 11, 1796972595999000)
+        );
     }
 
     #[test]
