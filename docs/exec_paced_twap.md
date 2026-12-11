@@ -132,7 +132,7 @@ Exec 对每个原生合约市场独立检查 CDF 订阅。收到该市场当前�
 
 ### 独立的合约 CDF 发布器
 
-el01 的部署范围为 Binance U 本位合约（`binance-futures`）和 OKX 合约（`okex-futures`），每个市场一份。OKX 复用原生 `spread_pbs` 的 `public-sbe` 连接方式，由行情进程使用已配置的账户凭据鉴权，订阅 `trades` 和 `bbo-tbt`。成交按撮合时间聚合为 15 秒 K 线，盘口提供段首可见的买一、卖一。`paced_cdf_pbs` 从本机 IPC 读取这两路输入，账户凭据用于上游 SBE 行情鉴权。OKX 实盘 SBE `trades` 要求 VIP4，返回 64003 表示账户等级不足。独立采集器可设置 `SPREAD_PBS_OKX_KLINE_TRANSPORT=json`，从公开 `trades` 按同一撮合时间和价格聚合，段首盘口继续复用原有 BBO。对同一挂价和同一完整时间段，买侧最低成交价、卖侧最高成交价足以判定是否发生过严格穿价。
+el01 部署 Binance U 本位合约（`binance-futures`）和 OKX 合约（`okex-futures`），每个市场一份。OKX 的现有盘口进程提供 SBE `bbo-tbt`。本机的 SBE 成交订阅返回 64003（实盘 `trades` 要求 VIP4），因此独立 K 线采集器设置 `SPREAD_PBS_OKX_KLINE_TRANSPORT=json`，订阅公开 `trades`。常规成交帧按原始字节解码，其他字段布局走 JSON 兼容解析。两条路径均按成交标识去重，用成交时间与价格聚合 15 秒高低价。CDF 从本机 IPC 读取段首盘口与成交 K 线。验收应订阅当前时间槽的实际曲线；仅收到 K 线或启动复位帧时，连续 20 段可能尚未满足。
 
 每个原生合约市场运行一份 `paced_cdf_pbs`，同机各个 Exec 账户共享。它读取 `spread_pbs/<盘口市场>/ask_bid_spread` 和 `dat_pbs/<合约市场>/kline_15s`，在本进程的接收时刻配对段首盘口。Binance USDⓈ-M 与 COIN-M 共用 `binance-futures` 盘口通道，按原生合约过滤，各用自己的 K 线和 CDF 通道。OKX 合约使用 `okex-futures`。统一账户的现货路由照常工作。
 

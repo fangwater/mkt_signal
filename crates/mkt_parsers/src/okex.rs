@@ -221,6 +221,94 @@ pub fn parse_bbo_json(value: &Value) -> Vec<Bbo> {
     out
 }
 
+/// A print from the compact public trades feed. Identity is tradeId, including
+/// when the exchange includes a separate seqId and an aggregated match count.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PublicTradePrint {
+    pub trade_id: i64,
+    pub timestamp_us: i64,
+    pub side: char,
+    pub price: f64,
+    pub amount: f64,
+}
+
+fn public_trade_item(raw: &[u8], pos: &mut usize, instrument: &[u8]) -> Option<PublicTradePrint> {
+    use crate::raw_json::{
+        consume_raw_literal as literal, parse_raw_i64_value as int, parse_raw_number as number,
+        take_unescaped_quoted_bytes as string,
+    };
+    literal(raw, pos, br#"{"instId":"#)?;
+    if string(raw, pos)? != instrument {
+        return None;
+    }
+    literal(raw, pos, br#","tradeId":"#)?;
+    let trade_id = int(raw, pos)?;
+    literal(raw, pos, br#","px":"#)?;
+    let price = number(raw, pos)?;
+    literal(raw, pos, br#","sz":"#)?;
+    let amount = number(raw, pos)?;
+    if !(price > 0.0 && amount > 0.0 && price.is_finite() && amount.is_finite()) {
+        return None;
+    }
+    literal(raw, pos, br#","side":"#)?;
+    let side = match string(raw, pos)? {
+        b"buy" => 'B',
+        b"sell" => 'S',
+        _ => return None,
+    };
+    literal(raw, pos, br#","ts":"#)?;
+    let ts = int(raw, pos)?;
+    if ts <= 0 {
+        return None;
+    }
+    literal(raw, pos, br#","count":"#)?;
+    int(raw, pos)?;
+    literal(raw, pos, br#","source":"#)?;
+    int(raw, pos)?;
+    literal(raw, pos, br#","seqId":"#)?;
+    int(raw, pos)?;
+    literal(raw, pos, b"}")?;
+    Some(PublicTradePrint {
+        trade_id,
+        timestamp_us: normalize_ts_to_us(ts),
+        side,
+        price,
+        amount,
+    })
+}
+
+/// Accept the native compact layout. Callbacks run only after the entire frame
+/// validates, so the caller can safely retry other layouts with the JSON decoder.
+pub fn parse_public_trades_raw<'a>(
+    raw: &'a [u8],
+    mut emit: impl FnMut(&'a str, PublicTradePrint),
+) -> Option<()> {
+    use crate::raw_json::{
+        consume_raw_literal as literal, finish_raw_message, take_unescaped_quoted_bytes,
+    };
+    let mut pos = 0;
+    literal(raw, &mut pos, br#"{"arg":{"channel":"trades","instId":"#)?;
+    let instrument = std::str::from_utf8(take_unescaped_quoted_bytes(raw, &mut pos)?).ok()?;
+    literal(raw, &mut pos, br#"},"data":["#)?;
+    let first = public_trade_item(raw, &mut pos, instrument.as_bytes())?;
+    // Single-print messages need no allocation. Buffer any additional prints
+    // until the closing delimiters are checked.
+    let mut rest = Vec::new();
+    while raw.get(pos) == Some(&b',') {
+        pos += 1;
+        rest.push(public_trade_item(raw, &mut pos, instrument.as_bytes())?);
+    }
+    literal(raw, &mut pos, b"]}")?;
+    if !finish_raw_message(raw, &mut pos) {
+        return None;
+    }
+    emit(instrument, first);
+    for trade in rest {
+        emit(instrument, trade);
+    }
+    Some(())
+}
+
 pub fn parse_trades_json(value: &Value) -> Vec<Trade> {
     let Some(data) = value.get("data").and_then(|v| v.as_array()) else {
         return Vec::new();

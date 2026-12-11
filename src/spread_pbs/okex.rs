@@ -25,7 +25,7 @@ use sha2::Sha256;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::spread_pbs::adapter::{
-    BboFrame, IncrementalFrame, KeepaliveSpec, TradeFrame, VenueAdapter, WsHeaders,
+    BboFrame, IncrementalFrame, KeepaliveSpec, RawTradeFrame, TradeFrame, VenueAdapter, WsHeaders,
 };
 use mkt_parsers::msg::mkt_msg::Level;
 use order_common::TradingVenue;
@@ -40,7 +40,11 @@ pub fn normalize_okex_symbol(symbol: &str) -> String {
 }
 
 /// Public JSON trades use the same venue prices when SBE trades require a higher fee tier.
-pub(super) struct OkexPublicTrades;
+#[derive(Default)]
+pub(super) struct OkexPublicTrades {
+    // Updated at subscription time, including symbol rotations.
+    symbols: std::cell::RefCell<FastHashMap<String, String>>,
+}
 
 impl VenueAdapter for OkexPublicTrades {
     fn name(&self) -> &'static str {
@@ -53,6 +57,12 @@ impl VenueAdapter for OkexPublicTrades {
         Vec::new()
     }
     fn build_trade_subscribe(&self, symbols: &[String]) -> Vec<Value> {
+        let mut normalized = self.symbols.borrow_mut();
+        for symbol in symbols {
+            if !normalized.contains_key(symbol) {
+                normalized.insert(symbol.clone(), normalize_okex_symbol(symbol));
+            }
+        }
         symbols.chunks(OKEX_SUBSCRIBE_CHUNK).map(|chunk| serde_json::json!({
             "op": "subscribe",
             "args": chunk.iter().map(|id| serde_json::json!({"channel":"trades","instId":id})).collect::<Vec<_>>()
@@ -63,6 +73,34 @@ impl VenueAdapter for OkexPublicTrades {
     }
     fn parse_frame(&self, _: &Value, _: &mut dyn FnMut(BboFrame) -> Result<()>) -> Result<()> {
         Ok(())
+    }
+    fn parse_trades_raw_borrowed(
+        &self,
+        raw: &[u8],
+        emit: &mut dyn FnMut(RawTradeFrame<'_>),
+    ) -> bool {
+        let symbols = self.symbols.borrow();
+        okex_codec::parse_public_trades_raw(raw, |instrument, trade| {
+            let normalized;
+            let symbol = match symbols.get(instrument) {
+                Some(cached) => cached.as_str(),
+                None => {
+                    normalized = normalize_okex_symbol(instrument);
+                    normalized.as_str()
+                }
+            };
+            emit(RawTradeFrame {
+                symbol,
+                timestamp_us: trade.timestamp_us,
+                match_time_us: trade.timestamp_us,
+                trade_id: trade.trade_id,
+                seq_id: trade.trade_id,
+                side: trade.side,
+                price: trade.price,
+                amount: trade.amount,
+            });
+        })
+        .is_some()
     }
     fn parse_trade_frame(&self, value: &Value) -> Result<Vec<TradeFrame>> {
         if value.pointer("/arg/channel").and_then(Value::as_str) != Some("trades") {
@@ -718,7 +756,7 @@ mod tests {
 
     #[test]
     fn public_kline_trades_use_contract_ids_and_match_time() {
-        let feed = OkexPublicTrades;
+        let feed = OkexPublicTrades::default();
         let subs = feed.build_trade_subscribe(&["BTC-USDT-SWAP".into()]);
         assert_eq!(
             subs[0]["args"][0],
@@ -736,6 +774,65 @@ mod tests {
             ),
             ("BTCUSDT", 100.5, 11, 1796972595999000)
         );
+    }
+
+    #[test]
+    fn public_trades_raw_matches_json_and_falls_back_before_emitting_any_print() {
+        let feed = OkexPublicTrades::default();
+        feed.build_trade_subscribe(&["ETH-USDT-SWAP".into()]);
+        let item = r#"{"instId":"ETH-USDT-SWAP","tradeId":"4711213281","px":"1447.99","sz":"0.01","side":"sell","ts":"1796974232288","count":"2","source":"0","seqId":362944885844}"#;
+        let next = item
+            .replace("4711213281", "4711213282")
+            .replace("sell", "buy");
+        let frame = |body: &str| {
+            format!(r#"{{"arg":{{"channel":"trades","instId":"ETH-USDT-SWAP"}},"data":[{body}]}}"#)
+        };
+        for raw in [frame(item), frame(&format!("{item},{next}"))] {
+            let reference = feed
+                .parse_trade_frame(&serde_json::from_str(&raw).unwrap())
+                .unwrap();
+            let mut idx = 0;
+            assert!(
+                feed.parse_trades_raw_borrowed(raw.as_bytes(), &mut |trade| {
+                    let r = &reference[idx];
+                    assert_eq!(
+                        trade,
+                        RawTradeFrame {
+                            symbol: &r.symbol,
+                            timestamp_us: r.timestamp_us,
+                            match_time_us: r.match_time_us,
+                            seq_id: r.seq_id,
+                            trade_id: r.trade_id,
+                            side: r.side,
+                            price: r.price,
+                            amount: r.amount,
+                        }
+                    );
+                    idx += 1;
+                })
+            );
+            assert_eq!(idx, reference.len());
+        }
+        let extra = next.replace(r#""px":"#, r#""extra":0,"px":"#);
+        let alternative = frame(&format!("{item},{extra}"));
+        assert!(!feed
+            .parse_trades_raw_borrowed(alternative.as_bytes(), &mut |_| panic!("partial batch")));
+        assert_eq!(
+            feed.parse_trade_frame(&serde_json::from_str(&alternative).unwrap())
+                .unwrap()
+                .len(),
+            2
+        );
+        for raw in [
+            frame(item).replace("trades", "books"),
+            frame(item) + "!",
+            frame(""),
+            "pong".into(),
+        ] {
+            assert!(
+                !feed.parse_trades_raw_borrowed(raw.as_bytes(), &mut |_| panic!("invalid frame"))
+            );
+        }
     }
 
     #[test]

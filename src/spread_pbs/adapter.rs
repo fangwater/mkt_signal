@@ -306,10 +306,10 @@ pub trait VenueAdapter {
     }
     /// Optional borrowed raw trade parser. The callback supports venues that
     /// batch multiple trades in one WebSocket frame without allocating a Vec.
-    fn parse_trades_raw_borrowed<'a>(
+    fn parse_trades_raw_borrowed(
         &self,
-        raw: &'a [u8],
-        emit: &mut dyn FnMut(RawTradeFrame<'a>),
+        raw: &[u8],
+        emit: &mut dyn FnMut(RawTradeFrame<'_>),
     ) -> bool {
         if let Some(trade) = self.parse_trade_raw_borrowed(raw) {
             emit(trade);

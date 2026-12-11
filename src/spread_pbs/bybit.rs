@@ -195,10 +195,10 @@ impl VenueAdapter for BybitAdapter {
         })
     }
 
-    fn parse_trades_raw_borrowed<'a>(
+    fn parse_trades_raw_borrowed(
         &self,
-        raw: &'a [u8],
-        emit: &mut dyn FnMut(RawTradeFrame<'a>),
+        raw: &[u8],
+        emit: &mut dyn FnMut(RawTradeFrame<'_>),
     ) -> bool {
         bybit_codec::parse_trades_raw_borrowed(raw, |trade| {
             emit(RawTradeFrame {
@@ -674,11 +674,12 @@ mod tests {
         }"#;
         let a = BybitAdapter::new(TradingVenue::BybitFutures);
         let mut trades = Vec::new();
-        assert!(a.parse_trades_raw_borrowed(raw, &mut |trade| trades.push(trade)));
+        assert!(a.parse_trades_raw_borrowed(raw, &mut |trade| trades
+            .push((trade.trade_id, trade.seq_id))));
         assert_eq!(trades.len(), 2);
-        assert_eq!(trades[0].trade_id, 9001);
-        assert_eq!(trades[1].trade_id, 9002);
-        assert_ne!(trades[0].seq_id, trades[1].seq_id);
+        assert_eq!(trades[0].0, 9001);
+        assert_eq!(trades[1].0, 9002);
+        assert_ne!(trades[0].1, trades[1].1);
     }
 
     #[test]

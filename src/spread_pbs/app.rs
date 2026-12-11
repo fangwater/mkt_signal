@@ -689,7 +689,8 @@ impl SpreadPbsApp {
             MarketDataProvider::Native if self.kline_only && venue == TradingVenue::OkexFutures => {
                 match env::var("SPREAD_PBS_OKX_KLINE_TRANSPORT").as_deref() {
                     Ok("json") => {
-                        Some(Box::new(super::okex::OkexPublicTrades) as Box<dyn VenueAdapter>)
+                        Some(Box::<super::okex::OkexPublicTrades>::default()
+                            as Box<dyn VenueAdapter>)
                     }
                     Err(env::VarError::NotPresent) | Ok("sbe") => create_adapter(venue).await?,
                     _ => bail!("SPREAD_PBS_OKX_KLINE_TRANSPORT must be json or sbe"),
