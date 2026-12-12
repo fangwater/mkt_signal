@@ -43,6 +43,7 @@ pub mod notification_client;
 pub mod open_order_rate_limiter;
 pub mod order_manager;
 pub mod order_queue_position_channel;
+pub(crate) mod paced_journal;
 pub mod params_load;
 pub mod persist_channel;
 pub mod price_table;

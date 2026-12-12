@@ -1,6 +1,7 @@
 pub(crate) mod cqg;
 mod paced;
 pub use cqg::run as run_cqg_batch;
+pub(crate) use paced::RELEASE_US as PACED_SLOT_US;
 
 use crate::pre_trade::log_throttle::log_order_rate_limit_summary;
 use crate::pre_trade::monitor_channel::MonitorChannel;
@@ -1107,6 +1108,7 @@ pub struct BatchExecStrategy {
     config: BatchExecConfig,
     pov_state: PovState,
     paced: paced::PacedState,
+    pool: paced::PoolState,
     config_transition_in_progress: bool,
     config_transition_pov_started_at_us: Option<i64>,
     source_updated_at_us: i64,
@@ -1175,6 +1177,7 @@ impl BatchExecStrategy {
             config: config.for_market(exec_venue.is_spot()),
             pov_state: PovState::default(),
             paced: Default::default(),
+            pool: Default::default(),
             config_transition_in_progress: false,
             config_transition_pov_started_at_us: None,
             source_updated_at_us: 0,
@@ -1446,7 +1449,8 @@ impl BatchExecStrategy {
     }
 
     pub fn has_execution_in_flight(&self) -> bool {
-        !self.child_orders.is_empty()
+        self.pool.active()
+            || !self.child_orders.is_empty()
             || !self.orphaned_child_orders.is_empty()
             || !self.batches.is_empty()
     }
@@ -2000,9 +2004,11 @@ impl BatchExecStrategy {
     }
 
     fn live_order_signed_qty(&self) -> f64 {
-        self.child_orders
+        let solo: f64 = self
+            .child_orders
             .values()
             .chain(self.orphaned_child_orders.values())
+            .filter(|meta| !meta.from_key.starts_with(persist_common::paced::PREFIX))
             .map(|meta| {
                 let remaining = (meta.order_base_qty - meta.accounted_fill_base_qty).max(0.0);
                 self.batches
@@ -2010,7 +2016,8 @@ impl BatchExecStrategy {
                     .map(|batch| signed_qty_from_side(batch.side, remaining))
                     .unwrap_or(0.0)
             })
-            .sum()
+            .sum();
+        solo + self.shared_live_qty()
     }
 
     fn committed_batch_signed_qty(&self) -> f64 {
@@ -2193,7 +2200,10 @@ impl BatchExecStrategy {
         if self.pending_target.is_none() {
             return;
         }
-        if !self.child_orders.is_empty() || !self.orphaned_child_orders.is_empty() {
+        if self.pool.active()
+            || !self.child_orders.is_empty()
+            || !self.orphaned_child_orders.is_empty()
+        {
             return;
         }
         if !MonitorChannel::instance().exec_position_snapshot_ready()
@@ -2858,6 +2868,11 @@ impl BatchExecStrategy {
                 }
             }
         }
+        if batch.from_key.starts_with(persist_common::paced::PREFIX)
+            && (plans.len() != 1 || !paced::fresh(&quote, now_ts))
+        {
+            return;
+        }
         if plans.is_empty() {
             if retry_post_only {
                 for level in batch.remaining_qty_by_level.keys() {
@@ -2979,6 +2994,9 @@ impl BatchExecStrategy {
                 .get(&batch_seq)
                 .map(|batch| batch.from_key.clone())
                 .unwrap_or_default();
+            if !self.prepare_pool(client_order_id, &from_key, &plan, limits.qty_step, quote_ts) {
+                break;
+            }
             let price_offset = plan.price_offset;
             MonitorChannel::instance()
                 .order_manager()
@@ -3021,6 +3039,7 @@ impl BatchExecStrategy {
                 },
             );
             if let Err(err) = self.send_order(client_order_id) {
+                self.finish_manifest(client_order_id);
                 self.child_orders.remove(&client_order_id);
                 let _ = MonitorChannel::instance()
                     .order_manager()
@@ -3154,6 +3173,9 @@ impl BatchExecStrategy {
     }
 
     fn request_cancel(&mut self, client_order_id: i64) {
+        if self.peer_cancel(client_order_id) {
+            return;
+        }
         if self
             .child_orders
             .get(&client_order_id)
@@ -3304,7 +3326,13 @@ impl BatchExecStrategy {
                 return;
             }
         }
-        let batch_ids: Vec<u64> = self.batches.keys().copied().collect();
+        let batch_ids: Vec<u64> = self
+            .batches
+            .iter()
+            .filter_map(|(&seq, b)| {
+                (!self.pool.active() || b.remaining_base_qty > QTY_EPS).then_some(seq)
+            })
+            .collect();
         for batch_seq in batch_ids {
             self.begin_cancel_batch(batch_seq, BatchPhase::CancellingForTarget);
         }
@@ -3317,6 +3345,22 @@ impl BatchExecStrategy {
         cumulative_venue_qty: f64,
         fill_price: f64,
     ) {
+        if self.pool.active() {
+            if let Some(meta) = self.child_orders.get(&client_order_id) {
+                let (total, level) = (meta.order_base_qty / meta.qty_multiplier, meta.level_index);
+                if self.shared_progress(client_order_id, cumulative_venue_qty, total, level) {
+                    if self.pool.invalid(client_order_id) {
+                        return;
+                    }
+                    if let Some(meta) = self.child_orders.get_mut(&client_order_id) {
+                        meta.accounted_fill_base_qty = meta
+                            .accounted_fill_base_qty
+                            .max(cumulative_venue_qty * meta.qty_multiplier);
+                    }
+                    return;
+                }
+            }
+        }
         let delta_venue_qty = (cumulative_venue_qty - previous_venue_qty).max(0.0);
         let delta_base_at_fill = MonitorChannel::instance()
             .qty_to_base_at_price(self.exec_venue, &self.symbol, delta_venue_qty, fill_price)
@@ -3414,6 +3458,7 @@ impl BatchExecStrategy {
         meta: ChildOrderMeta,
         cancel_siblings_on_unfilled_live: bool,
     ) {
+        self.finish_shared(client_order_id);
         let batch_seq = meta.batch_seq;
         let has_orphaned_sibling = self
             .orphaned_child_orders
@@ -3711,6 +3756,7 @@ impl HedgeOrderReconcileCommon for BatchExecStrategy {
         if let Some(batch) = self.batches.get_mut(&meta.batch_seq) {
             batch.child_order_ids.remove(&client_order_id);
         }
+        self.pool_orphan(client_order_id);
         self.orphaned_child_orders.insert(client_order_id, meta);
         true
     }
@@ -3881,6 +3927,20 @@ impl Strategy for BatchExecStrategy {
             .orphaned_child_orders
             .remove(&terminal.client_order_id)
             .expect("orphan metadata checked above");
+        if self.shared_progress(
+            terminal.client_order_id,
+            terminal.filled_base_qty,
+            terminal.order_base_qty,
+            meta.level_index,
+        ) {
+            if self.pool.invalid(terminal.client_order_id) {
+                self.orphaned_child_orders
+                    .insert(terminal.client_order_id, meta);
+                return false;
+            }
+            self.finish_child_order_meta(terminal.client_order_id, meta, true);
+            return true;
+        }
         let previous_accounted = meta.accounted_fill_base_qty;
         if self.exec_venue.is_inverse_futures() {
             let delta_notional =
@@ -4003,6 +4063,7 @@ impl Strategy for BatchExecStrategy {
             }
         }
         self.handle_order_query_watchdogs();
+        self.poll_peer_cancel();
         self.cancel_batches_when_target_no_longer_needs_them();
         if self.config.algorithm == ExecAlgorithm::PacedTwap {
             self.drain_paced_makers(now_ts);

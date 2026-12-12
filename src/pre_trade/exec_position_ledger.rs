@@ -127,6 +127,9 @@ pub fn cross_family_unexecuted_targets(
                 let strategy = manager.get(strategy_id)?;
                 let (family, symbol, target, position, ready) =
                     if let Some(exec) = strategy.as_any().downcast_ref::<BatchExecStrategy>() {
+                        if exec.paced_held() {
+                            return None;
+                        }
                         (
                             ExecFamily::BatchExec,
                             exec.exec_symbol(),
@@ -151,7 +154,10 @@ pub fn cross_family_unexecuted_targets(
                     strategy_id,
                     family,
                     symbol: symbol.to_string(),
-                    gap: target - position,
+                    gap: strategy
+                        .as_any()
+                        .downcast_ref::<BatchExecStrategy>()
+                        .map_or(target - position, |p| p.free_cross_gap(target - position)),
                 })
             })
             .collect::<Vec<_>>()
@@ -261,6 +267,8 @@ pub(crate) struct ExecPositionLedger {
     pub(super) positions: BTreeMap<String, BTreeMap<String, f64>>,
     #[serde(default)]
     pub(super) inverse_notionals: BTreeMap<String, BTreeMap<String, f64>>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(super) paced_fills: BTreeMap<i64, i64>,
 }
 
 pub(crate) use cn_futures_target::ledger::UNALLOCATED as CQG_UNALLOCATED;
@@ -383,6 +391,7 @@ impl ExecPositionLedger {
             version: POSITION_LEDGER_VERSION,
             updated_at_us: 0,
             positions: BTreeMap::new(),
+            paced_fills: BTreeMap::new(),
             inverse_notionals: BTreeMap::new(),
         }
     }
@@ -870,6 +879,7 @@ mod tests {
         let ledger = ExecPositionLedger {
             version: POSITION_LEDGER_VERSION,
             updated_at_us: 20,
+            paced_fills: BTreeMap::new(),
             inverse_notionals: BTreeMap::new(),
             positions: BTreeMap::from([
                 ("rbf_big".into(), BTreeMap::from([("SOLUSDT".into(), -7.0)])),
@@ -915,6 +925,7 @@ mod tests {
         let ledger = ExecPositionLedger {
             version: POSITION_LEDGER_VERSION,
             updated_at_us: 10,
+            paced_fills: BTreeMap::new(),
             inverse_notionals: BTreeMap::new(),
             positions: BTreeMap::from([
                 (

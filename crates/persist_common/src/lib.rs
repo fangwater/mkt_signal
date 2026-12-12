@@ -1,6 +1,7 @@
 pub mod cn_futures;
 pub mod native_codec;
 pub mod order_queue_position;
+pub mod paced;
 pub mod rapidx_execution;
 pub mod rapidx_fact;
 pub mod rapidx_role;

@@ -1108,10 +1108,10 @@ impl OrphanOrderTracker {
                 };
             let recorded = if should_record {
                 let strategy_mgr = MonitorChannel::instance().strategy_mgr();
-                let mut strategy_mgr = strategy_mgr.borrow_mut();
                 let normalized_symbol = normalize_symbol_for_internal(&symbol);
                 let recorded = if owner.source_role == OrphanStrategyRole::Exec {
-                    strategy_mgr.apply_exec_orphan_terminal(
+                    crate::strategy::StrategyManager::apply_exec_orphan_terminal(
+                        &strategy_mgr,
                         owner.source_strategy_id,
                         &ExecOrphanTerminal {
                             client_order_id,
@@ -1124,6 +1124,7 @@ impl OrphanOrderTracker {
                         },
                     )
                 } else {
+                    let mut strategy_mgr = strategy_mgr.borrow_mut();
                     match owner.source_kind {
                         OrphanSourceKind::Open => {
                             let unrecorded = MonitorChannel::instance()

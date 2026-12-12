@@ -272,3 +272,29 @@ fn stored_uniform_order_round_trips_the_cross_market_extension() {
     });
     assert_eq!(decode(&plain).unwrap().record.extension, None);
 }
+
+#[test]
+fn paced_execution_evidence_splits_one_lifecycle_update_into_factual_trade_shares() {
+    use crate::paced::{Leg, Partition};
+    let plan = Partition(vec![
+        Leg("batch_exec:a".into(), 1, 20, 0),
+        Leg("batch_exec:b".into(), 2, 10, 0),
+    ]);
+    let mut row = lifecycle(100., 3., Some(FillLiquidity::Unknown));
+    row.value.record.from_key = plan.fill_key(0, 30).unwrap();
+    row.value.record.refresh_lengths();
+    let a = execution("a", 100., 1.2, Some("MAKER"), false);
+    let b = execution("b", 102., 1.8, Some("TAKER"), true);
+    let output = normalize_new(&[row], &[b, a], &[], "123", "BINANCE").unwrap();
+    assert_eq!(output.len(), 2);
+    assert_eq!(output[0].record.from_key, plan.fill_key(0, 12).unwrap());
+    assert_eq!(output[1].record.from_key, plan.fill_key(12, 30).unwrap());
+    assert_eq!(output[0].record.fill_liquidity, FillLiquidity::Maker);
+    assert_eq!(output[1].record.fill_liquidity, FillLiquidity::Taker);
+    for part in output {
+        assert_eq!(
+            decode(&encode(&part).unwrap()).unwrap().record.from_key,
+            part.record.from_key
+        );
+    }
+}

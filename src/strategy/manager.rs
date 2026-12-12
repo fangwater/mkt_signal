@@ -889,6 +889,12 @@ impl StrategyManager {
         self.arb_open_strategy_index.get(&strategy_id)
     }
 
+    /// Only for state changes which preserve identity and symbol indexes. Never
+    /// publish, submit, cancel, or run callbacks while the registry is borrowed.
+    pub(crate) fn batch_mut(&mut self, id: i32) -> Option<&mut BatchExecStrategy> {
+        self.strategies.get_mut(&id)?.as_any_mut().downcast_mut()
+    }
+
     /// 获取只读引用（用于快照）
     pub fn get(&self, id: i32) -> Option<&dyn Strategy> {
         self.strategies.get(&id).map(|b| b.as_ref())
@@ -1450,13 +1456,17 @@ impl StrategyManager {
     }
 
     pub fn apply_exec_orphan_terminal(
-        &mut self,
+        registry: &std::cell::RefCell<Self>,
         source_strategy_id: i32,
         terminal: &ExecOrphanTerminal,
     ) -> bool {
-        self.strategies
-            .get_mut(&source_strategy_id)
-            .is_some_and(|strategy| strategy.apply_exec_orphan_terminal(terminal))
+        // The transport can settle peer reservations through this registry.
+        let source = registry.borrow_mut().take(source_strategy_id);
+        source.is_some_and(|mut strategy| {
+            let recorded = strategy.apply_exec_orphan_terminal(terminal);
+            registry.borrow_mut().insert(strategy);
+            recorded
+        })
     }
 
     pub fn arb_hedge_snapshots(&self, now_ts: i64) -> Vec<ArbHedgeSnapshot> {
@@ -1871,8 +1881,14 @@ mod tests {
             price: 100.0,
         };
 
-        assert!(manager.apply_exec_orphan_terminal(32, &terminal));
-        assert!(!manager.apply_exec_orphan_terminal(33, &terminal));
+        let registry = std::cell::RefCell::new(manager);
+        assert!(StrategyManager::apply_exec_orphan_terminal(
+            &registry, 32, &terminal
+        ));
+        assert!(!StrategyManager::apply_exec_orphan_terminal(
+            &registry, 33, &terminal
+        ));
+        let manager = registry.into_inner();
 
         let first = manager
             .strategies

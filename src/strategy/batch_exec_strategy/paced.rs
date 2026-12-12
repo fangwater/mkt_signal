@@ -1,10 +1,12 @@
 //! Fill-paced L1 execution. One integer-lot allowance per due timer.
 use super::*;
+mod pool;
+pub(super) use pool::PoolState;
 
 use crate::paced_cdf::{MAX_QUOTE_AGE_US, PERIOD_US as REVIEW_US};
 use crate::pre_trade::exec_paced_cdf;
 
-const RELEASE_US: i64 = 10_000_000;
+pub(crate) const RELEASE_US: i64 = 10_000_000;
 const MINUTE_US: i64 = 60_000_000;
 
 pub(super) const fn default_minutes() -> u32 {
@@ -73,10 +75,18 @@ impl Schedule {
         })
     }
 
+    fn grid_duration(&self) -> i64 {
+        let duration = self.end - self.start;
+        if self.slots == ceil_div(duration, RELEASE_US) {
+            self.slots * RELEASE_US
+        } else {
+            duration
+        }
+    }
     fn slot_time(&self, index: i64) -> i64 {
         let slot =
             (2 * i128::from(index) + 1) * i128::from(self.slots) / (2 * i128::from(self.count));
-        self.start + (slot * i128::from(self.end - self.start) / i128::from(self.slots)) as i64
+        self.start + (slot * i128::from(self.grid_duration()) / i128::from(self.slots)) as i64
     }
 
     fn grant(&mut self, now: i64) {
@@ -108,7 +118,7 @@ impl Schedule {
     /// Inverse of a time slot's floor-rounded start; called within [start, end).
     fn current_slot(&self, now: i64) -> i64 {
         let elapsed = i128::from(now - self.start);
-        (((elapsed + 1) * i128::from(self.slots) - 1) / i128::from(self.end - self.start)) as i64
+        (((elapsed + 1) * i128::from(self.slots) - 1) / i128::from(self.grid_duration())) as i64
     }
 
     /// Pool confirmed uncommitted quantity across the remaining time slots. The
@@ -215,7 +225,7 @@ impl PacedState {
     }
 }
 
-fn fresh(quote: &Quote, now: i64) -> bool {
+pub(super) fn fresh(quote: &Quote, now: i64) -> bool {
     quote.ts > 0
         && quote.ts <= now
         && now - quote.ts <= MAX_QUOTE_AGE_US
@@ -224,6 +234,20 @@ fn fresh(quote: &Quote, now: i64) -> bool {
         && quote.bid > 0.0
 }
 
+#[derive(Clone, Copy)]
+struct Offer {
+    side: Side,
+    lots: i64,
+    lot: f64,
+    minimum: i64,
+    maximum: i64,
+    taking: bool,
+    review: bool,
+    retry: Option<u64>,
+    top: f64,
+    opposite: f64,
+    limits: BatchOrderLimits,
+}
 impl BatchExecStrategy {
     pub(crate) fn paced_review_due(&self, venue: TradingVenue, now: i64) -> bool {
         self.exec_venue == venue
@@ -266,12 +290,15 @@ impl BatchExecStrategy {
         }
     }
 
-    pub(super) fn paced_tick(&mut self, now: i64, quote: Quote, target_qty: f64) {
+    fn paced_offer(&mut self, now: i64, quote: Quote, target_qty: f64) -> Option<Offer> {
+        if self.pool.blocked() {
+            return None;
+        }
         let Some(end) = self.paced_deadline() else {
-            return;
+            return None;
         };
         if !fresh(&quote, now) {
-            return;
+            return None;
         }
         let taking = now >= end;
         if (taking && !self.batches.is_empty())
@@ -280,10 +307,10 @@ impl BatchExecStrategy {
                 .values()
                 .any(|batch| batch.phase == BatchPhase::CancellingForTarget)
         {
-            return;
+            return None;
         }
         let Some(pos) = self.virtual_position_qty() else {
-            return;
+            return None;
         };
         let delta = target_qty - pos;
         let side = if delta > 0.0 { Side::Buy } else { Side::Sell };
@@ -299,17 +326,17 @@ impl BatchExecStrategy {
         };
         let price = if taking { opposite } else { top };
         let Ok(limits) = self.load_order_limits(price) else {
-            return;
+            return None;
         };
         let sizing = self.inverse_reference_price.unwrap_or(price);
         let lot = limits.qty_multiplier * limits.qty_step;
         if !lot.is_finite() || lot <= 0.0 {
-            return;
+            return None;
         }
         let limits =
             limits.with_notional_waiver(self.waives_min_notional(limits, side, delta.abs()));
         let Ok(min_qty) = minimum_executable_base_qty(sizing, limits) else {
-            return;
+            return None;
         };
         let minimum = (min_qty / lot).round().max(1.0) as i64;
         let maximum = floor_lots(cap_usdt(&self.symbol) / sizing, lot);
@@ -326,17 +353,28 @@ impl BatchExecStrategy {
                 if lots < minimum {
                     self.batches.remove(&seq);
                 } else {
-                    self.batches.get_mut(&seq).unwrap().remaining_base_qty = lots as f64 * lot;
-                    self.submit_batch(seq, now);
+                    return Some(Offer {
+                        side,
+                        lots,
+                        lot,
+                        minimum,
+                        maximum,
+                        taking,
+                        review: false,
+                        retry: Some(seq),
+                        top,
+                        opposite,
+                        limits,
+                    });
                 }
-                return;
+                return None;
             }
         }
         if remaining < minimum {
             if self.batches.is_empty() {
                 self.record_exchange_minimum();
             }
-            return;
+            return None;
         }
         let (lots, review) = if taking {
             (remaining.min(maximum), false)
@@ -349,7 +387,7 @@ impl BatchExecStrategy {
                 maximum,
                 self.last_position_fill_at_us,
             ) else {
-                return;
+                return None;
             };
             // Cancel-pending orders stay reserved; every terminal and actual fill is
             // reflected here before constructing one new L1 order for this time slot.
@@ -364,10 +402,47 @@ impl BatchExecStrategy {
                 review,
             )
         };
-        // A due release has priority over discretionary cancellations at the
-        // same clock when the account has only one request left.
-        if lots >= minimum && !self.order_rate_limited() {
-            self.send_paced_batch(now, side, lots as f64 * lot, taking);
+        Some(Offer {
+            side,
+            lots,
+            lot,
+            minimum,
+            maximum,
+            taking,
+            review,
+            retry: None,
+            top,
+            opposite,
+            limits,
+        })
+    }
+
+    pub(super) fn paced_tick(&mut self, now: i64, quote: Quote, target_qty: f64) {
+        let Some(offer) = self.paced_offer(now, quote, target_qty) else {
+            return;
+        };
+        let Offer {
+            side,
+            lots,
+            lot,
+            minimum,
+            taking,
+            review,
+            retry,
+            top,
+            opposite,
+            limits,
+            ..
+        } = offer;
+        let end = self.paced_deadline().unwrap_or(now);
+        // A due release still has priority over discretionary cancellation.
+        if lots >= minimum && !self.order_rate_limited() && !self.try_pool(now, quote, offer) {
+            if let Some(seq) = retry {
+                self.batches.get_mut(&seq).unwrap().remaining_base_qty = lots as f64 * lot;
+                self.submit_batch(seq, now);
+            } else {
+                self.send_paced_batch(now, side, lots as f64 * lot, taking, None);
+            }
         }
         if review && end - now >= REVIEW_US {
             // The shared publisher closes each bar after the slot boundary. A clock
@@ -451,7 +526,14 @@ impl BatchExecStrategy {
         floor_lots(batch.remaining_base_qty, lot).min(free.max(0))
     }
 
-    fn send_paced_batch(&mut self, now: i64, side: Side, quantity: f64, taking: bool) {
+    fn send_paced_batch(
+        &mut self,
+        now: i64,
+        side: Side,
+        quantity: f64,
+        taking: bool,
+        pooled_key: Option<Vec<u8>>,
+    ) -> u64 {
         let target = self
             .active_target
             .as_ref()
@@ -466,7 +548,7 @@ impl BatchExecStrategy {
             child_order_ids: BTreeSet::new(),
             remaining_qty_by_level: BTreeMap::new(),
             expires_at_us: 0,
-            from_key: target.from_key.clone(),
+            from_key: pooled_key.unwrap_or_else(|| target.from_key.clone()),
             saw_open_reject: false,
             stale_paused: false,
         };
@@ -486,6 +568,7 @@ impl BatchExecStrategy {
                     .last_maker_send = Some(now);
             }
         }
+        seq
     }
 
     fn paced_requote_candidates(
@@ -756,6 +839,19 @@ mod tests {
         assert!(p.maker_budget(end, end, 290, 1, 100, 0).is_none());
     }
 
+    #[test]
+    fn paced_jittered_parents_share_the_grid_without_sharing_a_deadline() {
+        let mut a = Schedule::new(10_000_000, 301_000_000, 300, 1, 100).unwrap();
+        let mut b = Schedule::new(10_000_000, 307_000_000, 600, 1, 100).unwrap();
+        for n in 0..30 {
+            let now = (n + 1) * RELEASE_US;
+            assert_eq!((a.slot_time(n), b.slot_time(n)), (now, now));
+            a.grant(now);
+            b.grant(now);
+            assert_eq!((a.allowance(), b.allowance()), ((n + 1) * 10, (n + 1) * 20));
+        }
+        assert_ne!(a.end, b.end);
+    }
     #[test]
     fn replay_btc_parent_731346_schedule_and_partial_deadline() {
         // Observed parent in the 100-share, 10s-release ledger: BTC moved 991 -> 998 lots.

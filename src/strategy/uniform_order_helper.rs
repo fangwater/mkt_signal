@@ -79,6 +79,21 @@ pub fn build_uniform_order_record(
     amount_update: f64,
     fill_liquidity: FillLiquidity,
 ) -> UnifiedOrderRecord {
+    let from_key = if from_key.starts_with(persist_common::paced::PREFIX) && amount_update > 0. {
+        let result = persist_common::paced::Partition::parse(&from_key).and_then(|plan| {
+            let end = plan.lots(order.cumulative_filled_quantity, order.quantity)?;
+            let count = plan.lots(amount_update, order.quantity)?;
+            plan.fill_key(end - count, end)
+        });
+        result.unwrap_or_else(|e| {
+            // Retain the physical fact, but with no invented allocation. Manager
+            // rejects a nonzero shared fill with an empty partition.
+            log::error!("invalid shared fill id={}: {e:#}", order.client_order_id);
+            from_key
+        })
+    } else {
+        from_key
+    };
     let mut record = UnifiedOrderRecord {
         symbol_len: 0,
         symbol: order.symbol.as_bytes().to_vec(),
@@ -318,6 +333,54 @@ mod tests {
     use mkt_parsers::account_event::{AccountEventSink, Parser};
     use mkt_parsers::msg::basic_account_msg::{split_basic_account_event, OkexOrderMsg};
     use order_common::TradingVenue;
+
+    #[test]
+    fn paced_uniform_physical_partial_and_cancel_preserve_per_event_lot_evidence() {
+        use order_common::{OrderType, Side};
+        use persist_common::paced::{Leg, Partition};
+        let plan = Partition(vec![
+            Leg("batch_exec:a".into(), 123, 20, 0),
+            Leg("batch_exec:b".into(), 125, 10, 0),
+        ]);
+        let mut order = Order::new(
+            TradingVenue::BinanceFutures,
+            77,
+            OrderType::Limit,
+            "ETHUSDT".into(),
+            Side::Buy,
+            0.30,
+            100.,
+            false,
+            1.,
+            None,
+            true,
+        );
+        for (prev, next, status, role) in [
+            (0, 12, OrderStatus::PartiallyFilled, FillLiquidity::Maker),
+            (12, 21, OrderStatus::Canceled, FillLiquidity::Taker),
+        ] {
+            order.cumulative_filled_quantity = next as f64 * 0.01;
+            let qty = (next - prev) as f64 * 0.01;
+            let record = build_uniform_order_record(
+                &order,
+                1,
+                2,
+                status,
+                1,
+                plan.key().unwrap(),
+                None,
+                100.,
+                0.,
+                qty,
+                role,
+            );
+            assert_eq!(record.from_key, plan.fill_key(prev, next).unwrap());
+            assert_eq!(record.from_key.len(), record.from_key_len as usize);
+            assert_eq!(record.amount_init, 0.30);
+            assert_eq!(record.amount_update, qty);
+            assert_eq!(record.fill_liquidity, role);
+        }
+    }
 
     #[test]
     fn signal_bbo_from_legs_preserves_slots_and_quantities() {

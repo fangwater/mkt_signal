@@ -120,6 +120,31 @@ pub fn normalize(
     portfolio: &str,
     exchange: &str,
 ) -> Result<Vec<StoredUniformOrder>> {
+    let mut result = normalize_physical(rows, executions, roles, portfolio, exchange)?;
+    let original = &rows[0].value.record;
+    if original.from_key.starts_with(crate::paced::PREFIX) {
+        // Normalization may replace an aggregate lifecycle delta with several
+        // exchange trades. Partition those facts, not the old aggregate.
+        let plan = crate::paced::Partition::parse(&original.from_key)?;
+        result.sort_by_key(|row| row.record.update_ts);
+        let mut before = 0;
+        for row in &mut result {
+            let after = before + plan.lots(row.record.amount_update, original.amount_init)?;
+            row.record.from_key = plan.fill_key(before, after)?;
+            row.record.refresh_lengths();
+            before = after;
+        }
+    }
+    Ok(result)
+}
+
+fn normalize_physical(
+    rows: &[Lifecycle],
+    executions: &[ExecutionRecord],
+    roles: &[ExecutionRoleRecord],
+    portfolio: &str,
+    exchange: &str,
+) -> Result<Vec<StoredUniformOrder>> {
     ensure!(
         !rows.is_empty()
             && rows.len() <= MAX_ORDER_ROWS
@@ -148,7 +173,10 @@ pub fn normalize(
         ensure!(
             order_key(&row.value) == key
                 && record.side == template.value.record.side
-                && record.from_key == template.value.record.from_key
+                && (record.from_key == template.value.record.from_key
+                    || (record.from_key.starts_with(crate::paced::PREFIX)
+                        && crate::paced::Partition::parse(&record.from_key)?
+                            == crate::paced::Partition::parse(&template.value.record.from_key)?))
                 && record.signal_ts == template.value.record.signal_ts,
             "conflicting lifecycle attribution"
         );

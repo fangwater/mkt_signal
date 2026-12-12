@@ -1,3 +1,5 @@
+mod cohort;
+use super::paced_journal::{Journal, PacedJournal};
 use crate::pre_trade::exec_algorithm_switch::{
     active_names_key, load_switches, switch_key, ExecAlgorithmSwitch, ExecFamily, ExecSwitchState,
 };
@@ -295,6 +297,10 @@ fn valid_reserve_target(target: BatchExecTarget) -> bool {
 }
 
 pub struct BatchExecConfigReloader {
+    journal: Journal,
+    cohorts: cohort::Cohorts,
+    paced_deferred: BTreeSet<String>,
+    paced_retry_at: Option<i64>,
     client: RedisClient,
     venue: TradingVenue,
     binance_account_mode: Option<BinanceAccountMode>,
@@ -474,6 +480,8 @@ struct PositionAllocationCandidate {
     missing_position: bool,
     has_virtual_position: bool,
     allocation_ready: bool,
+    paced: bool,
+    reserved: f64,
     execution_in_flight: bool,
     reconciliation_settled: bool,
     reconciliation_ready: bool,
@@ -818,6 +826,31 @@ fn plan_internal_cross_legs(group: &[PositionAllocationCandidate]) -> Vec<(i32, 
     legs
 }
 
+// Do not cross through live reservations. Keep the full proportional plan;
+// cancel just the overlapping hand(s), then recompute from actual fills.
+fn paced_cross_conflicts(
+    group: &[PositionAllocationCandidate],
+    legs: &[(i32, f64)],
+) -> Vec<(i32, f64)> {
+    // Even without a new matching leg, a reversal cannot overtake old
+    // opposite orders from a previous generation.
+    group
+        .iter()
+        .filter_map(|c| {
+            if !c.has_target || c.reserved.abs() <= POSITION_ALLOCATION_EPS {
+                return None;
+            }
+            let crossed = legs
+                .iter()
+                .find(|(id, _)| *id == c.strategy_id)
+                .map_or(0., |(_, q)| *q);
+            let after = c.target_qty - c.position_qty - crossed;
+            let excess = c.reserved.abs() - (after * c.reserved.signum()).max(0.);
+            (excess > POSITION_ALLOCATION_EPS).then_some((c.strategy_id, excess))
+        })
+        .collect()
+}
+
 fn select_requested_removals(
     removal_requests: &BTreeSet<String>,
     snapshot_names: &BTreeSet<String>,
@@ -867,6 +900,14 @@ impl BatchExecConfigReloader {
             venue,
             binance_account_mode,
         )?;
+        let journal = PacedJournal::open(&format!(
+            "{}:{}:{}:{}:{}",
+            venue.data_pub_slug(),
+            redis.host,
+            redis.port,
+            redis.db,
+            redis.prefix.as_deref().unwrap_or_default()
+        ))?;
         let mut client = RedisClient::connect(redis).await?;
         let loaded_leverage_init = client
             .get_json::<BatchExecLeverageInitState>(LEVERAGE_INIT_KEY)
@@ -887,6 +928,10 @@ impl BatchExecConfigReloader {
         );
         let leverage_confirmed_symbols = leverage_init.confirmed_on_startup();
         Ok(Self {
+            journal,
+            cohorts: cohort::Cohorts::from_env()?,
+            paced_deferred: BTreeSet::new(),
+            paced_retry_at: None,
             client,
             venue,
             binance_account_mode,
@@ -941,7 +986,7 @@ impl BatchExecConfigReloader {
         if self.position_ledger.is_some() {
             return Ok(());
         }
-        let ledger = self
+        let mut ledger = self
             .client
             .get_json::<BatchExecPositionLedger>(POSITION_LEDGER_KEY)
             .await
@@ -950,6 +995,15 @@ impl BatchExecConfigReloader {
         ledger.validate().with_context(|| {
             format!("invalid BatchExec position ledger key={POSITION_LEDGER_KEY}")
         })?;
+        self.journal.borrow().recover(self.venue, &mut ledger)?;
+        if !ledger.paced_fills.is_empty() {
+            self.client.set_json(POSITION_LEDGER_KEY, &ledger).await?;
+            self.journal.borrow_mut().retire(&ledger.paced_fills)?;
+            // A fresh process may reuse the transport's numeric order id.
+            // Remove old cursors only after terminal files were durably retired.
+            ledger.paced_fills.clear();
+            self.client.set_json(POSITION_LEDGER_KEY, &ledger).await?;
+        }
         self.preserves_bnb_reserve = ledger.has_bnb_reserve(self.venue);
         if self.preserves_bnb_reserve {
             ledger.validate_bnb_reserve_ownership(ExecFamily::BatchExec)?;
@@ -1558,6 +1612,8 @@ impl BatchExecConfigReloader {
                 missing_position: virtual_position.is_none() && persisted_position.is_none(),
                 has_virtual_position: virtual_position.is_some(),
                 allocation_ready: exec.position_allocation_ready(),
+                paced: exec.is_paced(),
+                reserved: exec.paced_reserved(),
                 execution_in_flight: exec.has_execution_in_flight(),
                 reconciliation_settled: exec.position_reconciliation_settled(now_ts),
                 reconciliation_ready: exec.position_reconciliation_ready(now_ts),
@@ -1572,12 +1628,13 @@ impl BatchExecConfigReloader {
     /// Crosses opposite unexecuted target gaps inside each symbol group. Every
     /// leg books a synthetic internal fill at the current mid so the sum of
     /// per-strategy ledger positions stays equal to the shared account
-    /// position. The next per-strategy clock cancels whatever outstanding
-    /// batches the shrunken gap no longer needs.
+    /// position. For paced groups reserve live (including cancel-pending)
+    /// lots until the exchange confirms they are no longer executable.
     fn net_opposite_unexecuted_targets(
         &self,
         strategy_mgr: &Rc<RefCell<StrategyManager>>,
         now_ts: i64,
+        deferred: &mut BTreeSet<String>,
     ) -> usize {
         let candidates = self.collect_position_candidates(strategy_mgr, now_ts);
         let mut groups = BTreeMap::<String, Vec<PositionAllocationCandidate>>::new();
@@ -1592,7 +1649,29 @@ impl BatchExecConfigReloader {
         let mut applied = 0usize;
         let mut last_publish_ts_us = 0i64;
         for (symbol, group) in groups {
+            if self.cohorts.waiting(&symbol) {
+                continue;
+            }
+            let paced = group.iter().any(|c| c.paced);
+            if paced && group.iter().any(|c| c.has_target && !c.allocation_ready) {
+                deferred.insert(symbol);
+                continue;
+            }
             let legs = plan_internal_cross_legs(&group);
+            let conflicts = paced_cross_conflicts(&group, &legs);
+            if !conflicts.is_empty() {
+                for (id, qty) in conflicts {
+                    let source = strategy_mgr.borrow_mut().take(id);
+                    if let Some(mut strategy) = source {
+                        if let Some(p) = strategy.as_any_mut().downcast_mut::<BatchExecStrategy>() {
+                            p.cancel_paced_reservations(qty);
+                        }
+                        strategy_mgr.borrow_mut().insert(strategy);
+                    }
+                }
+                deferred.insert(symbol);
+                continue;
+            }
             if legs.is_empty() {
                 continue;
             }
@@ -1607,18 +1686,28 @@ impl BatchExecConfigReloader {
                 .flatten();
             let Some(quote) = quote else {
                 warn!("BatchExec internal cross skipped: symbol={symbol} no quote");
-                Self::defer_internal_cross(strategy_mgr, &group);
+                if paced {
+                    deferred.insert(symbol);
+                } else {
+                    Self::defer_internal_cross(strategy_mgr, &group);
+                }
                 continue;
             };
             if !quote.is_valid()
                 || quote.ts <= 0
+                || quote.ts > now_ts
+                || quote.ask <= quote.bid
                 || now_ts.saturating_sub(quote.ts) > INTERNAL_CROSS_MAX_QUOTE_AGE_US
             {
                 warn!(
                     "BatchExec internal cross skipped: symbol={symbol} invalid_or_stale_quote bid={} ask={} quote_ts={}",
                     quote.bid, quote.ask, quote.ts
                 );
-                Self::defer_internal_cross(strategy_mgr, &group);
+                if paced {
+                    deferred.insert(symbol);
+                } else {
+                    Self::defer_internal_cross(strategy_mgr, &group);
+                }
                 continue;
             }
             let preflight = {
@@ -1635,7 +1724,11 @@ impl BatchExecConfigReloader {
             };
             if let Err(err) = preflight {
                 warn!("BatchExec internal cross deferred: symbol={symbol} err={err}");
-                Self::defer_internal_cross(strategy_mgr, &group);
+                if paced {
+                    deferred.insert(symbol);
+                } else {
+                    Self::defer_internal_cross(strategy_mgr, &group);
+                }
                 continue;
             }
             info!(
@@ -1816,7 +1909,11 @@ impl BatchExecConfigReloader {
             reserved
         };
         let mut reserved = reserved_positions();
-        let internal_cross_legs = self.net_opposite_unexecuted_targets(strategy_mgr, now_ts);
+        let internal_cross_legs = self.net_opposite_unexecuted_targets(
+            strategy_mgr,
+            get_timestamp_us(),
+            &mut BTreeSet::new(),
+        );
         if internal_cross_legs > 0 {
             info!("BatchExec internal cross applied: legs={internal_cross_legs}");
         }
@@ -1826,6 +1923,7 @@ impl BatchExecConfigReloader {
         let settling_symbols = self
             .new_target_settle_until_us
             .keys()
+            .chain(self.cohorts.waiting_symbols())
             .cloned()
             .collect::<BTreeSet<_>>();
         let mut candidates = self.collect_position_candidates(strategy_mgr, now_ts);
@@ -2039,9 +2137,15 @@ impl BatchExecConfigReloader {
         for strategy_name in &self.pending_ledger_removals {
             next_ledger.remove_strategy(strategy_name);
         }
+        let mut represented = BTreeSet::new();
         for candidate in &candidates {
-            if settling_symbols.contains(&candidate.symbol) || candidate.missing_position {
+            if (settling_symbols.contains(&candidate.symbol) && !candidate.paced)
+                || candidate.missing_position
+            {
                 continue;
+            }
+            if candidate.has_virtual_position {
+                represented.insert((candidate.strategy_name.as_str(), candidate.symbol.as_str()));
             }
             next_ledger.set_for_venue(
                 self.venue,
@@ -2050,6 +2154,10 @@ impl BatchExecConfigReloader {
                 candidate.position_qty,
             )?;
         }
+        next_ledger.paced_fills = self
+            .journal
+            .borrow()
+            .checkpoint_for(&represented, &next_ledger.paced_fills);
         for plan in &plans {
             next_ledger.set_for_venue(
                 self.venue,
@@ -2070,6 +2178,7 @@ impl BatchExecConfigReloader {
         // A changed allocation is durable before any suspended strategy can submit again.
         let positions_changed = self.position_ledger.as_ref().is_none_or(|current| {
             current.positions != next_ledger.positions
+                || current.paced_fills != next_ledger.paced_fills
                 || current.inverse_notionals != next_ledger.inverse_notionals
         });
         if positions_changed {
@@ -2094,6 +2203,9 @@ impl BatchExecConfigReloader {
             }
             self.position_ledger = Some(next_ledger);
         }
+        if let Some(saved) = &self.position_ledger {
+            self.journal.borrow_mut().retire(&saved.paced_fills)?;
+        }
 
         self.pending_ledger_removals.clear();
 
@@ -2101,13 +2213,48 @@ impl BatchExecConfigReloader {
         // Strategies whose allocation was just applied become cross-eligible in
         // this same pass, so a freshly activated opposite target still nets
         // before its first batch can submit.
-        let post_apply_cross_legs = self.net_opposite_unexecuted_targets(strategy_mgr, now_ts);
+        let mut deferred = BTreeSet::new();
+        let post_apply_cross_legs =
+            self.net_opposite_unexecuted_targets(strategy_mgr, get_timestamp_us(), &mut deferred);
+        self.paced_deferred = deferred;
         if post_apply_cross_legs > 0 {
+            // A newly allocated owner can join a pooled child on the next clock.
+            // Anchor the just-crossed positions and all lot cursors atomically first.
+            if candidates.iter().any(|c| c.paced) {
+                self.checkpoint_paced(strategy_mgr).await?;
+            }
             info!(
                 "BatchExec internal cross applied after allocation: legs={post_apply_cross_legs}"
             );
         }
         Ok(applied)
+    }
+
+    async fn checkpoint_paced(
+        &mut self,
+        strategy_mgr: &Rc<RefCell<StrategyManager>>,
+    ) -> Result<()> {
+        let current = self.collect_position_candidates(strategy_mgr, get_timestamp_us());
+        let mut ledger = self
+            .position_ledger
+            .clone()
+            .context("missing paced allocation anchor")?;
+        let mut represented = BTreeSet::new();
+        for c in current.iter().filter(|c| c.has_virtual_position) {
+            ledger.set_for_venue(self.venue, &c.strategy_name, &c.symbol, c.position_qty)?;
+            represented.insert((c.strategy_name.as_str(), c.symbol.as_str()));
+        }
+        ledger.paced_fills = self
+            .journal
+            .borrow()
+            .checkpoint_for(&represented, &ledger.paced_fills);
+        ledger.updated_at_us = get_timestamp_us();
+        self.client.set_json(POSITION_LEDGER_KEY, &ledger).await?;
+        self.position_ledger = Some(ledger);
+        if let Some(saved) = &self.position_ledger {
+            self.journal.borrow_mut().retire(&saved.paced_fills)?;
+        }
+        Ok(())
     }
 
     async fn advance_requested_switches(
@@ -2534,6 +2681,8 @@ impl BatchExecConfigReloader {
             }
         }
 
+        self.cohorts
+            .refresh(&loaded, &self.snapshots, get_timestamp_us());
         for LoadedConfig {
             name: strategy_name,
             key,
@@ -2572,6 +2721,11 @@ impl BatchExecConfigReloader {
                     .unwrap_or(BatchExecTarget::ZERO);
                 let old_target = previous_targets.get(&symbol).copied();
                 if old_target.is_none()
+                    && symbol_overrides
+                        .get(&symbol)
+                        .and_then(|o| o.algorithm)
+                        .unwrap_or(payload.config.algorithm)
+                        != ExecAlgorithm::PacedTwap
                     && target.qty.abs() > POSITION_ALLOCATION_EPS
                     && self
                         .position_ledger
@@ -2618,7 +2772,13 @@ impl BatchExecConfigReloader {
                         exec.set_source_updated_at_us(payload.updated_at_us.unwrap_or(0));
                         // A leverage-blocked target may be in the old Redis snapshot but
                         // never have reached the strategy before its subscription went down.
-                        if target_changed
+                        // An omitted symbol's implicit zero is not a new
+                        // generation on every settlement/notification reload.
+                        let same_implicit_zero = exec.is_paced()
+                            && old_target.is_none()
+                            && target == BatchExecTarget::ZERO
+                            && exec.current_target() == Some(target);
+                        if (target_changed && !same_implicit_zero)
                             || (previously_deferred.contains(&strategy_name)
                                 && exec.current_target() != Some(target))
                         {
@@ -2663,6 +2823,7 @@ impl BatchExecConfigReloader {
             self.snapshots.insert(strategy_name, payload);
         }
 
+        self.paced_gates(strategy_mgr, true);
         self.switching_out_symbols = self.requested_switch_symbols(strategy_mgr, &switches);
 
         let mut ledger_exemptions = removal_requests.clone();
@@ -2694,6 +2855,15 @@ impl BatchExecConfigReloader {
                 .exec_position_snapshot_ready_for_venue(self.venue)
                 && Self::all_batch_exec_reconciliation_settled(strategy_mgr, self.venue, now_ts)
             {
+                // Removal transfers the residual to the system owner. Never
+                // discard a frozen leg before its terminal cursor is durable.
+                if self.journal.borrow().pending() {
+                    self.checkpoint_paced(strategy_mgr).await?;
+                    anyhow::ensure!(
+                        !self.journal.borrow().pending(),
+                        "unsettled paced ownership blocks strategy removal"
+                    );
+                }
                 let close_symbols = self.pending_removal_symbols(strategy_mgr);
                 // Materialize the receiving owner before retiring the old ledger owner.
                 applied += self.ensure_position_close_strategies(strategy_mgr, &close_symbols);
@@ -2724,6 +2894,7 @@ impl BatchExecConfigReloader {
         applied += self
             .reconcile_position_allocations(strategy_mgr, &switches, bnb_reserve_has_target)
             .await?;
+        self.paced_gates(strategy_mgr, false);
         applied += self
             .advance_requested_switches(strategy_mgr, &switches)
             .await?;
@@ -2743,16 +2914,17 @@ impl BatchExecConfigReloader {
             crate::pre_trade::batch_exec_reload_notify::BatchExecReloadNotify::try_open();
         tokio::task::spawn_local(async move {
             let mut timer = tokio::time::interval(interval);
+            let terminal = self.journal.borrow().terminal.clone();
             timer.tick().await;
             loop {
                 if self
-                    .new_target_settle_until_us
-                    .values()
-                    .any(|until| get_timestamp_us() >= *until)
+                    .next_settlement()
+                    .is_some_and(|until| get_timestamp_us() >= until)
                 {
                     let _guard = position_lock.lock().await;
                     if let Err(err) = self.reload(&strategy_mgr).await {
                         warn!("BatchExec Redis reload failed after target settlement: {err:#}");
+                        drop(_guard);
                         tokio::time::sleep(Duration::from_secs(1)).await;
                     } else {
                         crate::pre_trade::exec_position_ledger::cross_family_unexecuted_targets(
@@ -2791,13 +2963,15 @@ impl BatchExecConfigReloader {
                                 );
                             }
                         }
+                        _ = terminal.notified(), if !self.paced_deferred.is_empty()=> {self.paced_retry_at=Some(0);}
                         _ = tokio::time::sleep(Duration::from_millis(25)) => {}
                     }
                 } else {
-                    if let Some(until) = self.new_target_settle_until_us.values().min() {
+                    if let Some(until) = self.next_settlement() {
                         let wait_us = until.saturating_sub(get_timestamp_us()).max(1) as u64;
                         tokio::select! {
                             _ = timer.tick() => {}
+                            _ = terminal.notified(), if !self.paced_deferred.is_empty()=> {}
                             _ = tokio::time::sleep(Duration::from_micros(wait_us)) => {}
                         }
                     } else {
@@ -2947,6 +3121,8 @@ mod tests {
             missing_position,
             has_virtual_position: !missing_position,
             allocation_ready: !missing_position,
+            paced: false,
+            reserved: 0.,
             execution_in_flight: false,
             reconciliation_settled: true,
             reconciliation_ready: !missing_position,
@@ -3582,6 +3758,24 @@ mod tests {
         let mut state = BatchExecLeverageInitState::empty();
         state.symbols.insert("btc-usdt".to_string());
         assert!(state.validate().is_err());
+    }
+
+    #[test]
+    fn paced_cross_waits_only_for_overlapping_reservations_and_replans_late_fills() {
+        let mut buyers = allocation_candidate(1, "a", 10., 0., false);
+        buyers.paced = true;
+        buyers.reserved = 7.;
+        let mut group = vec![buyers, allocation_candidate(2, "b", -5., 0., false)];
+        let legs = plan_internal_cross_legs(&group);
+        assert_eq!(paced_cross_conflicts(&group, &legs), vec![(1, 2.)]);
+        group[0].position_qty = 6.;
+        group[0].reserved = 0.;
+        let legs = plan_internal_cross_legs(&group);
+        assert!(paced_cross_conflicts(&group, &legs).is_empty());
+        assert_eq!(legs, [(1, 4.), (2, -4.)]);
+        group[0].position_qty = 0.;
+        group[0].reserved = 5.;
+        assert!(paced_cross_conflicts(&group, &plan_internal_cross_legs(&group)).is_empty());
     }
 
     #[test]
