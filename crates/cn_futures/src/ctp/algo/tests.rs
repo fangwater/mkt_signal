@@ -24,6 +24,8 @@ fn step(delta: i64, live: &[LiveOrder], now_us: u64) -> Step<'_> {
         tradable: delta.abs(),
         bid_ticks: 100,
         ask_ticks: 101,
+        cross_buy_ticks: 101,
+        cross_sell_ticks: 100,
         live,
         now_us,
     }
@@ -228,5 +230,51 @@ fn venue_rejections_back_off_exponentially_until_a_fill_or_new_target() {
     assert_eq!(
         algo.step(&step(1, &[], now), &mut out),
         "order_action_emitted"
+    );
+}
+
+#[test]
+fn crossing_orders_use_the_step_crossing_prices_and_makers_stay_at_the_near_touch() {
+    let mut crossing = step(2, &[], 10);
+    crossing.cross_buy_ticks = 104;
+    crossing.cross_sell_ticks = 97;
+    let mut out = Commands::new();
+    let mut taker = Algo::new(&AlgoConfig::default(), 1_000_000);
+    taker.step(&crossing, &mut out);
+    assert_eq!(
+        out[0],
+        Command::Place {
+            side: Side::Buy,
+            lots: 2,
+            price_ticks: 104,
+            time_in_force: TimeInForce::Fak
+        }
+    );
+    out.clear();
+    let mut selling = step(-2, &[], 10);
+    selling.cross_buy_ticks = 104;
+    selling.cross_sell_ticks = 97;
+    Algo::new(&AlgoConfig::default(), 1_000_000).step(&selling, &mut out);
+    assert_eq!(
+        out[0],
+        Command::Place {
+            side: Side::Sell,
+            lots: 2,
+            price_ticks: 97,
+            time_in_force: TimeInForce::Fak
+        }
+    );
+    out.clear();
+    // The chase maker joins the near touch; only its timeout crossing moves.
+    let mut maker = chase();
+    maker.step(&crossing, &mut out);
+    assert_eq!(
+        out[0],
+        Command::Place {
+            side: Side::Buy,
+            lots: 2,
+            price_ticks: 100,
+            time_in_force: TimeInForce::Day
+        }
     );
 }

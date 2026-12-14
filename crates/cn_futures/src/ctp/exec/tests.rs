@@ -12,6 +12,7 @@ fn config() -> Config {
         retry_interval_ms: 500,
         algorithm: ExecutionAlgorithm::Ctaker,
         chase: Default::default(),
+        params_redis: None,
     });
     c
 }
@@ -869,4 +870,32 @@ fn a_holding_that_appears_after_admission_joins_at_the_next_refresh() {
         (close.side, close.offset, close.lots),
         (Side::Sell, Offset::Close, 1)
     );
+}
+
+#[test]
+fn hot_loaded_cross_ticks_move_fak_limits_and_stop_at_the_daily_price_limits() {
+    let c = core(0, 0);
+    let crossing = |cross_ticks: &str, qty: i32| {
+        let fields = [("cross_ticks".to_string(), cross_ticks.to_string())].into();
+        super::super::exec_params::apply(&fields).unwrap();
+        let mut s = strategy(&c, qty);
+        let (i, _) = request(decide(&mut s, &c, tick(NOW), NOW).remove(0));
+        (i.side, i.price_ticks, i.price_type, i.time_in_force)
+    };
+    // Touch 100 / 101, daily limits 10 / 200, tick 1.
+    assert_eq!(
+        crossing("0", 3),
+        (Side::Buy, 101, PriceType::Limit, TimeInForce::Fak)
+    );
+    assert_eq!(
+        crossing("3", 3),
+        (Side::Buy, 104, PriceType::Limit, TimeInForce::Fak)
+    );
+    assert_eq!(
+        crossing("3", -3),
+        (Side::Sell, 97, PriceType::Limit, TimeInForce::Fak)
+    );
+    assert_eq!(crossing("1000", 3).1, 200);
+    assert_eq!(crossing("1000", -3).1, 10);
+    crossing("0", 3);
 }
