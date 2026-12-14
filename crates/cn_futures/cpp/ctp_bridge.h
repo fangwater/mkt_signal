@@ -21,6 +21,7 @@ struct NfHotEvent {
     int32_t hedge;
     int32_t time_condition;
     int32_t volume_condition;
+    int32_t comb_position; // InvestorPosition only, before aligned price.
     double price;
     char symbol[81];
     char exchange[9];

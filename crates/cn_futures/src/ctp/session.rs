@@ -4,7 +4,7 @@ use super::*;
 use crate::config::Config;
 use crate::restart::ColdRestartRequired;
 use anyhow::{ensure, Context, Result};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::{Duration, Instant};
 
 /// A full catalogue pass returns ~29k rows and re-queries every known rate.
@@ -19,6 +19,73 @@ const CTP_QUERY_NOT_READY: i32 = 90;
 pub(crate) const RULE_REFRESH_INTERVAL: Duration = Duration::from_secs(30 * 60);
 /// Background position query for display-only by-trade valuation.
 pub(crate) const COST_POLL_INTERVAL: Duration = Duration::from_secs(5);
+
+/// DCE reports SPC margin combinations alongside the outright holdings.
+/// Balance each side against the legs' CombPosition within this query only.
+#[derive(Default)]
+struct DceCombinations {
+    balance: HashMap<(Symbol, Side), i64>,
+    spreads: HashSet<(Symbol, Side)>,
+}
+
+impl DceCombinations {
+    fn record_position(
+        &mut self,
+        symbol: Symbol,
+        side: Side,
+        lots: i32,
+        combined: i32,
+    ) -> Result<bool> {
+        ensure!(
+            (0..=lots).contains(&combined),
+            "invalid DCE CombPosition for {symbol}"
+        );
+        let Some(pair) = symbol.strip_prefix("SPC ") else {
+            ensure!(
+                is_future_symbol(Venue::Dce, &symbol),
+                "invalid DCE position {symbol}"
+            );
+            if combined > 0 {
+                *self.balance.entry((symbol, side)).or_default() += i64::from(combined);
+            }
+            return Ok(false);
+        };
+        let (first, second) = pair.split_once('&').context("missing DCE SPC leg")?;
+        ensure!(
+            combined == 0
+                && is_future_symbol(Venue::Dce, first)
+                && is_future_symbol(Venue::Dce, second)
+                && first.trim_end_matches(char::is_numeric)
+                    != second.trim_end_matches(char::is_numeric),
+            "invalid DCE SPC position {symbol}"
+        );
+        ensure!(
+            self.spreads.len() < 20_000,
+            "DCE SPC query capacity exceeded"
+        );
+        ensure!(
+            self.spreads.insert((symbol, side)),
+            "duplicate DCE SPC position {symbol}"
+        );
+        for (leg, direction) in [(first, side), (second, side.opposite())] {
+            *self
+                .balance
+                .entry((Symbol::new(leg)?, direction))
+                .or_default() -= i64::from(lots);
+        }
+        Ok(true)
+    }
+
+    fn validate(&self) -> Result<()> {
+        for ((symbol, side), delta) in &self.balance {
+            ensure!(
+                *delta == 0,
+                "DCE SPC leg mismatch {symbol} {side:?}: CombPosition minus paired lots {delta}"
+            );
+        }
+        Ok(())
+    }
+}
 
 pub struct Session {
     config: Config,
@@ -43,6 +110,7 @@ pub struct Session {
     orders: Vec<OrderUpdate>,
     trades: Vec<Fill>,
     positions: HashMap<(Venue, Symbol, Side, i32), PositionSnapshot>,
+    combinations: DceCombinations,
     revision: u64,
     pass_revision: u64,
     previous: Option<(String, f64)>,
@@ -88,6 +156,7 @@ impl Session {
             orders: Vec::new(),
             trades: Vec::new(),
             positions: HashMap::new(),
+            combinations: DceCombinations::default(),
             revision: 0,
             pass_revision: 0,
             previous: None,
@@ -245,6 +314,10 @@ impl Session {
                 if kind == ACCOUNT {
                     self.pass_revision = self.revision;
                 }
+                if kind == POSITION {
+                    self.combinations.balance.clear();
+                    self.combinations.spreads.clear();
+                }
                 self.waiting = Some((kind, id, now));
             }
             -2 | -3 => {} // Documented CTP in-flight/rate-limit rejection; retry with the configured spacing.
@@ -308,22 +381,68 @@ impl Session {
         self.trades.clear();
         self.positions.clear();
     }
-    /// Sums one background position row into its venue/symbol/side.
-    fn cost_row(&mut self, e: &super::ingress::EventRef<'_>) -> Result<()> {
+    fn position_response(&mut self, e: &super::ingress::EventRef<'_>) -> Result<()> {
+        self.position_row(e)?;
+        if e.last != 0 {
+            self.combinations.validate()?;
+        }
+        Ok(())
+    }
+
+    fn position_row(&mut self, e: &super::ingress::EventRef<'_>) -> Result<()> {
         if e.present == 0 || e.volume == 0 || !self.owns(e)? {
             return Ok(());
         }
-        ensure!(e.volume > 0, "invalid CTP position volume");
         ensure!(
             e.hedge == i32::from(b'1'),
-            "non-speculative position has no separate valuation"
+            "non-speculative native position requires a separate hedge ledger"
         );
         let control = e.control()?;
+        ensure!(
+            (0..=e.volume).contains(&control.today),
+            "invalid CTP position row"
+        );
         let side = match control.position_direction {
             50 => Side::Buy,
             51 => Side::Sell,
             _ => anyhow::bail!("unsupported CTP position direction"),
         };
+        let venue = Venue::parse(text_ref(&e.exchange)?)?;
+        let symbol: Symbol = text(&e.symbol)?;
+        if venue == Venue::Dce
+            && self
+                .combinations
+                .record_position(symbol, side, e.volume, e.comb_position)?
+        {
+            // A summary can be the last response. The caller still finishes the query.
+            return Ok(());
+        }
+        if !self.maintenance {
+            // YdPosition is opening inventory, not remaining yesterday lots.
+            let today = if venue.separate_close_dates() {
+                match control.position_date {
+                    49 => e.volume,
+                    50 => 0,
+                    _ => anyhow::bail!("invalid SHFE/INE position date"),
+                }
+            } else {
+                control.today
+            };
+            let row = PositionSnapshot {
+                venue,
+                symbol,
+                side,
+                today,
+                yesterday: e.volume - today,
+            };
+            ensure!(
+                self.positions
+                    .insert((venue, symbol, side, control.position_date), row)
+                    .is_none(),
+                "duplicate position-date row; investment-unit split is not supported"
+            );
+            return Ok(());
+        }
         let [open_cost, position_cost, position_profit] = control.position_values;
         ensure!(
             [open_cost, position_cost, position_profit]
@@ -331,8 +450,6 @@ impl Session {
                 .all(|value| value.is_finite()),
             "nonfinite CTP position cost"
         );
-        let venue = Venue::parse(text_ref(&e.exchange)?)?;
-        let symbol: Symbol = text(&e.symbol)?;
         let row =
             self.cost_rows
                 .entry((venue, symbol, side))
@@ -680,57 +797,14 @@ impl Session {
                 );
             }
             POSITION if self.maintenance => {
-                if let Err(error) = self.cost_row(&e) {
+                if let Err(error) = self.position_response(&e) {
                     if self.cost_rows_valid {
                         log::warn!("CTP position cost row unavailable: {error:#}");
                     }
                     self.cost_rows_valid = false;
                 }
             }
-            POSITION if e.present != 0 && self.owns(&e)? && e.volume != 0 => {
-                ensure!(
-                    e.hedge == i32::from(b'1'),
-                    "non-speculative native position requires a separate hedge ledger"
-                );
-                ensure!(
-                    e.volume >= 0 && e.control()?.today >= 0 && e.control()?.today <= e.volume,
-                    "invalid CTP position row"
-                );
-                let side = match e.control()?.position_direction {
-                    50 => Side::Buy,
-                    51 => Side::Sell,
-                    _ => anyhow::bail!("unsupported CTP position direction"),
-                };
-                let symbol: Symbol = text(&e.symbol)?;
-                // YdPosition is the opening historical inventory, not necessarily today's remaining yesterday position.
-                let venue = Venue::parse(text_ref(&e.exchange)?)?;
-                let today = if venue.separate_close_dates() {
-                    ensure!(
-                        matches!(e.control()?.position_date, 49 | 50),
-                        "invalid SHFE/INE position date"
-                    );
-                    if e.control()?.position_date == 49 {
-                        e.volume
-                    } else {
-                        0
-                    }
-                } else {
-                    e.control()?.today
-                };
-                let row = PositionSnapshot {
-                    venue,
-                    symbol,
-                    side,
-                    today,
-                    yesterday: e.volume - today,
-                };
-                ensure!(
-                    self.positions
-                        .insert((venue, symbol, side, e.control()?.position_date), row)
-                        .is_none(),
-                    "duplicate position-date row; investment-unit split is not supported"
-                );
-            }
+            POSITION => self.position_response(&e)?,
             _ => {}
         }
         ensure!(

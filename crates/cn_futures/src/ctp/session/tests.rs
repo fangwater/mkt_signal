@@ -648,3 +648,150 @@ fn failed_or_undecodable_position_query_keeps_session_and_previous_costs() {
     );
     assert_eq!(s.request_due(now + Duration::from_secs(1)).unwrap(), None);
 }
+
+fn dce_position(id: i32, symbol: &str, direction: u8, combined: i32) -> RawEvent {
+    let mut e = response(POSITION, id);
+    e.symbol.fill(0);
+    e.exchange.fill(0);
+    set(&mut e.symbol, symbol);
+    set(&mut e.exchange, "DCE");
+    e.position_direction = direction.into();
+    e.volume = 1;
+    e.today = 0;
+    e.comb_position = combined;
+    e.last = 0;
+    e
+}
+
+#[test]
+fn dce_spc_bootstrap_counts_only_outrights_in_both_passes() {
+    let (mut s, mut now) = begin();
+    let mut passes = 0;
+    for id in 1..=20 {
+        let (kind, e) = dispatch(&mut s, &mut now, id);
+        if kind != POSITION {
+            s.on_raw_event(&e, now).unwrap();
+            continue;
+        }
+        passes += 1;
+        let mut rows = [
+            dce_position(id, "SPC j2701&jm2701", b'2', 0),
+            dce_position(id, "jm2701", b'3', 1),
+            dce_position(id, "j2701", b'2', 1),
+        ];
+        // An outright can also have unpaired lots.
+        rows[2].volume = 2;
+        rows[2].today = 1;
+        if passes == 2 {
+            rows.reverse();
+        }
+        rows[2].last = 1;
+        for row in &rows {
+            if let Some(image) = s.on_raw_event(row, now).unwrap() {
+                assert_eq!(passes, 2);
+                crate::model::validate_snapshot(&image, &scope()).unwrap();
+                let legs: Vec<_> = image
+                    .positions
+                    .iter()
+                    .map(|p| (p.symbol.as_str(), p.side, p.today, p.yesterday))
+                    .collect();
+                assert_eq!(
+                    legs,
+                    [("j2701", Side::Buy, 1, 1), ("jm2701", Side::Sell, 0, 1)]
+                );
+                return;
+            }
+        }
+    }
+    panic!("DCE snapshot did not converge");
+}
+
+#[test]
+fn dce_spc_requires_both_legs_and_matching_combined_lots() {
+    for bad in [
+        "SPC j2701",
+        "SPC j2701&j2705",
+        "SPC j2701&jm2713",
+        "SPC j2701&jm2701&v2701",
+        "SP j2701&j2705",
+    ] {
+        assert!(DceCombinations::default()
+            .record_position(Symbol::new(bad).unwrap(), Side::Buy, 1, 0)
+            .is_err());
+    }
+    let mut c = DceCombinations::default();
+    let spread = Symbol::new("SPC j2701&jm2701").unwrap();
+    assert!(c.record_position(spread, Side::Sell, 1, 0).unwrap());
+    assert!(c.record_position(spread, Side::Sell, 1, 0).is_err());
+    let j = Symbol::new("j2701").unwrap();
+    let jm = Symbol::new("jm2701").unwrap();
+    assert!(c.record_position(j, Side::Sell, 1, 2).is_err());
+    c.record_position(j, Side::Sell, 1, 1).unwrap();
+    assert!(c.validate().is_err());
+    c.record_position(jm, Side::Buy, 1, 1).unwrap();
+    c.validate().unwrap();
+    c.record_position(Symbol::new("SPC j2701&jm2705").unwrap(), Side::Sell, 1, 0)
+        .unwrap();
+    c.record_position(Symbol::new("jm2705").unwrap(), Side::Buy, 1, 1)
+        .unwrap();
+    assert!(c.validate().is_err(), "one j lot cannot back two spreads");
+}
+
+#[test]
+fn dce_spc_wrong_direction_blocks_bootstrap_even_with_empty_last_response() {
+    let (mut s, mut now) = begin();
+    for id in 1..=20 {
+        let (kind, mut e) = dispatch(&mut s, &mut now, id);
+        if kind != POSITION {
+            s.on_raw_event(&e, now).unwrap();
+            continue;
+        }
+        for row in [
+            dce_position(id, "SPC j2701&jm2701", b'2', 0),
+            dce_position(id, "j2701", b'2', 1),
+            dce_position(id, "jm2701", b'2', 1),
+        ] {
+            s.on_raw_event(&row, now).unwrap();
+        }
+        e.present = 0;
+        assert!(s
+            .on_raw_event(&e, now)
+            .unwrap_err()
+            .to_string()
+            .contains("DCE SPC leg mismatch"));
+        assert!(!s.ready());
+        return;
+    }
+    panic!("missing position query");
+}
+
+#[test]
+fn dce_spc_valuation_keeps_only_leg_costs_and_rejects_partial_refresh() {
+    let (mut s, mut now) = ready_session();
+    for id in [600, 602] {
+        now += COST_POLL_INTERVAL + Duration::from_secs(1);
+        let (kind, e) = dispatch(&mut s, &mut now, id);
+        assert_eq!(kind, ACCOUNT);
+        s.on_raw_event(&e, now).unwrap();
+        let (kind, _) = dispatch(&mut s, &mut now, id + 1);
+        assert_eq!(kind, POSITION);
+        let mut first = dce_position(id + 1, "j2701", b'2', 1);
+        first.position_values = [219450.0, 217050.0, -2400.0];
+        s.on_raw_event(&first, now).unwrap();
+        if id == 600 {
+            let mut second = dce_position(id + 1, "jm2701", b'3', 1);
+            second.position_values = [91770.0, 89280.0, 2490.0];
+            s.on_raw_event(&second, now).unwrap();
+        }
+        let mut summary = dce_position(id + 1, "SPC j2701&jm2701", b'2', 0);
+        summary.last = 1;
+        summary.position_values = [f64::NAN; 3];
+        s.on_raw_event(&summary, now).unwrap();
+        let costs = s.position_costs().unwrap();
+        costs.validate().unwrap();
+        assert_eq!(costs.rows.len(), 2);
+        assert_eq!(costs.rows[0].open_cost, 219450.0);
+        assert_eq!(costs.rows[1].open_cost, 91770.0);
+        assert!(s.ready());
+    }
+}

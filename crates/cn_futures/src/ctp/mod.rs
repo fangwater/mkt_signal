@@ -181,8 +181,8 @@ pub struct HotEvent {
     pub hedge: i32,
     pub time_condition: i32,
     pub volume_condition: i32,
-    /// Explicit C alignment padding before `price`; never read.
-    pub reserved: [u8; 4],
+    /// InvestorPosition only. Occupies the four bytes before aligned price.
+    pub comb_position: i32,
     pub price: f64,
     pub symbol: [u8; 81],
     pub exchange: [u8; 9],
