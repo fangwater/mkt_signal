@@ -80,6 +80,7 @@ extern "C" {
         reference: u64,
         direction: i32,
         offset: i32,
+        second_offset: i32,
         tif: i32,
         lots: i32,
         price: f64,
@@ -345,9 +346,18 @@ impl CtpTrader {
     pub fn response_key(&self, event: &HotEvent) -> Result<OrderKey> {
         self.correlation.resolve(event)
     }
-}
-impl Trader for CtpTrader {
-    fn insert(&mut self, order: &PreparedOrder) -> Result<i32> {
+    pub(crate) fn insert_spread(&mut self, order: &PreparedOrder, second: Offset) -> Result<i32> {
+        self.prepare_contract(Venue::Dce, &order.intent.symbol)?;
+        self.send_order(
+            order,
+            match second {
+                Offset::Open => 48,
+                Offset::Close => 49,
+                _ => anyhow::bail!("DCE spread cannot use an explicit close date"),
+            },
+        )
+    }
+    fn send_order(&mut self, order: &PreparedOrder, second: i32) -> Result<i32> {
         ensure!(
             order.intent.price_type == PriceType::Limit && order.intent.execution_route.is_none(),
             "CTP native market orders are not enabled"
@@ -380,6 +390,7 @@ impl Trader for CtpTrader {
                     Offset::CloseToday => 51,
                     Offset::CloseYesterday => 52,
                 },
+                second,
                 match order.intent.time_in_force {
                     TimeInForce::Day => 0,
                     TimeInForce::Fak => 1,
@@ -389,6 +400,11 @@ impl Trader for CtpTrader {
                 order.limit_price,
             )
         })
+    }
+}
+impl Trader for CtpTrader {
+    fn insert(&mut self, order: &PreparedOrder) -> Result<i32> {
+        self.send_order(order, 0)
     }
     fn cancel(&mut self, order: &PreparedCancel) -> Result<i32> {
         let slot = self.prepare_contract(order.venue, &order.symbol)?;

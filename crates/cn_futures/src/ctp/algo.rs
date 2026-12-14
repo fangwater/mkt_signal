@@ -158,6 +158,11 @@ impl Algo {
         }
     }
 
+    /// A paired decision must not advance one leg's timer while the other waits.
+    pub(super) fn ctaker_ready(&self, now_us: u64) -> bool {
+        matches!(&self.inner, Inner::Ctaker(c) if now_us >= c.next_attempt_us && now_us >= self.blocked_until_us)
+    }
+
     /// The contract's target changed: act immediately and restart any maker clock.
     pub fn on_target(&mut self) {
         self.clear_backoff();

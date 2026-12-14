@@ -44,6 +44,13 @@ impl Actions {
     pub fn remaining(&self) -> usize {
         MAX_ACTIONS_PER_TICK - self.values.len()
     }
+    #[cfg(any(feature = "ctp-sdk", test))]
+    pub(crate) fn take_pair(&mut self) -> Option<[Action; 2]> {
+        if self.values.len() != 2 {
+            return None;
+        }
+        Some([self.values.remove(0), self.values.remove(0)])
+    }
     #[cfg(any(feature = "ctp-sdk", feature = "yida-sdk", test))]
     pub(crate) fn drain(&mut self) -> impl Iterator<Item = Action> + '_ {
         self.values.drain(..)
@@ -131,6 +138,10 @@ pub trait Strategy {
     }
     /// The admitted target that orders currently work towards.
     fn standing_target(&self) -> Option<Arc<super::exec::Target>> {
+        None
+    }
+    /// Admitted DCE net target and ctaker retry readiness, including implicit zeros.
+    fn dce_ctaker_leg(&self, _symbol: &str, _now_us: u64) -> Option<(i64, bool)> {
         None
     }
     /// Latest change in why a target quote did or did not emit an action.
@@ -227,6 +238,9 @@ impl Strategy for ConfiguredStrategy {
     }
     fn standing_target(&self) -> Option<Arc<super::exec::Target>> {
         self.0.as_ref().and_then(|exec| exec.standing_target())
+    }
+    fn dce_ctaker_leg(&self, symbol: &str, now_us: u64) -> Option<(i64, bool)> {
+        self.0.as_ref()?.dce_ctaker_leg(symbol, now_us)
     }
     fn restore_ledger(
         &mut self,

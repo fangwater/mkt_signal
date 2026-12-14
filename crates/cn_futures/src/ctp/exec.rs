@@ -33,6 +33,9 @@ pub struct Settings {
     /// their defaults (see [`super::exec_params`]).
     #[serde(default)]
     pub params_redis: Option<super::exec_params::RedisSource>,
+    /// Use exchange-listed DCE SP/SPC orders for matching ctaker legs.
+    #[serde(default)]
+    pub dce_spreads: bool,
 }
 impl Settings {
     pub fn algo(&self) -> AlgoConfig {
@@ -43,6 +46,10 @@ impl Settings {
     }
     pub fn validate(&self, risk: &RiskLimits) -> Result<()> {
         identifier(&self.source_id)?;
+        ensure!(
+            !self.dce_spreads || self.algorithm == ExecutionAlgorithm::Ctaker,
+            "DCE spreads require ctaker"
+        );
         self.algo().validate()?;
         ensure!(
             (1..=5_000).contains(&self.quote_max_age_ms)
@@ -269,6 +276,7 @@ impl YidaSettings {
             algorithm: self.algorithm,
             chase: self.chase,
             params_redis: None,
+            dce_spreads: false,
         }
     }
 }
@@ -872,6 +880,10 @@ impl Strategy for Exec {
     }
     fn take_wait_note(&mut self) -> Option<WaitNote> {
         Exec::take_wait_note(self)
+    }
+    fn dce_ctaker_leg(&self, symbol: &str, now_us: u64) -> Option<(i64, bool)> {
+        let contract = &self.contracts[self.contract(Venue::Dce, symbol)?];
+        Some((contract.net, contract.algo.ctaker_ready(now_us)))
     }
     fn standing_target(&self) -> Option<Arc<Target>> {
         self.target.clone()

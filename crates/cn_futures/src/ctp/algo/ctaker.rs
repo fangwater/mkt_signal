@@ -6,7 +6,7 @@ use crate::model::TimeInForce;
 
 pub(crate) struct Ctaker {
     retry_us: u64,
-    next_attempt_us: u64,
+    pub(super) next_attempt_us: u64,
 }
 impl Ctaker {
     pub fn new(retry_us: u64) -> Self {

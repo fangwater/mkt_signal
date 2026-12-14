@@ -7,6 +7,7 @@ pub mod market_data;
 #[cfg(feature = "ctp-sdk")]
 pub mod sdk;
 pub mod session;
+pub(crate) mod spread;
 pub mod strategy;
 
 use crate::model::*;
@@ -34,6 +35,10 @@ pub const COMMISSION: i32 = 17;
 pub const MARGIN: i32 = 18;
 pub const EXCHANGE_MARGIN: i32 = 19;
 pub const SETTLEMENT_STATUS: i32 = 20;
+pub const COMB_LEG: i32 = 21;
+/// THOST_FTDC_TRDT_CombinationDerived. Only these early trade callbacks
+/// can bind an unseen parent OrderSysID from a local OrderRef.
+pub const COMBINATION_DERIVED: u8 = b'4';
 
 /// Correlate business responses across reconnects. OrderRef alone is not a session identity.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -180,7 +185,10 @@ pub struct HotEvent {
     pub offset: i32,
     pub hedge: i32,
     pub time_condition: i32,
-    pub volume_condition: i32,
+    pub volume_condition: u8,
+    pub second_offset: u8,
+    pub second_hedge: u8,
+    pub trade_type: u8,
     /// InvestorPosition only. Occupies the four bytes before aligned price.
     pub comb_position: i32,
     pub price: f64,
@@ -273,6 +281,7 @@ pub fn kind_name(kind: i32) -> &'static str {
         LOGGED_IN => "login",
         SETTLED => "settlement_confirm",
         INSTRUMENT => "instrument",
+        COMB_LEG => "comb_leg",
         ACCOUNT => "account",
         POSITION => "position",
         ORDER => "order",
@@ -398,7 +407,7 @@ impl RawEvent {
             "remaining":self.remaining,"today":self.today,"yesterday":self.yesterday,"direction":self.direction,"offset":self.offset,"hedge":self.hedge,
             "position_direction":self.position_direction,"position_date":self.position_date,"status":self.status,"submit_status":self.submit_status,
             "price":self.price,"price_tick":self.price_tick,"metadata":{"contract_multiple":self.contract_multiple,"expiry_date":self.expiry,"commission_rates":self.commission_rates,"margin_rates":self.margin_rates,"margin_is_relative":self.relative,"account_values":self.account_values.as_slice(),"position_values":self.position_values.as_slice()},"available":self.available,"active":self.active,"product_class":self.product_class,
-            "minimum":self.minimum,"maximum":self.maximum,"time_condition":self.time_condition,"volume_condition":self.volume_condition,"message":error_text(&self.message)})
+            "minimum":self.minimum,"maximum":self.maximum,"time_condition":self.time_condition,"volume_condition":self.volume_condition,"second_offset":self.second_offset,"second_hedge":self.second_hedge,"trade_type":self.trade_type,"message":error_text(&self.message)})
     }
 }
 
@@ -412,7 +421,7 @@ impl HotEvent {
         "front_id":self.front,"session_id":self.session,"symbol":lossy(&self.symbol),"exchange":lossy(&self.exchange),"order_ref":lossy(&self.order_ref),
         "system_id":lossy(&self.system_id),"trade_id":lossy(&self.trade_id),"trading_day":lossy(&self.trading_day),"volume":self.volume,"traded":self.traded,
         "remaining":self.remaining,"direction":self.direction,"offset":self.offset,"hedge":self.hedge,"status":self.status,"submit_status":self.submit_status,
-        "price":self.price,"time_condition":self.time_condition,"volume_condition":self.volume_condition,"message":error_text(&self.message)})
+        "price":self.price,"time_condition":self.time_condition,"volume_condition":self.volume_condition,"second_offset":self.second_offset,"second_hedge":self.second_hedge,"trade_type":self.trade_type,"message":error_text(&self.message)})
     }
 }
 

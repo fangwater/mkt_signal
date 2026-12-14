@@ -1,8 +1,7 @@
 #include "ctp_bridge.h"
-#include "ThostFtdcTraderApi.h"
+#include "ctp_order.h"
 #include <cstdio>
 #include <charconv>
-#include <cmath>
 #include <cstdlib>
 #include <cstring>
 #include <dlfcn.h>
@@ -67,6 +66,7 @@ class Spi final : public CThostFtdcTraderSpi {
         e.time_condition = p->TimeCondition; e.volume_condition = p->VolumeCondition;
         e.price = p->LimitPrice; e.status = p->OrderStatus; e.submit_status = p->OrderSubmitStatus;
         e.direction = p->Direction; e.offset = p->CombOffsetFlag[0]; e.hedge = p->CombHedgeFlag[0];
+        e.second_offset = p->CombOffsetFlag[1]; e.second_hedge = p->CombHedgeFlag[1];
     }
     static void trade(NfHotEvent& e, CThostFtdcTradeField* p) {
         if (!p) return;
@@ -75,7 +75,7 @@ class Spi final : public CThostFtdcTraderSpi {
         field(e.order_ref, p->OrderRef); field(e.system_id, p->OrderSysID); field(e.trade_id, p->TradeID);
         field(e.trading_day, p->TradingDay); field(e.investor, p->InvestorID);
         e.direction = p->Direction; e.offset = p->OffsetFlag; e.hedge = p->HedgeFlag;
-        e.volume = p->Volume; e.price = p->Price;
+        e.volume = p->Volume; e.price = p->Price; e.trade_type = p->TradeType;
     }
 public:
     Spi(NfCallback cb, void* ctx) : callback(cb), context(ctx) {}
@@ -91,6 +91,15 @@ public:
     void OnRspQryInstrument(CThostFtdcInstrumentField* p, CThostFtdcRspInfoField* i, int r, bool l) override {
         NfEvent e{}; e.hot.kind = 6;
         if (p) { e.hot.present = 1; field(e.hot.symbol, p->InstrumentID); field(e.hot.exchange, p->ExchangeID); e.price_tick = p->PriceTick; e.contract_multiple = p->VolumeMultiple; e.expiry = std::atoi(p->ExpireDate); e.market_minimum = p->MinMarketOrderVolume; e.market_maximum = p->MaxMarketOrderVolume; field(e.product, p->ProductID); e.active = p->IsTrading; e.product_class = p->ProductClass; e.minimum = p->MinLimitOrderVolume; e.maximum = p->MaxLimitOrderVolume; }
+        send(e, i, r, l);
+    }
+    void OnRspQryCombLeg(CThostFtdcCombLegField* p, CThostFtdcRspInfoField* i, int r, bool l) override {
+        NfEvent e{}; e.hot.kind = 21;
+        if (p) {
+            e.hot.present = 1;
+            field(e.hot.symbol, p->CombInstrumentID); field(e.product, p->LegInstrumentID);
+            e.hot.direction = p->Direction; e.hot.volume = p->LegMultiple; e.hot.status = p->LegID;
+        }
         send(e, i, r, l);
     }
     void OnRspQryTradingAccount(CThostFtdcTradingAccountField* p, CThostFtdcRspInfoField* i, int r, bool l) override {
@@ -211,6 +220,7 @@ extern "C" int nf_ctp_query(void* h, int kind, int id, const char* broker, const
         case 17: { CThostFtdcQryInstrumentCommissionRateField r{}; copy(r.BrokerID,broker); copy(r.InvestorID,investor); copy(r.ExchangeID,exchange); copy(r.InstrumentID,symbol); return x.api->ReqQryInstrumentCommissionRate(&r,id); }
         case 18: { CThostFtdcQryInstrumentMarginRateField r{}; copy(r.BrokerID,broker); copy(r.InvestorID,investor); copy(r.ExchangeID,exchange); copy(r.InstrumentID,symbol); r.HedgeFlag=THOST_FTDC_HF_Speculation; return x.api->ReqQryInstrumentMarginRate(&r,id); }
         case 19: { CThostFtdcQryExchangeMarginRateField r{}; copy(r.BrokerID,broker); copy(r.ExchangeID,exchange); copy(r.InstrumentID,symbol); r.HedgeFlag=THOST_FTDC_HF_Speculation; return x.api->ReqQryExchangeMarginRate(&r,id); }
+        case 21: { CThostFtdcQryCombLegField r{}; copy(r.LegInstrumentID, symbol); return x.api->ReqQryCombLeg(&r, id); }
         case 20: { CThostFtdcQrySettlementInfoConfirmField r{}; copy(r.BrokerID,broker); copy(r.InvestorID,investor); return x.api->ReqQrySettlementInfoConfirm(&r,id); }
         default: return invalid;
         }
@@ -221,7 +231,7 @@ extern "C" int nf_ctp_prepare(void* h, uint32_t slot, const char* broker, const 
         if(slot!=x.contracts.size()) return invalid;
         ContractRequests c{};
         copy(c.insert.BrokerID,broker);copy(c.insert.InvestorID,investor);copy(c.insert.UserID,user);copy(c.insert.ExchangeID,exchange);copy(c.insert.InstrumentID,symbol);
-        c.insert.OrderPriceType=THOST_FTDC_OPT_LimitPrice;c.insert.CombHedgeFlag[0]=THOST_FTDC_HF_Speculation;
+        c.insert.OrderPriceType=THOST_FTDC_OPT_LimitPrice;
         c.insert.ContingentCondition=THOST_FTDC_CC_Immediately;c.insert.ForceCloseReason=THOST_FTDC_FCC_NotForceClose;
         copy(c.cancel.BrokerID,broker);copy(c.cancel.InvestorID,investor);copy(c.cancel.UserID,user);copy(c.cancel.ExchangeID,exchange);copy(c.cancel.InstrumentID,symbol);
         c.cancel.ActionFlag=THOST_FTDC_AF_Delete;x.contracts.push_back(c);return 0;
@@ -235,15 +245,14 @@ void reference(char (&out)[13],uint64_t value) {
     *result.ptr=0;
 }
 }
-extern "C" int nf_ctp_insert(void* h,uint32_t slot,int id,uint64_t ref,int direction,int offset,int tif,int lots,double price) {
+extern "C" int nf_ctp_insert(void* h,uint32_t slot,int id,uint64_t ref,int direction,int offset,int second_offset,int tif,int lots,double price) {
     return request(h,[&](Handle& x){
-        if(slot>=x.contracts.size() || lots<=0 || !std::isfinite(price) || price<=0 || (direction!=48 && direction!=49) || (offset!=48 && offset!=49 && offset!=51 && offset!=52) || tif<0 || tif>2)return invalid;
-        // Copy an immutable template: never assume the SDK leaves a mutable input unchanged.
-        auto r=x.contracts[slot].insert;reference(r.OrderRef,ref);r.RequestID=id;
-        r.Direction=static_cast<char>(direction);r.CombOffsetFlag[0]=static_cast<char>(offset);
-        r.LimitPrice=price;r.VolumeTotalOriginal=lots;
-        r.TimeCondition=tif==0?THOST_FTDC_TC_GFD:THOST_FTDC_TC_IOC;
-        r.VolumeCondition=tif==2?THOST_FTDC_VC_CV:THOST_FTDC_VC_AV;r.MinVolume=tif==2?lots:1;
+        if (slot >= x.contracts.size()) return invalid;
+        // Never assume the SDK leaves a mutable input unchanged.
+        auto r = x.contracts[slot].insert;
+        if (!set_ctp_order_fields(r, direction, offset, second_offset, tif, lots, price)) return invalid;
+        reference(r.OrderRef, ref);
+        r.RequestID = id;
         return x.api->ReqOrderInsert(&r,id);
     });
 }

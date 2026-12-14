@@ -20,7 +20,7 @@ struct NfHotEvent {
     int32_t offset;
     int32_t hedge;
     int32_t time_condition;
-    int32_t volume_condition;
+    uint8_t volume_condition, second_offset, second_hedge, trade_type;
     int32_t comb_position; // InvestorPosition only, before aligned price.
     double price;
     char symbol[81];
@@ -71,6 +71,6 @@ int nf_ctp_login(void*, int, const char*, const char*, const char*);
 int nf_ctp_settlement(void*, int, const char*, const char*);
 int nf_ctp_query(void*, int, int, const char*, const char*, const char*, const char*);
 int nf_ctp_prepare(void*, uint32_t, const char*, const char*, const char*, const char*, const char*);
-int nf_ctp_insert(void*, uint32_t, int, uint64_t, int, int, int, int, double);
+int nf_ctp_insert(void*, uint32_t, int, uint64_t, int, int, int, int, int, double);
 int nf_ctp_cancel(void*, uint32_t, int, uint64_t, const uint8_t*, size_t, int, int);
 }

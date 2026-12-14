@@ -20,7 +20,7 @@ pub(crate) const RULE_REFRESH_INTERVAL: Duration = Duration::from_secs(30 * 60);
 /// Background position query for display-only by-trade valuation.
 pub(crate) const COST_POLL_INTERVAL: Duration = Duration::from_secs(5);
 
-/// DCE reports SPC margin combinations alongside the outright holdings.
+/// DCE reports SP and SPC margin combinations alongside the outright holdings.
 /// Balance each side against the legs' CombPosition within this query only.
 #[derive(Default)]
 struct DceCombinations {
@@ -40,7 +40,7 @@ impl DceCombinations {
             (0..=lots).contains(&combined),
             "invalid DCE CombPosition for {symbol}"
         );
-        let Some(pair) = symbol.strip_prefix("SPC ") else {
+        let Some([first, second]) = spread::legs(&symbol) else {
             ensure!(
                 is_future_symbol(Venue::Dce, &symbol),
                 "invalid DCE position {symbol}"
@@ -50,28 +50,17 @@ impl DceCombinations {
             }
             return Ok(false);
         };
-        let (first, second) = pair.split_once('&').context("missing DCE SPC leg")?;
-        ensure!(
-            combined == 0
-                && is_future_symbol(Venue::Dce, first)
-                && is_future_symbol(Venue::Dce, second)
-                && first.trim_end_matches(char::is_numeric)
-                    != second.trim_end_matches(char::is_numeric),
-            "invalid DCE SPC position {symbol}"
-        );
+        ensure!(combined == 0, "invalid DCE combination position {symbol}");
         ensure!(
             self.spreads.len() < 20_000,
-            "DCE SPC query capacity exceeded"
+            "DCE spread query capacity exceeded"
         );
         ensure!(
             self.spreads.insert((symbol, side)),
-            "duplicate DCE SPC position {symbol}"
+            "duplicate DCE spread position {symbol}"
         );
         for (leg, direction) in [(first, side), (second, side.opposite())] {
-            *self
-                .balance
-                .entry((Symbol::new(leg)?, direction))
-                .or_default() -= i64::from(lots);
+            *self.balance.entry((leg, direction)).or_default() -= i64::from(lots);
         }
         Ok(true)
     }
@@ -80,7 +69,7 @@ impl DceCombinations {
         for ((symbol, side), delta) in &self.balance {
             ensure!(
                 *delta == 0,
-                "DCE SPC leg mismatch {symbol} {side:?}: CombPosition minus paired lots {delta}"
+                "DCE spread leg mismatch {symbol} {side:?}: CombPosition minus paired lots {delta}"
             );
         }
         Ok(())
@@ -111,6 +100,8 @@ pub struct Session {
     trades: Vec<Fill>,
     positions: HashMap<(Venue, Symbol, Side, i32), PositionSnapshot>,
     combinations: DceCombinations,
+    pub(crate) spreads: spread::Catalogue,
+    pub(crate) spread_orders: spread::Orders,
     revision: u64,
     pass_revision: u64,
     previous: Option<(String, f64)>,
@@ -157,6 +148,8 @@ impl Session {
             trades: Vec::new(),
             positions: HashMap::new(),
             combinations: DceCombinations::default(),
+            spreads: spread::Catalogue::default(),
+            spread_orders: spread::Orders::default(),
             revision: 0,
             pass_revision: 0,
             previous: None,
@@ -224,6 +217,22 @@ impl Session {
             .front()
             .map(|(venue, symbol)| (*venue, symbol.as_str()))
     }
+    #[cfg(any(feature = "ctp-sdk", test))]
+    pub(crate) fn spread_age_us(&self) -> Option<u64> {
+        self.config
+            .exec
+            .as_ref()
+            .filter(|cfg| cfg.dce_spreads)
+            .map(|cfg| cfg.quote_max_age_ms * 1000)
+    }
+    #[cfg(any(feature = "ctp-sdk", test))]
+    pub(crate) fn spread_catalogue_pending(&self) -> bool {
+        self.next_kind == Some(INSTRUMENT)
+    }
+    #[cfg(any(feature = "ctp-sdk", test))]
+    pub(crate) fn spread_pending(&self, symbol: Symbol) -> bool {
+        self.rate_targets.contains(&(Venue::Dce, symbol))
+    }
     pub fn ready(&self) -> bool {
         self.ready
     }
@@ -276,6 +285,7 @@ impl Session {
                 self.maintenance = true;
                 self.next_kind = Some(INSTRUMENT);
                 self.catalogue.clear();
+                self.spreads.clear();
                 self.products.clear();
             } else if now.saturating_duration_since(self.last_cash_poll) >= Duration::from_secs(5) {
                 self.maintenance = true;
@@ -288,7 +298,11 @@ impl Session {
                         .context("rate contract absent from catalogue")?
                         .clone(),
                 );
-                self.next_kind = Some(COMMISSION);
+                self.next_kind = Some(if key.0 == Venue::Dce && self.spreads.has_leg(&key.1) {
+                    COMB_LEG
+                } else {
+                    COMMISSION
+                });
             } else if now.saturating_duration_since(self.last_cost_poll) >= COST_POLL_INTERVAL {
                 // Display-only valuation yields to every trading prerequisite.
                 self.maintenance = true;
@@ -346,6 +360,7 @@ impl Session {
     }
     fn reset_rules(&mut self) {
         self.catalogue.clear();
+        self.spreads.clear();
         self.instruments.clear();
         self.products.clear();
         self.rate_targets.clear();
@@ -380,6 +395,7 @@ impl Session {
         self.orders.clear();
         self.trades.clear();
         self.positions.clear();
+        self.spread_orders = spread::Orders::default();
     }
     fn position_response(&mut self, e: &super::ingress::EventRef<'_>) -> Result<()> {
         self.position_row(e)?;
@@ -627,8 +643,25 @@ impl Session {
                 };
                 self.login = Some((day, e.front, e.session, max_ref));
             }
+            COMB_LEG if e.present != 0 => {
+                let key = self
+                    .rate_targets
+                    .front()
+                    .context("combination leg without target")?;
+                self.spreads.verify(key.1, e.control()?)?;
+            }
             INSTRUMENT if e.present != 0 => {
                 let control = e.control()?;
+                if self.config.exec.as_ref().is_some_and(|cfg| cfg.dce_spreads)
+                    && control.product_class == i32::from(b'3')
+                    && text_ref(&e.exchange)? == "DCE"
+                    && (control.expiry == 0
+                        || self.login.is_some_and(|(day, ..)| {
+                            day.parse::<i32>().is_ok_and(|date| control.expiry >= date)
+                        }))
+                {
+                    self.spreads.instrument(control)?;
+                }
                 if control.product_class == i32::from(b'1') && control.active != 0 {
                     if let Ok(venue) = Venue::parse(text_ref(&e.exchange)?) {
                         let symbol: Symbol = text(&e.symbol)?;
@@ -779,22 +812,26 @@ impl Session {
                 }
             }
             QUERY_ORDER if e.present != 0 && self.owns(&e)? => {
-                self.orders.push(
-                    *decoded
-                        .as_ref()
-                        .map_err(|error| anyhow::anyhow!(error.to_string()))?
-                        .order()
-                        .context("missing decoded CTP order")?,
-                );
+                let order = *decoded
+                    .as_ref()
+                    .map_err(|error| anyhow::anyhow!(error.to_string()))?
+                    .order()
+                    .context("missing decoded CTP order")?;
+                if let Some(rows) = self.spread_orders.project(order, &e)? {
+                    self.orders.extend(rows);
+                } else {
+                    self.orders.push(order);
+                }
             }
             QUERY_TRADE if e.present != 0 && self.owns(&e)? => {
-                self.trades.push(
-                    *decoded
-                        .as_ref()
-                        .map_err(|error| anyhow::anyhow!(error.to_string()))?
-                        .fill()
-                        .context("missing decoded CTP fill")?,
-                );
+                let mut fill = *decoded
+                    .as_ref()
+                    .map_err(|error| anyhow::anyhow!(error.to_string()))?
+                    .fill()
+                    .context("missing decoded CTP fill")?;
+                self.spread_orders
+                    .link(&mut fill, e.trade_type == COMBINATION_DERIVED)?;
+                self.trades.push(fill);
             }
             POSITION if self.maintenance => {
                 if let Err(error) = self.position_response(&e) {
@@ -845,6 +882,10 @@ impl Session {
                 self.next_kind = Some(ACCOUNT);
             }
             self.last_rule_poll = now;
+            return Ok(None);
+        }
+        if kind == COMB_LEG {
+            self.next_kind = Some(COMMISSION);
             return Ok(None);
         }
         if matches!(kind, COMMISSION | MARGIN | EXCHANGE_MARGIN) {

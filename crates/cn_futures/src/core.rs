@@ -31,7 +31,9 @@ pub struct TradingCore {
     working_by_symbol: Vec<Vec<OrderId>>,
     pending_open: Vec<[i64; 2]>,
     working_lots: i64,
-    system_ids: [HashMap<NativeId, OrderId>; VENUE_SLOTS],
+    // DCE spread children share OrderSysID. The second leg is scoped
+    // separately only when the adapter correlated its logical order key.
+    system_ids: [HashMap<NativeId, OrderId>; VENUE_SLOTS + 1],
     fills: Vec<[HashMap<NativeId, Fill>; 2]>,
     /// Orders whose insert or cancel SDK call had an unknown outcome.
     unconfirmed: HashMap<OrderKey, (Unconfirmed, Instant)>,
@@ -72,6 +74,14 @@ pub struct PositionView<'a> {
     pub symbol: Symbol,
     pub side: Side,
     pub position: &'a Position,
+}
+
+fn system_scope(venue: Venue, key: Option<&OrderKey>) -> usize {
+    if venue == Venue::Dce && key.is_some_and(crate::ctp::spread::second_leg) {
+        VENUE_SLOTS
+    } else {
+        venue_index(venue)
+    }
 }
 
 impl TradingCore {
@@ -153,7 +163,7 @@ impl TradingCore {
             .as_deref()
     }
     pub fn fill_order_key<'a>(&'a self, fill: &'a Fill) -> Option<&'a OrderKey> {
-        self.system_ids[venue_index(fill.identity.venue)]
+        self.system_ids[system_scope(fill.identity.venue, fill.order_key.as_ref())]
             .get(fill.system_id.as_str())
             .map(|id| &self.orders.identities[id.0].key)
             .or(fill.order_key.as_ref())
@@ -353,7 +363,7 @@ impl TradingCore {
         self.cash = self.cash.min(available);
         Ok(())
     }
-    fn trading_status(&self, venue: Venue, symbol: &str) -> bool {
+    pub(crate) fn trading_status(&self, venue: Venue, symbol: &str) -> bool {
         let statuses = &self.continuous[venue_index(venue)];
         statuses
             .get(symbol)
@@ -374,6 +384,7 @@ impl TradingCore {
             let found = s.orders.iter().find(|o| {
                 &o.key == old.key
                     || (o.venue == old.request.venue
+                        && o.symbol == old.request.symbol
                         && !old.system_id.is_empty()
                         && &o.system_id == old.system_id)
             });
@@ -528,11 +539,12 @@ impl TradingCore {
             let id = OrderId(next.orders.slots.len());
             if !order.system_id.is_empty() {
                 ensure!(
-                    !next.system_ids[venue_index(order.request.venue)]
+                    !next.system_ids[system_scope(order.request.venue, Some(&order.key))]
                         .contains_key(order.system_id.as_str()),
                     "duplicate venue system order identity"
                 );
-                next.system_ids[venue_index(order.request.venue)].insert(order.system_id, id);
+                next.system_ids[system_scope(order.request.venue, Some(&order.key))]
+                    .insert(order.system_id, id);
             }
             let _ = symbol;
             next.commit_order(order);
@@ -592,6 +604,14 @@ impl TradingCore {
         Ok(())
     }
     pub fn prepare(&mut self, intent: Intent) -> Result<PreparedOrder> {
+        self.prepare_leg(intent, None)
+    }
+
+    pub(crate) fn prepare_leg(
+        &mut self,
+        intent: Intent,
+        child: Option<OrderKey>,
+    ) -> Result<PreparedOrder> {
         if let Some(route) = intent.execution_route {
             route.validate()?;
         }
@@ -753,11 +773,20 @@ impl TradingCore {
             } else {
                 0.0
             };
-        let key = OrderKey {
-            session: self.session,
-            order_ref: Reference::decimal(self.next_ref)?,
+        let key = if let Some(key) = child {
+            ensure!(
+                !self.orders.contains_key(&key),
+                "duplicate logical child order key"
+            );
+            key
+        } else {
+            let key = OrderKey {
+                session: self.session,
+                order_ref: Reference::decimal(self.next_ref)?,
+            };
+            self.next_ref += 1;
+            key
         };
-        self.next_ref += 1;
         let order = Order {
             request: intent,
             key,
@@ -869,7 +898,7 @@ impl TradingCore {
             "system identity changed"
         );
         ensure!(
-            self.system_ids[venue_index(order.request.venue)]
+            self.system_ids[system_scope(order.request.venue, Some(order.key))]
                 .get(system_id)
                 .is_none_or(|other| *other == id),
             "system identity collision"
@@ -879,7 +908,8 @@ impl TradingCore {
     fn bind_system_id(&mut self, id: OrderId, system_id: NativeId) {
         let order = &mut self.orders.identities[id.0];
         if !system_id.is_empty() && order.system_id.is_empty() {
-            self.system_ids[venue_index(order.request.venue)].insert(system_id, id);
+            self.system_ids[system_scope(order.request.venue, Some(&order.key))]
+                .insert(system_id, id);
             order.system_id = system_id;
         }
     }
@@ -1031,7 +1061,7 @@ impl TradingCore {
                 return Ok(false);
             }
         }
-        let id = self.system_ids[venue_index(fill.identity.venue)]
+        let id = self.system_ids[system_scope(fill.identity.venue, fill.order_key.as_ref())]
             .get(fill.system_id.as_str())
             .copied()
             .or_else(|| {

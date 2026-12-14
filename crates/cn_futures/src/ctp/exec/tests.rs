@@ -13,6 +13,7 @@ fn config() -> Config {
         algorithm: ExecutionAlgorithm::Ctaker,
         chase: Default::default(),
         params_redis: None,
+        dce_spreads: false,
     });
     c
 }
@@ -233,6 +234,16 @@ fn configuration_requires_tested_fak_and_removes_local_lot_limits() {
     assert!(NoStrategy
         .on_target(target(1), context(&core(0, 0)))
         .is_err());
+}
+#[test]
+fn dce_spreads_are_opt_in_and_require_ctaker() {
+    let mut settings: Settings =
+        toml::from_str("source_id='test'\nquote_max_age_ms=1000\nretry_interval_ms=500").unwrap();
+    assert!(!settings.dce_spreads);
+    settings.dce_spreads = true;
+    settings.validate(&config().risk).unwrap();
+    settings.algorithm = ExecutionAlgorithm::Chase;
+    assert!(settings.validate(&config().risk).is_err());
 }
 #[test]
 fn target_admission_rejects_wrong_identity_scope_and_closed_gates() {

@@ -426,6 +426,7 @@ pub fn run_with_strategy<S: crate::ctp::strategy::Strategy>(
     )?;
     let mut feed_failed = false;
     let mut actions = Actions::default();
+    let mut spread_router = ctp::spread::route::Router::default();
     let mut md_latency = ctp::market_data::latency::LatencyStats::new(Instant::now());
     let mut stopping = false;
     let mut commands_open = true;
@@ -465,7 +466,7 @@ pub fn run_with_strategy<S: crate::ctp::strategy::Strategy>(
                 ) && event.present != 0
                     && ctp::text_ref(&event.investor)? == investor
                     && crate::model::Venue::parse(ctp::text_ref(&event.exchange)?).is_ok();
-                let decoded = if owns {
+                let mut decoded = if owns {
                     ctp::decode_event(&event)
                 } else {
                     Ok(crate::model::DecodedUpdate::None)
@@ -589,23 +590,32 @@ pub fn run_with_strategy<S: crate::ctp::strategy::Strategy>(
                 }
                 if session.ready() {
                     let mut new_fill = false;
+                    let linked = if let (ctp::TRADE, Ok(crate::model::DecodedUpdate::Trade(fill))) =
+                        (event.kind, &mut decoded)
+                    {
+                        session
+                            .spread_orders
+                            .link(fill, event.trade_type == ctp::COMBINATION_DERIVED)
+                    } else {
+                        Ok(())
+                    };
                     let outcome = match event.kind {
                         ctp::ORDER | ctp::TRADE if owns => decoded
                             .as_ref()
                             .map_err(|error| anyhow::anyhow!(error.to_string()))
                             .and_then(|parsed| match parsed {
-                                crate::model::DecodedUpdate::Order(order) => {
-                                    runtime.core.on_order(order)
-                                }
-                                crate::model::DecodedUpdate::Trade(fill) => {
-                                    runtime.core.on_fill(fill).map(|new| new_fill = new)
-                                }
+                                crate::model::DecodedUpdate::Order(order) => session
+                                    .spread_orders
+                                    .apply(&mut runtime.core, order, &event),
+                                crate::model::DecodedUpdate::Trade(fill) => linked
+                                    .and_then(|()| runtime.core.on_fill(fill))
+                                    .map(|new| new_fill = new),
                                 _ => Ok(()),
                             }),
                         ctp::INSERT_RESPONSE if event.error != 0 => runtime
                             .trader
                             .response_key(&event)
-                            .and_then(|key| runtime.core.reject(&key)),
+                            .and_then(|key| session.spread_orders.reject(key, &mut runtime.core)),
                         ctp::CANCEL_RESPONSE if event.error != 0 => runtime
                             .trader
                             .response_key(&event)
@@ -635,7 +645,7 @@ pub fn run_with_strategy<S: crate::ctp::strategy::Strategy>(
                             .map(|o| o.key)
                             .or_else(|| runtime.trader.response_key(&event).ok());
                         if let Some(key) = key {
-                            journal.orders(&runtime.core, &[key])?;
+                            journal.orders(&runtime.core, &session.spread_orders.keys(key)?)?;
                         }
                     }
                     // A counter or venue rejection of our own order backs off its contract.
@@ -649,12 +659,19 @@ pub fn run_with_strategy<S: crate::ctp::strategy::Strategy>(
                             runtime.trader.response_key(&event).ok()
                         }
                         _ => None,
-                    }
-                    .and_then(|key| runtime.core.order(&key))
-                    .filter(|order| order.owned)
-                    .map(|order| (order.request.venue, order.request.symbol));
-                    if let Some((venue, symbol)) = rejected {
-                        strategy.on_rejected(venue, &symbol, crate::persistence::now_us());
+                    };
+                    if let Some(key) = rejected {
+                        for child in session.spread_orders.keys(key)? {
+                            if let Some(order) =
+                                runtime.core.order(&child).filter(|order| order.owned)
+                            {
+                                strategy.on_rejected(
+                                    order.request.venue,
+                                    &order.request.symbol,
+                                    crate::persistence::now_us(),
+                                );
+                            }
+                        }
                     }
                     if let Err(error) = outcome {
                         runtime.core.block(
@@ -765,37 +782,94 @@ pub fn run_with_strategy<S: crate::ctp::strategy::Strategy>(
                                 && !md.newer_contract_quote_queued()
                                 && runtime.trader.events.is_empty()
                                 && ctp::text_ref(&tick.trading_day)? == runtime.core.trading_day();
-                            strategy.on_tick(
-                                &tick,
-                                StrategyContext {
-                                    core: &runtime.core,
-                                    can_trade,
-                                },
-                                &mut actions,
-                            )?;
-                            journal.ledger(&runtime.core, &strategy.take_ledger_events(), None)?;
-                            if let Some(note) = strategy.take_wait_note() {
-                                journal.quote_decision(
-                                    &note,
-                                    tick.received_us,
-                                    tick.connection_generation,
+                            let mut pair = None;
+                            if can_trade
+                                && tick.venue == crate::model::Venue::Dce
+                                && session.spread_age_us().is_some()
+                            {
+                                let (proceed, selection) = spread_router.select(
+                                    &tick,
+                                    md.quote_sequence(),
+                                    &mut session,
+                                    &runtime.core,
+                                    &strategy,
+                                    crate::persistence::now_us(),
                                 )?;
+                                if !proceed {
+                                    continue;
+                                }
+                                pair = selection;
+                            }
+                            let superseded = || {
+                                md.newer_contract_quote_queued()
+                                    || pair
+                                        .as_ref()
+                                        .is_some_and(|p| md.superseded(&p.other.symbol, p.sequence))
+                            };
+                            if pair.is_some() && superseded() {
+                                continue;
+                            }
+                            for quote in
+                                std::iter::once(&tick).chain(pair.as_ref().map(|p| &p.other))
+                            {
+                                strategy.on_tick(
+                                    quote,
+                                    StrategyContext {
+                                        core: &runtime.core,
+                                        can_trade,
+                                    },
+                                    &mut actions,
+                                )?;
+                                journal.ledger(
+                                    &runtime.core,
+                                    &strategy.take_ledger_events(),
+                                    None,
+                                )?;
+                                if let Some(note) = strategy.take_wait_note() {
+                                    journal.quote_decision(
+                                        &note,
+                                        quote.received_us,
+                                        quote.connection_generation,
+                                    )?;
+                                }
+                            }
+                            use ctp::strategy::{ActionOutcome, CtpDispatchChecks};
+                            let checks = |runtime: &SingleLoop<CtpTrader>| CtpDispatchChecks {
+                                strategy_can_trade: can_trade,
+                                execution_enabled: runtime.execute,
+                                account_ready: runtime.core.is_ready(),
+                                market_data_ready: md.ready(),
+                                newer_contract_quote_queued: superseded(),
+                                trade_event_backlog: !runtime.trader.events.is_empty(),
+                                journal_failed: journal.failed(),
+                                trade_ingress_failed: runtime.trader.fault.load(Ordering::Acquire),
+                            };
+                            if let Some(ref selected) = pair {
+                                let gate = checks(&runtime);
+                                if gate.can_dispatch() {
+                                    if let Some(both) = actions.take_pair() {
+                                        ctp::spread::route::dispatch(
+                                            &mut runtime,
+                                            &mut session.spread_orders,
+                                            &journal,
+                                            selected.rule,
+                                            both,
+                                            CtpTrader::insert_spread,
+                                        )?;
+                                    }
+                                }
+                                // A selected pair may only leave via a single native call.
+                                // Record withheld actions if one algorithm or a gate waited.
+                                if actions.remaining() != ctp::strategy::MAX_ACTIONS_PER_TICK {
+                                    journal.record(json!({"type":"ctp_spread_withheld",
+                                        "symbol":selected.rule.symbol,"checks":gate,
+                                        "actions":ctp::strategy::MAX_ACTIONS_PER_TICK-actions.remaining()}),true)?;
+                                    drop(actions.drain());
+                                }
+                                continue;
                             }
                             for action in actions.drain() {
-                                use ctp::strategy::{ActionOutcome, CtpDispatchChecks};
-                                let checks = CtpDispatchChecks {
-                                    strategy_can_trade: can_trade,
-                                    execution_enabled: runtime.execute,
-                                    account_ready: runtime.core.is_ready(),
-                                    market_data_ready: md.ready(),
-                                    newer_contract_quote_queued: md.newer_contract_quote_queued(),
-                                    trade_event_backlog: !runtime.trader.events.is_empty(),
-                                    journal_failed: journal.failed(),
-                                    trade_ingress_failed: runtime
-                                        .trader
-                                        .fault
-                                        .load(Ordering::Acquire),
-                                };
+                                let checks = checks(&runtime);
                                 let allowed = checks.can_dispatch();
                                 let outcome = if allowed {
                                     ctp::strategy::dispatch(&mut runtime, &journal, action, true)?
@@ -1014,6 +1088,8 @@ pub fn run_with_strategy<S: crate::ctp::strategy::Strategy>(
                                     journal.prepared(day, prepared, None)
                                 }).map(|receipt| json!({"type":"submit_receipt","receipt":receipt}))
                             })(),
+                            Ok(Command::Cancel { key, .. }) if session.spread_orders.keys(key)?.len()>1 || ctp::spread::second_leg(&key) =>
+                                Err(anyhow::anyhow!("native spread IOC cannot be cancelled by leg")),
                             Ok(Command::Cancel {
                                 key,
                                 execution_route: None,
@@ -1113,8 +1189,12 @@ pub fn run_with_strategy<S: crate::ctp::strategy::Strategy>(
             && ctp::text_ref(&event.exchange).is_ok_and(|v| crate::model::Venue::parse(v).is_ok())
         {
             if event.kind == ctp::TRADE {
-                if let Ok(fill) = event.to_fill() {
-                    match core.on_fill(&fill) {
+                if let Ok(mut fill) = event.to_fill() {
+                    match session
+                        .spread_orders
+                        .link(&mut fill, event.trade_type == ctp::COMBINATION_DERIVED)
+                        .and_then(|()| core.on_fill(&fill))
+                    {
                         Ok(false) => {}
                         Ok(true) => journal.fill(&core, &fill, None, received.received_us, None)?,
                         Err(_) => {
@@ -1127,8 +1207,12 @@ pub fn run_with_strategy<S: crate::ctp::strategy::Strategy>(
             if event.kind == ctp::ORDER {
                 if let Ok(update) = event.to_order() {
                     let key = update.key;
-                    if core.on_order(&update).is_ok() {
-                        journal.orders(&core, &[key])?;
+                    if session
+                        .spread_orders
+                        .apply(&mut core, &update, &event)
+                        .is_ok()
+                    {
+                        journal.orders(&core, &session.spread_orders.keys(key)?)?;
                     } else {
                         core.block("shutdown order requires recovery");
                     }

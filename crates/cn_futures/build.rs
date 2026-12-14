@@ -2,6 +2,7 @@ fn main() {
     println!("cargo:rerun-if-env-changed=CTP_SDK_DIR");
     println!("cargo:rerun-if-changed=cpp/ctp_bridge.cpp");
     println!("cargo:rerun-if-changed=cpp/ctp_bridge.h");
+    println!("cargo:rerun-if-changed=cpp/ctp_order.h");
     println!("cargo:rerun-if-changed=cpp/ctp_md_bridge.cpp");
     println!("cargo:rerun-if-changed=cpp/ctp_md_bridge.h");
     #[cfg(feature = "ctp-sdk")]

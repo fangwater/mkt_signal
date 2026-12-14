@@ -713,7 +713,7 @@ fn dce_spc_requires_both_legs_and_matching_combined_lots() {
         "SPC j2701&j2705",
         "SPC j2701&jm2713",
         "SPC j2701&jm2701&v2701",
-        "SP j2701&j2705",
+        "SP j2701&jm2705",
     ] {
         assert!(DceCombinations::default()
             .record_position(Symbol::new(bad).unwrap(), Side::Buy, 1, 0)
@@ -758,7 +758,7 @@ fn dce_spc_wrong_direction_blocks_bootstrap_even_with_empty_last_response() {
             .on_raw_event(&e, now)
             .unwrap_err()
             .to_string()
-            .contains("DCE SPC leg mismatch"));
+            .contains("DCE spread leg mismatch"));
         assert!(!s.ready());
         return;
     }
@@ -794,4 +794,127 @@ fn dce_spc_valuation_keeps_only_leg_costs_and_rejects_partial_refresh() {
         assert_eq!(costs.rows[1].open_cost, 91770.0);
         assert!(s.ready());
     }
+}
+
+#[test]
+fn dce_spread_catalogue_queries_legs_only_for_enabled_ctaker() {
+    for enabled in [true, false] {
+        let (mut s, mut now) = begin();
+        s.config.exec = Some(
+            toml::from_str(&format!(
+            "source_id='test'\nquote_max_age_ms=1000\nretry_interval_ms=500\ndce_spreads={enabled}"
+        ))
+            .unwrap(),
+        );
+        for id in 1..=20 {
+            let (kind, e) = dispatch(&mut s, &mut now, id);
+            if kind == INSTRUMENT {
+                for symbol in ["j2701", "SP j2701&j2705"] {
+                    let mut row = e;
+                    row.last = 0;
+                    row.exchange.fill(0);
+                    set(&mut row.exchange, "DCE");
+                    row.symbol.fill(0);
+                    set(&mut row.symbol, symbol);
+                    if symbol.starts_with("SP ") {
+                        row.product_class = 51;
+                        row.expiry = 0;
+                    }
+                    s.on_raw_event(&row, now).unwrap();
+                }
+            }
+            if s.on_raw_event(&e, now).unwrap().is_some() {
+                break;
+            }
+        }
+        assert!(s.ready());
+        assert!(s
+            .require_active_future(Venue::Dce, "SP j2701&j2705")
+            .is_err());
+        s.request_rates(Venue::Dce, "j2701", now).unwrap();
+        if enabled {
+            let (kind, mut row) = dispatch(&mut s, &mut now, 101);
+            assert_eq!(kind, COMB_LEG);
+            assert_eq!(s.query_target(), Some((Venue::Dce, "j2701")));
+            row.present = 1;
+            row.volume = 1;
+            row.direction = 48;
+            set(&mut row.symbol, "SP j2701&j2705");
+            set(&mut row.product, "j2701");
+            s.on_raw_event(&row, now).unwrap();
+        }
+        assert_eq!(dispatch(&mut s, &mut now, 102).0, COMMISSION);
+    }
+}
+
+#[test]
+fn dce_spread_query_recovers_two_outrights_even_with_order_entry_disabled() {
+    let (mut s, mut now) = begin();
+    for id in 1..=20 {
+        let (kind, mut e) = dispatch(&mut s, &mut now, id);
+        if matches!(kind, QUERY_ORDER | QUERY_TRADE) {
+            e.present = 1;
+            e.front = 7;
+            e.session = 11;
+            e.volume = 1;
+            e.traded = 1;
+            e.hedge = 49;
+            e.second_hedge = b'1';
+            e.offset = 48;
+            e.second_offset = b'0';
+            e.time_condition = 49;
+            e.volume_condition = 49;
+            e.status = 48;
+            set(&mut e.exchange, "DCE");
+            set(&mut e.investor, "TEST");
+            set(&mut e.trading_day, "20261109");
+            set(&mut e.order_ref, "22");
+            set(&mut e.system_id, "123");
+            if kind == QUERY_ORDER {
+                set(&mut e.symbol, "SP j2701&j2705");
+                e.price = -1.;
+                e.direction = 48;
+            } else {
+                e.trade_type = COMBINATION_DERIVED;
+                set(&mut e.trade_id, "77");
+                let mut first = e;
+                first.last = 0;
+                first.price = 100.;
+                first.direction = 48;
+                set(&mut first.symbol, "j2701");
+                s.on_raw_event(&first, now).unwrap();
+                e.price = 101.;
+                e.direction = 49;
+                set(&mut e.symbol, "j2705");
+            }
+        } else if kind == POSITION {
+            for row in [
+                dce_position(id, "SP j2701&j2705", b'2', 0),
+                dce_position(id, "j2701", b'2', 1),
+            ] {
+                s.on_raw_event(&row, now).unwrap();
+            }
+            e = dce_position(id, "j2705", b'3', 1);
+            e.last = 1;
+        }
+        if let Some(snapshot) = s.on_raw_event(&e, now).unwrap() {
+            assert_eq!(
+                (
+                    snapshot.orders.len(),
+                    snapshot.trades.len(),
+                    snapshot.positions.len()
+                ),
+                (2, 2, 2)
+            );
+            crate::model::validate_snapshot(&snapshot, &scope()).unwrap();
+            for f in &snapshot.trades {
+                assert!(snapshot
+                    .orders
+                    .iter()
+                    .any(|o| o.symbol == f.identity.symbol && Some(o.key) == f.order_key));
+            }
+            return;
+        }
+    }
+    panic!("DCE spread snapshot did not converge")
 }

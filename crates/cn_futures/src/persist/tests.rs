@@ -422,9 +422,12 @@ fn recovery_rebuilds_ledger_floors_unresolved_orders_and_known_trades_from_the_l
     );
     assert_eq!(recovery.unresolved.len(), 1);
     assert_eq!(recovery.unresolved.iter().next().unwrap().native, open.key);
-    assert!(recovery
-        .known_trades
-        .contains(&(Venue::Shfe, "20261120".into(), "T9".into())));
+    assert!(recovery.known_trades.contains(&(
+        Venue::Shfe,
+        "20261120".into(),
+        "rb2701".into(),
+        "T9".into()
+    )));
     // A new process does not record the known trade again.
     let (reopened, again) = channel_at(&dir, vec![]);
     assert_eq!(reopened.take_previous_ledger().len(), 1);

@@ -518,6 +518,7 @@ impl PersistChannel {
         let trade_key = (
             fill.identity.venue,
             fill.identity.trading_day,
+            fill.identity.symbol,
             fill.identity.trade_id,
         );
         if !self.previous.borrow_mut().known_trades.insert(trade_key) {

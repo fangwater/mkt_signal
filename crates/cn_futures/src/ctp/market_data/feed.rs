@@ -116,6 +116,12 @@ impl Feed {
             self.native.latest[bucket].load(std::sync::atomic::Ordering::Acquire) > sequence
         })
     }
+    pub(crate) fn quote_sequence(&self) -> u64 {
+        self.last_quote.map_or(0, |(_, seq)| seq)
+    }
+    pub(crate) fn superseded(&self, symbol: &[u8], sequence: u64) -> bool {
+        self.native.latest[super::native::quote_bucket(symbol)].load(Ordering::Acquire) > sequence
+    }
     pub fn generation(&self) -> u64 {
         self.session.generation
     }

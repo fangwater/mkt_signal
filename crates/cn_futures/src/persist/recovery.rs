@@ -6,7 +6,9 @@
 use anyhow::{Context, Result};
 use cn_futures_target::ledger::{Row, UNALLOCATED};
 use order_common::OrderStatus;
-use persist_common::cn_futures::{store_cf, Day, NativeId, PersistedOrderKey, Session, Venue};
+use persist_common::cn_futures::{
+    store_cf, Day, NativeId, PersistedOrderKey, Session, Symbol, Venue,
+};
 use persist_common::{native_codec, uniform_fill, UNIFORM_ORDER_TYPE_INTERNAL_CROSS};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
@@ -17,8 +19,8 @@ pub const EXEC_FROM_KEY: &str = "exec";
 /// `from_key` of lifecycle records for orders placed elsewhere.
 pub const OBSERVED_FROM_KEY: &str = "observed";
 
-/// A recorded fill, identified by venue, trading day and exchange trade id.
-pub type TradeKey = (Venue, Day, NativeId);
+/// A recorded fill, identified by venue, day, contract and exchange trade id.
+pub type TradeKey = (Venue, Day, Symbol, NativeId);
 
 /// Durable state a new Exec process needs before its first venue reconciliation.
 #[derive(Debug, Default)]
@@ -139,6 +141,7 @@ impl DurableRecovery {
             recovery.known_trades.insert((
                 venue,
                 Day::new(ext.trading_day.as_deref().context("trade trading day")?)?,
+                Symbol::new(&trade.symbol)?,
                 NativeId::new(ext.trade_id.as_deref().context("trade id")?)?,
             ));
         }
