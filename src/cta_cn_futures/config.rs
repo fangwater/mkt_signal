@@ -40,6 +40,8 @@ pub struct Config {
     pub publication: Option<PublicationConfig>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub frequencies: BTreeMap<String, FrequencyConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub day: Option<super::momentum::DayConfig>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub additional_products: Vec<PathBuf>,
     /// How the product's frequencies form its one position (v3 by default).
@@ -142,9 +144,6 @@ fn one_lot() -> i32 {
 fn enabled_by_default() -> bool {
     true
 }
-/// Daily three-day time-series momentum. It is not a cn_features formula:
-/// the product position takes its five-day sign average as one extra vote.
-pub const TS_MOM_3D: &str = "ts_mom_3d";
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Rule {
@@ -165,10 +164,6 @@ impl Rule {
         format!("cn_features_{}", self.factor.to_ascii_lowercase())
     }
 
-    pub fn is_ts_mom(&self) -> bool {
-        self.factor.eq_ignore_ascii_case(TS_MOM_3D)
-    }
-
     pub fn gates(&self) -> Result<Option<(f64, f64)>> {
         if matches!(self.nq.as_str(), "关" | "关闭") {
             return Ok(None);
@@ -184,41 +179,16 @@ impl Rule {
 }
 impl Config {
     pub fn factor_names(&self) -> Vec<String> {
-        self.scored_rules()
+        self.rules
+            .iter()
             .map(Rule::formula_name)
             .collect::<BTreeSet<_>>()
             .into_iter()
             .collect()
     }
 
-    /// Catalog rules. `ts_mom_3d` is decided from the daily tape, not a z-score.
-    pub fn scored_rules(&self) -> impl Iterator<Item = &Rule> {
-        self.rules.iter().filter(|rule| !rule.is_ts_mom())
-    }
-
-    /// Sign of the daily momentum rule when this product is on the roster and
-    /// the frequency that carries the rule is enabled. One product, one vote.
-    pub fn ts_mom_sign(&self) -> Option<i8> {
-        if !self.active() {
-            return None;
-        }
-        if self.enabled {
-            if let Some(rule) = self.rules.iter().find(|rule| rule.is_ts_mom()) {
-                return Some(rule.sign);
-            }
-        }
-        self.frequencies.values().find_map(|frequency| {
-            frequency
-                .enabled
-                .then(|| {
-                    frequency
-                        .rules
-                        .iter()
-                        .find(|rule| rule.is_ts_mom())
-                        .map(|rule| rule.sign)
-                })
-                .flatten()
-        })
+    pub fn trades_day(&self) -> bool {
+        self.active && self.day.is_some_and(|day| day.enabled)
     }
 
     pub fn strategy_group(&self) -> Result<String> {
@@ -300,6 +270,7 @@ impl Config {
         cfg.enabled = false;
         cfg.rules.clear();
         cfg.frequencies.clear();
+        cfg.day = None;
         cfg.additional_products.clear();
         cfg.publication = None;
         cfg.data_directory = self.data_directory.join("products").join(symbol);
@@ -405,6 +376,7 @@ impl Config {
     pub fn for_interval(&self, interval: Interval) -> Self {
         let mut cfg = self.clone();
         cfg.frequencies.clear();
+        cfg.day = None;
         cfg.additional_products.clear();
         if interval == Interval::Hour {
             return cfg;
@@ -436,6 +408,17 @@ impl Config {
     pub fn validate(&self) -> Result<()> {
         let cfg = self;
         cfg.strategy_group()?;
+        if let Some(day) = cfg.day {
+            ensure!(
+                cfg.interval == "1h" && day.factor.supports(&cfg.symbol),
+                "invalid day factor for {}",
+                cfg.symbol
+            );
+            ensure!(
+                !day.enabled || cfg.summarizes(),
+                "day requires v3 aggregation"
+            );
+        }
         cn_futures_pbs::config::Redis {
             endpoint: cfg.redis_endpoint,
         }

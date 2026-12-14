@@ -10,6 +10,7 @@ use super::{
     config::{Config, FrequencyConfig, Rule},
     engine::{Engine, Recompute},
     extras::{Extras, INTERVALS},
+    momentum::DayConfig,
     panel,
 };
 use crate::{
@@ -190,9 +191,62 @@ fn spec_of(cfg: &Config) -> FrequencySpec {
             .collect(),
     }
 }
+fn day_spec(day: Option<DayConfig>) -> FrequencySpec {
+    FrequencySpec {
+        enabled: day.is_some_and(|d| d.enabled),
+        lots_per_rule: None,
+        position_algorithm: None,
+        entry: None,
+        exits: None,
+        combination: None,
+        rules: day
+            .into_iter()
+            .map(|d| RuleSpec {
+                factor: json!(d.factor)
+                    .as_str()
+                    .expect("day factor name")
+                    .to_owned(),
+                sign: 1,
+                nq: "关闭".into(),
+                id: None,
+            })
+            .collect(),
+    }
+}
+
+fn parse_day(spec: &FrequencySpec, symbol: &str) -> Result<DayConfig> {
+    ensure!(
+        spec.lots_per_rule.is_none()
+            && spec.position_algorithm.is_none()
+            && spec.entry.is_none()
+            && spec.exits.is_none()
+            && spec.combination.is_none(),
+        "day uses the product's v3 thresholds and lots"
+    );
+    let [rule] = spec.rules.as_slice() else {
+        anyhow::bail!("day requires exactly one rule")
+    };
+    ensure!(
+        rule.sign == 1 && matches!(rule.nq.as_str(), "关" | "关闭") && rule.id.is_none(),
+        "day requires sign=1, NQ off and no id"
+    );
+    let day = DayConfig {
+        enabled: spec.enabled,
+        factor: serde_json::from_value(json!(rule.factor))?,
+    };
+    ensure!(
+        day.factor.supports(symbol),
+        "invalid day factor for {symbol}"
+    );
+    Ok(day)
+}
+
 /// The stored configuration of one product, in request form.
 pub(super) fn product_spec(cfg: &Config, active: bool) -> ProductSpec {
     let mut frequencies = BTreeMap::new();
+    if cfg.day.is_some() {
+        frequencies.insert("day".to_owned(), Some(day_spec(cfg.day)));
+    }
     if cfg.enabled || !cfg.rules.is_empty() {
         frequencies.insert("1h".to_owned(), Some(spec_of(cfg)));
     }
@@ -221,17 +275,25 @@ pub(super) fn build(
     let mut next = base.clone();
     if whole {
         next.frequencies.clear();
+        next.day = None;
         if !frequencies.contains_key("1h") {
             next.enabled = false;
             next.rules.clear();
         }
     }
     for (name, spec) in frequencies {
+        if name == "day" {
+            match spec.as_ref().map(|s| parse_day(s, product)).transpose() {
+                Ok(day) => next.day = day,
+                Err(e) => errors.push(violation(product, Some(name), format!("{e:#}"))),
+            }
+            continue;
+        }
         let Some(interval) = interval_of(name) else {
             errors.push(violation(
                 product,
                 Some(name),
-                format!("unsupported frequency; use one of {FREQUENCIES:?}"),
+                format!("unsupported frequency; use day or one of {FREQUENCIES:?}"),
             ));
             continue;
         };
@@ -415,13 +477,14 @@ impl Group {
     fn detail(&self, symbol: &str) -> Option<Value> {
         let cfg = self.stored().remove(symbol)?;
         let configured = product_spec(&cfg, cfg.active());
-        let frequencies: BTreeMap<_, _> = FREQUENCIES
+        let mut frequencies: BTreeMap<_, _> = FREQUENCIES
             .iter()
             .map(|name| {
                 let interval = interval_of(name).expect("known frequency");
                 (*name, spec_of(&cfg.for_interval(interval)))
             })
             .collect();
+        frequencies.insert("day", day_spec(cfg.day));
         Some(json!({
             "name": cfg.name, "exchange": cfg.exchange, "symbol": cfg.symbol,
             "enabled": cfg.active(), "strategy_group": cfg.strategy_group().ok(),
@@ -927,7 +990,7 @@ async fn recompute(
         group.check_products(products.iter(), &mut violations);
     }
     for name in request.frequencies.iter().flatten() {
-        if interval_of(name).is_none() {
+        if name != "day" && interval_of(name).is_none() {
             violations.push(violation("*", Some(name), "unsupported frequency"));
         }
     }
@@ -1085,6 +1148,9 @@ pub(super) fn apply(
     // primary's own membership changes only with its file.
     if result.is_ok() || cfg.is_additional_product() {
         cfg.set_active(active);
+        if !active {
+            extras.day.reset();
+        }
         engine.set_active(active);
         extras.set_active(active);
     }
@@ -1171,6 +1237,9 @@ fn configure(
     for (interval, wanted, replacement) in minutes {
         extras.apply(interval, wanted, replacement)?;
     }
+    if cfg.day != next.day || !next.trades_day() {
+        extras.day.reset();
+    }
     extras.summary_mut().configure(&next);
     *cfg = next;
     Ok(())
@@ -1238,6 +1307,11 @@ pub(super) fn view(
                 "result":outcomes.get(name).cloned().unwrap_or(json!("unchanged")),
                 "target":target.unwrap_or(json!({}))}),
         );
+    }
+    if cfg.day.is_some() {
+        let mut day = extras.day.view(cfg, false);
+        day["result"] = outcomes.get("day").cloned().unwrap_or(json!("unchanged"));
+        frequencies.insert("day", day);
     }
     let mut view = json!({"enabled":cfg.active(),"strategy_group":group,"frequencies":frequencies});
     if extras.summary().enabled() {

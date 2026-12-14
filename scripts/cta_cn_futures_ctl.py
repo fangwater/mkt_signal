@@ -6,8 +6,7 @@
 
 前置条件
   - worker（PM2 进程 cta-cn_futures-01）正在运行。
-  - 访问 token：交付版本已内置在脚本里，可直接使用；仓库版本不含 token，
-    会读 ~/cta-cn_futures-01/data/config-access-token（查询类命令不需要 token）。
+  - 写入凭据默认读取 ~/cta-cn_futures-01/data/config-access-token（查询类命令不需要 token）。
   - 接口地址已写死为 http://127.0.0.1:19401（只监听本机），所以要在部署 worker 的机器上运行。
   - 可用 --url / --token-file 或环境变量 CN_CTA_URL / CN_CTA_TOKEN_FILE 指向其他实例。
 
@@ -76,11 +75,7 @@ from pathlib import Path
 
 DEFAULT_URL = "http://127.0.0.1:19401"
 DEFAULT_TOKEN = Path.home() / "cta-cn_futures-01" / "data" / "config-access-token"
-# A delivered copy may carry the instance's access token here so it works
-# as is; the copy in the repository keeps it empty (never commit the token).
-# An explicit --token-file or CN_CTA_TOKEN_FILE still takes precedence.
-EMBEDDED_TOKEN = ""
-FREQUENCIES = ("1h", "1min", "5min", "15min")
+FREQUENCIES = ("1h", "1min", "5min", "15min", "day")
 RESULTS = {
     "recomputed": "已重算",
     "zeroed": "已按 0 清仓",
@@ -251,14 +246,11 @@ class ApiError(Exception):
 
 
 class Client:
-    def __init__(self, url: str, token_file: Path, explicit_file: bool = False):
+    def __init__(self, url: str, token_file: Path):
         self.url = url.rstrip("/")
         self.token_file = token_file
-        self.explicit_file = explicit_file
 
     def _token(self) -> str:
-        if EMBEDDED_TOKEN and not self.explicit_file:
-            return EMBEDDED_TOKEN
         try:
             return self.token_file.read_text().strip()
         except OSError as error:
@@ -355,6 +347,9 @@ def print_products(reply, raw: bool, only=None) -> int:
             info = (row.get("frequencies") or {}).get(frequency)
             if not info:
                 continue
+            if frequency == "day":
+                print(f"      day: {outcome_text(info.get('result'))}，日频投票 {(info.get('vote') or {}).get('position')}")
+                continue
             note = "（仅参考）" if summary else ""
             print(
                 f"    {frequency:>5}: {outcome_text(info.get('result'))}，"
@@ -425,13 +420,13 @@ def cmd_show(client: Client, args) -> int:
         f"{'' if aggregate.get('lots') else '（自动）'}，阈值 {json.dumps(aggregate.get('combination') or 'default')}"
     )
     for frequency in FREQUENCIES:
-        spec = detail["frequencies"][frequency]
+        spec = detail["frequencies"].get(frequency)
         configured = frequency in detail["configured"]
         if not configured:
             print(f"  {frequency:>5}: 未配置")
             continue
         print(
-            f"  {frequency:>5}: {'启用' if spec['enabled'] else '关闭'}，{spec['position_algorithm']}，"
+            f"  {frequency:>5}: {'启用' if spec['enabled'] else '关闭'}，{spec.get('position_algorithm', 'v3 日频投票')}，"
             f"{len(spec['rules'])} 条规则"
         )
         for rule in spec["rules"]:
@@ -454,6 +449,11 @@ def cmd_status(client: Client, args) -> int:
             + (f"，品种仓位 {summary.get('target_lots')} 手 {summary.get('contract')}" if summary else "")
             + (f"，错误 {report['error']}" if report.get("error") else "")
         )
+        day = (report.get("frequencies") or {}).get("day")
+        if day:
+            vote = day.get("vote") or {}
+            print(f"    day {day['factor']} 截至 {vote.get('signal_day')}，投票 {vote.get('position')}，"
+                  f"就绪 {day['factor_ready']}" + (f"，错误 {day['error']}" if day.get("error") else ""))
         for member, position in (report.get("strategies") or {}).items():
             print(f"    推送 {member}: {targets_text(position.get('targets'))}")
         if publication.get("error"):
@@ -607,7 +607,7 @@ def cmd_add(client: Client, args) -> int:
     frequencies = {}
     if args.frequency:
         if args.frequency not in FREQUENCIES or not args.rules:
-            sys.exit("add SYMBOL FREQ --rules FILE：频段需为 1h/1min/5min/15min，并提供规则")
+            sys.exit("add SYMBOL FREQ --rules FILE：频段需为 1h/1min/5min/15min/day，并提供规则")
         rules = load_json(args.rules)
         frequencies[args.frequency] = {"enabled": bool(rules), "rules": rules}
     reply = client.post(
@@ -681,7 +681,7 @@ def main() -> int:
         "--token-file",
         type=Path,
         default=None,
-        help=f"访问 token 文件（默认使用脚本内置 token；未内置时读 {DEFAULT_TOKEN}）",
+        help=f"访问 token 文件（默认读取 {DEFAULT_TOKEN}）",
     )
     parser.add_argument("--json", action="store_true", help="输出接口原始 JSON")
     sub = parser.add_subparsers(dest="command", required=True, metavar="命令")
@@ -727,7 +727,7 @@ def main() -> int:
         "  cat rules.json | ctl factors RB 15min --rules -",
     )
     p.add_argument("symbol", metavar="品种")
-    p.add_argument("frequency", metavar="频段", help="1h / 1min / 5min / 15min")
+    p.add_argument("frequency", metavar="频段", help="1h / 1min / 5min / 15min / day")
     p.add_argument("--rules", metavar="文件", help="因子规则 JSON 数组文件，- 表示从标准输入读取；给了规则即启用该频段")
     p.add_argument(
         "--remove", action="store_true",
@@ -788,9 +788,8 @@ def main() -> int:
     command("manual", "打印完整操作手册", "  ctl manual | less")
 
     args = parser.parse_args()
-    explicit = args.token_file is not None or "CN_CTA_TOKEN_FILE" in os.environ
     token_file = args.token_file or Path(os.environ.get("CN_CTA_TOKEN_FILE", DEFAULT_TOKEN))
-    client = Client(args.url, token_file, explicit)
+    client = Client(args.url, token_file)
     handlers = {
         "list": cmd_list,
         "show": cmd_show,

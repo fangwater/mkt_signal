@@ -41,7 +41,7 @@ pub fn mean(engine: &Engine, extras: &Extras) -> Option<f64> {
         .collect();
     let mut sum = positions.iter().map(|&p| f64::from(p)).sum::<f64>();
     let mut count = positions.len();
-    if let Some(momentum) = extras.momentum_position() {
+    if let Some(momentum) = extras.day.position() {
         sum += momentum;
         count += 1;
     }

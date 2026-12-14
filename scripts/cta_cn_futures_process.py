@@ -14,8 +14,8 @@ import tempfile
 
 BASE = Path(__file__).resolve().parent.parent
 CONFIG = BASE / "config/cta_cn_futures.json"
-POSITION_FILES = ("positions.json", "positions_1min.json", "positions_5min.json", "positions_15min.json")
-TARGET_FILES = ("targets.json", "targets_1min.json", "targets_5min.json", "targets_15min.json")
+POSITION_FILES = ("positions.json", "positions_1min.json", "positions_5min.json", "positions_15min.json", "positions_summary.json")
+TARGET_FILES = ("targets.json", "targets_1min.json", "targets_5min.json", "targets_15min.json", "targets_summary.json")
 
 
 def environment_name(cfg):
@@ -65,7 +65,7 @@ def copy_snapshots(source, dest, filenames):
 def preflight(cfg, binary, config_path=None):
     products = product_configs(cfg, config_path or CONFIG)
     data = BASE / cfg["data_directory"]
-    # Only the factual ledger is copied. All market inputs come from gRPC;
+    # Only the factual ledger is copied. Market inputs come from gRPC and native minutes.
     # this validation never locks or changes the running generation's ledger.
     with tempfile.TemporaryDirectory(prefix="cta-cn-preflight-", dir=BASE) as temp:
         stage = Path(temp)

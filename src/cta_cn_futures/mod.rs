@@ -107,7 +107,7 @@ fn summarize(
     extras: &mut extras::Extras,
     contract: &str,
 ) -> Result<bool> {
-    if !extras.summary().enabled() {
+    if !extras.summary().enabled() || (cfg.trades_day() && !extras.day.applicable()) {
         return Ok(false);
     }
     let mean = summary::mean(engine, extras);
@@ -128,7 +128,7 @@ fn summarize(
         .or((!held.is_empty()).then_some(held.as_str()))
         .unwrap_or(contract)
         .to_owned();
-    let ts_mom = extras.momentum_position();
+    let day = extras.day.position();
     let summary = extras.summary_mut();
     if !summary.decide(mean, &contract, chrono::Utc::now().timestamp_millis()) {
         return Ok(false);
@@ -137,7 +137,7 @@ fn summarize(
     println!(
         "{}",
         json!({"type":"summary_decision","symbol":cfg.symbol,"mean":mean,
-            "ts_mom_3d":ts_mom,"summary":summary.view()})
+            "day_position":day,"summary":summary.view()})
     );
     Ok(true)
 }
@@ -162,7 +162,7 @@ fn settle(
         atomic(&archive.join(format!("{stamp}-{name}.json")), &before)?;
         zeroed.push(name);
     }
-    if extras.summary().enabled() && summary::mean(engine, extras).is_none() {
+    if extras.summary().enabled() && !cfg.trades_day() && summary::mean(engine, extras).is_none() {
         if let Some(before) = extras
             .summary_mut()
             .flatten(chrono::Utc::now().timestamp_millis())
@@ -268,8 +268,12 @@ async fn preflight(cfg: &Config, main: &history::Dominant, ledger: Ledger) -> Re
         "preflight changed minute-frequency ledgers"
     );
     extras.check_enabled_ready()?;
+    let mut frequencies = extras.views(false);
+    if cfg.trades_day() {
+        frequencies["day"] = momentum::preflight(cfg, main)?;
+    }
     Ok(
-        json!({"exchange":cfg.exchange,"symbol":cfg.symbol,"contract":main.contract,"multiplier":multiple,"source_minute_rows":archive.rows.len(),"hours":engine.hours,"ready_rules":engine.latest.iter().filter(|r|r.ready).count(),"total_rules":cfg.rules.len(),"last_end_ms":engine.last_end_ms,"hfq_basis_trading_day":archive.basis_day,"hfq_generation":archive.generation,"session_snapshot":context.snapshot_as_of,"source":"grpc_hfq","positions_preserved":true,"frequencies":extras.views(false)}),
+        json!({"exchange":cfg.exchange,"symbol":cfg.symbol,"contract":main.contract,"multiplier":multiple,"source_minute_rows":archive.rows.len(),"hours":engine.hours,"ready_rules":engine.latest.iter().filter(|r|r.ready).count(),"total_rules":cfg.rules.len(),"last_end_ms":engine.last_end_ms,"hfq_basis_trading_day":archive.basis_day,"hfq_generation":archive.generation,"session_snapshot":context.snapshot_as_of,"source":"grpc_hfq","positions_preserved":true,"frequencies":frequencies}),
     )
 }
 struct ClosedHour {
@@ -627,6 +631,14 @@ impl Stream {
         }
     }
 
+    fn replace_extras(&mut self, mut rebuilt: extras::Extras) {
+        // Intraday history repair and warm-up do not rebuild the daily tape.
+        if let Some(current) = self.extras.as_mut() {
+            rebuilt.day = std::mem::take(&mut current.day);
+        }
+        self.extras = Some(rebuilt);
+    }
+
     fn apply_repair(
         &mut self,
         repair: PreparedRepair,
@@ -666,7 +678,7 @@ impl Stream {
         *engine = replacement.engine;
         *hours = replacement.hours;
         self.closed_hours.clear();
-        self.extras = Some(replacement.extras);
+        self.replace_extras(replacement.extras);
         self.last_closed = repair.last_closed.or(self.last_closed);
         self.gaps.clear();
         if self.gap_start.is_some_and(|start| start <= cutoff) {
@@ -1123,81 +1135,6 @@ fn publication_status(
     }
 }
 
-/// Reads the daily momentum when its tape is new, without blocking the two
-/// worker threads. Returns whether the vote stored in the product average changed.
-async fn pump_momentum(
-    cfg: &Config,
-    trading_day: u32,
-    extras: &mut extras::Extras,
-    job: &mut Option<(momentum::Key, tokio::task::JoinHandle<Result<Option<f64>>>)>,
-    next_check: &mut tokio::time::Instant,
-) -> bool {
-    let before = extras.momentum_position();
-    let Some(sign) = cfg.ts_mom_sign() else {
-        if let Some((_, task)) = job.take() {
-            task.abort();
-        }
-        extras.clear_momentum();
-        return extras.momentum_position() != before;
-    };
-    let finished = job.as_ref().is_some_and(|(_, task)| task.is_finished());
-    if !finished && tokio::time::Instant::now() < *next_check {
-        return false;
-    }
-    *next_check = tokio::time::Instant::now() + Duration::from_secs(1);
-    let tape = momentum::latest_tape(&cfg.symbol, trading_day);
-    let key = momentum::Key {
-        trading_day,
-        complete_day: tape.as_ref().map_or(0, |tape| tape.day),
-        mtime_ms: tape.as_ref().map_or(0, |tape| tape.mtime_ms),
-        sign,
-    };
-    if job.as_ref().is_some_and(|(job_key, _)| *job_key != key) {
-        if let Some((_, task)) = job.take() {
-            task.abort();
-        }
-    }
-    if let Some((job_key, task)) = job.take_if(|(_, task)| task.is_finished()) {
-        if job_key == key {
-            match task.await {
-                Ok(Ok(position)) => {
-                    extras.set_momentum(key, position);
-                    eprintln!(
-                        "ts_mom_3d {} through {} position {}",
-                        cfg.symbol,
-                        key.complete_day,
-                        position
-                            .map(|value| format!("{value:+.1}"))
-                            .unwrap_or_else(|| "flat".to_owned())
-                    );
-                }
-                Ok(Err(error)) => {
-                    eprintln!("ts_mom_3d {} unavailable: {error:#}", cfg.symbol);
-                    extras.momentum_failed(key);
-                }
-                Err(error) => {
-                    eprintln!("ts_mom_3d {} task stopped: {error}", cfg.symbol);
-                    extras.momentum_failed(key);
-                }
-            }
-        }
-    }
-    if tape.is_none() {
-        if extras.momentum_key() != Some(key) {
-            extras.set_momentum(key, None);
-        }
-        return extras.momentum_position() != before;
-    }
-    if job.is_none() && extras.momentum_key() != Some(key) {
-        let symbol = cfg.symbol.clone();
-        *job = Some((
-            key,
-            tokio::task::spawn_blocking(move || momentum::position(&symbol, key)),
-        ));
-    }
-    extras.momentum_position() != before
-}
-
 async fn run_worker(worker: Worker) -> Result<()> {
     let Worker {
         mut cfg,
@@ -1235,24 +1172,8 @@ async fn run_worker(worker: Worker) -> Result<()> {
     let mut next_dominant = tokio::time::Instant::now() + Duration::from_secs(60);
     let mut tick = tokio::time::interval(Duration::from_millis(100));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    let mut mom_job: Option<(momentum::Key, tokio::task::JoinHandle<Result<Option<f64>>>)> = None;
-    let mut mom_next = tokio::time::Instant::now();
     loop {
         tick.tick().await;
-        let mom_changed = {
-            let extras = stream
-                .extras
-                .as_mut()
-                .context("missing minute frequency states")?;
-            pump_momentum(
-                &cfg,
-                current.trading_day,
-                extras,
-                &mut mom_job,
-                &mut mom_next,
-            )
-            .await
-        };
         if !stream.aligned {
             if let Some(job) = parameter_job.take() {
                 job.abort();
@@ -1334,12 +1255,24 @@ async fn run_worker(worker: Worker) -> Result<()> {
                     }
                 }
                 api::Command::Recompute(order) => {
-                    let outcomes = api::recompute_now(
+                    let mut outcomes = api::recompute_now(
                         &mut engine,
                         extras,
                         current.trading_day,
                         order.frequencies.as_ref(),
                     );
+                    if order.frequencies.as_ref().is_none_or(|f| f.contains("day"))
+                        && cfg.day.is_some()
+                    {
+                        let status = if cfg.trades_day() {
+                            extras.day.reset();
+                            extras.day.poll(&cfg, &current).await;
+                            "warming"
+                        } else {
+                            "disabled"
+                        };
+                        outcomes.insert("day".to_owned(), json!(status));
+                    }
                     persist_hourly(&cfg, &engine)?;
                     extras.persist()?;
                     summarize(&cfg, &engine, extras, &current.contract)?;
@@ -1550,7 +1483,7 @@ async fn run_worker(worker: Worker) -> Result<()> {
                         );
                         engine = recovered.engine;
                         hours = recovered.hours;
-                        stream.extras = Some(recovered.extras);
+                        stream.replace_extras(recovered.extras);
                         stream.last_closed =
                             recovery::last_closed(history_input, recovered.anchor_ms);
                         for row in std::mem::take(&mut stream.minutes) {
@@ -1674,9 +1607,11 @@ async fn run_worker(worker: Worker) -> Result<()> {
             let extras = stream.extras.as_mut().context("missing frequency states")?;
             let frequency_decided = engine.ledger.last_decision_ms != decision_before
                 || extras.last_live_decision() != extra_before;
-            if ((ready && (minute_closed || frequency_decided))
-                || saved_decision.is_some()
-                || mom_changed)
+            extras.day.poll(&cfg, &current).await;
+            let day_decided =
+                ready && extras.day.applicable() && std::mem::take(&mut extras.day.pending);
+            if ((ready && (minute_closed || frequency_decided || day_decided))
+                || saved_decision.is_some())
                 && summarize(&cfg, &engine, extras, &current.contract)?
                 && saved_decision.is_none()
             {
@@ -1716,16 +1651,15 @@ async fn run_worker(worker: Worker) -> Result<()> {
             .views(ready);
         frequencies["1h"] = json!({"enabled":cfg.enabled,"trading":cfg.trading(),"factor_ready":engine.ready(),"live_ready":ready && engine.ready(),
             "last_bar_end_ms":engine.last_end_ms,"rules":engine.latest,"positions":engine.targets()});
+        if cfg.day.is_some() {
+            frequencies["day"] = extras.day.view(&cfg, ready);
+        }
         report["frequencies"] = frequencies;
         report["summary"] = json!(stream
             .extras
             .as_ref()
             .filter(|extras| extras.summary().enabled())
             .map(|extras| extras.summary().view()));
-        report["ts_mom_3d"] = json!(stream
-            .extras
-            .as_ref()
-            .and_then(|extras| extras.momentum_position()));
         report["phase"] = json!(stream.phase(
             loaded,
             market_context.as_ref(),

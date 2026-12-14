@@ -827,7 +827,11 @@ async fn the_page_and_reads_are_open_but_every_write_needs_the_access_token() {
     let response = get("/api/products/sn").await.unwrap();
     assert_eq!(response.status(), 200);
     let detail: serde_json::Value = response.json().await.unwrap();
-    assert_eq!(detail["frequencies"].as_object().unwrap().len(), 4);
+    assert_eq!(detail["frequencies"].as_object().unwrap().len(), 5);
+    assert_eq!(
+        detail["frequencies"]["day"],
+        serde_json::json!({"enabled":false, "rules":[]})
+    );
     assert_eq!(detail["configured"], serde_json::json!(["1h"]));
     assert!(detail["window_parameters"]["1h"]["factor"].is_object());
     let writes = [
@@ -3153,4 +3157,69 @@ fn a_roster_change_saves_while_the_primary_hourly_engine_still_warms() {
         &audit
     )
     .is_err());
+}
+
+#[test]
+fn day_rules_roundtrip_alongside_intraday_rules_and_reject_nq() {
+    use super::api::{build, product_spec, FactorsRequest};
+    let cases = [
+        (
+            "V",
+            include_str!("../../config/cta_cn_futures_rules/V_day.json"),
+        ),
+        (
+            "RB HC J JM FG AO SF SM",
+            include_str!("../../config/cta_cn_futures_rules/RB_HC_J_JM_FG_AO_SF_SM_day.json"),
+        ),
+        (
+            "A B M Y OI RM",
+            include_str!("../../config/cta_cn_futures_rules/A_B_M_Y_OI_RM_day.json"),
+        ),
+        (
+            "RU NR BR",
+            include_str!("../../config/cta_cn_futures_rules/RU_NR_BR_day.json"),
+        ),
+    ];
+    for (symbols, body) in cases {
+        let mut req: FactorsRequest = serde_json::from_str(body).unwrap();
+        assert!(req.dry_run);
+        for s in symbols.split_whitespace() {
+            let mut product = config().new_product(s).unwrap();
+            let mut rule = config().rules.remove(0);
+            rule.symbol = s.into();
+            product.rules.push(rule);
+            product.enabled = true;
+            let mut next = build(&product, &req.frequencies, false).unwrap();
+            assert!(!next.trades_day());
+            next.set_active(true);
+            assert!(next.trades_day());
+            assert_eq!(next.factor_names(), product.factor_names());
+            let spec = product_spec(&next, true);
+            assert_eq!(spec.frequencies["day"], req.frequencies["day"]);
+            assert_eq!(
+                build(&product, &spec.frequencies, true).unwrap().day,
+                next.day
+            );
+            assert!(build(&next, &BTreeMap::from([("day".into(), None)]), false)
+                .unwrap()
+                .day
+                .is_none());
+        }
+        assert!(build(&config(), &req.frequencies, false).is_err());
+        req.frequencies
+            .get_mut("day")
+            .unwrap()
+            .as_mut()
+            .unwrap()
+            .rules[0]
+            .nq = "0.50".into();
+        assert!(build(
+            &config()
+                .new_product(symbols.split_whitespace().next().unwrap())
+                .unwrap(),
+            &req.frequencies,
+            false
+        )
+        .is_err());
+    }
 }

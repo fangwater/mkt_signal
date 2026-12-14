@@ -353,15 +353,21 @@ function showNative(doc){
   $('product-switch').textContent=catalog.enabled?'下线品种':'上线品种';
   $('symbol-members').textContent='实际交割合约由主力 REST 选择。';
   $('enabled').value=String(doc.enabled);$('native-position-algorithm').value=doc.position_algorithm||'v0';$('native-lots').value=doc.lots_per_rule??1;
-  nativeThresholds($('native-position-algorithm').value,[doc.entry.factor_long_quantile,doc.entry.factor_short_quantile,doc.exits.factor_exit_quantile_long,doc.exits.factor_exit_quantile_short]);
+  const day=doc.interval==='day';
+  for(const id of ['native-position-algorithm','entry-long','entry-short','exit-long','exit-short','native-lots',...comboFields]){
+    const cell=$(id).parentElement;for(const el of [cell.previousElementSibling,cell,cell.nextElementSibling])el.hidden=day;
+  }
+  if(!day)nativeThresholds($('native-position-algorithm').value,[doc.entry.factor_long_quantile,doc.entry.factor_short_quantile,doc.exits.factor_exit_quantile_long,doc.exits.factor_exit_quantile_short]);
   // Under v3 a frequency's own lots and combination do not trade: only its factors count.
   if(v3)for(const id of ['native-lots',...comboFields]){const cell=$(id).parentElement;for(const el of [cell.previousElementSibling,cell,cell.nextElementSibling])el.hidden=true;}
   $('factor-json').value=JSON.stringify(factorRows(doc),null,2);updateCount(doc.rules);
   const windows=catalog.window_parameters?.[doc.interval],hint=$('native-window-params');
-  hint.hidden=!windows;
+  hint.hidden=!windows&&!day;
+  if(day)hint.textContent='原生合约日频，NQ 关闭。滚动 48 个交易日，至少 24 个真实观测，样本标准差，不截断。取前 5 个交易日的信号均值，作为品种 v3 合成的一票。';
   if(windows){const f=windows.factor,n=windows.nq;hint.textContent=`固定窗口（单位：根 ${doc.interval} bar）：因子公式窗口由各因子定义；z-score ${f.normalize_window} 根、至少 ${f.normalize_min_periods} 个有效值，先按均值 ±${f.clip_zscore}σ 截断并以样本标准差重算${doc.interval==='1h'?'，缺失 z-score 向前填充':''}；因子分位 ${f.rank_window} 根、至少 ${f.rank_min_periods} 个有效值，${windows.factor_rank_ties==='inclusive'?'等值全部计入':'等值取中点排名'}。NQ 以行情提供的 mid 为输入${doc.interval==='1h'?'，缺失时用 close':''}，仅限制新开仓；多侧变化为 (mid−${n.lookback} 根最低 mid) / 最低 mid，空侧变化为 (mid−${n.lookback} 根最高 mid) / 最高 mid；两侧各用最近 ${n.rank_window} 个有效变化值求分位，至少 ${n.rank_min_periods} 个，0.50 门限比较线性中位数；NQ 不做 z-score。`;}
   $('frequency-tabs').replaceChildren();
-  for(const interval of prepIntervals){
+  for(const interval of [...prepIntervals,'day']){
+    if(!catalog.frequencies[interval])continue;
     const item=nativeDoc(interval),configured=catalog.configured.includes(interval);
     const button=document.createElement('button');button.type='button';button.dataset.name=interval;
     button.setAttribute('role','tab');button.setAttribute('aria-selected',String(interval===nativeFrequency));

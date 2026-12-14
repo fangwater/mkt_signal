@@ -1,0 +1,9 @@
+{
+  "frequencies": {
+    "day": {
+      "enabled": true,
+      "rules": [{"factor": "robust_mom_10d", "sign": 1, "NQ": "关闭"}]
+    }
+  },
+  "dry_run": true
+}

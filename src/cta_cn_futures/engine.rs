@@ -385,8 +385,8 @@ impl Engine {
         );
         let interval = cfg.interval_kind()?;
         let factor_names = cfg.factor_names();
-        let scored: Vec<_> = cfg.scored_rules().collect();
-        let formula_indices = scored
+        let formula_indices = cfg
+            .rules
             .iter()
             .map(|r| {
                 factor_names
@@ -395,10 +395,7 @@ impl Engine {
             })
             .collect::<Result<_>>()?;
         let plan = if factor_names.is_empty() {
-            ensure!(
-                !cfg.enabled || cfg.rules.iter().any(|rule| rule.is_ts_mom()),
-                "empty frequency must be disabled"
-            );
+            ensure!(!cfg.enabled, "empty frequency must be disabled");
             None
         } else {
             Some(FuturesFactorPlan::from_factor_names(factor_names)?)
@@ -425,7 +422,8 @@ impl Engine {
             plan,
             formula_indices,
             formula: FuturesFusionState::default(),
-            transforms: scored
+            transforms: cfg
+                .rules
                 .iter()
                 .map(|_| Transform::new(&parameters(interval, false), interval))
                 .collect(),
@@ -457,7 +455,7 @@ impl Engine {
         Ok(next)
     }
     pub fn ready(&self) -> bool {
-        let scored = self.cfg.scored_rules().count();
+        let scored = self.cfg.rules.len();
         scored > 0 && self.latest.len() == scored && self.latest.iter().all(|r| r.ready)
     }
     pub fn observe(
@@ -517,7 +515,8 @@ impl Engine {
         let mut all_ready = true;
         for ((rule, transform), &formula_index) in self
             .cfg
-            .scored_rules()
+            .rules
+            .iter()
             .zip(&mut self.transforms)
             .zip(&self.formula_indices)
         {
@@ -653,7 +652,8 @@ impl Engine {
             return Vec::new();
         }
         self.cfg
-            .scored_rules()
+            .rules
+            .iter()
             .map(|rule| *self.ledger.flags.get(rule.key()).unwrap_or(&0))
             .collect()
     }

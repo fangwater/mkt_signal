@@ -1,0 +1,9 @@
+{
+  "frequencies": {
+    "day": {
+      "enabled": true,
+      "rules": [{"factor": "ts_mom_3d", "sign": 1, "NQ": "关闭"}]
+    }
+  },
+  "dry_run": true
+}

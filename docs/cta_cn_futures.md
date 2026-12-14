@@ -1,8 +1,41 @@
 # 国内期货 CTA 目标手数进程
 
-最后更新：2026-12-08
+最后更新：2026-12-13
 
 国内 CTA 按实例隔离。`01` 位于 `/home/fanghaizhou/cta-cn_futures-01`，通过环境脚本由 PM2 管理。
+
+## 01 日频投票
+
+2026-12-13，01 在原来的 36 个配置品种、25 个在线品种中启用下表的 18 个日频因子。
+截至 2026-12-11 的原始值、z、五个信号及投票均与独立计算一致。部署前后 36 个品种的合成仓位不变。
+预检和上线核对收据位于 `data/ops/cn-day-20261213/`（Git 忽略）。日频就绪和实时接续分别检查，
+后者以各品种的 `live_ready` 和 `error` 为准。
+
+`day` 是品种 v3 合成的一票。日频仓位按原值参与所有启用因子仓位的等权平均，缺失时不计入分母。
+不创建独立 Manager 成员，手数和开平阈值沿用品种设置。下表的配置文件可用于
+`POST /api/products/<品种>/factors` 的 `dry_run`。API 用 `frequencies.day`，品种配置文件用
+`"day": {"enabled": true, "factor": "ts_mom_3d"}`，与小时、分钟开关独立。
+
+| 板块 | 品种 | 日频规则 |
+|---|---|---|
+| 化工 | V | [行为动量 20 日](../config/cta_cn_futures_rules/V_day.json)，截面只有 V，波动率不会低于中位数 |
+| 黑色 | RB、HC、J、JM、FG、AO、SF、SM | [时序动量 3 日](../config/cta_cn_futures_rules/RB_HC_J_JM_FG_AO_SF_SM_day.json) |
+| 油脂 | A、B、M、Y、OI、RM | [时序动量 40 日](../config/cta_cn_futures_rules/A_B_M_Y_OI_RM_day.json) |
+| 橡胶 | RU、NR、BR | [稳健动量 10 日](../config/cta_cn_futures_rules/RU_NR_BR_day.json)，有收益的品种按日截面平均秩标准化，再取完整 10 日均值 |
+
+- 数据来自 `CTA_MINUTE_ROOT` 下各品种原生 `baseline_data_1min` Parquet。逐合约以成交量加权正 VWAP 的有效分钟，
+  按昨日成交量最大合约计算同合约收益。非橡胶品种对完整窗口内的收益按下限 −0.999 计算复利。
+- 全合约 20 日均量需达到 10,000 手。AO、BR 屏蔽前 120 个有收益日。过滤只作用于原始因子。
+  z 使用最近 48 个交易日内至少 24 个真实值的样本标准差，不截断，NQ 关闭。
+  当天缺失只替换本次分子中的观测值，取窗口内最后真实值。标准差为零时信号缺失。
+- 日频投票取前 5 个交易日 z 符号的均值，缺一则无票。休市时可预热下一交易日投票，尚未接上实时行情时不据此发布。
+  交易日切换时不沿用旧日投票。等待日频输入期间保留已有合成目标，读失败自动重试。
+- 用 `./cta_cn_futures_ctl.py status RB` 或 `/products/rb/state` 查看 `frequencies.day.vote`，
+  其中 `signal_day` 是最后一个信号日，`signals` 按时间正序，`position` 是对下一交易日的投票。
+  `recompute RB --freq day` 异步重读，完成后查看 `factor_ready` 和 `error`。运行环境的控制脚本从
+  `data/config-access-token` 读取写入凭据。
+
+## 历史配置
 
 2026-12-08，创元 `01` 通过环境的 `cta_cn_futures_ctl.py` 上线了两套小时规则。
 A、B、M、Y、OI、RM 各追加 13 条，RU、NR、BR 各追加 2 条，共 8 个新公式、84 条品种规则。
