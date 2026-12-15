@@ -8,6 +8,18 @@ use std::collections::HashMap;
 #[cfg(any(feature = "ctp-sdk", test))]
 pub(crate) mod route;
 
+pub(crate) fn supports_fok(venue: Venue) -> bool {
+    matches!(venue, Venue::Shfe | Venue::Ine)
+}
+
+fn supports_tif(venue: Venue, tif: TimeInForce) -> bool {
+    match tif {
+        TimeInForce::Day => false,
+        TimeInForce::Fak => venue != Venue::Cffex,
+        TimeInForce::Fok => supports_fok(venue),
+    }
+}
+
 pub(crate) fn legs(venue: Venue, symbol: &str) -> Option<[Symbol; 2]> {
     let (kind, pair) = symbol.split_once(' ')?;
     let (a, b) = pair.split_once('&')?;
@@ -32,7 +44,6 @@ pub(crate) fn legs(venue: Venue, symbol: &str) -> Option<[Symbol; 2]> {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Rule {
     venue: Venue,
-    time_in_force: TimeInForce,
     pub symbol: Symbol,
     legs: [Symbol; 2],
     tick: f64,
@@ -53,12 +64,7 @@ impl Catalogue {
         self.by_leg.clear();
     }
 
-    pub fn instrument(
-        &mut self,
-        venue: Venue,
-        time_in_force: TimeInForce,
-        e: &RawEvent,
-    ) -> Result<()> {
+    pub fn instrument(&mut self, venue: Venue, e: &RawEvent) -> Result<()> {
         let symbol: Symbol = text(&e.symbol)?;
         let Some(legs) = legs(venue, &symbol) else {
             return Ok(());
@@ -75,7 +81,6 @@ impl Catalogue {
         }
         let rule = Rule {
             venue,
-            time_in_force,
             symbol,
             legs,
             tick: e.price_tick,
@@ -196,10 +201,11 @@ impl Orders {
                 && (0..=o.lots).contains(&o.traded)
                 && (o.status != OrderStatus::Filled || o.traded == o.lots)
                 && (o.status != OrderStatus::Rejected || o.traded == 0)
-                && (o.time_in_force == TimeInForce::Fak
-                    || (o.venue.separate_close_dates()
-                        && o.time_in_force == TimeInForce::Fok
-                        && (!o.status.terminal() || o.traded == 0 || o.traded == o.lots))),
+                && supports_tif(o.venue, o.time_in_force)
+                && (o.time_in_force != TimeInForce::Fok
+                    || !o.status.terminal()
+                    || o.traded == 0
+                    || o.traded == o.lots),
             "unsupported or malformed CTP spread order {}",
             o.symbol
         );

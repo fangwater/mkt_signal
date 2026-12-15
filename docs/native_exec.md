@@ -9,7 +9,7 @@ CTP settings require a stable `source_id`, `quote_max_age_ms` (1–5000) and
 `retry_interval_ms` (100–60000). The optional
 `algorithm` (with its parameters) selects how each contract's net gap is
 worked (see [Execution algorithms](#execution-algorithms)); it defaults to
-`"ctaker"`. The Yida `exec` section accepts the same keys.
+`"ctaker"`. Yida supports `ctaker` and `chase`. The `ctaker_spread_fok` algorithm is specific to CTP.
 Like crypto pre_trade, Exec owns the strategy ledger. Manager delivers every
 registered strategy's complete signed target vector; Exec nets them per native
 contract, crosses opposite strategy gaps internally, trades only the account
@@ -91,7 +91,10 @@ predicted position. Names and parameters follow the crypto
 | `algorithm` | Behaviour |
 |---|---|
 | `"ctaker"` (default) | Crosses the whole tradable gap at once like the crypto ctaker; the CTP adapter sends no native market order, so it is a limit/FAK at the opposite touch plus the hot-loaded `cross_ticks`. Waits for every live order of the contract to resolve and for `retry_interval_ms` between attempts. |
+| `"ctaker_spread_fok"` | CTP only. Uses FOK for native SHFE and INE spread orders. Keeps FAK for outright orders and for DCE, CZCE and GFEX spreads. Uses the same pricing and retry rules as `ctaker`. |
 | `"chase"` | Joins the near touch with one Day limit; cancels it when the target side or size changed; once the touch has moved and the order has rested `chase.maker_amend_cooldown_ms` (100–60000, default 500) cancels and re-places it (no native amend); after the gap has stayed open `chase.maker_timeout_ms` (cooldown–3600000, default 5000) cancels and crosses with FAK. |
+
+Both ctaker algorithms automatically pair eligible opposite gaps on the same exchange using [listed native spreads](ctp_trade.md#双腿-ctaker-原生套利单). CFFEX stays on outright orders. Each leg carries the algorithm's time in force. The router requires both legs to agree and checks venue support before reserving either leg.
 
 ```toml
 [exec]
@@ -115,7 +118,7 @@ stay at their defaults; `yida-trader` does not read the hash.
 
 | Field | Range | Effect |
 |---|---|---|
-| `cross_ticks` | 0–1000 | Ticks beyond the opposite touch for every crossing FAK (the `ctaker` order and the `chase` timeout crossing): buys at ask + N, sells at bid − N, capped at the tick's daily price limit. 0 keeps the order at the touch. |
+| `cross_ticks` | 0–1000 | Ticks beyond the opposite touch for both ctaker algorithms and the `chase` timeout crossing. Buys use ask + N and sells use bid − N, capped at the daily price limit. 0 keeps the order at the touch. |
 
 ```sh
 redis-cli HSET cn_exec_params:ctp_chuangyuan01 cross_ticks 1

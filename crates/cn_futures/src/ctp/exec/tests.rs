@@ -13,10 +13,6 @@ fn config() -> Config {
         algorithm: ExecutionAlgorithm::Ctaker,
         chase: Default::default(),
         params_redis: None,
-        native_spreads: None,
-        shfe_spread_tif: None,
-        ine_spread_tif: None,
-        dce_spreads: None,
     });
     c
 }
@@ -159,7 +155,7 @@ fn strategy(core: &TradingCore, qty: i32) -> Exec {
 }
 fn decide(s: &mut Exec, c: &TradingCore, t: TickRecord, now: u64) -> Vec<Action> {
     let mut a = Actions::default();
-    s.decide(&t, context(c), &mut a, now).unwrap();
+    s.decide(&t, false, context(c), &mut a, now).unwrap();
     a.drain().collect()
 }
 fn request(a: Action) -> (Intent, Arc<Target>) {
@@ -239,53 +235,25 @@ fn configuration_requires_tested_fak_and_removes_local_lot_limits() {
         .is_err());
 }
 #[test]
-fn dce_spreads_default_to_ctaker_only_and_allow_an_explicit_opt_out() {
-    let parse = |options: &str| -> Settings {
-        toml::from_str(&format!(
-            "source_id='test'\nquote_max_age_ms=1000\nretry_interval_ms=500\n{options}"
-        ))
-        .unwrap()
-    };
-    let risk = config().risk;
+fn spread_support_follows_the_execution_algorithm_without_venue_settings() {
     for (options, enabled) in [
         ("", true),
         ("algorithm='ctaker'", true),
-        ("dce_spreads=true", true),
-        ("dce_spreads=false", false),
+        ("algorithm='ctaker_spread_fok'", true),
         ("algorithm='chase'", false),
-        ("algorithm='chase'\ndce_spreads=false", false),
     ] {
-        let settings = parse(options);
-        settings.validate(&risk).unwrap();
-        assert_eq!(
-            settings.spread_tif(Venue::Dce).is_some(),
-            enabled,
-            "{options}"
-        );
+        let settings: Settings = toml::from_str(&format!(
+            "source_id='test'\nquote_max_age_ms=1000\nretry_interval_ms=500\n{options}"
+        ))
+        .unwrap();
+        settings.validate(&config().risk).unwrap();
+        for venue in Venue::ALL {
+            assert_eq!(
+                settings.spreads_enabled(venue),
+                enabled && venue != Venue::Cffex
+            );
+        }
     }
-    for venue in Venue::ALL {
-        let default = (venue != Venue::Cffex).then_some(TimeInForce::Fak);
-        assert_eq!(parse("").spread_tif(venue), default);
-        assert_eq!(parse("native_spreads=false").spread_tif(venue), None);
-        assert_eq!(parse("algorithm='chase'").spread_tif(venue), None);
-        let configured = parse("shfe_spread_tif='fok'\nine_spread_tif='fok'");
-        configured.validate(&risk).unwrap();
-        assert_eq!(
-            configured.spread_tif(venue),
-            if venue.separate_close_dates() {
-                Some(TimeInForce::Fok)
-            } else {
-                default
-            }
-        );
-    }
-    assert!(parse("shfe_spread_tif='day'").validate(&risk).is_err());
-    assert!(parse("algorithm='chase'\nine_spread_tif='fok'")
-        .validate(&risk)
-        .is_err());
-    assert!(parse("algorithm='chase'\ndce_spreads=true")
-        .validate(&risk)
-        .is_err());
 }
 #[test]
 fn target_admission_rejects_wrong_identity_scope_and_closed_gates() {
@@ -770,7 +738,7 @@ fn quote_decisions_note_each_stable_reason_once_and_ignore_the_flapping_callback
         core: &c,
         can_trade: false,
     };
-    s.decide(&tick(NOW), gate, &mut closed, NOW).unwrap();
+    s.decide(&tick(NOW), false, gate, &mut closed, NOW).unwrap();
     assert!(closed.drain().next().is_none());
     assert!(
         s.take_wait_note().is_none(),

@@ -814,14 +814,6 @@ fn spread_catalogue_queries_legs_only_for_enabled_and_unexpired_ctaker_routes() 
             Venue::Dce,
             "j2701",
             "SP j2701&j2705",
-            "dce_spreads=false",
-            0,
-            false,
-        ),
-        (
-            Venue::Dce,
-            "j2701",
-            "SP j2701&j2705",
             "algorithm='chase'",
             0,
             false,
@@ -830,7 +822,7 @@ fn spread_catalogue_queries_legs_only_for_enabled_and_unexpired_ctaker_routes() 
             Venue::Shfe,
             "cu2702",
             "SP cu2702&cu2703",
-            "shfe_spread_tif='fok'",
+            "algorithm='ctaker_spread_fok'",
             20270129,
             true,
         ),
@@ -845,14 +837,6 @@ fn spread_catalogue_queries_legs_only_for_enabled_and_unexpired_ctaker_routes() 
         (Venue::Ine, "sc2702", "SP sc2702&sc2703", "", 20261231, true),
         (Venue::Czce, "TA705", "IPS TA705&PF705", "", 0, true),
         (Venue::Gfex, "si2701", "SP si2701&si2703", "", 0, true),
-        (
-            Venue::Gfex,
-            "si2701",
-            "SP si2701&si2703",
-            "native_spreads=false",
-            0,
-            false,
-        ),
         (Venue::Cffex, "IF2701", "SP IF2701&IF2703", "", 0, false),
     ] {
         let (mut s, mut now) = begin();

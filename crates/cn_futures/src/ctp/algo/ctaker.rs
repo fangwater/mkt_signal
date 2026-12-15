@@ -1,17 +1,18 @@
-//! `ctaker`: crosses the whole tradable gap at once, like the crypto ctaker's
-//! single market order. Domestic venues have no usable market order, so it is
-//! a limit FAK at the opposite touch; one order in flight per contract.
+//! Cross the tradable gap at the opposite touch with one IOC in flight
+//! per contract. The strategy chooses FAK or FOK before risk reservations.
 use super::{Command, Commands, Step};
 use crate::model::TimeInForce;
 
 pub(crate) struct Ctaker {
     retry_us: u64,
+    spread_fok: bool,
     pub(super) next_attempt_us: u64,
 }
 impl Ctaker {
-    pub fn new(retry_us: u64) -> Self {
+    pub fn new(retry_us: u64, spread_fok: bool) -> Self {
         Self {
             retry_us,
+            spread_fok,
             next_attempt_us: 0,
         }
     }
@@ -36,7 +37,14 @@ impl Ctaker {
             side,
             lots: s.tradable,
             price_ticks: s.aggressive(side),
-            time_in_force: TimeInForce::Fak,
+            time_in_force: if self.spread_fok
+                && s.spread_venue
+                    .is_some_and(super::super::spread::supports_fok)
+            {
+                TimeInForce::Fok
+            } else {
+                TimeInForce::Fak
+            },
         });
         self.next_attempt_us = s.now_us.saturating_add(self.retry_us);
         "order_action_emitted"

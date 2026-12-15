@@ -227,7 +227,7 @@ impl Session {
         self.config
             .exec
             .as_ref()
-            .filter(|cfg| cfg.spread_tif(venue).is_some())
+            .filter(|cfg| cfg.spreads_enabled(venue))
             .map(|cfg| cfg.quote_max_age_ms * 1000)
     }
     #[cfg(any(feature = "ctp-sdk", test))]
@@ -664,13 +664,13 @@ impl Session {
                         }))
                 {
                     if let Ok(venue) = Venue::parse(text_ref(&e.exchange)?) {
-                        if let Some(tif) = self
+                        if self
                             .config
                             .exec
                             .as_ref()
-                            .and_then(|cfg| cfg.spread_tif(venue))
+                            .is_some_and(|cfg| cfg.spreads_enabled(venue))
                         {
-                            self.spreads.instrument(venue, tif, control)?;
+                            self.spreads.instrument(venue, control)?;
                         }
                     }
                 }

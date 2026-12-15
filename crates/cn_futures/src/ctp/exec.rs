@@ -33,26 +33,14 @@ pub struct Settings {
     /// their defaults (see [`super::exec_params`]).
     #[serde(default)]
     pub params_redis: Option<super::exec_params::RedisSource>,
-    /// Listed spreads default on for ctaker only.
-    pub native_spreads: Option<bool>,
-    pub shfe_spread_tif: Option<TimeInForce>,
-    pub ine_spread_tif: Option<TimeInForce>,
-    /// Independent DCE opt-out.
-    #[serde(default)]
-    pub dce_spreads: Option<bool>,
 }
 impl Settings {
-    pub(crate) fn spread_tif(&self, venue: Venue) -> Option<TimeInForce> {
-        if self.algorithm != ExecutionAlgorithm::Ctaker || self.native_spreads == Some(false) {
-            return None;
-        }
-        match venue {
-            Venue::Cffex => None,
-            Venue::Dce if self.dce_spreads == Some(false) => None,
-            Venue::Shfe => Some(self.shfe_spread_tif.unwrap_or(TimeInForce::Fak)),
-            Venue::Ine => Some(self.ine_spread_tif.unwrap_or(TimeInForce::Fak)),
-            Venue::Dce | Venue::Czce | Venue::Gfex => Some(TimeInForce::Fak),
-        }
+    pub(crate) fn spreads_enabled(&self, venue: Venue) -> bool {
+        venue != Venue::Cffex
+            && matches!(
+                self.algorithm,
+                ExecutionAlgorithm::Ctaker | ExecutionAlgorithm::CtakerSpreadFok
+            )
     }
 
     pub fn algo(&self) -> AlgoConfig {
@@ -63,18 +51,6 @@ impl Settings {
     }
     pub fn validate(&self, risk: &RiskLimits) -> Result<()> {
         identifier(&self.source_id)?;
-        ensure!(
-            self.algorithm == ExecutionAlgorithm::Ctaker
-                || (self.native_spreads != Some(true)
-                    && self.dce_spreads != Some(true)
-                    && self.shfe_spread_tif.is_none()
-                    && self.ine_spread_tif.is_none()),
-            "native spreads require ctaker"
-        );
-        ensure!(
-            ![self.shfe_spread_tif, self.ine_spread_tif].contains(&Some(TimeInForce::Day)),
-            "SHFE/INE spreads require fak or fok"
-        );
         self.algo().validate()?;
         ensure!(
             (1..=5_000).contains(&self.quote_max_age_ms)
@@ -280,6 +256,10 @@ pub struct YidaSettings {
 impl YidaSettings {
     pub fn validate(&self, risk: &RiskLimits) -> Result<()> {
         ensure!(
+            self.algorithm != ExecutionAlgorithm::CtakerSpreadFok,
+            "ctaker_spread_fok requires CTP native spreads"
+        );
+        ensure!(
             self.max_target_lots > 0
                 && risk
                     .max_position_lots_per_side
@@ -301,10 +281,6 @@ impl YidaSettings {
             algorithm: self.algorithm,
             chase: self.chase,
             params_redis: None,
-            native_spreads: Some(false),
-            shfe_spread_tif: None,
-            ine_spread_tif: None,
-            dce_spreads: None,
         }
     }
 }
@@ -630,12 +606,14 @@ impl Exec {
     fn decide(
         &mut self,
         tick: &TickRecord,
+        spread_leg: bool,
         context: StrategyContext<'_>,
         actions: &mut Actions,
         now_us: u64,
     ) -> Result<()> {
         self.on_quote(
             Quote {
+                spread_leg,
                 venue: tick.venue,
                 symbol: super::text_ref(&tick.symbol)?,
                 trading_day: super::text_ref(&tick.trading_day)?,
@@ -806,6 +784,7 @@ impl Exec {
         self.commands.clear();
         let reason = contract.algo.step(
             &Step {
+                spread_venue: quote.spread_leg.then_some(venue),
                 delta,
                 tradable,
                 bid_ticks,
@@ -876,6 +855,7 @@ fn book_valid(quote: &Quote<'_>) -> bool {
 }
 
 pub(crate) struct Quote<'a> {
+    pub spread_leg: bool,
     pub venue: Venue,
     pub symbol: &'a str,
     pub trading_day: &'a str,
@@ -892,10 +872,17 @@ impl Strategy for Exec {
     fn on_tick(
         &mut self,
         tick: &TickRecord,
+        spread_leg: bool,
         context: StrategyContext<'_>,
         actions: &mut Actions,
     ) -> Result<()> {
-        self.decide(tick, context, actions, crate::persistence::now_us())
+        self.decide(
+            tick,
+            spread_leg,
+            context,
+            actions,
+            crate::persistence::now_us(),
+        )
     }
     fn on_target(&mut self, target: Target, context: StrategyContext<'_>) -> Result<Arc<Target>> {
         self.accept(target, context)

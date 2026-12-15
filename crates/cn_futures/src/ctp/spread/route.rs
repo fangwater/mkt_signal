@@ -205,6 +205,11 @@ impl Orders {
             rule.verified == [true, true] && legs[0].side != legs[1].side,
             "spread requires verified opposite legs"
         );
+        let time_in_force = legs[0].time_in_force;
+        ensure!(
+            time_in_force == legs[1].time_in_force && supports_tif(rule.venue, time_in_force),
+            "spread requires matching supported IOC instructions"
+        );
         let lots = legs[0].lots.min(legs[1].lots).min(rule.max);
         ensure!(lots >= rule.min, "spread below minimum");
         let mut prices = [0.0; 2];
@@ -212,7 +217,6 @@ impl Orders {
             ensure!(
                 intent.venue == rule.venue
                     && intent.symbol == rule.legs[i]
-                    && intent.time_in_force == TimeInForce::Fak
                     && intent.price_type == PriceType::Limit
                     && matches!(intent.offset, Offset::Open | Offset::Close)
                     && intent.execution_route.is_none()
@@ -228,7 +232,6 @@ impl Orders {
                 .context("missing spread leg rule")?;
             prices[i] = intent.price_ticks as f64 * instrument.price_tick;
             intent.lots = lots;
-            intent.time_in_force = rule.time_in_force;
             // A spread can specify only one inventory date per leg. FAK can
             // work the residual after reconciliation. plan rejects split FOK.
             *intent = *core
@@ -266,7 +269,7 @@ impl Orders {
         };
         let parent = Parent {
             venue: rule.venue,
-            time_in_force: rule.time_in_force,
+            time_in_force,
             key: first.key,
             symbol: rule.symbol,
             legs: rule.legs,

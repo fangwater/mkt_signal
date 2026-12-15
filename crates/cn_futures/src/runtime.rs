@@ -811,6 +811,7 @@ pub fn run_with_strategy<S: crate::ctp::strategy::Strategy>(
                             {
                                 strategy.on_tick(
                                     quote,
+                                    pair.is_some(),
                                     StrategyContext {
                                         core: &runtime.core,
                                         can_trade,

@@ -20,6 +20,7 @@ fn resting(reference: u64, side: Side, price_ticks: i64, remaining: i32) -> Live
 }
 fn step(delta: i64, live: &[LiveOrder], now_us: u64) -> Step<'_> {
     Step {
+        spread_venue: None,
         delta,
         tradable: delta.abs(),
         bid_ticks: 100,

@@ -63,6 +63,7 @@ impl ReceivedL1 {
             return None;
         }
         Some(crate::ctp::exec::Quote {
+            spread_leg: false,
             venue: Venue::parse(text(&e.exchange).ok()?).ok()?,
             symbol: text(&e.symbol).ok()?,
             trading_day,

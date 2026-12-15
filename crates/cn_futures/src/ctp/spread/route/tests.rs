@@ -2,6 +2,7 @@ use super::*;
 use crate::config::Config;
 use crate::ctp::{
     self,
+    algo::ExecutionAlgorithm,
     exec::{Exec, Target},
     session::Session,
     strategy::{Actions, StrategyContext},
@@ -32,11 +33,7 @@ fn config() -> Config {
     c
 }
 
-fn catalogue(name: &str) -> Catalogue {
-    venue_catalogue(Venue::Dce, name, TimeInForce::Fak)
-}
-
-fn venue_catalogue(venue: Venue, name: &str, tif: TimeInForce) -> Catalogue {
+fn catalogue(venue: Venue, name: &str) -> Catalogue {
     let mut cat = Catalogue::default();
     let mut e = RawEvent {
         price_tick: 0.5,
@@ -46,7 +43,7 @@ fn venue_catalogue(venue: Venue, name: &str, tif: TimeInForce) -> Catalogue {
         ..Default::default()
     };
     set(&mut e.symbol, name);
-    cat.instrument(venue, tif, &e).unwrap();
+    cat.instrument(venue, &e).unwrap();
     for (i, leg) in legs(venue, name).unwrap().into_iter().enumerate() {
         set(&mut e.product, &leg);
         e.status = i as i32;
@@ -119,24 +116,18 @@ impl Trader for Mock {
 }
 
 fn setup(qty: i32) -> (SingleLoop<Mock>, Exec, Session) {
-    setup_roll(Venue::Dce, SP, TimeInForce::Fak, qty, 0)
+    setup_roll(Venue::Dce, SP, ExecutionAlgorithm::Ctaker, qty, 0)
 }
 
 fn setup_roll(
     venue: Venue,
     name: &str,
-    tif: TimeInForce,
+    algorithm: ExecutionAlgorithm,
     qty: i32,
     today: i32,
 ) -> (SingleLoop<Mock>, Exec, Session) {
     let mut c = config();
-    let cfg = c.exec.as_mut().unwrap();
-    match venue {
-        Venue::Shfe => cfg.shfe_spread_tif = Some(tif),
-        Venue::Ine => cfg.ine_spread_tif = Some(tif),
-        _ => {}
-    }
-    let tif = cfg.spread_tif(venue).unwrap();
+    c.exec.as_mut().unwrap().algorithm = algorithm;
     let mut core = TradingCore::new(c.risk.clone(), ctp::scope()).unwrap();
     let [a, b] = legs(venue, name).unwrap();
     let mut state = snapshot();
@@ -168,7 +159,7 @@ fn setup_roll(
     .into();
     strategy.accept(batch, context(&core)).unwrap();
     let mut session = Session::new(c, "TEST".into(), Instant::now());
-    session.spreads = venue_catalogue(venue, name, tif);
+    session.spreads = catalogue(venue, name);
     (
         SingleLoop {
             core,
@@ -221,7 +212,7 @@ fn decision(core: &TradingCore, strategy: &mut Exec, session: &mut Session) -> (
     let mut actions = Actions::default();
     for quote in [second, pair.other] {
         strategy
-            .on_tick(&quote, context(core), &mut actions)
+            .on_tick(&quote, true, context(core), &mut actions)
             .unwrap();
     }
     (pair.rule, actions.take_pair().unwrap())
@@ -339,7 +330,7 @@ fn cross_product_buy_spread_zero_price_and_conservative_rounding() {
     let name = "SPC a2701&m2701";
     for (price, expected) in [(200, 0.), (199, -1.), (201, 0.)] {
         let (mut runtime, _, _) = setup(2);
-        let mut rule = catalogue(name).rules[&(Venue::Dce, name.into())];
+        let mut rule = catalogue(Venue::Dce, name).rules[&(Venue::Dce, name.into())];
         rule.tick = 1.;
         let a = Intent {
             venue: Venue::Dce,
@@ -690,12 +681,22 @@ fn listed_ctaker_rolls_send_one_parent_and_reconcile_on_each_venue() {
         (Venue::Czce, "IPS TA705&PF705"),
         (Venue::Gfex, "SP si2701&si2703"),
     ] {
-        for tif in [TimeInForce::Fak, TimeInForce::Fok] {
-            if tif == TimeInForce::Fok && !venue.separate_close_dates() {
-                continue;
-            }
-            let (mut runtime, mut strategy, mut session) = setup_roll(venue, name, tif, 3, 0);
+        for algorithm in [
+            ExecutionAlgorithm::Ctaker,
+            ExecutionAlgorithm::CtakerSpreadFok,
+        ] {
+            let tif = if algorithm == ExecutionAlgorithm::CtakerSpreadFok
+                && matches!(venue, Venue::Shfe | Venue::Ine)
+            {
+                TimeInForce::Fok
+            } else {
+                TimeInForce::Fak
+            };
+            let (mut runtime, mut strategy, mut session) = setup_roll(venue, name, algorithm, 3, 0);
             let (rule, actions) = decision(&runtime.core, &mut strategy, &mut session);
+            assert!(actions.iter().all(
+                |a| matches!(a, Action::SubmitExec {intent, ..} if intent.time_in_force == tif)
+            ));
             let (journal, _) = channel(vec![]);
             let orders = &mut session.spread_orders;
             let mut sent = 0;
@@ -768,8 +769,11 @@ fn dated_fak_uses_one_close_slice_but_fok_never_splits() {
         (Venue::Shfe, "SP cu2702&cu2703"),
         (Venue::Ine, "SP sc2702&sc2703"),
     ] {
-        for tif in [TimeInForce::Fak, TimeInForce::Fok] {
-            let (mut runtime, mut strategy, mut session) = setup_roll(venue, name, tif, 3, 1);
+        for (algorithm, tif) in [
+            (ExecutionAlgorithm::Ctaker, TimeInForce::Fak),
+            (ExecutionAlgorithm::CtakerSpreadFok, TimeInForce::Fok),
+        ] {
+            let (mut runtime, mut strategy, mut session) = setup_roll(venue, name, algorithm, 3, 1);
             let (rule, actions) = decision(&runtime.core, &mut strategy, &mut session);
             let (journal, records) = channel(vec![]);
             let mut sent = 0;
@@ -860,7 +864,7 @@ fn venue_specific_names_and_calendar_priority_exclude_cffex() {
     ] {
         assert!(legs(venue, name).is_none());
     }
-    let mut cat = venue_catalogue(Venue::Czce, "IPS TA705&PF705", TimeInForce::Fak);
+    let mut cat = catalogue(Venue::Czce, "IPS TA705&PF705");
     let mut row = RawEvent {
         active: 1,
         minimum: 1,
@@ -869,10 +873,75 @@ fn venue_specific_names_and_calendar_priority_exclude_cffex() {
         ..Default::default()
     };
     set(&mut row.symbol, "SPD TA701&TA705");
-    cat.instrument(Venue::Czce, TimeInForce::Fak, &row).unwrap();
+    cat.instrument(Venue::Czce, &row).unwrap();
     assert_eq!(
         cat.by_leg[&(Venue::Czce, "TA705".into())][0].as_str(),
         "SPD TA701&TA705"
     );
     assert!(!cat.has_leg(&(Venue::Dce, "TA705".into())));
+}
+
+#[test]
+fn mixed_tif_and_unsupported_fok_never_send_or_reserve() {
+    for (venue, name, both) in [
+        (Venue::Shfe, "SP cu2702&cu2703", false),
+        (Venue::Ine, "SP sc2702&sc2703", false),
+        (Venue::Dce, SP, true),
+        (Venue::Czce, "SPD TA701&TA705", true),
+        (Venue::Gfex, "SP si2701&si2703", true),
+    ] {
+        let (mut runtime, mut strategy, mut session) =
+            setup_roll(venue, name, ExecutionAlgorithm::Ctaker, 3, 0);
+        let (rule, mut actions) = decision(&runtime.core, &mut strategy, &mut session);
+        for action in actions.iter_mut().take(if both { 2 } else { 1 }) {
+            let Action::SubmitExec { intent, .. } = action else {
+                panic!("expected ctaker action")
+            };
+            intent.time_in_force = TimeInForce::Fok;
+        }
+        let (journal, records) = channel(vec![]);
+        dispatch(
+            &mut runtime,
+            &mut session.spread_orders,
+            &journal,
+            rule,
+            actions,
+            |_, _, _| panic!("invalid pair sent"),
+        )
+        .unwrap();
+        assert!(displayed(&records)
+            .iter()
+            .any(|r| r["type"] == "spread_risk_rejected"));
+        assert!(runtime.core.orders_settled());
+        assert!(session.spread_orders.locked.is_empty());
+        assert_eq!(
+            runtime
+                .core
+                .position(venue, &rule.legs[0], Side::Buy)
+                .frozen(),
+            0
+        );
+    }
+}
+
+#[test]
+fn spread_fok_strategy_retains_fak_when_no_pair_is_selected() {
+    let (runtime, mut strategy, _) = setup_roll(
+        Venue::Shfe,
+        "SP cu2702&cu2703",
+        ExecutionAlgorithm::CtakerSpreadFok,
+        3,
+        0,
+    );
+    let quote = TickRecord {
+        venue: Venue::Shfe,
+        ..tick("cu2703", 101., now_us())
+    };
+    let mut actions = Actions::default();
+    strategy
+        .on_tick(&quote, false, context(&runtime.core), &mut actions)
+        .unwrap();
+    assert!(
+        matches!(actions.drain().next(), Some(Action::SubmitExec {intent,..}) if intent.time_in_force==TimeInForce::Fak)
+    );
 }

@@ -130,6 +130,7 @@ pub trait Strategy {
     fn on_tick(
         &mut self,
         tick: &TickRecord,
+        spread_leg: bool,
         context: StrategyContext<'_>,
         actions: &mut Actions,
     ) -> Result<()>;
@@ -199,7 +200,13 @@ pub trait Strategy {
 }
 pub struct NoStrategy;
 impl Strategy for NoStrategy {
-    fn on_tick(&mut self, _: &TickRecord, _: StrategyContext<'_>, _: &mut Actions) -> Result<()> {
+    fn on_tick(
+        &mut self,
+        _: &TickRecord,
+        _: bool,
+        _: StrategyContext<'_>,
+        _: &mut Actions,
+    ) -> Result<()> {
         Ok(())
     }
 }
@@ -209,11 +216,12 @@ impl Strategy for ConfiguredStrategy {
     fn on_tick(
         &mut self,
         tick: &TickRecord,
+        spread_leg: bool,
         context: StrategyContext<'_>,
         actions: &mut Actions,
     ) -> Result<()> {
         if let Some(strategy) = &mut self.0 {
-            strategy.on_tick(tick, context, actions)?;
+            strategy.on_tick(tick, spread_leg, context, actions)?;
         }
         Ok(())
     }

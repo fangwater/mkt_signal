@@ -8,7 +8,7 @@
 mod chase;
 mod ctaker;
 
-use crate::model::{OrderKey, Side, TimeInForce};
+use crate::model::{OrderKey, Side, TimeInForce, Venue};
 use anyhow::Result;
 use serde::Deserialize;
 use smallvec::SmallVec;
@@ -22,6 +22,9 @@ pub enum ExecutionAlgorithm {
     /// the whole tradable gap.
     #[default]
     Ctaker,
+    /// Require complete fills on SHFE/INE native spreads. Outrights and
+    /// spreads on other venues keep the standard ctaker behaviour.
+    CtakerSpreadFok,
     /// Maker at the near touch, amended as the touch moves, crossing after
     /// `maker_timeout_ms`.
     Chase,
@@ -30,6 +33,7 @@ impl ExecutionAlgorithm {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Ctaker => "ctaker",
+            Self::CtakerSpreadFok => "ctaker_spread_fok",
             Self::Chase => "chase",
         }
     }
@@ -44,7 +48,7 @@ pub struct AlgoConfig {
 impl AlgoConfig {
     pub fn validate(&self) -> Result<()> {
         match self.algorithm {
-            ExecutionAlgorithm::Ctaker => Ok(()),
+            ExecutionAlgorithm::Ctaker | ExecutionAlgorithm::CtakerSpreadFok => Ok(()),
             ExecutionAlgorithm::Chase => self.chase.validate(),
         }
     }
@@ -76,6 +80,8 @@ pub(crate) type LiveOrders = SmallVec<[LiveOrder; MAX_LIVE]>;
 
 /// Inputs of one decision; prices are validated, positive tick counts.
 pub(crate) struct Step<'a> {
+    /// Present only when the router has selected a verified native pair.
+    pub spread_venue: Option<Venue>,
     /// Target net minus account net, signed lots.
     pub delta: i64,
     /// Lots one new order on the gap's side may carry now (risk, inventory,
@@ -147,7 +153,12 @@ impl Algo {
     pub fn new(config: &AlgoConfig, retry_us: u64) -> Self {
         Self {
             inner: match config.algorithm {
-                ExecutionAlgorithm::Ctaker => Inner::Ctaker(ctaker::Ctaker::new(retry_us)),
+                ExecutionAlgorithm::Ctaker | ExecutionAlgorithm::CtakerSpreadFok => {
+                    Inner::Ctaker(ctaker::Ctaker::new(
+                        retry_us,
+                        config.algorithm == ExecutionAlgorithm::CtakerSpreadFok,
+                    ))
+                }
                 ExecutionAlgorithm::Chase => {
                     Inner::Chase(chase::Chase::new(&config.chase, retry_us))
                 }
