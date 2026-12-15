@@ -184,7 +184,9 @@ pub struct HotEvent {
     pub direction: i32,
     pub offset: i32,
     pub hedge: i32,
-    pub time_condition: i32,
+    pub time_condition: u8,
+    pub is_swap_order: u8,
+    pub reserved: [u8; 2],
     pub volume_condition: u8,
     pub second_offset: u8,
     pub second_hedge: u8,
@@ -407,7 +409,7 @@ impl RawEvent {
             "remaining":self.remaining,"today":self.today,"yesterday":self.yesterday,"direction":self.direction,"offset":self.offset,"hedge":self.hedge,
             "position_direction":self.position_direction,"position_date":self.position_date,"status":self.status,"submit_status":self.submit_status,
             "price":self.price,"price_tick":self.price_tick,"metadata":{"contract_multiple":self.contract_multiple,"expiry_date":self.expiry,"commission_rates":self.commission_rates,"margin_rates":self.margin_rates,"margin_is_relative":self.relative,"account_values":self.account_values.as_slice(),"position_values":self.position_values.as_slice()},"available":self.available,"active":self.active,"product_class":self.product_class,
-            "minimum":self.minimum,"maximum":self.maximum,"time_condition":self.time_condition,"volume_condition":self.volume_condition,"second_offset":self.second_offset,"second_hedge":self.second_hedge,"trade_type":self.trade_type,"message":error_text(&self.message)})
+            "minimum":self.minimum,"maximum":self.maximum,"time_condition":self.time_condition,"volume_condition":self.volume_condition,"is_swap_order":self.is_swap_order,"second_offset":self.second_offset,"second_hedge":self.second_hedge,"trade_type":self.trade_type,"message":error_text(&self.message)})
     }
 }
 
@@ -421,7 +423,7 @@ impl HotEvent {
         "front_id":self.front,"session_id":self.session,"symbol":lossy(&self.symbol),"exchange":lossy(&self.exchange),"order_ref":lossy(&self.order_ref),
         "system_id":lossy(&self.system_id),"trade_id":lossy(&self.trade_id),"trading_day":lossy(&self.trading_day),"volume":self.volume,"traded":self.traded,
         "remaining":self.remaining,"direction":self.direction,"offset":self.offset,"hedge":self.hedge,"status":self.status,"submit_status":self.submit_status,
-        "price":self.price,"time_condition":self.time_condition,"volume_condition":self.volume_condition,"second_offset":self.second_offset,"second_hedge":self.second_hedge,"trade_type":self.trade_type,"message":error_text(&self.message)})
+        "price":self.price,"time_condition":self.time_condition,"volume_condition":self.volume_condition,"is_swap_order":self.is_swap_order,"second_offset":self.second_offset,"second_hedge":self.second_hedge,"trade_type":self.trade_type,"message":error_text(&self.message)})
     }
 }
 

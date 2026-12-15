@@ -66,6 +66,7 @@ class Spi final : public CThostFtdcTraderSpi {
         e.time_condition = p->TimeCondition; e.volume_condition = p->VolumeCondition;
         e.price = p->LimitPrice; e.status = p->OrderStatus; e.submit_status = p->OrderSubmitStatus;
         e.direction = p->Direction; e.offset = p->CombOffsetFlag[0]; e.hedge = p->CombHedgeFlag[0];
+        e.is_swap_order = p->IsSwapOrder == 0 ? 0 : (p->IsSwapOrder == 1 ? 1 : 2);
         e.second_offset = p->CombOffsetFlag[1]; e.second_hedge = p->CombHedgeFlag[1];
     }
     static void trade(NfHotEvent& e, CThostFtdcTradeField* p) {

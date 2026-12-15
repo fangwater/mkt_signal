@@ -798,12 +798,16 @@ fn dce_spc_valuation_keeps_only_leg_costs_and_rejects_partial_refresh() {
 
 #[test]
 fn dce_spread_catalogue_queries_legs_only_for_enabled_ctaker() {
-    for enabled in [true, false] {
+    for (options, enabled) in [
+        ("", true),
+        ("dce_spreads=false", false),
+        ("algorithm='chase'", false),
+    ] {
         let (mut s, mut now) = begin();
         s.config.exec = Some(
             toml::from_str(&format!(
-            "source_id='test'\nquote_max_age_ms=1000\nretry_interval_ms=500\ndce_spreads={enabled}"
-        ))
+                "source_id='test'\nquote_max_age_ms=1000\nretry_interval_ms=500\n{options}"
+            ))
             .unwrap(),
         );
         for id in 1..=20 {

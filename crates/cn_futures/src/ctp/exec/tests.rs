@@ -13,7 +13,7 @@ fn config() -> Config {
         algorithm: ExecutionAlgorithm::Ctaker,
         chase: Default::default(),
         params_redis: None,
-        dce_spreads: false,
+        dce_spreads: None,
     });
     c
 }
@@ -236,14 +236,29 @@ fn configuration_requires_tested_fak_and_removes_local_lot_limits() {
         .is_err());
 }
 #[test]
-fn dce_spreads_are_opt_in_and_require_ctaker() {
-    let mut settings: Settings =
-        toml::from_str("source_id='test'\nquote_max_age_ms=1000\nretry_interval_ms=500").unwrap();
-    assert!(!settings.dce_spreads);
-    settings.dce_spreads = true;
-    settings.validate(&config().risk).unwrap();
-    settings.algorithm = ExecutionAlgorithm::Chase;
-    assert!(settings.validate(&config().risk).is_err());
+fn dce_spreads_default_to_ctaker_only_and_allow_an_explicit_opt_out() {
+    let parse = |options: &str| -> Settings {
+        toml::from_str(&format!(
+            "source_id='test'\nquote_max_age_ms=1000\nretry_interval_ms=500\n{options}"
+        ))
+        .unwrap()
+    };
+    let risk = config().risk;
+    for (options, enabled) in [
+        ("", true),
+        ("algorithm='ctaker'", true),
+        ("dce_spreads=true", true),
+        ("dce_spreads=false", false),
+        ("algorithm='chase'", false),
+        ("algorithm='chase'\ndce_spreads=false", false),
+    ] {
+        let settings = parse(options);
+        settings.validate(&risk).unwrap();
+        assert_eq!(settings.dce_spreads_enabled(), enabled, "{options}");
+    }
+    assert!(parse("algorithm='chase'\ndce_spreads=true")
+        .validate(&risk)
+        .is_err());
 }
 #[test]
 fn target_admission_rejects_wrong_identity_scope_and_closed_gates() {

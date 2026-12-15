@@ -168,16 +168,27 @@ impl Orders {
         };
         ensure!(
             o.time_in_force == TimeInForce::Fak
-                && e.second_hedge == b'1'
+                && matches!(e.second_hedge, 0 | b'1')
                 && matches!(e.offset, 48 | 49)
-                && matches!(e.second_offset, b'0' | b'1')
+                && e.is_swap_order <= 1
                 && o.limit_price.is_finite()
                 && o.lots > 0
                 && (0..=o.lots).contains(&o.traded),
             "unsupported or malformed DCE spread order {}",
             o.symbol
         );
-        let second = super::offset(e.second_offset.into(), Venue::Dce)?;
+        // DCE specifies one offset and the swap flag. Some reports also
+        // carry the expanded second offset, which must agree with both.
+        let second = match (o.offset, e.is_swap_order) {
+            (Offset::Open, 1) => Offset::Close,
+            (Offset::Close, 1) => Offset::Open,
+            _ => o.offset,
+        };
+        ensure!(
+            e.second_offset == 0
+                || e.second_offset == if second == Offset::Open { b'0' } else { b'1' },
+            "DCE spread second offset conflicts with IsSwapOrder"
+        );
         let p = Parent {
             key: o.key,
             symbol: o.symbol,

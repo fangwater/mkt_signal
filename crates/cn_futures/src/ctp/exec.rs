@@ -33,11 +33,15 @@ pub struct Settings {
     /// their defaults (see [`super::exec_params`]).
     #[serde(default)]
     pub params_redis: Option<super::exec_params::RedisSource>,
-    /// Use exchange-listed DCE SP/SPC orders for matching ctaker legs.
+    /// Listed DCE spreads default on for ctaker only.
     #[serde(default)]
-    pub dce_spreads: bool,
+    pub dce_spreads: Option<bool>,
 }
 impl Settings {
+    pub(crate) fn dce_spreads_enabled(&self) -> bool {
+        self.algorithm == ExecutionAlgorithm::Ctaker && self.dce_spreads != Some(false)
+    }
+
     pub fn algo(&self) -> AlgoConfig {
         AlgoConfig {
             algorithm: self.algorithm,
@@ -47,7 +51,7 @@ impl Settings {
     pub fn validate(&self, risk: &RiskLimits) -> Result<()> {
         identifier(&self.source_id)?;
         ensure!(
-            !self.dce_spreads || self.algorithm == ExecutionAlgorithm::Ctaker,
+            self.dce_spreads != Some(true) || self.algorithm == ExecutionAlgorithm::Ctaker,
             "DCE spreads require ctaker"
         );
         self.algo().validate()?;
@@ -276,7 +280,7 @@ impl YidaSettings {
             algorithm: self.algorithm,
             chase: self.chase,
             params_redis: None,
-            dce_spreads: false,
+            dce_spreads: Some(false),
         }
     }
 }

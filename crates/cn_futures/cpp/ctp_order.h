@@ -4,7 +4,7 @@
 #include <cstring>
 
 // Called on a fresh copy of the contract template before ReqOrderInsert.
-// Only the native DCE spread path can carry a signed limit and two offsets.
+// Only the native DCE spread path can carry a signed limit or the swap flag.
 inline bool set_ctp_order_fields(CThostFtdcInputOrderField& r, int direction, int offset,
                                  int second_offset, int tif, int lots, double price) {
     if (lots <= 0 || !std::isfinite(price) || tif < 0 || tif > 2 ||
@@ -16,8 +16,9 @@ inline bool set_ctp_order_fields(CThostFtdcInputOrderField& r, int direction, in
         (!std::strncmp(r.InstrumentID, "SP ", 3) || !std::strncmp(r.InstrumentID, "SPC ", 4));
     if (spread) {
         if (tif != 1 || !generic(offset) || !generic(second_offset)) return false;
-        r.CombOffsetFlag[1] = static_cast<char>(second_offset);
-        r.CombHedgeFlag[1] = THOST_FTDC_HF_Speculation;
+        // DCE uses the first leg's offset plus IsSwapOrder. Unlike SHFE,
+        // the second leg opens/closes oppositely only on a swap order.
+        r.IsSwapOrder = (offset != second_offset);
     } else {
         if (second_offset || price <= 0) return false;
         if (!generic(offset) && offset != THOST_FTDC_OF_CloseToday &&

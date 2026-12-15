@@ -19,7 +19,7 @@ struct NfHotEvent {
     int32_t direction;
     int32_t offset;
     int32_t hedge;
-    int32_t time_condition;
+    uint8_t time_condition, is_swap_order, reserved[2];
     uint8_t volume_condition, second_offset, second_hedge, trade_type;
     int32_t comb_position; // InvestorPosition only, before aligned price.
     double price;

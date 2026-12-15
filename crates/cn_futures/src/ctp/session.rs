@@ -222,7 +222,7 @@ impl Session {
         self.config
             .exec
             .as_ref()
-            .filter(|cfg| cfg.dce_spreads)
+            .filter(|cfg| cfg.dce_spreads_enabled())
             .map(|cfg| cfg.quote_max_age_ms * 1000)
     }
     #[cfg(any(feature = "ctp-sdk", test))]
@@ -652,7 +652,11 @@ impl Session {
             }
             INSTRUMENT if e.present != 0 => {
                 let control = e.control()?;
-                if self.config.exec.as_ref().is_some_and(|cfg| cfg.dce_spreads)
+                if self
+                    .config
+                    .exec
+                    .as_ref()
+                    .is_some_and(|cfg| cfg.dce_spreads_enabled())
                     && control.product_class == i32::from(b'3')
                     && text_ref(&e.exchange)? == "DCE"
                     && (control.expiry == 0

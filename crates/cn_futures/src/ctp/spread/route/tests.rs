@@ -27,10 +27,7 @@ fn config() -> Config {
     .unwrap();
     c.risk.enable_fak_fok = true;
     c.exec = Some(
-        toml::from_str(
-            "source_id='test'\nquote_max_age_ms=1000\nretry_interval_ms=500\ndce_spreads=true",
-        )
-        .unwrap(),
+        toml::from_str("source_id='test'\nquote_max_age_ms=1000\nretry_interval_ms=500").unwrap(),
     );
     c
 }
@@ -410,9 +407,8 @@ fn report() -> HotEvent {
     e.price = -1.5;
     e.direction = 49;
     e.offset = 49;
-    e.second_offset = b'0';
+    e.is_swap_order = 1;
     e.hedge = 49;
-    e.second_hedge = b'1';
     e.time_condition = 49;
     e.volume_condition = 49;
     e.status = 53;
@@ -593,4 +589,30 @@ fn terminal_order_cannot_release_legs_after_a_conflicting_early_trade() {
             .frozen(),
         3
     );
+}
+
+#[test]
+fn dce_counter_offsets_recover_from_swap_flag_and_reject_contradictions() {
+    for (first, swap, second) in [
+        (48, 0, Offset::Open),
+        (49, 0, Offset::Close),
+        (48, 1, Offset::Close),
+        (49, 1, Offset::Open),
+    ] {
+        let mut e = report();
+        e.offset = first;
+        e.is_swap_order = swap;
+        let mut orders = Orders::default();
+        let parent = e.to_order().unwrap();
+        let rows = orders.project(parent, &e).unwrap().unwrap();
+        assert_eq!(rows[1].offset, second);
+        e.second_hedge = b'1';
+        e.second_offset = if second == Offset::Open { b'0' } else { b'1' };
+        assert_eq!(orders.project(parent, &e).unwrap().unwrap(), rows);
+        e.second_offset ^= 1;
+        assert!(Orders::default().project(parent, &e).is_err());
+        e.second_offset = 0;
+        e.is_swap_order = 2;
+        assert!(Orders::default().project(parent, &e).is_err());
+    }
 }
