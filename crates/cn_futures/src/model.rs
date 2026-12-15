@@ -246,11 +246,10 @@ pub(crate) fn validate_snapshot(s: &Snapshot, scope: &ExecutionScope) -> Result<
                 f.identity.venue == o.venue
                     && !o.system_id.is_empty()
                     && f.system_id == o.system_id
-                    && (o.venue != Venue::Dce
-                        || crate::ctp::spread::second_leg(&o.key)
-                            == f.order_key
-                                .as_ref()
-                                .is_some_and(crate::ctp::spread::second_leg))
+                    && crate::ctp::spread::second_leg(&o.key)
+                        == f.order_key
+                            .as_ref()
+                            .is_some_and(crate::ctp::spread::second_leg)
             })
             .map(|f| i64::from(f.lots))
             .sum();

@@ -783,10 +783,7 @@ pub fn run_with_strategy<S: crate::ctp::strategy::Strategy>(
                                 && runtime.trader.events.is_empty()
                                 && ctp::text_ref(&tick.trading_day)? == runtime.core.trading_day();
                             let mut pair = None;
-                            if can_trade
-                                && tick.venue == crate::model::Venue::Dce
-                                && session.spread_age_us().is_some()
-                            {
+                            if can_trade && session.spread_age_us(tick.venue).is_some() {
                                 let (proceed, selection) = spread_router.select(
                                     &tick,
                                     md.quote_sequence(),

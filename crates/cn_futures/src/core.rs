@@ -31,9 +31,9 @@ pub struct TradingCore {
     working_by_symbol: Vec<Vec<OrderId>>,
     pending_open: Vec<[i64; 2]>,
     working_lots: i64,
-    // DCE spread children share OrderSysID. The second leg is scoped
+    // CTP spread children share OrderSysID. The second leg is scoped
     // separately only when the adapter correlated its logical order key.
-    system_ids: [HashMap<NativeId, OrderId>; VENUE_SLOTS + 1],
+    system_ids: [HashMap<NativeId, OrderId>; VENUE_SLOTS * 2],
     fills: Vec<[HashMap<NativeId, Fill>; 2]>,
     /// Orders whose insert or cancel SDK call had an unknown outcome.
     unconfirmed: HashMap<OrderKey, (Unconfirmed, Instant)>,
@@ -77,8 +77,8 @@ pub struct PositionView<'a> {
 }
 
 fn system_scope(venue: Venue, key: Option<&OrderKey>) -> usize {
-    if venue == Venue::Dce && key.is_some_and(crate::ctp::spread::second_leg) {
-        VENUE_SLOTS
+    if key.is_some_and(crate::ctp::spread::second_leg) {
+        VENUE_SLOTS + venue_index(venue)
     } else {
         venue_index(venue)
     }

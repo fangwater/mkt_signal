@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 #[derive(Default)]
 pub(crate) struct Router {
-    quotes: HashMap<Symbol, (TickRecord, u64)>,
+    quotes: HashMap<(Venue, Symbol), (TickRecord, u64)>,
     epoch: Option<(i64, u64, Day)>,
 }
 
@@ -17,9 +17,9 @@ pub(crate) struct Pair {
     pub sequence: u64,
 }
 
-fn gap(core: &TradingCore, net: i64, symbol: Symbol) -> i64 {
-    net - core.position(Venue::Dce, &symbol, Side::Buy).total()
-        + core.position(Venue::Dce, &symbol, Side::Sell).total()
+fn gap(core: &TradingCore, venue: Venue, net: i64, symbol: Symbol) -> i64 {
+    net - core.position(venue, &symbol, Side::Buy).total()
+        + core.position(venue, &symbol, Side::Sell).total()
 }
 
 impl Router {
@@ -34,17 +34,18 @@ impl Router {
         strategy: &impl Strategy,
         now: u64,
     ) -> Result<(bool, Option<Pair>)> {
-        let Some(age) = session.spread_age_us() else {
+        let venue = tick.venue;
+        let Some(age) = session.spread_age_us(venue) else {
             return Ok((true, None));
         };
         let symbol: Symbol = text(&tick.symbol)?;
-        if session.spread_catalogue_pending() || session.spread_orders.busy(symbol, core)? {
+        if session.spread_catalogue_pending() || session.spread_orders.busy(venue, symbol, core)? {
             return Ok((false, None));
         }
-        let Some(routes) = session.spreads.by_leg.get(&symbol) else {
+        let Some(routes) = session.spreads.by_leg.get(&(venue, symbol)) else {
             return Ok((true, None));
         };
-        let Some((net, ready)) = strategy.dce_ctaker_leg(&symbol, now) else {
+        let Some((net, ready)) = strategy.ctaker_leg(venue, &symbol, now) else {
             return Ok((true, None));
         };
         let target = strategy
@@ -65,9 +66,9 @@ impl Router {
         {
             return Ok((false, None));
         }
-        self.quotes.insert(symbol, (*tick, sequence));
-        let delta = gap(core, net, symbol);
-        if delta == 0 || core.working_orders(Venue::Dce, &symbol).next().is_some() {
+        self.quotes.insert((venue, symbol), (*tick, sequence));
+        let delta = gap(core, venue, net, symbol);
+        if delta == 0 || core.working_orders(venue, &symbol).next().is_some() {
             return Ok((true, None));
         }
         let mut wait = false;
@@ -75,35 +76,38 @@ impl Router {
             let rule = session
                 .spreads
                 .rules
-                .get(name)
-                .context("missing DCE spread rule")?;
+                .get(&(venue, *name))
+                .context("missing CTP spread rule")?;
             let other = rule.legs[usize::from(rule.legs[0] == symbol)];
-            let Some((peer_net, peer_ready)) = strategy.dce_ctaker_leg(&other, now) else {
+            let Some((peer_net, peer_ready)) = strategy.ctaker_leg(venue, &other, now) else {
                 continue;
             };
-            let peer_gap = gap(core, peer_net, other);
+            let peer_gap = gap(core, venue, peer_net, other);
             if delta.signum() != -peer_gap.signum()
                 || delta.abs().min(peer_gap.abs()) < i64::from(rule.min)
             {
                 continue;
             }
             if rule.verified != [true, true] {
-                wait |= rule.legs.iter().any(|leg| session.spread_pending(*leg));
+                wait |= rule
+                    .legs
+                    .iter()
+                    .any(|leg| session.spread_pending(venue, *leg));
                 continue;
             }
             wait = true;
             if !ready
                 || !peer_ready
-                || session.spread_orders.busy(other, core)?
-                || core.working_orders(Venue::Dce, &other).next().is_some()
+                || session.spread_orders.busy(venue, other, core)?
+                || core.working_orders(venue, &other).next().is_some()
                 || !rule.legs.iter().all(|leg| {
-                    core.instrument(Venue::Dce, leg).is_some_and(|r| r.active)
-                        && core.trading_status(Venue::Dce, leg)
+                    core.instrument(venue, leg).is_some_and(|r| r.active)
+                        && core.trading_status(venue, leg)
                 })
             {
                 continue;
             }
-            let Some(&(peer, seq)) = self.quotes.get(&other) else {
+            let Some(&(peer, seq)) = self.quotes.get(&(venue, other)) else {
                 continue;
             };
             if peer.received_us <= now && now - peer.received_us <= age {
@@ -134,7 +138,7 @@ impl Orders {
                     children.iter().all(|row| core
                         .order(&row.key)
                         .is_some_and(|o| o.filled.max(o.reported_filled) <= row.traded)),
-                    "DCE spread terminal quantity conflicts with known fills"
+                    "CTP spread terminal quantity conflicts with known fills"
                 );
             }
             for row in children {
@@ -146,28 +150,28 @@ impl Orders {
         }
     }
 
-    fn busy(&mut self, symbol: Symbol, core: &TradingCore) -> Result<bool> {
-        let Some(&key) = self.locked.get(&symbol) else {
+    fn busy(&mut self, venue: Venue, symbol: Symbol, core: &TradingCore) -> Result<bool> {
+        let Some(&key) = self.locked.get(&(venue, symbol)) else {
             return Ok(false);
         };
-        let first = core.order(&key).context("missing first DCE spread leg")?;
+        let first = core.order(&key).context("missing first CTP spread leg")?;
         let second = core
             .order(&second_key(key)?)
-            .context("missing second DCE spread leg")?;
+            .context("missing second CTP spread leg")?;
         if [&first, &second]
             .iter()
             .any(|o| !o.status.terminal() || o.remaining() != 0 || o.reported_filled != o.filled)
         {
             return Ok(true);
         }
-        ensure!(first.filled == second.filled, "unequal DCE spread fills");
+        ensure!(first.filled == second.filled, "unequal CTP spread fills");
         let (parent, _) = self
             .parents
             .get(&key)
-            .context("missing locked DCE spread parent")?;
-        self.local.remove(&key.order_ref);
+            .context("missing locked CTP spread parent")?;
+        self.local.remove(&(venue, key.order_ref));
         for leg in parent.legs {
-            self.locked.remove(&leg);
+            self.locked.remove(&(venue, leg));
         }
         Ok(false)
     }
@@ -206,13 +210,13 @@ impl Orders {
         let mut prices = [0.0; 2];
         for (i, intent) in legs.iter_mut().enumerate() {
             ensure!(
-                intent.venue == Venue::Dce
+                intent.venue == rule.venue
                     && intent.symbol == rule.legs[i]
                     && intent.time_in_force == TimeInForce::Fak
                     && intent.price_type == PriceType::Limit
                     && matches!(intent.offset, Offset::Open | Offset::Close)
                     && intent.execution_route.is_none()
-                    && !self.busy(intent.symbol, core)?
+                    && !self.busy(intent.venue, intent.symbol, core)?
                     && core
                         .working_orders(intent.venue, &intent.symbol)
                         .next()
@@ -223,6 +227,18 @@ impl Orders {
                 .instrument(intent.venue, &intent.symbol)
                 .context("missing spread leg rule")?;
             prices[i] = intent.price_ticks as f64 * instrument.price_tick;
+            intent.lots = lots;
+            intent.time_in_force = rule.time_in_force;
+            // A spread can specify only one inventory date per leg. FAK can
+            // work the residual after reconciliation. plan rejects split FOK.
+            *intent = *core
+                .plan(*intent)?
+                .first()
+                .context("empty spread leg plan")?;
+        }
+        let lots = legs[0].lots.min(legs[1].lots);
+        ensure!(lots >= rule.min, "dated spread below minimum");
+        for intent in &mut legs {
             intent.lots = lots;
         }
         // Signed leg 1 minus leg 2. Never round through the joint price cap.
@@ -249,6 +265,8 @@ impl Orders {
             }
         };
         let parent = Parent {
+            venue: rule.venue,
+            time_in_force: rule.time_in_force,
             key: first.key,
             symbol: rule.symbol,
             legs: rule.legs,
@@ -261,9 +279,10 @@ impl Orders {
             core.reject(&second.key)?;
             return Err(error);
         }
-        self.local.insert(first.key.order_ref, first.key);
+        self.local
+            .insert((rule.venue, first.key.order_ref), first.key);
         for leg in rule.legs {
-            self.locked.insert(leg, first.key);
+            self.locked.insert((rule.venue, leg), first.key);
         }
         let order = PreparedOrder {
             intent: Intent {

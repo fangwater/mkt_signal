@@ -33,6 +33,10 @@ fn config() -> Config {
 }
 
 fn catalogue(name: &str) -> Catalogue {
+    venue_catalogue(Venue::Dce, name, TimeInForce::Fak)
+}
+
+fn venue_catalogue(venue: Venue, name: &str, tif: TimeInForce) -> Catalogue {
     let mut cat = Catalogue::default();
     let mut e = RawEvent {
         price_tick: 0.5,
@@ -42,13 +46,13 @@ fn catalogue(name: &str) -> Catalogue {
         ..Default::default()
     };
     set(&mut e.symbol, name);
-    cat.instrument(&e).unwrap();
-    for (i, leg) in legs(name).unwrap().into_iter().enumerate() {
+    cat.instrument(venue, tif, &e).unwrap();
+    for (i, leg) in legs(venue, name).unwrap().into_iter().enumerate() {
         set(&mut e.product, &leg);
         e.status = i as i32;
         e.direction = 48 + i as i32;
         e.volume = 1;
-        cat.verify(leg, &e).unwrap();
+        cat.verify((venue, leg), &e).unwrap();
     }
     cat
 }
@@ -115,17 +119,56 @@ impl Trader for Mock {
 }
 
 fn setup(qty: i32) -> (SingleLoop<Mock>, Exec, Session) {
-    let c = config();
-    let mut core = TradingCore::new(c.risk.clone(), ctp::scope()).unwrap();
-    for product in ["j", "a", "m"] {
-        core.set_trading_status(Venue::Dce, product, true);
+    setup_roll(Venue::Dce, SP, TimeInForce::Fak, qty, 0)
+}
+
+fn setup_roll(
+    venue: Venue,
+    name: &str,
+    tif: TimeInForce,
+    qty: i32,
+    today: i32,
+) -> (SingleLoop<Mock>, Exec, Session) {
+    let mut c = config();
+    let cfg = c.exec.as_mut().unwrap();
+    match venue {
+        Venue::Shfe => cfg.shfe_spread_tif = Some(tif),
+        Venue::Ine => cfg.ine_spread_tif = Some(tif),
+        _ => {}
     }
-    core.restore(snapshot()).unwrap();
+    let tif = cfg.spread_tif(venue).unwrap();
+    let mut core = TradingCore::new(c.risk.clone(), ctp::scope()).unwrap();
+    let [a, b] = legs(venue, name).unwrap();
+    let mut state = snapshot();
+    if venue != Venue::Dce {
+        state.instruments.truncate(2);
+    }
+    for (rule, symbol) in state.instruments.iter_mut().zip([a, b]) {
+        rule.venue = venue;
+        rule.symbol = symbol;
+    }
+    for rule in &state.instruments {
+        core.set_trading_status(venue, &rule.symbol, true);
+    }
+    state.positions[0] = PositionSnapshot {
+        venue,
+        symbol: a,
+        side: Side::Buy,
+        today,
+        yesterday: 5 - today,
+    };
+    core.restore(state).unwrap();
     let mut strategy = Exec::new(&c).unwrap();
     strategy.on_market_state(true, 7).unwrap();
-    strategy.accept(target(qty), context(&core)).unwrap();
+    let mut batch = target(qty);
+    batch.strategies = [(
+        "cta".into(),
+        [(format!("{}:{b}", venue.as_str()), qty)].into(),
+    )]
+    .into();
+    strategy.accept(batch, context(&core)).unwrap();
     let mut session = Session::new(c, "TEST".into(), Instant::now());
-    session.spreads = catalogue(SP);
+    session.spreads = venue_catalogue(venue, name, tif);
     (
         SingleLoop {
             core,
@@ -154,8 +197,15 @@ fn tick(symbol: &str, bid: f64, now: u64) -> TickRecord {
 fn decision(core: &TradingCore, strategy: &mut Exec, session: &mut Session) -> (Rule, [Action; 2]) {
     let now = now_us();
     let mut router = Router::default();
-    let first = tick("j2701", 100., now);
-    let second = tick("j2705", 101., now);
+    let rule = session.spreads.rules.values().next().unwrap();
+    let first = TickRecord {
+        venue: rule.venue,
+        ..tick(&rule.legs[0], 100., now)
+    };
+    let second = TickRecord {
+        venue: rule.venue,
+        ..tick(&rule.legs[1], 101., now)
+    };
     assert!(
         !router
             .select(&first, 1, session, core, strategy, now)
@@ -256,13 +306,19 @@ fn no_spread_for_same_side_margin_only_or_unverified_ratios() {
     let (_, strategy, _) = setup(2);
     let mut e = RawEvent::default();
     set(&mut e.symbol, "SPC j2701&jm2701");
-    session.spreads.verify("j2701".into(), &e).unwrap();
-    assert!(!session.spreads.has_leg(&"jm2701".into()));
+    session
+        .spreads
+        .verify((Venue::Dce, "j2701".into()), &e)
+        .unwrap();
+    assert!(!session.spreads.has_leg(&(Venue::Dce, "jm2701".into())));
     set(&mut e.symbol, SP);
     set(&mut e.product, "j2701");
     e.direction = 48;
     e.volume = 2;
-    session.spreads.verify("j2701".into(), &e).unwrap();
+    session
+        .spreads
+        .verify((Venue::Dce, "j2701".into()), &e)
+        .unwrap();
     let single = router
         .select(&a, 2, &mut session, &runtime.core, &strategy, now)
         .unwrap();
@@ -283,7 +339,7 @@ fn cross_product_buy_spread_zero_price_and_conservative_rounding() {
     let name = "SPC a2701&m2701";
     for (price, expected) in [(200, 0.), (199, -1.), (201, 0.)] {
         let (mut runtime, _, _) = setup(2);
-        let mut rule = catalogue(name).rules[name];
+        let mut rule = catalogue(name).rules[&(Venue::Dce, name.into())];
         rule.tick = 1.;
         let a = Intent {
             venue: Venue::Dce,
@@ -370,11 +426,13 @@ fn local_reject_counter_reject_and_uncertain_insert_resolve_both_children() {
             },
         )
         .unwrap();
-        let key = orders.locked["j2701"];
+        let key = orders.locked[&(Venue::Dce, "j2701".into())];
         match code {
             Some(0) => orders.reject(key, &mut runtime.core).unwrap(),
             None => {
-                assert!(orders.busy("j2705".into(), &runtime.core).unwrap());
+                assert!(orders
+                    .busy(Venue::Dce, "j2705".into(), &runtime.core)
+                    .unwrap());
                 assert_eq!(
                     runtime
                         .core
@@ -392,7 +450,9 @@ fn local_reject_counter_reject_and_uncertain_insert_resolve_both_children() {
                 OrderStatus::Rejected
             );
         }
-        assert!(!orders.busy("j2701".into(), &runtime.core).unwrap());
+        assert!(!orders
+            .busy(Venue::Dce, "j2701".into(), &runtime.core)
+            .unwrap());
         assert!(runtime.core.orders_settled());
     }
 }
@@ -475,7 +535,7 @@ fn one_native_roll_partial_cancel_out_of_order_trades_and_recovery() {
             orders.apply(core, &parent, &event).unwrap();
             journal.orders(core, &keys).unwrap();
             assert_eq!(core.position(Venue::Dce, "j2701", Side::Buy).total(), 5);
-            assert!(orders.busy("j2705".into(), core).unwrap());
+            assert!(orders.busy(Venue::Dce, "j2705".into(), core).unwrap());
         }
         let mut f = fill(i == 1);
         orders.link(&mut f, true).unwrap();
@@ -497,7 +557,7 @@ fn one_native_roll_partial_cancel_out_of_order_trades_and_recovery() {
         .iter()
         .any(|r| r.amount_update == 1.0));
     assert!(strategy.attributes("DCE:j2705"));
-    assert!(!orders.busy("j2701".into(), core).unwrap());
+    assert!(!orders.busy(Venue::Dce, "j2701".into(), core).unwrap());
     assert!(core.orders_settled());
     assert_eq!(core.position(Venue::Dce, "j2701", Side::Buy).total(), 4);
     assert_eq!(core.position(Venue::Dce, "j2705", Side::Buy).total(), 1);
@@ -581,7 +641,9 @@ fn terminal_order_cannot_release_legs_after_a_conflicting_early_trade() {
     assert!(orders
         .apply(&mut runtime.core, &e.to_order().unwrap(), &e)
         .is_err());
-    assert!(orders.busy("j2701".into(), &runtime.core).unwrap());
+    assert!(orders
+        .busy(Venue::Dce, "j2701".into(), &runtime.core)
+        .unwrap());
     assert_eq!(
         runtime
             .core
@@ -615,4 +677,202 @@ fn dce_counter_offsets_recover_from_swap_flag_and_reject_contradictions() {
         e.is_swap_order = 2;
         assert!(Orders::default().project(parent, &e).is_err());
     }
+}
+
+#[test]
+fn listed_ctaker_rolls_send_one_parent_and_reconcile_on_each_venue() {
+    for (venue, name) in [
+        (Venue::Dce, SP),
+        (Venue::Shfe, "SP cu2702&cu2703"),
+        (Venue::Shfe, "SPC hc2701&rb2701"),
+        (Venue::Ine, "SP sc2702&sc2703"),
+        (Venue::Czce, "SPD TA701&TA705"),
+        (Venue::Czce, "IPS TA705&PF705"),
+        (Venue::Gfex, "SP si2701&si2703"),
+    ] {
+        for tif in [TimeInForce::Fak, TimeInForce::Fok] {
+            if tif == TimeInForce::Fok && !venue.separate_close_dates() {
+                continue;
+            }
+            let (mut runtime, mut strategy, mut session) = setup_roll(venue, name, tif, 3, 0);
+            let (rule, actions) = decision(&runtime.core, &mut strategy, &mut session);
+            let (journal, _) = channel(vec![]);
+            let orders = &mut session.spread_orders;
+            let mut sent = 0;
+            dispatch(
+                &mut runtime,
+                orders,
+                &journal,
+                rule,
+                actions,
+                |_, order, second| {
+                    sent += 1;
+                    assert_eq!(order.intent.venue, venue);
+                    assert_eq!(order.intent.symbol.as_str(), name);
+                    assert_eq!(order.intent.time_in_force, tif);
+                    assert_eq!(order.intent.lots, 3);
+                    assert_eq!(
+                        order.intent.offset,
+                        if venue.separate_close_dates() {
+                            Offset::CloseYesterday
+                        } else {
+                            Offset::Close
+                        }
+                    );
+                    assert_eq!(second, Offset::Open);
+                    Ok(0)
+                },
+            )
+            .unwrap();
+            assert_eq!(sent, 1, "{name}");
+            let core = &mut runtime.core;
+            let mut e = report();
+            set(&mut e.exchange, venue.as_str());
+            set(&mut e.symbol, name);
+            if venue.separate_close_dates() {
+                e.offset = 52;
+                e.second_offset = b'0';
+                e.second_hedge = b'1';
+                e.is_swap_order = 0;
+            }
+            if tif == TimeInForce::Fok {
+                e.volume_condition = b'3';
+                assert!(orders.project(e.to_order().unwrap(), &e).is_err());
+                e.traded = 3;
+                e.status = 48;
+            }
+            orders.apply(core, &e.to_order().unwrap(), &e).unwrap();
+            let [a, b] = rule.legs;
+            for i in [1, 0] {
+                assert!(orders.busy(venue, a, core).unwrap());
+                for part in 0..e.traded {
+                    let mut f = fill(i == 1);
+                    f.identity.venue = venue;
+                    f.identity.symbol = rule.legs[i];
+                    f.identity.trade_id = NativeId::new(&part.to_string()).unwrap();
+                    orders.link(&mut f, true).unwrap();
+                    assert!(core.on_fill(&f).unwrap());
+                }
+            }
+            assert!(!orders.busy(venue, b, core).unwrap());
+            assert_eq!(core.position(venue, &a, Side::Buy).yesterday, 5 - e.traded);
+            assert_eq!(core.position(venue, &b, Side::Buy).today, e.traded);
+            assert!(core.orders_settled());
+        }
+    }
+}
+
+#[test]
+fn dated_fak_uses_one_close_slice_but_fok_never_splits() {
+    for (venue, name) in [
+        (Venue::Shfe, "SP cu2702&cu2703"),
+        (Venue::Ine, "SP sc2702&sc2703"),
+    ] {
+        for tif in [TimeInForce::Fak, TimeInForce::Fok] {
+            let (mut runtime, mut strategy, mut session) = setup_roll(venue, name, tif, 3, 1);
+            let (rule, actions) = decision(&runtime.core, &mut strategy, &mut session);
+            let (journal, records) = channel(vec![]);
+            let mut sent = 0;
+            dispatch(
+                &mut runtime,
+                &mut session.spread_orders,
+                &journal,
+                rule,
+                actions,
+                |_, o, second| {
+                    sent += 1;
+                    assert_eq!(o.intent.offset, Offset::CloseToday);
+                    assert_eq!(o.intent.lots, 1);
+                    assert_eq!(second, Offset::Open);
+                    Ok(-1)
+                },
+            )
+            .unwrap();
+            assert_eq!(sent, i32::from(tif == TimeInForce::Fak));
+            if tif == TimeInForce::Fok {
+                assert!(displayed(&records)
+                    .iter()
+                    .any(|v| v["type"] == "spread_risk_rejected"
+                        && v["error"].as_str().unwrap().contains("cannot split FOK")));
+            }
+            assert!(runtime.core.orders_settled());
+            assert_eq!(
+                runtime
+                    .core
+                    .position(venue, &rule.legs[0], Side::Buy)
+                    .frozen(),
+                0
+            );
+        }
+    }
+}
+
+#[test]
+fn dated_fok_query_restores_both_legs_with_identical_system_ids_across_venues() {
+    let mut state = snapshot();
+    state.positions.clear();
+    let mut orders = Orders::default();
+    for (slot, venue, name) in [
+        (0, Venue::Shfe, "SP cu2702&cu2703"),
+        (2, Venue::Ine, "SP sc2702&sc2703"),
+    ] {
+        let mut e = report();
+        set(&mut e.exchange, venue.as_str());
+        set(&mut e.symbol, name);
+        e.session += slot as i32;
+        e.offset = 51;
+        e.is_swap_order = 0;
+        e.second_offset = b'4';
+        e.second_hedge = b'1';
+        e.volume_condition = b'3';
+        e.traded = 0;
+        let rows = orders.project(e.to_order().unwrap(), &e).unwrap().unwrap();
+        assert_eq!(rows[0].offset, Offset::CloseToday);
+        assert_eq!(rows[1].offset, Offset::CloseYesterday);
+        for (i, row) in rows.iter().enumerate() {
+            state.instruments[slot + i].venue = venue;
+            state.instruments[slot + i].symbol = row.symbol;
+        }
+        state.orders.extend(rows);
+        for (offset, hedge, swap) in [(0, b'1', 0), (b'4', b'2', 0), (b'4', b'1', 1)] {
+            e.second_offset = offset;
+            e.second_hedge = hedge;
+            e.is_swap_order = swap;
+            assert!(Orders::default()
+                .project(e.to_order().unwrap(), &e)
+                .is_err());
+        }
+    }
+    let mut core = TradingCore::new(config().risk, ctp::scope()).unwrap();
+    core.restore(state).unwrap();
+    assert!(core.orders_settled());
+}
+
+#[test]
+fn venue_specific_names_and_calendar_priority_exclude_cffex() {
+    for (venue, name) in [
+        (Venue::Cffex, "SP IF2701&IF2703"),
+        (Venue::Czce, "SP TA701&TA705"),
+        (Venue::Gfex, "SPD si2701&si2703"),
+        (Venue::Shfe, "SPC hc2701&rb2702"),
+        (Venue::Ine, "SP sc2702&sc2702"),
+        (Venue::Czce, "IPS TA701&TA705"),
+    ] {
+        assert!(legs(venue, name).is_none());
+    }
+    let mut cat = venue_catalogue(Venue::Czce, "IPS TA705&PF705", TimeInForce::Fak);
+    let mut row = RawEvent {
+        active: 1,
+        minimum: 1,
+        maximum: 50,
+        price_tick: 2.,
+        ..Default::default()
+    };
+    set(&mut row.symbol, "SPD TA701&TA705");
+    cat.instrument(Venue::Czce, TimeInForce::Fak, &row).unwrap();
+    assert_eq!(
+        cat.by_leg[&(Venue::Czce, "TA705".into())][0].as_str(),
+        "SPD TA701&TA705"
+    );
+    assert!(!cat.has_leg(&(Venue::Dce, "TA705".into())));
 }

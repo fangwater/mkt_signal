@@ -347,15 +347,16 @@ impl CtpTrader {
         self.correlation.resolve(event)
     }
     pub(crate) fn insert_spread(&mut self, order: &PreparedOrder, second: Offset) -> Result<i32> {
-        self.prepare_contract(Venue::Dce, &order.intent.symbol)?;
-        self.send_order(
-            order,
-            match second {
-                Offset::Open => 48,
-                Offset::Close => 49,
-                _ => anyhow::bail!("DCE spread cannot use an explicit close date"),
-            },
-        )
+        self.prepare_contract(order.intent.venue, &order.intent.symbol)?;
+        self.send_order(order, Self::offset_code(second))
+    }
+    fn offset_code(offset: Offset) -> i32 {
+        match offset {
+            Offset::Open => 48,
+            Offset::Close => 49,
+            Offset::CloseToday => 51,
+            Offset::CloseYesterday => 52,
+        }
     }
     fn send_order(&mut self, order: &PreparedOrder, second: i32) -> Result<i32> {
         ensure!(
@@ -384,12 +385,7 @@ impl CtpTrader {
                     Side::Buy => 48,
                     Side::Sell => 49,
                 },
-                match order.intent.offset {
-                    Offset::Open => 48,
-                    Offset::Close => 49,
-                    Offset::CloseToday => 51,
-                    Offset::CloseYesterday => 52,
-                },
+                Self::offset_code(order.intent.offset),
                 second,
                 match order.intent.time_in_force {
                     TimeInForce::Day => 0,

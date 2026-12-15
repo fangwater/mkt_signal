@@ -33,13 +33,26 @@ pub struct Settings {
     /// their defaults (see [`super::exec_params`]).
     #[serde(default)]
     pub params_redis: Option<super::exec_params::RedisSource>,
-    /// Listed DCE spreads default on for ctaker only.
+    /// Listed spreads default on for ctaker only.
+    pub native_spreads: Option<bool>,
+    pub shfe_spread_tif: Option<TimeInForce>,
+    pub ine_spread_tif: Option<TimeInForce>,
+    /// Independent DCE opt-out.
     #[serde(default)]
     pub dce_spreads: Option<bool>,
 }
 impl Settings {
-    pub(crate) fn dce_spreads_enabled(&self) -> bool {
-        self.algorithm == ExecutionAlgorithm::Ctaker && self.dce_spreads != Some(false)
+    pub(crate) fn spread_tif(&self, venue: Venue) -> Option<TimeInForce> {
+        if self.algorithm != ExecutionAlgorithm::Ctaker || self.native_spreads == Some(false) {
+            return None;
+        }
+        match venue {
+            Venue::Cffex => None,
+            Venue::Dce if self.dce_spreads == Some(false) => None,
+            Venue::Shfe => Some(self.shfe_spread_tif.unwrap_or(TimeInForce::Fak)),
+            Venue::Ine => Some(self.ine_spread_tif.unwrap_or(TimeInForce::Fak)),
+            Venue::Dce | Venue::Czce | Venue::Gfex => Some(TimeInForce::Fak),
+        }
     }
 
     pub fn algo(&self) -> AlgoConfig {
@@ -51,8 +64,16 @@ impl Settings {
     pub fn validate(&self, risk: &RiskLimits) -> Result<()> {
         identifier(&self.source_id)?;
         ensure!(
-            self.dce_spreads != Some(true) || self.algorithm == ExecutionAlgorithm::Ctaker,
-            "DCE spreads require ctaker"
+            self.algorithm == ExecutionAlgorithm::Ctaker
+                || (self.native_spreads != Some(true)
+                    && self.dce_spreads != Some(true)
+                    && self.shfe_spread_tif.is_none()
+                    && self.ine_spread_tif.is_none()),
+            "native spreads require ctaker"
+        );
+        ensure!(
+            ![self.shfe_spread_tif, self.ine_spread_tif].contains(&Some(TimeInForce::Day)),
+            "SHFE/INE spreads require fak or fok"
         );
         self.algo().validate()?;
         ensure!(
@@ -280,7 +301,10 @@ impl YidaSettings {
             algorithm: self.algorithm,
             chase: self.chase,
             params_redis: None,
-            dce_spreads: Some(false),
+            native_spreads: Some(false),
+            shfe_spread_tif: None,
+            ine_spread_tif: None,
+            dce_spreads: None,
         }
     }
 }
@@ -885,8 +909,8 @@ impl Strategy for Exec {
     fn take_wait_note(&mut self) -> Option<WaitNote> {
         Exec::take_wait_note(self)
     }
-    fn dce_ctaker_leg(&self, symbol: &str, now_us: u64) -> Option<(i64, bool)> {
-        let contract = &self.contracts[self.contract(Venue::Dce, symbol)?];
+    fn ctaker_leg(&self, venue: Venue, symbol: &str, now_us: u64) -> Option<(i64, bool)> {
+        let contract = &self.contracts[self.contract(venue, symbol)?];
         Some((contract.net, contract.algo.ctaker_ready(now_us)))
     }
     fn standing_target(&self) -> Option<Arc<Target>> {

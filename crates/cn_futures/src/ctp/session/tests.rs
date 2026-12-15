@@ -715,24 +715,34 @@ fn dce_spc_requires_both_legs_and_matching_combined_lots() {
         "SPC j2701&jm2701&v2701",
         "SP j2701&jm2705",
     ] {
-        assert!(DceCombinations::default()
-            .record_position(Symbol::new(bad).unwrap(), Side::Buy, 1, 0)
+        assert!(MarginCombinations::default()
+            .record_position(Venue::Dce, Symbol::new(bad).unwrap(), Side::Buy, 1, 0)
             .is_err());
     }
-    let mut c = DceCombinations::default();
+    let mut c = MarginCombinations::default();
     let spread = Symbol::new("SPC j2701&jm2701").unwrap();
-    assert!(c.record_position(spread, Side::Sell, 1, 0).unwrap());
-    assert!(c.record_position(spread, Side::Sell, 1, 0).is_err());
+    assert!(c
+        .record_position(Venue::Dce, spread, Side::Sell, 1, 0)
+        .unwrap());
+    assert!(c
+        .record_position(Venue::Dce, spread, Side::Sell, 1, 0)
+        .is_err());
     let j = Symbol::new("j2701").unwrap();
     let jm = Symbol::new("jm2701").unwrap();
-    assert!(c.record_position(j, Side::Sell, 1, 2).is_err());
-    c.record_position(j, Side::Sell, 1, 1).unwrap();
+    assert!(c.record_position(Venue::Dce, j, Side::Sell, 1, 2).is_err());
+    c.record_position(Venue::Dce, j, Side::Sell, 1, 1).unwrap();
     assert!(c.validate().is_err());
-    c.record_position(jm, Side::Buy, 1, 1).unwrap();
+    c.record_position(Venue::Dce, jm, Side::Buy, 1, 1).unwrap();
     c.validate().unwrap();
-    c.record_position(Symbol::new("SPC j2701&jm2705").unwrap(), Side::Sell, 1, 0)
-        .unwrap();
-    c.record_position(Symbol::new("jm2705").unwrap(), Side::Buy, 1, 1)
+    c.record_position(
+        Venue::Dce,
+        Symbol::new("SPC j2701&jm2705").unwrap(),
+        Side::Sell,
+        1,
+        0,
+    )
+    .unwrap();
+    c.record_position(Venue::Dce, Symbol::new("jm2705").unwrap(), Side::Buy, 1, 1)
         .unwrap();
     assert!(c.validate().is_err(), "one j lot cannot back two spreads");
 }
@@ -797,11 +807,53 @@ fn dce_spc_valuation_keeps_only_leg_costs_and_rejects_partial_refresh() {
 }
 
 #[test]
-fn dce_spread_catalogue_queries_legs_only_for_enabled_ctaker() {
-    for (options, enabled) in [
-        ("", true),
-        ("dce_spreads=false", false),
-        ("algorithm='chase'", false),
+fn spread_catalogue_queries_legs_only_for_enabled_and_unexpired_ctaker_routes() {
+    for (venue, leg, name, options, expiry, enabled) in [
+        (Venue::Dce, "j2701", "SP j2701&j2705", "", 0, true),
+        (
+            Venue::Dce,
+            "j2701",
+            "SP j2701&j2705",
+            "dce_spreads=false",
+            0,
+            false,
+        ),
+        (
+            Venue::Dce,
+            "j2701",
+            "SP j2701&j2705",
+            "algorithm='chase'",
+            0,
+            false,
+        ),
+        (
+            Venue::Shfe,
+            "cu2702",
+            "SP cu2702&cu2703",
+            "shfe_spread_tif='fok'",
+            20270129,
+            true,
+        ),
+        (
+            Venue::Shfe,
+            "cu2702",
+            "SP cu2702&cu2703",
+            "",
+            20261108,
+            false,
+        ),
+        (Venue::Ine, "sc2702", "SP sc2702&sc2703", "", 20261231, true),
+        (Venue::Czce, "TA705", "IPS TA705&PF705", "", 0, true),
+        (Venue::Gfex, "si2701", "SP si2701&si2703", "", 0, true),
+        (
+            Venue::Gfex,
+            "si2701",
+            "SP si2701&si2703",
+            "native_spreads=false",
+            0,
+            false,
+        ),
+        (Venue::Cffex, "IF2701", "SP IF2701&IF2703", "", 0, false),
     ] {
         let (mut s, mut now) = begin();
         s.config.exec = Some(
@@ -813,16 +865,16 @@ fn dce_spread_catalogue_queries_legs_only_for_enabled_ctaker() {
         for id in 1..=20 {
             let (kind, e) = dispatch(&mut s, &mut now, id);
             if kind == INSTRUMENT {
-                for symbol in ["j2701", "SP j2701&j2705"] {
+                for symbol in [leg, name] {
                     let mut row = e;
                     row.last = 0;
                     row.exchange.fill(0);
-                    set(&mut row.exchange, "DCE");
+                    set(&mut row.exchange, venue.as_str());
                     row.symbol.fill(0);
                     set(&mut row.symbol, symbol);
-                    if symbol.starts_with("SP ") {
+                    if symbol == name {
                         row.product_class = 51;
-                        row.expiry = 0;
+                        row.expiry = expiry;
                     }
                     s.on_raw_event(&row, now).unwrap();
                 }
@@ -832,19 +884,17 @@ fn dce_spread_catalogue_queries_legs_only_for_enabled_ctaker() {
             }
         }
         assert!(s.ready());
-        assert!(s
-            .require_active_future(Venue::Dce, "SP j2701&j2705")
-            .is_err());
-        s.request_rates(Venue::Dce, "j2701", now).unwrap();
+        assert!(s.require_active_future(venue, name).is_err());
+        s.request_rates(venue, leg, now).unwrap();
         if enabled {
             let (kind, mut row) = dispatch(&mut s, &mut now, 101);
             assert_eq!(kind, COMB_LEG);
-            assert_eq!(s.query_target(), Some((Venue::Dce, "j2701")));
+            assert_eq!(s.query_target(), Some((venue, leg)));
             row.present = 1;
             row.volume = 1;
             row.direction = 48;
-            set(&mut row.symbol, "SP j2701&j2705");
-            set(&mut row.product, "j2701");
+            set(&mut row.symbol, name);
+            set(&mut row.product, leg);
             s.on_raw_event(&row, now).unwrap();
         }
         assert_eq!(dispatch(&mut s, &mut now, 102).0, COMMISSION);
@@ -921,4 +971,25 @@ fn dce_spread_query_recovers_two_outrights_even_with_order_entry_disabled() {
         }
     }
     panic!("DCE spread snapshot did not converge")
+}
+
+#[test]
+fn gfex_combination_balances_cannot_consume_another_venues_holdings() {
+    let mut c = MarginCombinations::default();
+    assert!(c
+        .record_position(Venue::Gfex, "SP si2701&si2703".into(), Side::Buy, 2, 0)
+        .unwrap());
+    c.record_position(Venue::Gfex, "si2701".into(), Side::Buy, 2, 2)
+        .unwrap();
+    let mut wrong = MarginCombinations {
+        balance: c.balance.clone(),
+        spreads: c.spreads.clone(),
+    };
+    wrong
+        .record_position(Venue::Dce, "si2703".into(), Side::Sell, 2, 2)
+        .unwrap();
+    assert!(wrong.validate().is_err());
+    c.record_position(Venue::Gfex, "si2703".into(), Side::Sell, 2, 2)
+        .unwrap();
+    c.validate().unwrap();
 }

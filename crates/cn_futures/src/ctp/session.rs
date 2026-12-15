@@ -20,17 +20,18 @@ pub(crate) const RULE_REFRESH_INTERVAL: Duration = Duration::from_secs(30 * 60);
 /// Background position query for display-only by-trade valuation.
 pub(crate) const COST_POLL_INTERVAL: Duration = Duration::from_secs(5);
 
-/// DCE reports SP and SPC margin combinations alongside the outright holdings.
+/// DCE and GFEX report SP and SPC margin combinations alongside the outright holdings.
 /// Balance each side against the legs' CombPosition within this query only.
 #[derive(Default)]
-struct DceCombinations {
-    balance: HashMap<(Symbol, Side), i64>,
-    spreads: HashSet<(Symbol, Side)>,
+struct MarginCombinations {
+    balance: HashMap<(Venue, Symbol, Side), i64>,
+    spreads: HashSet<(Venue, Symbol, Side)>,
 }
 
-impl DceCombinations {
+impl MarginCombinations {
     fn record_position(
         &mut self,
+        venue: Venue,
         symbol: Symbol,
         side: Side,
         lots: i32,
@@ -38,38 +39,42 @@ impl DceCombinations {
     ) -> Result<bool> {
         ensure!(
             (0..=lots).contains(&combined),
-            "invalid DCE CombPosition for {symbol}"
+            "invalid {venue:?} CombPosition for {symbol}"
         );
-        let Some([first, second]) = spread::legs(&symbol) else {
+        let Some([first, second]) = spread::legs(venue, &symbol) else {
             ensure!(
-                is_future_symbol(Venue::Dce, &symbol),
-                "invalid DCE position {symbol}"
+                is_future_symbol(venue, &symbol),
+                "invalid {venue:?} position {symbol}"
             );
             if combined > 0 {
-                *self.balance.entry((symbol, side)).or_default() += i64::from(combined);
+                *self.balance.entry((venue, symbol, side)).or_default() += i64::from(combined);
             }
             return Ok(false);
         };
-        ensure!(combined == 0, "invalid DCE combination position {symbol}");
+        ensure!(
+            combined == 0,
+            "invalid {venue:?} combination position {symbol}"
+        );
         ensure!(
             self.spreads.len() < 20_000,
-            "DCE spread query capacity exceeded"
+            "spread query capacity exceeded"
         );
         ensure!(
-            self.spreads.insert((symbol, side)),
-            "duplicate DCE spread position {symbol}"
+            self.spreads.insert((venue, symbol, side)),
+            "duplicate {venue:?} spread position {symbol}"
         );
         for (leg, direction) in [(first, side), (second, side.opposite())] {
-            *self.balance.entry((leg, direction)).or_default() -= i64::from(lots);
+            *self.balance.entry((venue, leg, direction)).or_default() -= i64::from(lots);
         }
         Ok(true)
     }
 
     fn validate(&self) -> Result<()> {
-        for ((symbol, side), delta) in &self.balance {
+        for ((venue, symbol, side), delta) in &self.balance {
             ensure!(
                 *delta == 0,
-                "DCE spread leg mismatch {symbol} {side:?}: CombPosition minus paired lots {delta}"
+                "{} spread leg mismatch {symbol} {side:?}: CombPosition minus paired lots {delta}",
+                venue.as_str()
             );
         }
         Ok(())
@@ -99,7 +104,7 @@ pub struct Session {
     orders: Vec<OrderUpdate>,
     trades: Vec<Fill>,
     positions: HashMap<(Venue, Symbol, Side, i32), PositionSnapshot>,
-    combinations: DceCombinations,
+    combinations: MarginCombinations,
     pub(crate) spreads: spread::Catalogue,
     pub(crate) spread_orders: spread::Orders,
     revision: u64,
@@ -147,7 +152,7 @@ impl Session {
             orders: Vec::new(),
             trades: Vec::new(),
             positions: HashMap::new(),
-            combinations: DceCombinations::default(),
+            combinations: MarginCombinations::default(),
             spreads: spread::Catalogue::default(),
             spread_orders: spread::Orders::default(),
             revision: 0,
@@ -218,11 +223,11 @@ impl Session {
             .map(|(venue, symbol)| (*venue, symbol.as_str()))
     }
     #[cfg(any(feature = "ctp-sdk", test))]
-    pub(crate) fn spread_age_us(&self) -> Option<u64> {
+    pub(crate) fn spread_age_us(&self, venue: Venue) -> Option<u64> {
         self.config
             .exec
             .as_ref()
-            .filter(|cfg| cfg.dce_spreads_enabled())
+            .filter(|cfg| cfg.spread_tif(venue).is_some())
             .map(|cfg| cfg.quote_max_age_ms * 1000)
     }
     #[cfg(any(feature = "ctp-sdk", test))]
@@ -230,8 +235,8 @@ impl Session {
         self.next_kind == Some(INSTRUMENT)
     }
     #[cfg(any(feature = "ctp-sdk", test))]
-    pub(crate) fn spread_pending(&self, symbol: Symbol) -> bool {
-        self.rate_targets.contains(&(Venue::Dce, symbol))
+    pub(crate) fn spread_pending(&self, venue: Venue, symbol: Symbol) -> bool {
+        self.rate_targets.contains(&(venue, symbol))
     }
     pub fn ready(&self) -> bool {
         self.ready
@@ -298,7 +303,7 @@ impl Session {
                         .context("rate contract absent from catalogue")?
                         .clone(),
                 );
-                self.next_kind = Some(if key.0 == Venue::Dce && self.spreads.has_leg(&key.1) {
+                self.next_kind = Some(if self.spreads.has_leg(key) {
                     COMB_LEG
                 } else {
                     COMMISSION
@@ -425,10 +430,10 @@ impl Session {
         };
         let venue = Venue::parse(text_ref(&e.exchange)?)?;
         let symbol: Symbol = text(&e.symbol)?;
-        if venue == Venue::Dce
+        if matches!(venue, Venue::Dce | Venue::Gfex)
             && self
                 .combinations
-                .record_position(symbol, side, e.volume, e.comb_position)?
+                .record_position(venue, symbol, side, e.volume, e.comb_position)?
         {
             // A summary can be the last response. The caller still finishes the query.
             return Ok(());
@@ -648,23 +653,26 @@ impl Session {
                     .rate_targets
                     .front()
                     .context("combination leg without target")?;
-                self.spreads.verify(key.1, e.control()?)?;
+                self.spreads.verify(*key, e.control()?)?;
             }
             INSTRUMENT if e.present != 0 => {
                 let control = e.control()?;
-                if self
-                    .config
-                    .exec
-                    .as_ref()
-                    .is_some_and(|cfg| cfg.dce_spreads_enabled())
-                    && control.product_class == i32::from(b'3')
-                    && text_ref(&e.exchange)? == "DCE"
+                if control.product_class == i32::from(b'3')
                     && (control.expiry == 0
                         || self.login.is_some_and(|(day, ..)| {
                             day.parse::<i32>().is_ok_and(|date| control.expiry >= date)
                         }))
                 {
-                    self.spreads.instrument(control)?;
+                    if let Ok(venue) = Venue::parse(text_ref(&e.exchange)?) {
+                        if let Some(tif) = self
+                            .config
+                            .exec
+                            .as_ref()
+                            .and_then(|cfg| cfg.spread_tif(venue))
+                        {
+                            self.spreads.instrument(venue, tif, control)?;
+                        }
+                    }
                 }
                 if control.product_class == i32::from(b'1') && control.active != 0 {
                     if let Ok(venue) = Venue::parse(text_ref(&e.exchange)?) {

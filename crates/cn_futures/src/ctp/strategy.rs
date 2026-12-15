@@ -1,7 +1,7 @@
 //! In-process strategy hooks. Every hook runs on the same thread as risk and OMS.
 use super::market_data::TickRecord;
 use crate::core::{SubmitReceipt, TradingCore};
-use crate::model::{Intent, OrderKey};
+use crate::model::{Intent, OrderKey, Venue};
 use anyhow::{ensure, Result};
 use smallvec::SmallVec;
 use std::sync::Arc;
@@ -140,8 +140,8 @@ pub trait Strategy {
     fn standing_target(&self) -> Option<Arc<super::exec::Target>> {
         None
     }
-    /// Admitted DCE net target and ctaker retry readiness, including implicit zeros.
-    fn dce_ctaker_leg(&self, _symbol: &str, _now_us: u64) -> Option<(i64, bool)> {
+    /// Admitted net target and ctaker retry readiness, including implicit zeros.
+    fn ctaker_leg(&self, _venue: Venue, _symbol: &str, _now_us: u64) -> Option<(i64, bool)> {
         None
     }
     /// Latest change in why a target quote did or did not emit an action.
@@ -239,8 +239,8 @@ impl Strategy for ConfiguredStrategy {
     fn standing_target(&self) -> Option<Arc<super::exec::Target>> {
         self.0.as_ref().and_then(|exec| exec.standing_target())
     }
-    fn dce_ctaker_leg(&self, symbol: &str, now_us: u64) -> Option<(i64, bool)> {
-        self.0.as_ref()?.dce_ctaker_leg(symbol, now_us)
+    fn ctaker_leg(&self, venue: Venue, symbol: &str, now_us: u64) -> Option<(i64, bool)> {
+        self.0.as_ref()?.ctaker_leg(venue, symbol, now_us)
     }
     fn restore_ledger(
         &mut self,
