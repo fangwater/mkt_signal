@@ -1,6 +1,6 @@
 # 国内期货 CTA 目标手数进程
 
-最后更新：2026-12-13
+最后更新：2026-12-15
 
 国内 CTA 按实例隔离。`01` 位于 `/home/fanghaizhou/cta-cn_futures-01`，通过环境脚本由 PM2 管理。
 
@@ -34,6 +34,102 @@
   其中 `signal_day` 是最后一个信号日，`signals` 按时间正序，`position` 是对下一交易日的投票。
   `recompute RB --freq day` 异步重读，完成后查看 `factor_ready` 和 `error`。运行环境的控制脚本从
   `data/config-access-token` 读取写入凭据。
+
+## 01 新库因子：日频 3 条、小时 15 条（2026-12-15 上线）
+
+按研究公式文档实现，在 v3 合成中作为新增票，与已有因子、动量日频票并列。品种合成、手数和开平阈值不变。
+实现位于 `src/cta_cn_futures/newlib.rs`（原子、共用算子、收盘 NQ、滞回）和 `day_rules.rs`（日频规则）。
+
+| 频率 | 板块 | 品种 | 配置文件 |
+|---|---|---|---|
+| 1h | 股指 | IF（14 条，含 `fl_ls_tail240`） | [IF.json](../config/cta_cn_futures_rules/IF.json) |
+| 1h | 股指 | IH、IC、IM（13 条） | [IH_IC_IM.json](../config/cta_cn_futures_rules/IH_IC_IM.json) |
+| 1h | 硅 | LC：现有 8 条加 `lv4_pskew_skew5`，2 手 | [LC.json](../config/cta_cn_futures_rules/LC.json) |
+| 1h | 硅 | PS：`lv4_pskew_skew5` | [PS.json](../config/cta_cn_futures_rules/PS.json) |
+| day | 油脂 | A、B、M、Y、OI、RM：动量 40 日加 `px_oc_signcorr15` | [A_B_M_Y_OI_RM_day.json](../config/cta_cn_futures_rules/A_B_M_Y_OI_RM_day.json) |
+| day | 橡胶 | RU、NR、BR：稳健动量 10 日加 `bk20_ntl_mean15` | [RU_NR_BR_day.json](../config/cta_cn_futures_rules/RU_NR_BR_day.json) |
+| day | 硅 | LC、PS、SI：`sr_cb388dfcc7` | [LC_PS_SI_day.json](../config/cta_cn_futures_rules/LC_PS_SI_day.json) |
+
+SI 不配小时 `lv4_pskew_skew5`（2026-12-15 确认去掉）：工业硅五档逐档相邻，`(卖五 − 中间价) − (中间价 − 买五)` 恒为 0，
+5 根偏度方差为 0，2025-10-30 以后再无因子值。回测中的 z 沿用至今，仓位冻结；实盘预热无法就绪。
+
+2026-12-15 17:30 起部署：新二进制先对 36 个现有品种预检并重启，重启前后仓位与推送目标一致；随后经控制接口
+修改 A、B、M、Y、OI、RM、RU、NR、BR、LC 的规则，`add` 并 `online` IF、IH、IC、IM、PS、SI（`history_days` 240）。
+收据位于 `data/ops/newlib-deploy-20261215T093215Z/`（Git 忽略）。
+
+**小时规则**：因子名不属于 cn_features 时按新库解析。
+只允许 1h 且 `v2`。原始值先乘方向再做 z（120 根、至少 60 个、截断 ±3σ、缺失沿用），分位为最近 48 根内至少 24 个 z
+中小于等于当前值的比例，差值不超过 1e-9 的视为相同（离散因子的相同 z 只差末位，不容差会被舍入决定）。
+开平用频段的 0.90/0.10、0.30/0.70。NQ 用后复权收盘，第 t 根用第 t−1 根收盘的结果：最近 120 个有效收盘的
+涨离最低 / 跌离最高，与各自 120 个有效值的线性插值分位比较，不足 60 个两闸关闭。小时 bar 新增 TWAP，
+取各分钟 TWAP 的均值，与 `baseline_data_1h_hfq` 一致。规则加入时从空仓开始，下一根实时 bar 起按信号开仓。
+预热需覆盖最长窗口和完整 z / 分位窗口，校验按每天 4 根要求 `history_days`（240 根窗口需 164 天）。
+运行中新增的品种默认 240 天。
+
+**日频规则**：`day.rules` 与动量 `day.factor` 并存，API 的 `frequencies.day.rules` 中动量因子名解析为动量票，
+其余为新库规则。读取 `CTA_DAY_HFQ_ROOT`（默认 `baseline_data_1day_hfq`）下全部日线，从首日空仓重放，
+z、分位、滞回同上，NQ 用当日收盘。第 t 日的仓位自下一交易日起作为一票，文件约在当日 18:00 生成。
+研究清单中黑色板块的 `factor_trades_018` 未采用：老库落盘列存的是上一根的 `small_order / amount`，
+回测输入比实盘可得的当日值晚一天，两者不是同一信号。黑色日频仍只有时序动量 3 日。
+
+**一致性核对**：`new_library_parity_dump`（`PARITY_OUT=<dir> cargo test --lib new_library_parity_dump -- --ignored`）
+经引擎与日频重放输出逐根原始值、z、分位和仓位。按公式文档独立实现的 Python 对 IF、IM、LC、SI 小时
+和 LC、PS、A、RU 日频逐根比对，缺失位置一致，数值差不超过 1e-10（多为 1e-14 量级），仓位完全一致。
+沙箱预检经 gRPC 分钟线实时路径对 IF 14 条和 LC 新规则得到与研究小时文件相同的末根原始值、z 和分位。
+
+## linear-01：黑色截面期限结构（2026-12-14）
+
+`cn-futures-linear-01` 是独立的盘后进程（`cta-cn-linear`），不依赖 Redis、gRPC 或 01 的二进制。
+它位于 `/home/fanghaizhou/cta-cn_futures-linear-01`，PM2 名为 `cta-cn_futures-linear-01`，HTTP 端口为 `127.0.0.1:19402`。
+暂不连接 Manager，也不执行。
+
+- 品种固定为 RB、HC、J、JM、FG、SA、AO、SH、SF、SM。数据来自 `CTA_MINUTE_ROOT` 的原生分钟 Parquet，
+  同一个交易日 10 个品种的文件都到齐后，才计算下一交易日的仓位。
+- 合约日价为成交量和 VWAP 都为正的分钟的成交量加权价。可交易合约须未过交割月 15 日，
+  且成交量至少为当日最活跃合约的 1%。
+- 五个因子：近月次近月对数年化；主次简单展期的 20 日、60 日均值；主次对数的 90 日均值；近月次近月日值的 90 日均值。
+  窗口须完整。20 日均量不足 1 万手时因子为空。首笔开盘收益晚于 2021-01-10 的品种（AO、SH），
+  前 120 个有收益的交易日因子为空。
+- 信号为 sign(因子 − 当日 10 个品种中有值者的中位数)。单因子仓位为前 5 个交易日信号的均值，缺一天则为空。
+- 品种手数 = round(k × 五个因子仓位之和)，空仓位按 0 计，0.5 远离 0 取整。
+  下单合约为信号日成交量最大、价格为正、未过交割月 15 日的合约。
+- 可配置的只有每个品种的 k 和开关。k 写在 `config/cta_cn_futures_linear_01.json` 的 `lots` 中，初始值均为 2。
+  `disabled` 列出关闭的品种：它们的目标为 0，但仍参加截面中位数。
+  修改文件后一分钟内自动生效，不用重启；配置无效时沿用原值，`/state` 的 `config_error` 会给出原因。
+- 只读面板为 `http://124.223.189.200/cta-cn-futures/02/`，与 01 使用同一页面，复用原 02 的公网路由和 19402 反向隧道。
+  每个品种在 `day` 频段列出 5 个因子及其因子值、当日中位数、近 5 日信号、仓位和折算手数（k × 仓位）。
+  品种合成为「线性」，「品种手数」即 k；标题旁显示目标手数、下单合约和信号日。
+  与 01 不同，02 的「策略开关」和「品种手数」可在面板上修改：`POST api/config` 写入配置文件，立即重算。
+  写入凭据为 `data/config-access-token`，用 `…/02/#access=<凭据>` 打开一次后浏览器会记住。
+- `scripts/cta_cn_futures_ctl.py -i 02` 控制本实例：`list / show / status / online / flatten / roster / aggregate --lots`。
+  u171 的交付副本（`/home/u171/cn_futures_ctl/`）在安装时嵌入 01 与 02 的凭据，仓库副本的 `EMBEDDED_TOKENS` 保持为空。
+  任一实例的凭据更换后需要重新安装这份副本。
+  2026-12-14 云端 nginx 放行了只读的 `GET api/products/<品种>`（备份 `cta-cn-futures.bak_20261214T083629Z`）；此前 01 的公网面板也因缺少这个路径而读取失败。
+- 运行时只读接口：
+  - `/targets`：`VENUE:合约 → 手数`。
+  - `/state`：各因子的原始值、近 5 日信号、仓位和中位数。
+- 落盘文件：
+  - `data/positions.json`：当前决策。
+  - `data/positions_history.jsonl`：每次决策变化追加一行。
+  - `data/daily/`：逐合约日汇总缓存。
+- `--replay <目录>` 输出 `combo.csv`（品种等权组合与各品种日收益）和 `sleeves.csv`（50 条因子×品种 sleeve）。
+  每条 sleeve 按自身仓位变动付 5 个跳点，没有仓位的日子记 0。
+
+## linear-02 与 Manager paper 账户（2026-12-16）
+
+linear-01 与 linear-02 都把每日决策推给国内 Manager 的 **paper 账户**（无执行端，Manager 按理论 TWAP/VWAP 模拟成交，见
+crypto_cta_manager `docs/paper_accounts.md`）。推送方式与 01 相同：配置 `publication` 段用 Manager 登录自动绑定、
+领取组推送令牌（`data/tokens/`，0600），每个新决策推送一次，失败每 30 秒重试，已确认的决策记在 `data/manager_publication.json`。
+策略组下每个品种一个成员 `<组>-<小写品种>`，停用品种仍在组内、目标为 0。
+
+| 实例 | 目录 / PM2 | HTTP | 面板 | Manager 账户 / 策略组 |
+| --- | --- | --- | --- | --- |
+| linear-01 | `cta-cn_futures-linear-01` | 19402 | `/cta-cn-futures/02/` | `cn-futures-paper01` / `cn-futures-linear-01` |
+| linear-02 | `cta-cn_futures-linear-02` | 19403 | `/cta-cn-futures/03/` | `cn-futures-paper02` / `cn-futures-linear-02` |
+
+linear-02 是同一程序的第二个实例，配置 `config/cta_cn_futures_linear_02.json` 用 `name` 区分实例名，
+因子、k 与开关暂与 linear-01 相同；面板写入凭据为其自己的 `data/config-access-token`。
+`scripts/cta_cn_futures_ctl.py -i 03` 控制 linear-02，命令同 02。
 
 ## 历史配置
 

@@ -1,5 +1,15 @@
 #!/usr/bin/env python3
-"""cta-cn_futures-01 操作脚本：平仓、上线、改因子、改品种合成、立即重算、新增品种。
+"""国内期货 CTA 操作脚本：平仓、上线、改因子、改品种合成、立即重算、新增品种。
+
+三个实例，用 --instance 选择（默认 01）：
+  01  cta-cn_futures-01        时序 CTA，http://127.0.0.1:19401，下面的全部命令
+  02  cta-cn_futures-linear-01 黑色截面期限结构（线性），http://127.0.0.1:19402，
+      支持 list / show / status / online / flatten / roster / aggregate --lots，例如
+        ctl -i 02 list
+        ctl -i 02 flatten SA            # SA 目标为 0（仍参加截面中位数）
+        ctl -i 02 aggregate HC --lots 3 # k：仓位之和为 1 时的手数
+  03  cta-cn_futures-linear-02 linear-01 的第二个实例（因子相同，推送 paper02），
+      http://127.0.0.1:19403，命令同 02
 
 所有操作都通过 worker 的控制接口（默认 http://127.0.0.1:19401）完成，本脚本不直接改任何文件。
 只依赖 Python 3.9+ 标准库。完整操作手册：`ctl manual`（写在本脚本里，无需其他文件）。
@@ -75,6 +85,15 @@ from pathlib import Path
 
 DEFAULT_URL = "http://127.0.0.1:19401"
 DEFAULT_TOKEN = Path.home() / "cta-cn_futures-01" / "data" / "config-access-token"
+INSTANCES = {
+    "01": {"url": DEFAULT_URL, "dir": "cta-cn_futures-01", "linear": False},
+    "02": {"url": "http://127.0.0.1:19402", "dir": "cta-cn_futures-linear-01", "linear": True},
+    "03": {"url": "http://127.0.0.1:19403", "dir": "cta-cn_futures-linear-02", "linear": True},
+}
+# A delivered copy may carry the instances' access tokens here, for a user who
+# cannot read the token files; the repository copy keeps it empty (never commit
+# a token). An explicit --token-file or CN_CTA_TOKEN_FILE still takes precedence.
+EMBEDDED_TOKENS: dict[str, str] = {}
 FREQUENCIES = ("1h", "1min", "5min", "15min", "day")
 RESULTS = {
     "recomputed": "已重算",
@@ -246,11 +265,14 @@ class ApiError(Exception):
 
 
 class Client:
-    def __init__(self, url: str, token_file: Path):
+    def __init__(self, url: str, token_file: Path, embedded: str = ""):
         self.url = url.rstrip("/")
         self.token_file = token_file
+        self.embedded = embedded
 
     def _token(self) -> str:
+        if self.embedded:
+            return self.embedded
         try:
             return self.token_file.read_text().strip()
         except OSError as error:
@@ -348,7 +370,7 @@ def print_products(reply, raw: bool, only=None) -> int:
             if not info:
                 continue
             if frequency == "day":
-                print(f"      day: {outcome_text(info.get('result'))}，日频投票 {(info.get('vote') or {}).get('position')}")
+                print(f"      day: {outcome_text(info.get('result'))}，{day_text(info)}")
                 continue
             note = "（仅参考）" if summary else ""
             print(
@@ -408,6 +430,26 @@ def cmd_list(client: Client, args) -> int:
     return 0
 
 
+def day_text(day: dict) -> str:
+    """日频：动量投票（如有）与新库日频规则各自的仓位。"""
+    parts = []
+    if day.get("factor"):
+        vote = day.get("vote") or {}
+        parts.append(f"{day['factor']} 截至 {vote.get('signal_day')} 投票 {vote.get('position')}")
+    outcome = ((day.get("rule_state") or {}).get("outcome")) or {}
+    for rule in outcome.get("rules") or []:
+        name = rule.get("id") or rule.get("factor")
+        quantile = rule.get("quantile")
+        parts.append(
+            f"{name} 截至 {outcome.get('signal_day')} 仓位 {rule.get('position'):+d}"
+            f"（分位 {'-' if quantile is None else f'{quantile:.3f}'}）"
+        )
+    if day.get("rules") and day.get("rule_positions") is None:
+        parts.append("下一交易日生效" if outcome else "日频规则未就绪")
+    errors = [e for e in (day.get("error"), (day.get("rule_state") or {}).get("error")) if e]
+    return "，".join(parts or ["无日频信号"]) + "".join(f"，错误 {e}" for e in errors)
+
+
 def cmd_show(client: Client, args) -> int:
     detail = client.get(f"/api/products/{args.symbol.upper()}")
     if args.json:
@@ -451,9 +493,7 @@ def cmd_status(client: Client, args) -> int:
         )
         day = (report.get("frequencies") or {}).get("day")
         if day:
-            vote = day.get("vote") or {}
-            print(f"    day {day['factor']} 截至 {vote.get('signal_day')}，投票 {vote.get('position')}，"
-                  f"就绪 {day['factor_ready']}" + (f"，错误 {day['error']}" if day.get("error") else ""))
+            print(f"    day {day_text(day)}")
         for member, position in (report.get("strategies") or {}).items():
             print(f"    推送 {member}: {targets_text(position.get('targets'))}")
         if publication.get("error"):
@@ -667,6 +707,138 @@ def cmd_manager(client: Client, args) -> int:
     return 0 if reply.get("state") in ("ok", "pending", "disabled") else 1
 
 
+# ---------------------------------------------------------------- instance 02
+# The linear instance holds one position per product: round(k x the sum of the
+# five daily factor positions). Its only settings are each product's k and switch.
+
+
+def linear_rows(client: Client):
+    index = client.get("/api/products")
+    state = client.get("/state")
+    return index, state, state.get("products") or {}
+
+
+def linear_line(symbol: str, row: dict, enabled: bool) -> str:
+    units = row.get("position_units")
+    lots = row.get("target_lots")
+    return (
+        f"  {symbol:<3} {'在线' if enabled else '下线'}  k={row.get('k')}  "
+        f"预估仓位之和 {'-' if units is None else format(units, '+.1f')}  "
+        f"预估 {'-' if lots is None else format(lots, '+d')} 手 {row.get('contract') or ''}"
+    )
+
+
+def linear_list(client: Client, args) -> int:
+    index, state, rows = linear_rows(client)
+    if args.json:
+        print(json.dumps({"products": index["products"], "state": state}, ensure_ascii=False, indent=2))
+        return 0
+    print(f"{index['name']}  共 {len(index['products'])} 个品种，信号日 {state.get('signal_day')}（用于下一交易日）")
+    for product in index["products"]:
+        print(linear_line(product["symbol"], rows.get(product["symbol"]) or {}, product["enabled"]))
+    return 0
+
+
+def linear_show(client: Client, args) -> int:
+    symbol = args.symbol.upper()
+    detail = client.get(f"/api/products/{symbol}")
+    if args.json:
+        print(json.dumps(detail, ensure_ascii=False, indent=2))
+        return 0
+    print(f"{detail['exchange']} {symbol}  {'在线' if detail['enabled'] else '下线'}  {detail.get('position_text')}")
+    status = detail.get("factor_status") or {}
+    columns = status.get("columns") or []
+    for values in status.get("rows") or []:
+        cells = dict(zip(columns, values))
+        print(
+            f"  {cells.get('因子'):<8} 因子值 {cells.get('因子值')}  中位数 {cells.get('当日中位数')}  "
+            f"当前信号 {cells.get('当前信号')}  近5日 {cells.get('近5日信号')}  "
+            f"预估仓位 {cells.get('预估仓位')}  预估手数 {cells.get('预估手数')}"
+        )
+    return 0
+
+
+def linear_status(client: Client, args) -> int:
+    state = client.get("/state")
+    if args.json:
+        print(json.dumps(state, ensure_ascii=False, indent=2))
+        return 0
+    print(
+        f"{state.get('name')}  就绪 {state.get('ready')}  信号日 {state.get('signal_day')}"
+        + (f"  错误 {state['error']}" if state.get("error") else "")
+        + (f"  配置错误 {state['config_error']}" if state.get("config_error") else "")
+        + (f"  等待数据 {json.dumps(state['waiting_for'], ensure_ascii=False)}" if state.get("waiting_for") else "")
+    )
+    rows = state.get("products") or {}
+    wanted = [args.symbol.upper()] if args.symbol else sorted(rows)
+    for symbol in wanted:
+        if symbol not in rows:
+            print(f"本实例没有品种 {symbol}", file=sys.stderr)
+            return 1
+        print(linear_line(symbol, rows[symbol], rows[symbol].get("enabled", True)))
+    return 0
+
+
+def linear_write(client: Client, args, changes: dict[str, dict], question: str) -> int:
+    if args.dry_run:
+        for symbol, change in changes.items():
+            print(f"  {symbol}: {json.dumps(change, ensure_ascii=False)}")
+        print("未做任何修改（--dry-run）")
+        return 0
+    confirm(question, args.yes)
+    for symbol, change in changes.items():
+        detail = client.post("/api/config", {"symbol": symbol, **change})
+        print(f"  {symbol}: {detail.get('position_text')}")
+    return 0
+
+
+def linear_switch(client: Client, args, enabled: bool) -> int:
+    products = symbols(args.symbols)
+    action = "上线（按当前仓位恢复目标）" if enabled else "下线，目标为 0（仍参加截面中位数）"
+    return linear_write(
+        client, args, {symbol: {"enabled": enabled} for symbol in products}, f"{', '.join(products)}: {action}，确认？"
+    )
+
+
+def linear_roster(client: Client, args) -> int:
+    wanted = set(symbols(args.symbols))
+    products = {row["symbol"]: row["enabled"] for row in client.get("/api/products")["products"]}
+    unknown = sorted(wanted - set(products))
+    if unknown:
+        print(f"本实例没有这些品种: {', '.join(unknown)}", file=sys.stderr)
+        return 1
+    changes = {symbol: {"enabled": True} for symbol in sorted(wanted) if not products[symbol]}
+    changes |= {symbol: {"enabled": False} for symbol, on in sorted(products.items()) if on and symbol not in wanted}
+    if not changes:
+        print("交易列表已经是这样，无需修改")
+        return 0
+    return linear_write(client, args, changes, "按上面的列表执行，确认？")
+
+
+def linear_aggregate(client: Client, args) -> int:
+    symbol = args.symbol.upper()
+    if args.algorithm or any(
+        getattr(args, key) is not None for key in ("open_long", "open_short", "close_long", "close_short")
+    ):
+        sys.exit("实例 02 只有品种手数 k 可改：ctl -i 02 aggregate 品种 --lots N")
+    if args.lots is None or not args.lots.isdigit():
+        sys.exit("--lots 填非负整数（k：仓位之和为 1 时的手数）")
+    return linear_write(
+        client, args, {symbol: {"lots": int(args.lots)}}, f"{symbol} 品种手数 k 改为 {args.lots}，确认？"
+    )
+
+
+LINEAR_HANDLERS = {
+    "list": linear_list,
+    "show": linear_show,
+    "status": linear_status,
+    "online": lambda c, a: linear_switch(c, a, True),
+    "flatten": lambda c, a: linear_switch(c, a, False),
+    "roster": linear_roster,
+    "aggregate": linear_aggregate,
+}
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(
         prog="cta_cn_futures_ctl.py",
@@ -675,8 +847,10 @@ def main() -> int:
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     parser.add_argument(
-        "--url", default=os.environ.get("CN_CTA_URL", DEFAULT_URL), help="实例接口地址（默认 %(default)s）"
+        "-i", "--instance", choices=sorted(INSTANCES), default=os.environ.get("CN_CTA_INSTANCE", "01"),
+        help="实例：01 时序 CTA（默认），02 黑色截面期限结构",
     )
+    parser.add_argument("--url", default=os.environ.get("CN_CTA_URL"), help="实例接口地址（默认按 --instance）")
     parser.add_argument(
         "--token-file",
         type=Path,
@@ -788,8 +962,24 @@ def main() -> int:
     command("manual", "打印完整操作手册", "  ctl manual | less")
 
     args = parser.parse_args()
-    token_file = args.token_file or Path(os.environ.get("CN_CTA_TOKEN_FILE", DEFAULT_TOKEN))
-    client = Client(args.url, token_file)
+    instance = INSTANCES[args.instance]
+    explicit = args.token_file or os.environ.get("CN_CTA_TOKEN_FILE")
+    token_file = Path(explicit) if explicit else Path.home() / instance["dir"] / "data" / "config-access-token"
+    client = Client(
+        args.url or instance["url"], token_file, "" if explicit else EMBEDDED_TOKENS.get(args.instance, "")
+    )
+    if instance["linear"] and args.command != "manual":
+        handler = LINEAR_HANDLERS.get(args.command)
+        if handler is None:
+            print(
+                f"实例 02 不支持 {args.command}：只有 {' / '.join(LINEAR_HANDLERS)}（因子固定，没有频段和重算）",
+                file=sys.stderr,
+            )
+            return 2
+        try:
+            return handler(client, args)
+        except ApiError as error:
+            return report_error(error)
     handlers = {
         "list": cmd_list,
         "show": cmd_show,

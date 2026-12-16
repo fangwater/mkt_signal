@@ -18,6 +18,7 @@
     .section-header{display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:12px}.section-header h2{margin:0;font-size:16px}.actions{display:flex;flex-wrap:wrap;gap:8px}
     .subnav{display:flex;flex-wrap:wrap;gap:10px;margin:0 0 16px}.subnav a,.subnav button{color:#cbd5f5;text-decoration:none;padding:6px 14px;border:1px solid #26375b;border-radius:999px;font-size:12px;background:transparent;font-weight:400}.subnav button[aria-selected=true]{border-color:var(--accent);color:var(--accent);background:#132b49}.subnav small{margin-left:8px;color:var(--muted)}
     .kv-table{display:grid;grid-template-columns:220px minmax(180px,1fr) 1.6fr;gap:8px;align-items:center}.kv-key{padding:8px 10px;background:#0c142b;border:1px solid #1b294c;border-radius:6px;font-size:12px}.kv-input input,.kv-input select{width:100%}.kv-desc{font-size:12px;color:var(--muted);padding:8px 4px}
+    .status-table{border-collapse:collapse;width:100%;font-size:13px}.status-table th,.status-table td{border-bottom:1px solid var(--border);padding:7px 10px;text-align:right;white-space:nowrap}.status-table th:first-child,.status-table td:first-child{text-align:left}.status-table th{color:var(--muted);font-weight:400}.status-table tr.total td{font-weight:650;border-bottom:none}.status-table .pos{color:var(--ok)}.status-table .neg{color:var(--danger)}.status-scroll{overflow-x:auto}
     .hint,.badge{color:var(--muted);font-size:12px;line-height:1.5}.badge{font-weight:400;margin-left:8px}.status{font-size:12px;color:var(--muted);min-height:18px;margin:10px 0;white-space:pre-wrap;line-height:1.6}.status.ok{color:var(--ok)}.status.err{color:var(--danger)}
     textarea{display:block;width:100%;min-height:420px;resize:vertical;font:13px/1.65 Menlo,Consolas,monospace;tab-size:2;margin-top:12px}
     #dirty{align-self:center;color:var(--muted);font-size:12px}
@@ -48,10 +49,10 @@
   </section>
   <section id="strategy-settings" class="panel">
     <div class="section-header"><h2>策略参数 <span id="current-frequency" class="badge"></span></h2></div>
-    <p class="hint">开关、金额和开平仓阈值分别保存到当前策略组、券池和频段。各因子沿用独立开平仓规则。</p>
+    <p id="strategy-hint" class="hint">开关、金额和开平仓阈值分别保存到当前策略组、券池和频段。各因子沿用独立开平仓规则。</p>
     <p id="native-window-params" class="hint" hidden></p>
     <div class="kv-table">
-      <label for="enabled" class="kv-key">策略开关</label><div class="kv-input"><select id="enabled"><option value="false">关闭</option><option value="true">启用</option></select></div><div class="kv-desc">只控制当前策略组、券池和频段。</div>
+      <label for="enabled" class="kv-key">策略开关</label><div class="kv-input"><select id="enabled"><option value="false">关闭</option><option value="true">启用</option></select></div><div id="enabled-desc" class="kv-desc">只控制当前策略组、券池和频段。</div>
       <label for="max-pos" class="kv-key">单份金额（USDT）</label><div class="kv-input"><input id="max-pos" type="number" min="0" step="any"></div><div class="kv-desc">每条因子规则的单份金额，修改后用于后续新开仓。</div>
       <label for="native-position-algorithm" class="kv-key" hidden>仓位算法</label><div class="kv-input" hidden><select id="native-position-algorithm"><option value="v0">v0 · 逐因子判断</option><option value="v1">v1 · 等权均值</option><option value="v2">v2 · 逐因子仓位均值</option></select></div><div class="kv-desc" hidden>同一品种的每个频段最多一手。</div>
       <label for="native-lots" class="kv-key" hidden>每方向手数</label><div class="kv-input" hidden><input id="native-lots" type="number" min="1" max="100" step="1"></div><div class="kv-desc" hidden>lots_per_rule：v1/v2 每个方向持有的手数，不低于交易所最小开仓手数。保存后立即推送新目标。</div>
@@ -71,15 +72,19 @@
   </section>
   <section id="product-settings" class="panel" hidden>
     <div class="section-header"><h2>品种合成 <span id="product-position" class="badge"></span></h2><div class="actions"><button id="save-product" type="button">保存品种合成</button></div></div>
-    <p class="hint">v3：品种只持有一个仓位。各频段因子仍按自己的频段计算；每根 1min bar 收盘（以及任一频段决策、手动操作）时，对所有在交易频段的因子仓位等权平均，按下列阈值决定方向，持有“品种手数”。</p>
+    <p id="product-hint" class="hint">v3：品种只持有一个仓位。各频段因子仍按自己的频段计算；每根 1min bar 收盘（以及任一频段决策、手动操作）时，对所有在交易频段的因子仓位等权平均，按下列阈值决定方向，持有“品种手数”。</p>
     <div class="kv-table">
-      <label for="product-algorithm" class="kv-key">合成方式</label><div class="kv-input"><select id="product-algorithm"><option value="v3">v3 · 全部频段合成一个仓位</option><option value="per_frequency">按频段 · 每个频段各自持仓</option></select></div><div class="kv-desc">v3 推送成员 &lt;组&gt;-summary，按频段推送 &lt;组&gt;-&lt;频段&gt;；切换后旧成员按 0 平仓。</div>
-      <label for="product-lots" class="kv-key">品种手数</label><div class="kv-input"><input id="product-lots" type="number" min="1" max="100" step="1"></div><div class="kv-desc">v3 的持仓手数，不低于交易所最小开仓手数；留空取各频段配置中的最大手数。</div>
+      <label for="product-algorithm" class="kv-key">合成方式</label><div class="kv-input"><select id="product-algorithm"><option value="v3">v3 · 全部频段合成一个仓位</option><option value="per_frequency">按频段 · 每个频段各自持仓</option><option value="linear">线性 · round(k × 因子仓位之和)</option></select></div><div id="product-algorithm-desc" class="kv-desc">v3 推送成员 &lt;组&gt;-summary，按频段推送 &lt;组&gt;-&lt;频段&gt;；切换后旧成员按 0 平仓。</div>
+      <label for="product-lots" class="kv-key">品种手数</label><div class="kv-input"><input id="product-lots" type="number" min="1" max="100" step="1"></div><div id="product-lots-desc" class="kv-desc">v3 的持仓手数，不低于交易所最小开仓手数；留空取各频段配置中的最大手数。</div>
       <label for="product-open-long" class="kv-key">合成开多阈值</label><div class="kv-input"><input id="product-open-long" type="number" min="-1" max="1" step="any"></div><div class="kv-desc">全部因子仓位均值高于此值时开多。</div>
       <label for="product-open-short" class="kv-key">合成开空阈值</label><div class="kv-input"><input id="product-open-short" type="number" min="-1" max="1" step="any"></div><div class="kv-desc">均值低于此值时开空。</div>
       <label for="product-close-long" class="kv-key">合成平多阈值</label><div class="kv-input"><input id="product-close-long" type="number" min="-1" max="1" step="any"></div><div class="kv-desc">持多且均值低于此值时平多，先平再开。</div>
       <label for="product-close-short" class="kv-key">合成平空阈值</label><div class="kv-input"><input id="product-close-short" type="number" min="-1" max="1" step="any"></div><div class="kv-desc">持空且均值高于此值时平空，先平再开。</div>
     </div>
+  </section>
+  <section id="factor-status" class="panel" hidden>
+    <div class="section-header"><h2>因子状态 <span id="factor-status-title" class="badge"></span></h2></div>
+    <div class="status-scroll"><table id="factor-status-table" class="status-table"></table></div>
   </section>
   <section class="panel">
     <div class="section-header"><h2>因子配置 <span id="factor-count" class="badge"></span></h2><div class="actions"><button id="format" class="ghost" type="button">格式化 JSON</button><button id="validate" class="secondary" type="button">校验 JSON</button></div></div>
@@ -114,9 +119,13 @@ function hasChanges(){return dirty||groupsDirty||riskDirty;}
 function setBusy(value){busy=value;document.querySelector('main').setAttribute('aria-busy',String(value));for(const el of document.querySelectorAll('input,select,button,textarea'))el.disabled=value;if(!value){for(const button of $('frequency-tabs').children)button.disabled=!button.dataset.name;$('save').disabled=!draft;}for(const el of $('account-risk').querySelectorAll('input,button'))el.disabled=value||riskBusy;if(nativeMode){$('strategy-type').disabled=true;for(const id of ['strategy-group','symbol-group'])$(id).disabled=value||$(id).options.length<2;nativeReadOnly();}}
 // Domestic futures pages only display: every change goes through scripts/cta_cn_futures_ctl.py.
 const nativeWriteButtons=['save','validate','format','recompute','product-switch','add-product','save-product'];
+// An instance that accepts panel writes (catalog.writable) unlocks only its switch and lots.
+const nativeWritable=['enabled','product-lots','save-product'];
 function nativeReadOnly(){
-  for(const id of nativeWriteButtons){$(id).hidden=true;$(id).disabled=true;}
-  for(const el of document.querySelectorAll('#strategy-settings input,#strategy-settings select,#product-settings input,#product-settings select'))el.disabled=true;
+  const writable=catalog?.writable===true,open=id=>writable&&nativeWritable.includes(id);
+  for(const id of nativeWriteButtons){if(open(id))continue;$(id).hidden=true;$(id).disabled=true;}
+  for(const el of document.querySelectorAll('#strategy-settings input,#strategy-settings select,#product-settings input,#product-settings select'))el.disabled=!open(el.id)||busy;
+  if(writable){$('save-product').hidden=false;$('save-product').disabled=busy;$('save-product').textContent='保存品种手数';}
   $('factor-json').readOnly=true;$('factor-json').disabled=false;
 }
 // Native pages call the instance API at the instance root, whichever product page is open.
@@ -346,7 +355,11 @@ function showNative(doc){
   selectedWorker='cta-cn-futures';draft=clone(doc);dirty=false;groupsDirty=false;$('dirty').textContent='';
   const market=doc.exchange+' · '+doc.symbol;
   const aggregate=catalog.aggregate||{},combo=aggregate.combination||{open_long:.5,open_short:-.5,close_long:-.2,close_short:.2},v3=(aggregate.algorithm||'v3')==='v3';
-  $('product-position').textContent=(v3?'v3':'按频段')+' · '+(aggregate.lots??catalog.product_lots)+' 手';
+  $('product-position').textContent=catalog.position_text??((v3?'v3':'按频段')+' · '+(aggregate.lots??catalog.product_lots)+' 手');
+  // Instances with their own aggregation explain it themselves and have no combination thresholds.
+  const linear=aggregate.algorithm==='linear';
+  for(const id of ['product-open-long','product-open-short','product-close-long','product-close-short']){const cell=$(id).parentElement;for(const el of [cell.previousElementSibling,cell,cell.nextElementSibling])el.hidden=linear;}
+
   $('product-algorithm').value=aggregate.algorithm||'v3';$('product-lots').value=aggregate.lots??'';$('product-lots').placeholder=String(catalog.product_lots);
   for(const [id,key] of [['product-open-long','open_long'],['product-open-short','open_short'],['product-close-long','close_long'],['product-close-short','close_short']])$(id).value=combo[key];
   nativeFrequency=doc.interval;$('current-frequency').textContent=market+' · '+doc.interval+(catalog.enabled?'':' · 已下线');
@@ -363,8 +376,12 @@ function showNative(doc){
   $('factor-json').value=JSON.stringify(factorRows(doc),null,2);updateCount(doc.rules);
   const windows=catalog.window_parameters?.[doc.interval],hint=$('native-window-params');
   hint.hidden=!windows&&!day;
-  if(day)hint.textContent='原生合约日频，NQ 关闭。滚动 48 个交易日，至少 24 个真实观测，样本标准差，不截断。取前 5 个交易日的信号均值，作为品种 v3 合成的一票。';
+  if(day)hint.textContent='动量因子（behavioral_mom_20d / ts_mom_* / robust_mom_10d）：原生合约日频，NQ 关闭，滚动 48 个交易日、至少 24 个真实观测，取前 5 个交易日的信号均值，作为一票。新库因子（sr_cb388dfcc7、px_oc_signcorr15、bk20_ntl_mean15）：日频后复权 bar，方向先乘入原始值；z-score 120 根、至少 60 个，截断 ±3σ，缺失沿用；分位 48 根、至少 24 个；开 0.90/0.10、平 0.30/0.70；NQ 用当日收盘；每条规则一票，下一交易日生效。';
   if(windows){const f=windows.factor,n=windows.nq;hint.textContent=`固定窗口（单位：根 ${doc.interval} bar）：因子公式窗口由各因子定义；z-score ${f.normalize_window} 根、至少 ${f.normalize_min_periods} 个有效值，先按均值 ±${f.clip_zscore}σ 截断并以样本标准差重算${doc.interval==='1h'?'，缺失 z-score 向前填充':''}；因子分位 ${f.rank_window} 根、至少 ${f.rank_min_periods} 个有效值，${windows.factor_rank_ties==='inclusive'?'等值全部计入':'等值取中点排名'}。NQ 以行情提供的 mid 为输入${doc.interval==='1h'?'，缺失时用 close':''}，仅限制新开仓；多侧变化为 (mid−${n.lookback} 根最低 mid) / 最低 mid，空侧变化为 (mid−${n.lookback} 根最高 mid) / 最高 mid；两侧各用最近 ${n.rank_window} 个有效变化值求分位，至少 ${n.rank_min_periods} 个，0.50 门限比较线性中位数；NQ 不做 z-score。`;}
+  renderFactorStatus(catalog.factor_status);
+  // An instance with its own algorithm supplies every explanatory text, so no
+  // time-series wording from the shared page is left beside it; null hides one.
+  for(const [id,text] of Object.entries(catalog.texts||{})){const el=$(id);if(el){el.textContent=text??'';el.hidden=text===null;}}
   $('frequency-tabs').replaceChildren();
   for(const interval of [...prepIntervals,'day']){
     if(!catalog.frequencies[interval])continue;
@@ -375,6 +392,18 @@ function showNative(doc){
     button.onclick=()=>{if(dirty&&!confirm('放弃未保存修改，切换频段？'))return;showNative(item);};
     $('frequency-tabs').append(button);
   }
+}
+// Read-only state table an instance may supply next to its factor configuration.
+function renderFactorStatus(status){
+  $('factor-status').hidden=!status;if(!status)return;
+  $('factor-status-title').textContent=status.title||'';
+  const table=$('factor-status-table'),signed=new Set(status.signed||[]);
+  const cell=(tag,value,column)=>{const el=document.createElement(tag);el.textContent=value??'—';
+    const n=Number(value);if(signed.has(column)&&value!==null&&Number.isFinite(n)&&n!==0)el.className=n>0?'pos':'neg';return el;};
+  const head=document.createElement('tr');for(const c of status.columns)head.append(cell('th',c,-1));
+  const rows=(status.rows||[]).map(values=>{const tr=document.createElement('tr');values.forEach((v,i)=>tr.append(cell('td',v,i)));return tr;});
+  if(status.total){const tr=document.createElement('tr');tr.className='total';status.total.forEach((v,i)=>tr.append(cell('td',v===null?'':v,i)));rows.push(tr);}
+  table.replaceChildren(head,...rows);
 }
 async function nativeProducts(base){
   const products=(await api('products',{},new URL(base,location.href))).products;if(!Array.isArray(products)||!products.length)throw Error('品种列表为空');return products;
@@ -421,8 +450,19 @@ async function nativeAddProduct(){
     if(row?.error)throw Error(row.error);navigate(nativeBase+'products/'+symbol.toLowerCase()+'/');}
   catch(error){message(error.message,true);setBusy(false);}
 }
+async function nativeWrite(patch,done){
+  setBusy(true);
+  try{catalog=await api('config',{method:'POST',body:JSON.stringify({symbol:catalog.symbol,...patch})});dirty=false;renderCatalog();await loadNativeNav(draft);message(done+'：'+catalog.position_text);}
+  catch(error){renderCatalog();message(error.message,true);}finally{setBusy(false);}
+}
+$('enabled').addEventListener('change',()=>{
+  if(!nativeMode||!catalog?.writable||busy)return;const next=$('enabled').value==='true';
+  if(!confirm((next?'启用 ':'关闭 ')+catalog.symbol+(next?'：按当前仓位恢复目标。':'：目标变为 0。')+'确认？')){$('enabled').value=String(!next);dirty=false;$('dirty').textContent='';return;}
+  nativeWrite({enabled:next},(next?'已启用 ':'已关闭 ')+catalog.symbol);
+});
 async function nativeSaveProduct(){
-  if(busy||!catalog)return;if(dirty&&!confirm('有未保存的频段修改；只保存品种合成，继续？'))return;setBusy(true);
+  if(busy||!catalog)return;
+  if(catalog.writable){let lots;try{lots=number('product-lots');if(!Number.isInteger(lots)||lots<0)throw Error('品种手数须为非负整数');}catch(error){message(error.message,true);return;}nativeWrite({lots},'已保存 '+catalog.symbol+' 手数');return;}if(dirty&&!confirm('有未保存的频段修改；只保存品种合成，继续？'))return;setBusy(true);
   try{const symbol=catalog.symbol,lots=$('product-lots').value.trim();
     const aggregate={algorithm:$('product-algorithm').value,...(lots?{lots:Math.round(Number(lots))}:{}),
       combination:{open_long:number('product-open-long'),open_short:number('product-open-short'),close_long:number('product-close-long'),close_short:number('product-close-short')}};
