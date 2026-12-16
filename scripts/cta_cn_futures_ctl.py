@@ -8,8 +8,8 @@
         ctl -i 02 list
         ctl -i 02 flatten SA            # SA 目标为 0（仍参加截面中位数）
         ctl -i 02 aggregate HC --lots 3 # k：仓位之和为 1 时的手数
-  03  cta-cn_futures-linear-02 linear-01 的第二个实例（因子相同，推送 paper02），
-      http://127.0.0.1:19403，命令同 02
+  03  cta-cn_futures-02        时序 CTA cn-02（新因子库，推送 paper02），
+      http://127.0.0.1:19403，命令同 01，例如 ctl -i 03 status
 
 所有操作都通过 worker 的控制接口（默认 http://127.0.0.1:19401）完成，本脚本不直接改任何文件。
 只依赖 Python 3.9+ 标准库。完整操作手册：`ctl manual`（写在本脚本里，无需其他文件）。
@@ -88,7 +88,7 @@ DEFAULT_TOKEN = Path.home() / "cta-cn_futures-01" / "data" / "config-access-toke
 INSTANCES = {
     "01": {"url": DEFAULT_URL, "dir": "cta-cn_futures-01", "linear": False},
     "02": {"url": "http://127.0.0.1:19402", "dir": "cta-cn_futures-linear-01", "linear": True},
-    "03": {"url": "http://127.0.0.1:19403", "dir": "cta-cn_futures-linear-02", "linear": True},
+    "03": {"url": "http://127.0.0.1:19403", "dir": "cta-cn_futures-02", "linear": False},
 }
 # A delivered copy may carry the instances' access tokens here, for a user who
 # cannot read the token files; the repository copy keeps it empty (never commit

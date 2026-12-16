@@ -115,21 +115,43 @@ z、分位、滞回同上，NQ 用当日收盘。第 t 日的仓位自下一交�
 - `--replay <目录>` 输出 `combo.csv`（品种等权组合与各品种日收益）和 `sleeves.csv`（50 条因子×品种 sleeve）。
   每条 sleeve 按自身仓位变动付 5 个跳点，没有仓位的日子记 0。
 
-## linear-02 与 Manager paper 账户（2026-12-16）
+## Manager paper 账户：linear-01 与 cn-02（2026-12-16）
 
-linear-01 与 linear-02 都把每日决策推给国内 Manager 的 **paper 账户**（无执行端，Manager 按理论 TWAP/VWAP 模拟成交，见
+linear-01 与 cn-02 都把决策推给国内 Manager 的 **paper 账户**（无执行端，Manager 按理论 TWAP/VWAP 模拟成交，见
 crypto_cta_manager `docs/paper_accounts.md`）。推送方式与 01 相同：配置 `publication` 段用 Manager 登录自动绑定、
-领取组推送令牌（`data/tokens/`，0600），每个新决策推送一次，失败每 30 秒重试，已确认的决策记在 `data/manager_publication.json`。
-策略组下每个品种一个成员 `<组>-<小写品种>`，停用品种仍在组内、目标为 0。
+领取组推送令牌，失败自动重试。
 
 | 实例 | 目录 / PM2 | HTTP | 面板 | Manager 账户 / 策略组 |
 | --- | --- | --- | --- | --- |
-| linear-01 | `cta-cn_futures-linear-01` | 19402 | `/cta-cn-futures/02/` | `cn-futures-paper01` / `cn-futures-linear-01` |
-| linear-02 | `cta-cn_futures-linear-02` | 19403 | `/cta-cn-futures/03/` | `cn-futures-paper02` / `cn-futures-linear-02` |
+| linear-01 | `cta-cn_futures-linear-01` | 19402 | `/cta-cn-futures/02/` | `cn-futures-paper01` / `cn-futures-linear-01`（每品种一个成员 `<组>-<小写品种>`） |
+| cn-02 | `cta-cn_futures-02` | 19403 | `/cta-cn-futures/03/` | `cn-futures-paper02` / `cn-futures-02`（IF）与 `cn-futures-02-<小写品种>`，成员 `<组>-summary` |
 
-linear-02 是同一程序的第二个实例，配置 `config/cta_cn_futures_linear_02.json` 用 `name` 区分实例名，
-因子、k 与开关暂与 linear-01 相同；面板写入凭据为其自己的 `data/config-access-token`。
-`scripts/cta_cn_futures_ctl.py -i 03` 控制 linear-02，命令同 02。
+linear-02（paper02 上的 linear-01 副本）当天退役：PM2 删除，目录改名 `cta-cn_futures-linear-02.retired-20261216`。
+同名目录里 11-24～11-27 推送易达 paper 的旧 cn-02（19402，已停用）原样归档到 `~/cta-cn_futures-02.yida-20261127`。
+
+### cn-02
+
+与 01 同一程序（`cta-cn-futures`），时序 v3：每个品种一个仓位，日频规则与小时规则的仓位**等权一起求均值**
+（日频决策从下一交易日起计入，小时每根 bar 收盘更新），组合阈值 `aggregate.combination` 为开多 0.3、开空 −0.3、
+平多 0.1、平空 −0.1，先平后开。因子分位滞回 0.9/0.1/0.3/0.7，NQ 只挡开仓；原始因子值先前向填充再做 120 根截断 z。
+品种手数（`aggregate.lots`）：A 2、B 2、M 3、Y 1、OI 1、RM 4、LC 6、PS 10、SI 12，股指固定 1。
+
+| 品种 | 日频规则 | 小时规则 |
+| --- | --- | --- |
+| A、B、M、Y、OI、RM | `cn_features_factor_trades_018`（多，NQ 关，取上一根日线的小单金额/成交额）、`px_oc_signcorr15`（空，关） | 无 |
+| LC、PS、SI | `cn_features_factor_trades_018`（多，0.20/0.80）、`fl_lnet_turn15`（多，0.20/0.80）、`sr_2a6f599dd6`（空，0.50/0.50）、`bk20_dist_lead5`（多，0.50/0.50）、`sr_cb388dfcc7`（空，0.50/0.50）、`fl_ms_pos5`（空，0.20/0.80）、`px_low_acf5`（多，0.50/0.50）、`fl_lm_updown15`（多，0.20/0.80）、`px_cloc_corr5`（空，关）、`sr_27d9b3f6f1`（多，0.50/0.50） | `lv4_pskew_skew5`（空，关；SI 去掉：五档太密，2025-10-30 起无值）、`bk5_dist_acf60`（多，0.50/0.50） |
+| IF、IH、IC、IM | `p_bk_spread_px_vwap_w60`（空，关）、`sr_e79941736f`（多，关）、`x_ls_sl_skew5`（多，关）、`bk5_ent_acf15`（多，关）、`bk5_slope_skew60`（空，0.20/0.80）、`sr_3bb3a5cd63`（空，关）、`sr_3688a59eea`（空，关）、`bk5_dist_corr15`（空，关）、`fl_ls_share_skew60`（空，关） | `px_mid_corr240`（空，0.50/0.50）、`px_mid_acfslow240`（空，关）、`fl_logavg_std15`（多，0.50/0.50）、`bk20_near_turn30`（多，0.20/0.80）、`px_tr_skew15`（多，关）、`fl_lnet_signcorr15`（空，0.20/0.80）、`lv4_imb_turn90`（空，0.50/0.50）、`px_twap_acf60`（空，0.50/0.50）、`c_px_gap_bk20_qty_w240`（多，0.50/0.50）、`x_sml_b20_skew60`（空，0.20/0.80）、`fl_snet_tail60`（多，0.50/0.50） |
+
+因子口径按 2026-12-16 部署文档：`safe_div`（分母为 0 或非有限为空）、`logabs(x)=log(1+|x|)`、盘口 5 档整本有效、
+中间价用买一卖一。`cn02_parity_dump`（`#[ignore]`）导出研究 HFQ bar 上的逐 bar 原始值、z、分位和仓位；
+与独立 Python 参考实现对比 13 个品种、119 条规则序列全部一致；同日预检的 gRPC 路径与研究文件最后一根 bar 一致。
+`cn_features_factor_trades_018` 研究库落盘列（到 2026-08-26）只有部分日子等于上一日小单占比，无法逐日复现，按用户决定采用上一日口径。
+
+paper02 从交易日 20261201 回填：用导出的逐 bar 规则仓位按 v3 时间线重放（小时 bar 收盘、下一交易日第一分钟计入日频、
+每交易日主力合约），39 个批次经 `cn_futures_paper_backfill` 写入（账本锚点 11-30 20:59:59），
+各品种 `positions_summary.json` 与小时引擎 `positions.json`（逐规则滞回仓位）预写为回放终态后启动实盘，
+回放与输入备份在 Manager `run/cn-futures/run/paper02-cn02-backfill-20261201/`。
+`scripts/cta_cn_futures_ctl.py -i 03` 控制 cn-02，命令同 01。
 
 ## 历史配置
 
