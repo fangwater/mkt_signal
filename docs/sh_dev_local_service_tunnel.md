@@ -20,6 +20,7 @@ HTTP、HTTP/2、gRPC、WebSocket 和 Redis
 | `mcp` | `127.0.0.1:8780` | 本机 `127.0.0.1:8780` | MCP HTTP 服务 |
 | `cta-config` | `127.0.0.1:19401` | 本机 `127.0.0.1:19401` | CTA 01 配置面板 |
 | `cta-config-02` | `127.0.0.1:19402` | 本机 `127.0.0.1:19402` | CTA 02 配置面板（2026-11-25） |
+| `cta-config-03` | `127.0.0.1:19403` | 本机 `127.0.0.1:19403` | CTA 03 配置面板，linear-02（2026-12-16） |
 
 历史 gRPC 地址为 `http://127.0.0.1:18312`。远端 Viz 在 `127.0.0.1:13005`
 通过 RESP2 订阅 Redis，上期所频道为 `mdl.22.1.*`，其中 `*` 是频道名的一部分。
@@ -106,7 +107,7 @@ cd /home/fanghaizhou/sh_dev_service_tunnel
 
 专用无 shell 账户为 `mkt-dev-tunnel`。云端 SSH 限制位于
 `/etc/ssh/mkt-dev-tunnel.conf`，由主配置末尾 Include 加载，只允许
-上述六个回环端口的 remote forwarding，禁用密码、交互会话、代理、X11
+上述七个回环端口的 remote forwarding，禁用密码、交互会话、代理、X11
 和 Unix socket 转发。专用账户 `GatewayPorts=no`，原 `ubuntu` 的有效
 `GatewayPorts=yes` 保持不变。CTA 网页另由 Nginx 提供公网 80 监听，
 未将 SSH 转发改为公网监听，也未改其他服务的范围。
@@ -115,7 +116,7 @@ cd /home/fanghaizhou/sh_dev_service_tunnel
 
 云端环境为 `/home/ubuntu/cta_cn_futures_public`，入口是
 `http://<腾讯云公网IP>/cta-cn-futures/<实例>/`（2026-11-25 起按实例分路径，`/cta-cn-futures/` 跳转到 `01`）。
-Nginx 用 `map` 把 `01 / 02` 分别转发到云端回环 19401 / 19402，并提供页面切换用的 `instances.json`；
+Nginx 用 `map` 把 `01 / 02 / 03` 分别转发到云端回环 19401 / 19402 / 19403，并提供页面切换用的 `instances.json`；
 新增实例需同时扩展 `map`、路径正则、`instances.json`、隧道映射和 SSH `PermitListen`。
 线上文件末尾 include Manager 的 `/etc/nginx/snippets/cn-futures-manager.conf`，配置源已同步保留。
 以下为首次上线时的说明，路径前缀均已加上实例段。按用户最终要求复用 cta-prep 配置页面，
@@ -196,3 +197,8 @@ PUB/SUB 不补发，缓冲或本地日志不能找回采集前、上游或断线
 这省去按名义金额除以价格计算入场数量；执行侧仍使用行情价格、tick、
 合约乘数、保证金和上期所今昨仓规则。预热阶段只恢复因子窗口，不生成
 历史交易或重建历史仓位。当前部署的 CTP 观察服务没有因此开启下单。
+
+2026-12-16 新增 `cta-config-03`（19403，linear-02 面板）：云端 `/etc/ssh/mkt-dev-tunnel.conf` 与
+专用账户 authorized_keys 同时加入 `127.0.0.1:19403`（备份后缀 `bak-20261216T052413Z`，`sshd -t` 通过后 reload），
+本机 `config/tunnel.toml` 加映射并 install/start；Nginx 扩展 `map`、路径正则与 `instances.json`
+（原文件备份 `cta-cn-futures.bak_20261216T052443Z.disabled`）。

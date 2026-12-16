@@ -24,6 +24,13 @@ use std::{
 pub mod publication;
 
 pub const NAME: &str = "cn-futures-linear-01";
+
+static INSTANCE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+/// This worker's instance name: `config.name`, else [`NAME`].
+pub fn instance_name() -> &'static str {
+    INSTANCE.get().map_or(NAME, String::as_str)
+}
 const HISTORY_START: u32 = 20200101;
 const NEW_LISTING_CUTOFF: u32 = 20210110;
 const NEW_LISTING_DAYS: usize = 120;
@@ -122,6 +129,9 @@ pub struct Config {
     /// cross-section that every other product is compared with.
     #[serde(default)]
     pub disabled: BTreeSet<String>,
+    /// Instance name shown on the panel; defaults to `cn-futures-linear-01`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
     /// Native Manager account that receives each decision; absent publishes nowhere.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub publication: Option<publication::Settings>,
@@ -155,6 +165,15 @@ impl Config {
         }
         if let Some(publication) = &self.publication {
             publication.validate()?;
+        }
+        if let Some(name) = &self.name {
+            ensure!(
+                name.starts_with("cn-futures-linear-")
+                    && name
+                        .bytes()
+                        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-'),
+                "name must look like cn-futures-linear-NN"
+            );
         }
         Ok(())
     }
@@ -732,7 +751,7 @@ impl Model {
             .map(|(f, factor)| (factor.id().to_owned(), json!(self.median[f][last])))
             .collect();
         json!({
-            "name": NAME,
+            "name": instance_name(),
             "signal_day": self.signal_day(),
             "signal_days": window,
             "applies_to": "next trading day after signal_day, filled at its first open",
@@ -906,7 +925,10 @@ impl Worker {
         self.config_mtime = mtime;
         match Config::load(&self.config_path) {
             Ok(cfg) => {
-                if cfg.bind != self.config.bind || cfg.publication != self.config.publication {
+                if cfg.bind != self.config.bind
+                    || cfg.publication != self.config.publication
+                    || cfg.name != self.config.name
+                {
                     self.config_error = Some("bind or publication changes need a restart".into());
                 } else {
                     self.config_error = None;
@@ -1135,7 +1157,7 @@ fn product_index(view: &Value) -> Value {
                 "path": if i == 0 { String::new() } else { format!("products/{}/", p.code.to_lowercase()) }})
         })
         .collect();
-    json!({"name": NAME, "products": products})
+    json!({"name": instance_name(), "products": products})
 }
 
 /// `/api/products/<symbol>` for the shared read-only panel: one `day`
@@ -1195,8 +1217,8 @@ fn product_detail(view: &Value, symbol: &str) -> Option<Value> {
         "线性 · 首次计算中".into()
     };
     Some(json!({
-        "name": NAME,
-        "strategy_group": NAME,
+        "name": instance_name(),
+        "strategy_group": instance_name(),
         "symbol": p.code,
         "exchange": p.exchange,
         "path": if i == 0 { String::new() } else { format!("products/{}/", p.code.to_lowercase()) },
@@ -1306,7 +1328,7 @@ async fn serve(bind: String, shared: Shared, writer: Arc<Writer>) -> Result<()> 
                 let v = read(&targets);
                 async move {
                     Json(
-                        json!({"name": NAME, "ready": v["ready"], "signal_day": v["signal_day"],
+                        json!({"name": instance_name(), "ready": v["ready"], "signal_day": v["signal_day"],
                         "targets": v["targets"], "error": v["error"]}),
                     )
                 }
@@ -1322,6 +1344,9 @@ async fn serve(bind: String, shared: Shared, writer: Arc<Writer>) -> Result<()> 
 pub async fn run() -> Result<()> {
     let args = Args::parse();
     let config = Config::load(&args.config)?;
+    if let Some(name) = &config.name {
+        INSTANCE.set(name.clone()).ok();
+    }
     if let Some(dir) = &args.replay {
         let mut tape = Tape::new(minute_root(), Some(args.data_directory.join("daily")))?;
         tape.refresh()?;
@@ -1356,7 +1381,9 @@ pub async fn run() -> Result<()> {
             publication::Publisher::start(settings, &products, &args.data_directory)
         })
         .transpose()?;
-    let shared: Shared = Arc::new(RwLock::new(json!({"name": NAME, "ready": false})));
+    let shared: Shared = Arc::new(RwLock::new(
+        json!({"name": instance_name(), "ready": false}),
+    ));
     let notify = Arc::new(tokio::sync::Notify::new());
     let writer = Arc::new(Writer {
         config_path: args.config.clone(),
@@ -1378,7 +1405,7 @@ pub async fn run() -> Result<()> {
     };
     println!(
         "{}",
-        json!({"event":"start","name":NAME,"bind":worker.config.bind})
+        json!({"event":"start","name":instance_name(),"bind":worker.config.bind})
     );
     loop {
         if server.is_finished() {
@@ -1391,7 +1418,10 @@ pub async fn run() -> Result<()> {
         })
         .await?;
         worker = w;
-        let mut view = worker.view.clone().unwrap_or_else(|| json!({"name": NAME}));
+        let mut view = worker
+            .view
+            .clone()
+            .unwrap_or_else(|| json!({"name": instance_name()}));
         view["ready"] = json!(worker.view.is_some());
         view["checked_ms"] = json!(now_ms());
         view["config_error"] = json!(worker.config_error);
@@ -1557,6 +1587,7 @@ mod tests {
             lots: UNIVERSE.iter().map(|p| (p.code.to_owned(), 2)).collect(),
             disabled: BTreeSet::new(),
             publication: None,
+            name: None,
         });
         assert_eq!(view["targets"]["CZCE:fg2601"], json!(-10));
         assert_eq!(view["products"]["SM"]["target_lots"], json!(10));
@@ -1635,6 +1666,7 @@ mod tests {
             lots: UNIVERSE.iter().map(|p| (p.code.to_owned(), 2)).collect(),
             disabled: BTreeSet::new(),
             publication: None,
+            name: None,
         });
         v["ready"] = json!(true);
         let d = product_detail(&v, "fg").unwrap();
@@ -1654,6 +1686,7 @@ mod tests {
             lots: UNIVERSE.iter().map(|p| (p.code.to_owned(), 2)).collect(),
             disabled: ["FG".to_owned()].into(),
             publication: None,
+            name: None,
         });
         assert_eq!(off["targets"]["CZCE:fg2601"], json!(0));
         assert_eq!(off["targets"]["SHFE:rb2601"], json!(-10));
@@ -1691,6 +1724,7 @@ mod tests {
             lots: UNIVERSE.iter().map(|p| (p.code.to_owned(), 2)).collect(),
             disabled: BTreeSet::new(),
             publication: None,
+            name: None,
         };
         fs::write(&path, serde_json::to_vec(&cfg).unwrap()).unwrap();
         let writer = Writer {
@@ -1730,6 +1764,7 @@ mod tests {
             lots: lots.clone(),
             disabled: BTreeSet::new(),
             publication: None,
+            name: None,
         };
         assert!(cfg.validate().is_ok());
         cfg.disabled.insert("XX".into());
@@ -1742,6 +1777,7 @@ mod tests {
             lots,
             disabled: BTreeSet::new(),
             publication: None,
+            name: None,
         }
         .validate()
         .is_err());
