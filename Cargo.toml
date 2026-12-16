@@ -294,6 +294,10 @@ name = "cta-cn-futures"
 path = "src/bin/cta_cn_futures.rs"
 
 [[bin]]
+name = "cta-cn-linear"
+path = "src/bin/cta_cn_linear.rs"
+
+[[bin]]
 name = "cta-us-stocks"
 path = "src/bin/cta_us_stocks.rs"
 required-features = ["us-stocks"]
