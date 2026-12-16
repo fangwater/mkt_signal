@@ -151,6 +151,9 @@ enum Atom {
     Sr27d9b3f6f1,
     Sr3bb3a5cd63,
     Sr3688a59eea,
+    /// The previous bar's small order amount / amount (the old library's
+    /// stored daily `cn_features_factor_trades_018` column).
+    PreviousSmallShare,
 }
 
 impl Atom {
@@ -164,6 +167,7 @@ impl Atom {
                 | Self::TrueRange
                 | Self::GapReturn
                 | Self::Sr27d9b3f6f1
+                | Self::PreviousSmallShare
         )
     }
 }
@@ -248,10 +252,11 @@ pub enum Factor {
     CPxGapBk20QtyW240,
     XSmlB20Skew60,
     FlSnetTail60,
+    CnFeaturesFactorTrades018,
 }
 
 impl Factor {
-    pub const ALL: [Factor; 46] = [
+    pub const ALL: [Factor; 47] = [
         Self::SrCb388dfcc7,
         Self::PxOcSigncorr15,
         Self::Bk20NtlMean15,
@@ -298,6 +303,7 @@ impl Factor {
         Self::CPxGapBk20QtyW240,
         Self::XSmlB20Skew60,
         Self::FlSnetTail60,
+        Self::CnFeaturesFactorTrades018,
     ];
 
     pub fn name(self) -> &'static str {
@@ -348,6 +354,7 @@ impl Factor {
             Self::CPxGapBk20QtyW240 => "c_px_gap_bk20_qty_w240",
             Self::XSmlB20Skew60 => "x_sml_b20_skew60",
             Self::FlSnetTail60 => "fl_snet_tail60",
+            Self::CnFeaturesFactorTrades018 => "cn_features_factor_trades_018",
         }
     }
 
@@ -356,9 +363,10 @@ impl Factor {
         Self::ALL.into_iter().find(|factor| factor.name() == name)
     }
 
-    /// A new-library factor of an intraday frequency.
+    /// A new-library factor of an intraday frequency; daily-only factors
+    /// (the previous day's stored column) are not.
     pub fn intraday(name: &str) -> Option<Self> {
-        Self::daily(name)
+        Self::daily(name).filter(|factor| *factor != Self::CnFeaturesFactorTrades018)
     }
 
     /// Bars of history the first value needs (window, plus the bar before
@@ -439,6 +447,7 @@ impl Factor {
             Self::CPxGapBk20QtyW240 => (GapReturn, Op::CorrWith(QuantityImbalance, 240)),
             Self::XSmlB20Skew60 => (SmallQuantity, Op::Skew(60)),
             Self::FlSnetTail60 => (SmallNetShare, Op::Tail(60)),
+            Self::CnFeaturesFactorTrades018 => (PreviousSmallShare, Op::Current),
         }
     }
 }
@@ -720,6 +729,10 @@ fn atom(kind: Atom, bars: &VecDeque<Input>, i: usize) -> Option<f64> {
             finite(imbalance(bar.small_buy, bar.small_sell)? - quantity_imbalance(bar)?)
         }
         Atom::SmallNetShare => share(bar.net_buy_small, bar.amount),
+        Atom::PreviousSmallShare => {
+            let previous = previous()?;
+            share(previous.small_order, previous.amount)
+        }
         Atom::Sr2a6f599dd6 => {
             let vwap = deviation(bar.close, bar.vwap)?;
             let notional = atom(Atom::NotionalImbalance, bars, i)?;
@@ -1124,6 +1137,26 @@ mod tests {
             assert_eq!(Factor::daily(factor.name()), Some(factor));
         }
         assert_eq!(Factor::daily("factor_trades_018"), None);
+        assert_eq!(
+            Factor::daily("cn_features_factor_trades_018"),
+            Some(Factor::CnFeaturesFactorTrades018)
+        );
+        assert_eq!(Factor::intraday("cn_features_factor_trades_018"), None);
+        // The previous bar's small share: the first bar has none.
+        let two = bars([
+            Input {
+                small_order: 2.0,
+                amount: 8.0,
+                ..Input::default()
+            },
+            Input {
+                small_order: 1.0,
+                amount: 10.0,
+                ..Input::default()
+            },
+        ]);
+        assert_eq!(atom(Atom::PreviousSmallShare, &two, 1), Some(0.25));
+        assert_eq!(atom(Atom::PreviousSmallShare, &two, 0), None);
         assert_eq!(
             Factor::intraday("px_mid_trend240"),
             Some(Factor::PxMidTrend240)

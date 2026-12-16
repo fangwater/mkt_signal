@@ -79,6 +79,8 @@ pub(crate) struct Transform {
     ranks: ExactRollingWindow,
     min_periods: usize,
     inclusive_ranks: bool,
+    /// Newest finite raw value, carried over missing ones when forward filling.
+    last_raw: Option<f64>,
 }
 
 /// An ordinary minute formula's own live calculation state, never an hourly seed.
@@ -106,6 +108,7 @@ impl Transform {
             ranks: ExactRollingWindow::new(params.rank_window),
             min_periods: params.rank_min_periods,
             inclusive_ranks: interval == Interval::Hour,
+            last_raw: None,
         }
     }
     pub(crate) fn observe(&mut self, raw: Option<f64>, standardize: bool) -> Field {
@@ -115,10 +118,20 @@ impl Transform {
         self.observe_inner(raw, true, true)
     }
     fn observe_inner(&mut self, raw: Option<f64>, standardize: bool, forward_fill: bool) -> Field {
-        let normalized = if standardize {
-            self.normalize.observe(raw.unwrap_or(f64::NAN))
+        // Forward filling carries the newest finite raw value into the z-score
+        // window first; a score still missing then carries the last one.
+        let input = if forward_fill {
+            if let Some(value) = raw.filter(|v| v.is_finite()) {
+                self.last_raw = Some(value);
+            }
+            self.last_raw
         } else {
             raw
+        };
+        let normalized = if standardize {
+            self.normalize.observe(input.unwrap_or(f64::NAN))
+        } else {
+            input
         };
         // Crypto and minute-frequency rules reject carried scores. Domestic
         // futures hourly rules explicitly opt into causal forward filling.

@@ -261,15 +261,28 @@ fn hourly_cn_transform_uses_120_and_forward_fills_without_changing_prep() {
     );
     let mut domestic = Transform::new(&cn, Interval::Hour);
     let mut ordinary = Transform::new(&prep, Interval::Hour);
-    let mut last = None;
+    let mut twin = Transform::new(&cn, Interval::Hour);
     for i in 0..100 {
-        last = domestic.observe_with_forward_fill(Some(i as f64)).value;
+        domestic.observe_with_forward_fill(Some(i as f64));
+        twin.observe_with_forward_fill(Some(i as f64));
         ordinary.observe(Some(i as f64), true);
     }
+    // A missing raw value repeats the newest finite one inside the window.
     let carried = domestic.observe_with_forward_fill(None);
-    assert_eq!(carried.value, last);
+    assert_eq!(carried.raw, None);
+    assert_eq!(
+        carried.value,
+        twin.observe_with_forward_fill(Some(99.0)).value
+    );
     assert!(carried.ready);
     assert!(!ordinary.observe(None, true).ready);
+    // Before any finite raw value nothing is carried.
+    assert_eq!(
+        Transform::new(&cn, Interval::Hour)
+            .observe_with_forward_fill(None)
+            .value,
+        None
+    );
 }
 
 #[test]
@@ -3397,13 +3410,17 @@ fn new_library_parity(hourly: ParityRules, daily: ParityRules) {
     }
 }
 
-/// cn-02 rules (2026-12-16 list without `factor_trades_018`):
+/// cn-02 rules (2026-12-16 list):
 /// `PARITY_OUT=/tmp/cn02_parity cargo test --lib cn02_parity_dump -- --ignored`.
 #[test]
 #[ignore = "reads the research HFQ bar files"]
 fn cn02_parity_dump() {
-    let oils: &[(&str, i8, &str)] = &[("px_oc_signcorr15", -1, "关")];
+    let oils: &[(&str, i8, &str)] = &[
+        ("cn_features_factor_trades_018", 1, "关"),
+        ("px_oc_signcorr15", -1, "关"),
+    ];
     let silicon_day: &[(&str, i8, &str)] = &[
+        ("cn_features_factor_trades_018", 1, "0.20/0.80"),
         ("fl_lnet_turn15", 1, "0.20/0.80"),
         ("sr_2a6f599dd6", -1, "0.50/0.50"),
         ("bk20_dist_lead5", 1, "0.50/0.50"),
