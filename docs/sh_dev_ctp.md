@@ -1,6 +1,23 @@
 # sh_dev 创元 CTP
 
-最后更新：2026-12-14
+最后更新：2026-12-16
+
+## 2026-12-16 价差路由上线与只读费率查询
+
+15:01（日盘收盘后）用环境脚本换装 `ctp-trader`，arbmm `d11e8d93`，SHA-256
+`cca826ad8639b43cb614291ab51ed04499c7feb49a4033cc84012e63d5b7e887`。同时上线 12-14 部署后的
+`90f5b91a`、`01a18d6c`、`afb7b79a`、`a22b22e2`、`e25787ec`（CTP ctaker 原生价差单路由，
+大商所默认启用；五个商品交易所价差，上期所／能源中心 FAK/FOK；策略自选价差 FAK 或 FOK），
+以及新的只读 `query_rates` 命令。持久化记录格式未变，`persist_manager` 不换；线上
+`trade.toml` / `md.toml` 原样通过新程序的配置校验。`sh_dev` 上 cn_futures 232 项库测试通过。
+换装前后柜台交易日 `20261216`，13 个持仓逐条一致，无未结委托；夜盘为价差路由首次实盘运行。
+
+费率查询不再停机：`scripts/ctp_query_rates.py 交易所:合约 …` 经 `run/commands.fifo` 发送
+`query_rates`，从 `logs/trader.log` 读结果，回执写到 `data/rate_queries/<UTC>/result.json`，
+可直接 `cn-reference import-account-rates`。当日查到并导入 `hc2705`、`SA701`、`SF703`、`SH703`。
+依赖 `[[symbols]]` 并要求停 trader 的旧脚本 `query_sn_rates` / `query_small_rates` /
+`query_linear_rates` 与临时 `bin/ctp-trader-rates` 已退役。旧程序、换装前后状态和退役文件在
+`data/ops/query-rates-deploy-20261216T064226Z/`。
 
 ## 2026-12-14 创元大商所组合持仓恢复
 
