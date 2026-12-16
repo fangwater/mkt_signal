@@ -26,11 +26,12 @@ use std::{
     time::{Duration, SystemTime},
 };
 
-const SCALARS: [&str; 23] = [
+const SCALARS: [&str; 26] = [
     "open",
     "high",
     "low",
     "close",
+    "volume",
     "amount",
     "count",
     "buy_count",
@@ -38,6 +39,7 @@ const SCALARS: [&str; 23] = [
     "buy_amount",
     "sell_amount",
     "large_order",
+    "medium_order",
     "small_order",
     "large_buy",
     "large_sell",
@@ -46,6 +48,7 @@ const SCALARS: [&str; 23] = [
     "small_buy",
     "small_sell",
     "net_buy_large",
+    "net_buy_small",
     "avg_amount",
     "vwap",
     "twap",
@@ -117,6 +120,7 @@ fn bar_of(v: &dyn Fn(&str) -> f64) -> Input {
         high: v("high"),
         low: v("low"),
         close: v("close"),
+        volume: v("volume"),
         amount: v("amount"),
         count: v("count"),
         buy_count: v("buy_count"),
@@ -124,6 +128,7 @@ fn bar_of(v: &dyn Fn(&str) -> f64) -> Input {
         buy_amount: v("buy_amount"),
         sell_amount: v("sell_amount"),
         large_order: v("large_order"),
+        medium_order: v("medium_order"),
         small_order: v("small_order"),
         large_buy: v("large_buy"),
         large_sell: v("large_sell"),
@@ -132,6 +137,7 @@ fn bar_of(v: &dyn Fn(&str) -> f64) -> Input {
         small_buy: v("small_buy"),
         small_sell: v("small_sell"),
         net_buy_large: v("net_buy_large"),
+        net_buy_small: v("net_buy_small"),
         avg_amount: v("avg_amount"),
         vwap: v("vwap"),
         twap: v("twap"),

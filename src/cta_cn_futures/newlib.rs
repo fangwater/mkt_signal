@@ -10,9 +10,9 @@ use std::collections::VecDeque;
 
 /// Population moments below this are treated as zero.
 const TINY: f64 = 1e-18;
-/// Bars of input kept: the longest window (240) plus the bars before it that
-/// autocorrelations and returns reach back to.
-const KEPT_BARS: usize = 243;
+/// Bars of input kept: the longest reach (`px_mid_acfslow240`: 240 bars and
+/// a 20-bar lag) plus slack for the bar before a window.
+const KEPT_BARS: usize = 263;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Level {
@@ -27,6 +27,7 @@ pub struct Input {
     pub high: f64,
     pub low: f64,
     pub close: f64,
+    pub volume: f64,
     pub amount: f64,
     pub count: f64,
     pub buy_count: f64,
@@ -34,6 +35,7 @@ pub struct Input {
     pub buy_amount: f64,
     pub sell_amount: f64,
     pub large_order: f64,
+    pub medium_order: f64,
     pub small_order: f64,
     pub large_buy: f64,
     pub large_sell: f64,
@@ -42,6 +44,7 @@ pub struct Input {
     pub small_buy: f64,
     pub small_sell: f64,
     pub net_buy_large: f64,
+    pub net_buy_small: f64,
     pub avg_amount: f64,
     pub vwap: f64,
     pub twap: f64,
@@ -61,6 +64,7 @@ impl Default for Input {
             high: f64::NAN,
             low: f64::NAN,
             close: f64::NAN,
+            volume: f64::NAN,
             amount: f64::NAN,
             count: f64::NAN,
             buy_count: f64::NAN,
@@ -68,6 +72,7 @@ impl Default for Input {
             buy_amount: f64::NAN,
             sell_amount: f64::NAN,
             large_order: f64::NAN,
+            medium_order: f64::NAN,
             small_order: f64::NAN,
             large_buy: f64::NAN,
             large_sell: f64::NAN,
@@ -76,6 +81,7 @@ impl Default for Input {
             small_buy: f64::NAN,
             small_sell: f64::NAN,
             net_buy_large: f64::NAN,
+            net_buy_small: f64::NAN,
             avg_amount: f64::NAN,
             vwap: f64::NAN,
             twap: f64::NAN,
@@ -108,6 +114,58 @@ enum Atom {
     VwapReturn,
     LargeSmallImbalance,
     UpperShadow,
+    // cn-02 (deployment document 2026-12-16).
+    /// imb(medium) - imb(small).
+    MediumSmallImbalance,
+    /// imb(large) - imb(medium).
+    LargeMediumImbalance,
+    /// C / L - 1.
+    LowDeviation,
+    /// (C - L) / (H - L).
+    CloseLocation,
+    /// Spread over the book mid times C / VWAP - 1.
+    SpreadVwap,
+    /// |VWAP / TWAP - 1|.
+    VwapTwapGap,
+    /// imb(large) - imb(small) - (bid slope - ask slope).
+    LargeSmallSlope,
+    /// Normalised entropy of the five combined bid + ask levels.
+    BookEntropy,
+    /// Ask quantity-weighted level minus bid quantity-weighted level.
+    BookDistance,
+    /// imb(level 0) - imb(levels 1..=4), by quantity.
+    NearFar,
+    /// True range / C.
+    TrueRange,
+    /// imb(fifth bid quantity, fifth ask quantity).
+    FifthLevelImbalance,
+    /// O / C_{t-1} - 1.
+    GapReturn,
+    /// imb(five-level bid quantity, five-level ask quantity).
+    QuantityImbalance,
+    /// imb(small) - five-level quantity imbalance.
+    SmallQuantity,
+    /// Small net buy / amount.
+    SmallNetShare,
+    Sr2a6f599dd6,
+    Sr27d9b3f6f1,
+    Sr3bb3a5cd63,
+    Sr3688a59eea,
+}
+
+impl Atom {
+    /// Whether the atom reads the bar before its own.
+    fn lagged(self) -> bool {
+        matches!(
+            self,
+            Self::TwapReturn
+                | Self::VwapReturn
+                | Self::CloseReturn
+                | Self::TrueRange
+                | Self::GapReturn
+                | Self::Sr27d9b3f6f1
+        )
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -127,6 +185,16 @@ enum Op {
     StdTerm(usize, usize),
     Tail(usize),
     Persist(usize),
+    /// The atom lagged one bar, correlated with the close log return.
+    Lead(usize),
+    /// Correlation with the atom `lag` bars earlier.
+    AcfLag(usize, usize),
+    /// Population standard deviation.
+    Std(usize),
+    /// Mean on rising bars minus mean on falling bars.
+    UpDown(usize),
+    /// Correlation with another atom.
+    CorrWith(Atom, usize),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -151,10 +219,39 @@ pub enum Factor {
     PxVwapretPersist15,
     FlLsTail240,
     PxUpperMean30,
+    // cn-02.
+    FlLnetTurn15,
+    Sr2a6f599dd6,
+    Bk20DistLead5,
+    FlMsPos5,
+    PxLowAcf5,
+    FlLmUpdown15,
+    PxClocCorr5,
+    Sr27d9b3f6f1,
+    Bk5DistAcf60,
+    PBkSpreadPxVwapW60,
+    SrE79941736f,
+    XLsSlSkew5,
+    Bk5EntAcf15,
+    Bk5SlopeSkew60,
+    Sr3bb3a5cd63,
+    Sr3688a59eea,
+    Bk5DistCorr15,
+    FlLsShareSkew60,
+    PxMidCorr240,
+    PxMidAcfslow240,
+    FlLogavgStd15,
+    Bk20NearTurn30,
+    PxTrSkew15,
+    FlLnetSigncorr15,
+    Lv4ImbTurn90,
+    CPxGapBk20QtyW240,
+    XSmlB20Skew60,
+    FlSnetTail60,
 }
 
 impl Factor {
-    pub const ALL: [Factor; 18] = [
+    pub const ALL: [Factor; 46] = [
         Self::SrCb388dfcc7,
         Self::PxOcSigncorr15,
         Self::Bk20NtlMean15,
@@ -173,6 +270,34 @@ impl Factor {
         Self::PxVwapretPersist15,
         Self::FlLsTail240,
         Self::PxUpperMean30,
+        Self::FlLnetTurn15,
+        Self::Sr2a6f599dd6,
+        Self::Bk20DistLead5,
+        Self::FlMsPos5,
+        Self::PxLowAcf5,
+        Self::FlLmUpdown15,
+        Self::PxClocCorr5,
+        Self::Sr27d9b3f6f1,
+        Self::Bk5DistAcf60,
+        Self::PBkSpreadPxVwapW60,
+        Self::SrE79941736f,
+        Self::XLsSlSkew5,
+        Self::Bk5EntAcf15,
+        Self::Bk5SlopeSkew60,
+        Self::Sr3bb3a5cd63,
+        Self::Sr3688a59eea,
+        Self::Bk5DistCorr15,
+        Self::FlLsShareSkew60,
+        Self::PxMidCorr240,
+        Self::PxMidAcfslow240,
+        Self::FlLogavgStd15,
+        Self::Bk20NearTurn30,
+        Self::PxTrSkew15,
+        Self::FlLnetSigncorr15,
+        Self::Lv4ImbTurn90,
+        Self::CPxGapBk20QtyW240,
+        Self::XSmlB20Skew60,
+        Self::FlSnetTail60,
     ];
 
     pub fn name(self) -> &'static str {
@@ -195,6 +320,34 @@ impl Factor {
             Self::PxVwapretPersist15 => "px_vwapret_persist15",
             Self::FlLsTail240 => "fl_ls_tail240",
             Self::PxUpperMean30 => "px_upper_mean30",
+            Self::FlLnetTurn15 => "fl_lnet_turn15",
+            Self::Sr2a6f599dd6 => "sr_2a6f599dd6",
+            Self::Bk20DistLead5 => "bk20_dist_lead5",
+            Self::FlMsPos5 => "fl_ms_pos5",
+            Self::PxLowAcf5 => "px_low_acf5",
+            Self::FlLmUpdown15 => "fl_lm_updown15",
+            Self::PxClocCorr5 => "px_cloc_corr5",
+            Self::Sr27d9b3f6f1 => "sr_27d9b3f6f1",
+            Self::Bk5DistAcf60 => "bk5_dist_acf60",
+            Self::PBkSpreadPxVwapW60 => "p_bk_spread_px_vwap_w60",
+            Self::SrE79941736f => "sr_e79941736f",
+            Self::XLsSlSkew5 => "x_ls_sl_skew5",
+            Self::Bk5EntAcf15 => "bk5_ent_acf15",
+            Self::Bk5SlopeSkew60 => "bk5_slope_skew60",
+            Self::Sr3bb3a5cd63 => "sr_3bb3a5cd63",
+            Self::Sr3688a59eea => "sr_3688a59eea",
+            Self::Bk5DistCorr15 => "bk5_dist_corr15",
+            Self::FlLsShareSkew60 => "fl_ls_share_skew60",
+            Self::PxMidCorr240 => "px_mid_corr240",
+            Self::PxMidAcfslow240 => "px_mid_acfslow240",
+            Self::FlLogavgStd15 => "fl_logavg_std15",
+            Self::Bk20NearTurn30 => "bk20_near_turn30",
+            Self::PxTrSkew15 => "px_tr_skew15",
+            Self::FlLnetSigncorr15 => "fl_lnet_signcorr15",
+            Self::Lv4ImbTurn90 => "lv4_imb_turn90",
+            Self::CPxGapBk20QtyW240 => "c_px_gap_bk20_qty_w240",
+            Self::XSmlB20Skew60 => "x_sml_b20_skew60",
+            Self::FlSnetTail60 => "fl_snet_tail60",
         }
     }
 
@@ -212,15 +365,20 @@ impl Factor {
     /// it for lags and returns).
     pub fn bars(self) -> usize {
         let (kind, op) = self.formula();
-        let lagged = usize::from(matches!(
-            kind,
-            Atom::TwapReturn | Atom::VwapReturn | Atom::CloseReturn
-        ));
+        let lagged = usize::from(kind.lagged());
         match op {
             Op::Current => 1 + lagged,
-            Op::Mean(w) | Op::Skew(w) | Op::Trend(w) | Op::Positive(w) | Op::Tail(w) => w + lagged,
-            Op::Acf(w) | Op::Turn(w) | Op::Persist(w) => w + 1 + lagged,
-            Op::CorrReturn(w) | Op::SignCorr(w) => w + 1,
+            Op::Mean(w)
+            | Op::Skew(w)
+            | Op::Trend(w)
+            | Op::Positive(w)
+            | Op::Tail(w)
+            | Op::Std(w) => w + lagged,
+            Op::Acf(w) | Op::Turn(w) | Op::Persist(w) | Op::Lead(w) => w + 1 + lagged,
+            Op::AcfLag(w, lag) => w + lag + lagged,
+            // The close return reaches the bar before the window.
+            Op::CorrReturn(w) | Op::SignCorr(w) | Op::UpDown(w) => w + lagged.max(1),
+            Op::CorrWith(other, w) => w + lagged.max(usize::from(other.lagged())),
             Op::StdTerm(_, long) => long + lagged,
         }
     }
@@ -253,6 +411,34 @@ impl Factor {
             Self::PxVwapretPersist15 => (VwapReturn, Op::Persist(15)),
             Self::FlLsTail240 => (LargeSmallImbalance, Op::Tail(240)),
             Self::PxUpperMean30 => (UpperShadow, Op::Mean(30)),
+            Self::FlLnetTurn15 => (LargeNetShare, Op::Turn(15)),
+            Self::Sr2a6f599dd6 => (Sr2a6f599dd6, Op::Current),
+            Self::Bk20DistLead5 => (BookDistance, Op::Lead(5)),
+            Self::FlMsPos5 => (MediumSmallImbalance, Op::Positive(5)),
+            Self::PxLowAcf5 => (LowDeviation, Op::Acf(5)),
+            Self::FlLmUpdown15 => (LargeMediumImbalance, Op::UpDown(15)),
+            Self::PxClocCorr5 => (CloseLocation, Op::CorrReturn(5)),
+            Self::Sr27d9b3f6f1 => (Sr27d9b3f6f1, Op::Current),
+            Self::Bk5DistAcf60 => (BookDistance, Op::Acf(60)),
+            Self::PBkSpreadPxVwapW60 => (SpreadVwap, Op::Mean(60)),
+            Self::SrE79941736f => (VwapTwapGap, Op::Current),
+            Self::XLsSlSkew5 => (LargeSmallSlope, Op::Skew(5)),
+            Self::Bk5EntAcf15 => (BookEntropy, Op::Acf(15)),
+            Self::Bk5SlopeSkew60 => (SlopeDifference, Op::Skew(60)),
+            Self::Sr3bb3a5cd63 => (Sr3bb3a5cd63, Op::Current),
+            Self::Sr3688a59eea => (Sr3688a59eea, Op::Current),
+            Self::Bk5DistCorr15 => (BookDistance, Op::CorrReturn(15)),
+            Self::FlLsShareSkew60 => (LargeSmallShare, Op::Skew(60)),
+            Self::PxMidCorr240 => (MidDeviation, Op::CorrReturn(240)),
+            Self::PxMidAcfslow240 => (MidDeviation, Op::AcfLag(240, 20)),
+            Self::FlLogavgStd15 => (LogAverage, Op::Std(15)),
+            Self::Bk20NearTurn30 => (NearFar, Op::Turn(30)),
+            Self::PxTrSkew15 => (TrueRange, Op::Skew(15)),
+            Self::FlLnetSigncorr15 => (LargeNetShare, Op::SignCorr(15)),
+            Self::Lv4ImbTurn90 => (FifthLevelImbalance, Op::Turn(90)),
+            Self::CPxGapBk20QtyW240 => (GapReturn, Op::CorrWith(QuantityImbalance, 240)),
+            Self::XSmlB20Skew60 => (SmallQuantity, Op::Skew(60)),
+            Self::FlSnetTail60 => (SmallNetShare, Op::Tail(60)),
         }
     }
 }
@@ -333,10 +519,55 @@ fn depth_slope(levels: &[Level; 5]) -> Option<f64> {
         .and_then(finite)
 }
 
-fn atom(atom: Atom, bars: &VecDeque<Input>, i: usize) -> Option<f64> {
+/// `numerator / denominator`; empty unless both are finite and the
+/// denominator is not 0 (the deployment's `safe_div`).
+fn safe_div(numerator: f64, denominator: f64) -> Option<f64> {
+    (numerator.is_finite() && denominator.is_finite() && denominator != 0.0)
+        .then(|| numerator / denominator)
+        .and_then(finite)
+}
+
+/// `log(1 + |x|)`; `logabs(0) = 0`.
+fn logabs(value: f64) -> Option<f64> {
+    value
+        .is_finite()
+        .then(|| value.abs().ln_1p())
+        .and_then(finite)
+}
+
+/// Spread over the mid of the best bid and ask, on a qualified book.
+fn book_spread(bar: &Input) -> Option<f64> {
+    if !book_qualified(bar) {
+        return None;
+    }
+    let (bid, ask) = (bar.bids[0].price, bar.asks[0].price);
+    safe_div(ask - bid, (bid + ask) / 2.0)
+}
+
+/// Quantity imbalance of the five bid and ask levels, on a qualified book.
+fn quantity_imbalance(bar: &Input) -> Option<f64> {
+    if !book_qualified(bar) {
+        return None;
+    }
+    let total = |levels: &[Level; 5]| levels.iter().map(|l| l.qty).sum::<f64>();
+    imbalance(total(&bar.bids), total(&bar.asks))
+}
+
+/// Quantity-weighted level number (0..=4) of one side; empty without quantity.
+fn weighted_level(levels: &[Level; 5]) -> Option<f64> {
+    let total = levels.iter().map(|l| l.qty).sum::<f64>();
+    let weighted = levels
+        .iter()
+        .enumerate()
+        .map(|(i, l)| i as f64 * l.qty)
+        .sum::<f64>();
+    safe_div(weighted, total)
+}
+
+fn atom(kind: Atom, bars: &VecDeque<Input>, i: usize) -> Option<f64> {
     let bar = &bars[i];
     let previous = || i.checked_sub(1).map(|j| &bars[j]);
-    match atom {
+    match kind {
         Atom::CloseReturn => log_ratio(bar.close, previous()?.close),
         Atom::ShadowFlow => {
             let (upper, lower) = shadows(bar)?;
@@ -409,6 +640,121 @@ fn atom(atom: Atom, bars: &VecDeque<Input>, i: usize) -> Option<f64> {
             imbalance(bar.large_buy, bar.large_sell)? - imbalance(bar.small_buy, bar.small_sell)?,
         ),
         Atom::UpperShadow => shadows(bar).map(|(upper, _)| upper),
+        Atom::MediumSmallImbalance => finite(
+            imbalance(bar.medium_buy, bar.medium_sell)? - imbalance(bar.small_buy, bar.small_sell)?,
+        ),
+        Atom::LargeMediumImbalance => finite(
+            imbalance(bar.large_buy, bar.large_sell)? - imbalance(bar.medium_buy, bar.medium_sell)?,
+        ),
+        Atom::LowDeviation => deviation(bar.close, bar.low),
+        Atom::CloseLocation => {
+            if ![bar.high, bar.low, bar.close].iter().all(|v| v.is_finite()) {
+                return None;
+            }
+            safe_div(bar.close - bar.low, bar.high - bar.low)
+        }
+        Atom::SpreadVwap => finite(book_spread(bar)? * deviation(bar.close, bar.vwap)?),
+        Atom::VwapTwapGap => finite((safe_div(bar.vwap, bar.twap)? - 1.0).abs()),
+        Atom::LargeSmallSlope => {
+            let flow = imbalance(bar.large_buy, bar.large_sell)?
+                - imbalance(bar.small_buy, bar.small_sell)?;
+            if !book_qualified(bar) {
+                return None;
+            }
+            finite(flow - (depth_slope(&bar.bids)? - depth_slope(&bar.asks)?))
+        }
+        Atom::BookEntropy => {
+            if !book_qualified(bar) {
+                return None;
+            }
+            let weights: [f64; 5] = std::array::from_fn(|i| bar.bids[i].qty + bar.asks[i].qty);
+            let total = weights.iter().sum::<f64>();
+            if !exceeds(total, 0.0) {
+                return None;
+            }
+            let entropy = weights
+                .iter()
+                .map(|w| w / total)
+                .filter(|share| *share > 0.0)
+                .map(|share| -share * share.ln())
+                .sum::<f64>();
+            finite(entropy / 5f64.ln())
+        }
+        Atom::BookDistance => {
+            if !book_qualified(bar) {
+                return None;
+            }
+            finite(weighted_level(&bar.asks)? - weighted_level(&bar.bids)?)
+        }
+        Atom::NearFar => {
+            if !book_qualified(bar) {
+                return None;
+            }
+            let far = |levels: &[Level; 5]| levels[1..].iter().map(|l| l.qty).sum::<f64>();
+            let (near_bid, near_ask) = (bar.bids[0].qty, bar.asks[0].qty);
+            let (far_bid, far_ask) = (far(&bar.bids), far(&bar.asks));
+            if !exceeds(near_bid + near_ask, 0.0) || !exceeds(far_bid + far_ask, 0.0) {
+                return None;
+            }
+            finite(imbalance(near_bid, near_ask)? - imbalance(far_bid, far_ask)?)
+        }
+        Atom::TrueRange => {
+            let previous = previous()?.close;
+            if ![bar.high, bar.low, previous].iter().all(|v| v.is_finite()) {
+                return None;
+            }
+            let range = (bar.high - bar.low)
+                .max((bar.high - previous).abs())
+                .max((bar.low - previous).abs());
+            safe_div(range, bar.close)
+        }
+        Atom::FifthLevelImbalance => {
+            if !book_qualified(bar) {
+                return None;
+            }
+            imbalance(bar.bids[4].qty, bar.asks[4].qty)
+        }
+        Atom::GapReturn => deviation(bar.open, previous()?.close),
+        Atom::QuantityImbalance => quantity_imbalance(bar),
+        Atom::SmallQuantity => {
+            finite(imbalance(bar.small_buy, bar.small_sell)? - quantity_imbalance(bar)?)
+        }
+        Atom::SmallNetShare => share(bar.net_buy_small, bar.amount),
+        Atom::Sr2a6f599dd6 => {
+            let vwap = deviation(bar.close, bar.vwap)?;
+            let notional = atom(Atom::NotionalImbalance, bars, i)?;
+            let large = share(bar.net_buy_large, bar.amount)?;
+            let fifth = atom(Atom::FifthLevelSkew, bars, i)?;
+            logabs((vwap * notional * large.max(fifth)).powi(2))
+        }
+        Atom::Sr27d9b3f6f1 => {
+            let ratio = safe_div(
+                imbalance(bar.large_buy, bar.large_sell)?,
+                imbalance(bar.small_buy, bar.small_sell)?,
+            )?;
+            let distance = atom(Atom::BookDistance, bars, i)?;
+            let medium = share(bar.medium_order, bar.amount)?;
+            let twap = log_ratio(bar.twap, previous()?.twap)?;
+            let value = safe_div(ratio, distance.abs())? * logabs(medium + twap)?;
+            value.is_finite().then(|| sign(value))
+        }
+        Atom::Sr3bb3a5cd63 => {
+            let volume = bar.volume;
+            let log_volume = (volume.is_finite() && volume > 0.0)
+                .then(|| volume.ln_1p())
+                .and_then(finite)?;
+            let quantity = quantity_imbalance(bar)?;
+            safe_div(logabs(log_volume)?.abs().min(quantity), quantity.abs())
+        }
+        Atom::Sr3688a59eea => {
+            let amount = imbalance(bar.buy_amount, bar.sell_amount)?;
+            let crossed = amount - quantity_imbalance(bar)?;
+            let ratio = safe_div(crossed, share(bar.net_buy_large, bar.amount)?)?;
+            let flow = imbalance(bar.large_buy, bar.large_sell)?
+                - imbalance(bar.medium_buy, bar.medium_sell)?;
+            let value = ratio - flow * book_spread(bar)?;
+            value.is_finite().then(|| sign(value).tanh())
+        }
     }
 }
 
@@ -537,6 +883,35 @@ fn evaluate(factor: Factor, bars: &VecDeque<Input>) -> Option<f64> {
             finite(variance(&values[long - short..]).sqrt() / long_std)
         }
         Op::Tail(w) => tail(&window(kind, bars, w, 0)?),
+        Op::Lead(w) => correlation(
+            &window(kind, bars, w, 1)?,
+            &window(Atom::CloseReturn, bars, w, 0)?,
+        ),
+        Op::AcfLag(w, lag) => {
+            let values = window(kind, bars, w + lag, 0)?;
+            correlation(&values[lag..], &values[..w])
+        }
+        Op::Std(w) => finite(variance(&window(kind, bars, w, 0)?).sqrt()),
+        Op::UpDown(w) => {
+            let values = window(kind, bars, w, 0)?;
+            let start = bars.len() - w;
+            let (mut up, mut down) = (Vec::new(), Vec::new());
+            for (k, value) in values.into_iter().enumerate() {
+                // A zero or missing return takes its slot on neither side.
+                match atom(Atom::CloseReturn, bars, start + k) {
+                    Some(r) if r > 0.0 => up.push(value),
+                    Some(r) if r < 0.0 => down.push(value),
+                    _ => {}
+                }
+            }
+            if up.len() < 3 || down.len() < 3 {
+                return None;
+            }
+            finite(mean(&up) - mean(&down))
+        }
+        Op::CorrWith(other, w) => {
+            correlation(&window(kind, bars, w, 0)?, &window(other, bars, w, 0)?)
+        }
         Op::Persist(w) => {
             let values = window(kind, bars, w, 0)?;
             // The leftmost pair reaches the bar before the window, which may be missing.
@@ -993,6 +1368,238 @@ mod tests {
         assert_eq!(t.next(-1, Some(0.95), open), 1);
         assert_eq!(t.next(-1, None, open), -1);
         assert_eq!(t.next(0, Some(0.9), open), 0);
+    }
+
+    fn book(bids: [f64; 5], asks: [f64; 5]) -> Input {
+        let mut bar = Input::default();
+        for i in 0..5 {
+            bar.bids[i] = Level {
+                price: 100.0 - i as f64,
+                qty: bids[i],
+            };
+            bar.asks[i] = Level {
+                price: 101.0 + i as f64,
+                qty: asks[i],
+            };
+        }
+        bar
+    }
+
+    #[test]
+    fn every_factor_fits_the_kept_history() {
+        assert_eq!(Factor::PxMidAcfslow240.bars(), 260);
+        assert_eq!(Factor::CPxGapBk20QtyW240.bars(), 241);
+        assert_eq!(Factor::Bk20DistLead5.bars(), 6);
+        assert_eq!(Factor::FlLmUpdown15.bars(), 16);
+        assert_eq!(Factor::PxTrSkew15.bars(), 16);
+        assert_eq!(Factor::Sr27d9b3f6f1.bars(), 2);
+        for factor in Factor::ALL {
+            assert!(factor.bars() <= KEPT_BARS, "{}", factor.name());
+        }
+    }
+
+    #[test]
+    fn cn02_book_atoms_follow_the_deployment_document() {
+        let bar = book([10.0, 0.0, 30.0, 0.0, 0.0], [5.0, 5.0, 0.0, 0.0, 10.0]);
+        let one = bars([bar.clone()]);
+        // Ask weighted level (0*5 + 1*5 + 4*10) / 20 minus bid (0*10 + 2*30) / 40.
+        let distance = atom(Atom::BookDistance, &one, 0).unwrap();
+        assert!((distance - (45.0 / 20.0 - 60.0 / 40.0)).abs() < 1e-12);
+        // Entropy over the combined levels 15, 5, 30, 0, 10; the empty level is skipped.
+        let shares = [15.0 / 60.0, 5.0 / 60.0, 30.0 / 60.0, 10.0 / 60.0];
+        let entropy = -shares.iter().map(|p| p * f64::ln(*p)).sum::<f64>() / 5f64.ln();
+        assert!((atom(Atom::BookEntropy, &one, 0).unwrap() - entropy).abs() < 1e-12);
+        // Near: imb(10, 5); far: imb(30, 15).
+        let near_far = imbalance(10.0, 5.0).unwrap() - imbalance(30.0, 15.0).unwrap();
+        assert!((atom(Atom::NearFar, &one, 0).unwrap() - near_far).abs() < 1e-12);
+        assert_eq!(atom(Atom::FifthLevelImbalance, &one, 0), Some(-1.0));
+        let quantity = imbalance(40.0, 20.0).unwrap();
+        assert!((atom(Atom::QuantityImbalance, &one, 0).unwrap() - quantity).abs() < 1e-12);
+        let spread = 1.0 / 100.5;
+        assert!((book_spread(&bar).unwrap() - spread).abs() < 1e-15);
+        // One empty side: no distance; no fifth-level quantity: no imbalance.
+        let empty_asks = bars([book([1.0; 5], [0.0; 5])]);
+        assert_eq!(atom(Atom::BookDistance, &empty_asks, 0), None);
+        let no_fifth = bars([book([1.0, 1.0, 1.0, 1.0, 0.0], [1.0, 1.0, 1.0, 1.0, 0.0])]);
+        assert_eq!(atom(Atom::FifthLevelImbalance, &no_fifth, 0), None);
+        // An invalid level voids every whole-book atom.
+        let mut broken = bar;
+        broken.asks[3].price = f64::NAN;
+        let broken = bars([broken]);
+        for kind in [
+            Atom::BookDistance,
+            Atom::BookEntropy,
+            Atom::NearFar,
+            Atom::QuantityImbalance,
+        ] {
+            assert_eq!(atom(kind, &broken, 0), None, "{kind:?}");
+        }
+    }
+
+    #[test]
+    fn search_formulas_keep_logabs_zero_and_void_zero_divisors() {
+        assert_eq!(logabs(0.0), Some(0.0));
+        assert!((logabs(-2.0).unwrap() - 3f64.ln()).abs() < 1e-15);
+        assert_eq!(safe_div(1.0, 0.0), None);
+        // sr_2a6f599dd6: C equals VWAP, so the square and logabs are 0, kept.
+        let mut bar = book([10.0; 5], [10.0; 5]);
+        bar.close = 100.0;
+        bar.vwap = 100.0;
+        bar.net_buy_large = 1.0;
+        bar.amount = 10.0;
+        assert_eq!(atom(Atom::Sr2a6f599dd6, &bars([bar.clone()]), 0), Some(0.0));
+        // sr_3bb3a5cd63: a balanced book divides by 0.
+        bar.volume = 50.0;
+        assert_eq!(atom(Atom::Sr3bb3a5cd63, &bars([bar.clone()]), 0), None);
+        let mut leaning = book([30.0; 5], [10.0; 5]);
+        leaning.volume = 50.0;
+        // min(logabs(log1p(50)), 0.5) / 0.5 = 1.
+        assert_eq!(
+            atom(Atom::Sr3bb3a5cd63, &bars([leaning.clone()]), 0),
+            Some(1.0)
+        );
+        leaning.volume = 0.0;
+        assert_eq!(atom(Atom::Sr3bb3a5cd63, &bars([leaning.clone()]), 0), None);
+        // sr_3688a59eea: tanh(sign(.)) of a zero large net buy is empty.
+        leaning.buy_amount = 6.0;
+        leaning.sell_amount = 4.0;
+        leaning.large_buy = 3.0;
+        leaning.large_sell = 1.0;
+        leaning.medium_buy = 1.0;
+        leaning.medium_sell = 1.0;
+        leaning.amount = 10.0;
+        leaning.net_buy_large = 0.0;
+        assert_eq!(atom(Atom::Sr3688a59eea, &bars([leaning.clone()]), 0), None);
+        leaning.net_buy_large = 2.0;
+        // (0.2 - 0.5) / 0.2 - 0.5 * spread < 0.
+        let value = atom(Atom::Sr3688a59eea, &bars([leaning]), 0).unwrap();
+        assert!((value - (-1f64).tanh()).abs() < 1e-15);
+    }
+
+    #[test]
+    fn sr_27d9b3f6f1_needs_the_previous_twap_and_a_nonzero_small_imbalance() {
+        let mut bar = book([10.0, 0.0, 30.0, 0.0, 0.0], [5.0, 5.0, 0.0, 0.0, 10.0]);
+        bar.large_buy = 3.0;
+        bar.large_sell = 1.0;
+        bar.small_buy = 1.0;
+        bar.small_sell = 3.0;
+        bar.medium_order = 4.0;
+        bar.amount = 10.0;
+        bar.twap = 101.0;
+        let previous = Input {
+            twap: 100.0,
+            ..Input::default()
+        };
+        assert_eq!(atom(Atom::Sr27d9b3f6f1, &bars([bar.clone()]), 0), None);
+        // (0.5 / -0.5) / 0.75 * logabs(0.4 + ln 1.01) < 0.
+        let two = bars([previous.clone(), bar.clone()]);
+        assert_eq!(atom(Atom::Sr27d9b3f6f1, &two, 1), Some(-1.0));
+        bar.small_buy = 2.0;
+        bar.small_sell = 2.0;
+        assert_eq!(atom(Atom::Sr27d9b3f6f1, &bars([previous, bar]), 1), None);
+    }
+
+    #[test]
+    fn cn02_operators() {
+        // Prices with uneven moves; returns r_1..r_n.
+        let closes = [
+            100.0, 101.0, 99.5, 99.5, 102.0, 101.0, 103.0, 102.5, 104.0, 103.0, 105.0, 104.0,
+            104.0, 106.0, 105.5, 107.0,
+        ];
+        let medium = [
+            0.1, -0.2, 0.3, 0.05, -0.1, 0.2, -0.3, 0.15, 0.0, 0.25, -0.05, 0.1, 0.3, -0.2, 0.05,
+            0.12,
+        ];
+        let series = bars(closes.iter().zip(medium).map(|(c, m)| Input {
+            open: c - 0.5,
+            high: c + 1.0,
+            low: c - 1.5,
+            close: *c,
+            large_buy: 1.0 + m + 1.0,
+            large_sell: 1.0,
+            medium_buy: 1.0,
+            medium_sell: 1.0,
+            ..Input::default()
+        }));
+        let returns: Vec<f64> = closes.windows(2).map(|w| (w[1] / w[0]).ln()).collect();
+        let y: Vec<f64> = (0..closes.len())
+            .map(|i| atom(Atom::LargeMediumImbalance, &series, i).unwrap())
+            .collect();
+        // updown15 over the last 15 bars; the flat bar (r = 0) is on neither side.
+        let (mut up, mut down) = (Vec::new(), Vec::new());
+        for k in 1..16 {
+            if returns[k - 1] > 0.0 {
+                up.push(y[k]);
+            } else if returns[k - 1] < 0.0 {
+                down.push(y[k]);
+            }
+        }
+        let expected = mean(&up) - mean(&down);
+        assert!((evaluate(Factor::FlLmUpdown15, &series).unwrap() - expected).abs() < 1e-12);
+        // Lead: the distance lagged one bar against r over the last five bars.
+        let mut distance = series.clone();
+        for (bar, value) in distance.iter_mut().zip(&y) {
+            *bar = Input {
+                close: bar.close,
+                ..book([10.0, 10.0, 10.0, 10.0, 10.0 + value * 10.0], [10.0; 5])
+            };
+        }
+        let d: Vec<f64> = (0..16)
+            .map(|i| atom(Atom::BookDistance, &distance, i).unwrap())
+            .collect();
+        let lead_distance = correlation(&d[10..15], &returns[10..15]).unwrap();
+        let value = evaluate(Factor::Bk20DistLead5, &distance).unwrap();
+        assert!((value - lead_distance).abs() < 1e-12);
+        // std15: population standard deviation of the last 15.
+        let logs: Vec<f64> = (0..16).map(|i| (1000.0 + i as f64 * 7.0).ln_1p()).collect();
+        let averages = bars((0..16).map(|i| Input {
+            avg_amount: 1000.0 + i as f64 * 7.0,
+            ..Input::default()
+        }));
+        let window = &logs[1..];
+        let m = mean(window);
+        let std = (window.iter().map(|v| (v - m).powi(2)).sum::<f64>() / 15.0).sqrt();
+        assert!((evaluate(Factor::FlLogavgStd15, &averages).unwrap() - std).abs() < 1e-12);
+        // Fewer than three falling bars: empty.
+        let rising = bars((0..16).map(|i| Input {
+            close: 100.0 + i as f64,
+            large_buy: 2.0 + (i % 3) as f64,
+            large_sell: 1.0,
+            medium_buy: 1.0,
+            medium_sell: 1.0,
+            ..Input::default()
+        }));
+        assert_eq!(evaluate(Factor::FlLmUpdown15, &rising), None);
+    }
+
+    #[test]
+    fn slow_acf_and_cross_atom_correlation() {
+        let n = 262;
+        let mids: Vec<f64> = (0..n).map(|i| 100.0 + (i as f64 * 0.7).sin()).collect();
+        let series = bars((0..n).map(|i| Input {
+            open: 100.0 + (i as f64 * 0.3).cos(),
+            close: 100.0 + (i as f64 * 0.37).sin() * 2.0,
+            mid: mids[i],
+            ..book(
+                [10.0 + (i % 7) as f64, 10.0, 10.0, 10.0, 10.0],
+                [10.0 + (i % 5) as f64, 10.0, 10.0, 10.0, 10.0],
+            )
+        }));
+        let y: Vec<f64> = (0..n)
+            .map(|i| atom(Atom::MidDeviation, &series, i).unwrap())
+            .collect();
+        let expected = correlation(&y[n - 240..], &y[n - 260..n - 20]).unwrap();
+        let value = evaluate(Factor::PxMidAcfslow240, &series).unwrap();
+        assert!((value - expected).abs() < 1e-12);
+        let gaps: Vec<f64> = (n - 240..n)
+            .map(|i| atom(Atom::GapReturn, &series, i).unwrap())
+            .collect();
+        let quantities: Vec<f64> = (n - 240..n)
+            .map(|i| atom(Atom::QuantityImbalance, &series, i).unwrap())
+            .collect();
+        let expected = correlation(&gaps, &quantities).unwrap();
+        let value = evaluate(Factor::CPxGapBk20QtyW240, &series).unwrap();
+        assert!((value - expected).abs() < 1e-12);
     }
 
     #[test]

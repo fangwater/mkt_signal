@@ -3231,6 +3231,43 @@ fn day_rules_roundtrip_alongside_intraday_rules_and_reject_nq() {
 #[test]
 #[ignore = "reads the research HFQ bar files"]
 fn new_library_parity_dump() {
+    let index: &[(&str, i8, &str)] = &[
+        ("px_twapret_acf60", -1, "0.50/0.50"),
+        ("px_mid_trend240", -1, "0.20/0.80"),
+        ("px_mid_corr60", -1, "0.50/0.50"),
+        ("fl_lnet_turn5", 1, "关"),
+        ("bk5_slope_acf60", 1, "关"),
+        ("fl_amt_signcorr240", -1, "0.50/0.50"),
+        ("px_twap_acf60", -1, "0.50/0.50"),
+        ("fl_ls_share_stdterm_15_240", 1, "0.50/0.50"),
+        ("x_lrg_b5_pos90", 1, "0.20/0.80"),
+        ("fl_cnt_amt_signcorr15", 1, "0.20/0.80"),
+        ("fl_logavg_acf15", 1, "关"),
+        ("px_vwapret_persist15", -1, "0.20/0.80"),
+        ("fl_ls_tail240", 1, "0.50/0.50"),
+        ("px_upper_mean30", -1, "关"),
+    ];
+    let silicon: &[(&str, i8, &str)] = &[("lv4_pskew_skew5", -1, "0.20/0.80")];
+    let hourly: ParityRules = &[
+        ("ccfx", "IF", index),
+        ("ccfx", "IM", index),
+        ("xgfe", "LC", silicon),
+        ("xgfe", "SI", silicon),
+    ];
+    let daily: ParityRules = &[
+        ("xgfe", "LC", &[("sr_cb388dfcc7", -1, "0.50/0.50")]),
+        ("xgfe", "PS", &[("sr_cb388dfcc7", -1, "0.50/0.50")]),
+        ("xdce", "A", &[("px_oc_signcorr15", -1, "关")]),
+        ("xsge", "RU", &[("bk20_ntl_mean15", 1, "关")]),
+    ];
+    new_library_parity(hourly, daily);
+}
+
+type ParityRules<'a> = &'a [(&'a str, &'a str, &'a [(&'a str, i8, &'a str)])];
+
+/// Dumps raw, z, quantile and position of every rule on the research HFQ
+/// bars, for the Python reference to compare.
+fn new_library_parity(hourly: ParityRules, daily: ParityRules) {
     use super::{day_rules, engine::Bar, newlib};
     use std::io::Write;
     let out = std::path::PathBuf::from(std::env::var("PARITY_OUT").expect("PARITY_OUT"));
@@ -3255,29 +3292,6 @@ fn new_library_parity_dump() {
         sign,
         nq: nq.into(),
     };
-    let index: &[(&str, i8, &str)] = &[
-        ("px_twapret_acf60", -1, "0.50/0.50"),
-        ("px_mid_trend240", -1, "0.20/0.80"),
-        ("px_mid_corr60", -1, "0.50/0.50"),
-        ("fl_lnet_turn5", 1, "关"),
-        ("bk5_slope_acf60", 1, "关"),
-        ("fl_amt_signcorr240", -1, "0.50/0.50"),
-        ("px_twap_acf60", -1, "0.50/0.50"),
-        ("fl_ls_share_stdterm_15_240", 1, "0.50/0.50"),
-        ("x_lrg_b5_pos90", 1, "0.20/0.80"),
-        ("fl_cnt_amt_signcorr15", 1, "0.20/0.80"),
-        ("fl_logavg_acf15", 1, "关"),
-        ("px_vwapret_persist15", -1, "0.20/0.80"),
-        ("fl_ls_tail240", 1, "0.50/0.50"),
-        ("px_upper_mean30", -1, "关"),
-    ];
-    let silicon: &[(&str, i8, &str)] = &[("lv4_pskew_skew5", -1, "0.20/0.80")];
-    let hourly: &[(&str, &str, &[(&str, i8, &str)])] = &[
-        ("ccfx", "IF", index),
-        ("ccfx", "IM", index),
-        ("xgfe", "LC", silicon),
-        ("xgfe", "SI", silicon),
-    ];
     let base = config();
     for &(venue, symbol, rules) in hourly {
         let mut cfg = base.new_product(symbol).unwrap();
@@ -3307,6 +3321,7 @@ fn new_library_parity_dump() {
                     (1, bar.high),
                     (2, bar.low),
                     (3, bar.close),
+                    (4, bar.volume),
                     (5, bar.amount),
                     (6, bar.avg_amount),
                     (7, bar.count),
@@ -3315,6 +3330,7 @@ fn new_library_parity_dump() {
                     (10, bar.buy_amount),
                     (11, bar.sell_amount),
                     (14, bar.large_order),
+                    (15, bar.medium_order),
                     (16, bar.small_order),
                     (17, bar.large_buy),
                     (18, bar.large_sell),
@@ -3324,6 +3340,7 @@ fn new_library_parity_dump() {
                     (22, bar.small_sell),
                     (23, bar.vwap),
                     (29, bar.net_buy_large),
+                    (31, bar.net_buy_small),
                 ] {
                     trade[i] = v;
                 }
@@ -3349,13 +3366,7 @@ fn new_library_parity_dump() {
             }
         }
     }
-    let daily: &[(&str, &str, (&str, i8, &str))] = &[
-        ("xgfe", "LC", ("sr_cb388dfcc7", -1, "0.50/0.50")),
-        ("xgfe", "PS", ("sr_cb388dfcc7", -1, "0.50/0.50")),
-        ("xdce", "A", ("px_oc_signcorr15", -1, "关")),
-        ("xsge", "RU", ("bk20_ntl_mean15", 1, "关")),
-    ];
-    for &(venue, symbol, (factor, sign, nq)) in daily {
+    for &(venue, symbol, rules) in daily {
         let bars: Vec<(u32, newlib::Input)> =
             files(root.join("baseline_data_1day_hfq").join(venue).join(symbol))
                 .into_iter()
@@ -3363,7 +3374,11 @@ fn new_library_parity_dump() {
                 .collect();
         let mut csv = std::fs::File::create(out.join(format!("day_{symbol}.csv"))).unwrap();
         writeln!(csv, "day,ts,factor,raw,z,q,position").unwrap();
-        day_rules::replay(&bars, &[rule(symbol, factor, sign, nq)], |day, states| {
+        let rules: Vec<_> = rules
+            .iter()
+            .map(|(factor, sign, nq)| rule(symbol, factor, *sign, nq))
+            .collect();
+        day_rules::replay(&bars, &rules, |day, states| {
             let f = |v: Option<f64>| v.map_or(String::new(), |v| format!("{v:.17e}"));
             for state in states {
                 writeln!(
@@ -3380,6 +3395,78 @@ fn new_library_parity_dump() {
         })
         .unwrap();
     }
+}
+
+/// cn-02 rules (2026-12-16 list without `factor_trades_018`):
+/// `PARITY_OUT=/tmp/cn02_parity cargo test --lib cn02_parity_dump -- --ignored`.
+#[test]
+#[ignore = "reads the research HFQ bar files"]
+fn cn02_parity_dump() {
+    let oils: &[(&str, i8, &str)] = &[("px_oc_signcorr15", -1, "关")];
+    let silicon_day: &[(&str, i8, &str)] = &[
+        ("fl_lnet_turn15", 1, "0.20/0.80"),
+        ("sr_2a6f599dd6", -1, "0.50/0.50"),
+        ("bk20_dist_lead5", 1, "0.50/0.50"),
+        ("sr_cb388dfcc7", -1, "0.50/0.50"),
+        ("fl_ms_pos5", -1, "0.20/0.80"),
+        ("px_low_acf5", 1, "0.50/0.50"),
+        ("fl_lm_updown15", 1, "0.20/0.80"),
+        ("px_cloc_corr5", -1, "关"),
+        ("sr_27d9b3f6f1", 1, "0.50/0.50"),
+    ];
+    let index_day: &[(&str, i8, &str)] = &[
+        ("p_bk_spread_px_vwap_w60", -1, "关"),
+        ("sr_e79941736f", 1, "关"),
+        ("x_ls_sl_skew5", 1, "关"),
+        ("bk5_ent_acf15", 1, "关"),
+        ("bk5_slope_skew60", -1, "0.20/0.80"),
+        ("sr_3bb3a5cd63", -1, "关"),
+        ("sr_3688a59eea", -1, "关"),
+        ("bk5_dist_corr15", -1, "关"),
+        ("fl_ls_share_skew60", -1, "关"),
+    ];
+    let silicon_hour: &[(&str, i8, &str)] = &[
+        ("lv4_pskew_skew5", -1, "关"),
+        ("bk5_dist_acf60", 1, "0.50/0.50"),
+    ];
+    let index_hour: &[(&str, i8, &str)] = &[
+        ("px_mid_corr240", -1, "0.50/0.50"),
+        ("px_mid_acfslow240", -1, "关"),
+        ("fl_logavg_std15", 1, "0.50/0.50"),
+        ("bk20_near_turn30", 1, "0.20/0.80"),
+        ("px_tr_skew15", 1, "关"),
+        ("fl_lnet_signcorr15", -1, "0.20/0.80"),
+        ("lv4_imb_turn90", -1, "0.50/0.50"),
+        ("px_twap_acf60", -1, "0.50/0.50"),
+        ("c_px_gap_bk20_qty_w240", 1, "0.50/0.50"),
+        ("x_sml_b20_skew60", -1, "0.20/0.80"),
+        ("fl_snet_tail60", 1, "0.50/0.50"),
+    ];
+    let hourly: ParityRules = &[
+        ("xgfe", "LC", silicon_hour),
+        ("xgfe", "PS", silicon_hour),
+        ("xgfe", "SI", silicon_hour),
+        ("ccfx", "IF", index_hour),
+        ("ccfx", "IH", index_hour),
+        ("ccfx", "IC", index_hour),
+        ("ccfx", "IM", index_hour),
+    ];
+    let daily: ParityRules = &[
+        ("xdce", "A", oils),
+        ("xdce", "B", oils),
+        ("xdce", "M", oils),
+        ("xdce", "Y", oils),
+        ("xzce", "OI", oils),
+        ("xzce", "RM", oils),
+        ("xgfe", "LC", silicon_day),
+        ("xgfe", "PS", silicon_day),
+        ("xgfe", "SI", silicon_day),
+        ("ccfx", "IF", index_day),
+        ("ccfx", "IH", index_day),
+        ("ccfx", "IC", index_day),
+        ("ccfx", "IM", index_day),
+    ];
+    new_library_parity(hourly, daily);
 }
 
 #[test]
