@@ -744,4 +744,63 @@ mod tests {
         // The hourly factor (0), the momentum vote (0.6) and two rules (-1, -1).
         assert!((summary::mean(&engine, &extras).unwrap() - (0.6 - 2.) / 4.).abs() < 1e-12);
     }
+
+    #[test]
+    fn a_product_decided_by_the_day_alone_rolls_with_the_dominant() {
+        let mut cfg: Config = serde_json::from_str(include_str!(
+            "../../tests/fixtures/cta_cn_futures_legacy.json"
+        ))
+        .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        cfg.data_directory = dir.path().into();
+        cfg.enabled = false;
+        cfg.rules.clear();
+        cfg.day = Some(DayConfig {
+            enabled: true,
+            factor: None,
+            rules: vec![super::super::config::Rule {
+                symbol: cfg.symbol.clone(),
+                factor: "px_oc_signcorr15".into(),
+                id: None,
+                sign: 1,
+                nq: "关".into(),
+            }],
+        });
+        cfg.validate().unwrap();
+        let engine = Engine::new(&cfg, Ledger::default()).unwrap();
+        let mut extras = Extras::new(&cfg).unwrap();
+        extras.day.wants = (false, true);
+        let state = super::super::day_rules::RuleState {
+            factor: "px_oc_signcorr15".into(),
+            id: None,
+            raw: None,
+            z: None,
+            quantile: None,
+            ready: true,
+            long_gate: true,
+            short_gate: true,
+            position: -1,
+        };
+        extras
+            .day
+            .rules
+            .set_outcome(super::super::day_rules::Outcome {
+                signal_day: 20261214,
+                bars: 1,
+                rules: vec![state],
+            });
+        extras.day.trading_day = 20261215;
+        assert!(super::super::summarize(&cfg, &engine, &mut extras, "sn2612").unwrap());
+        // The next dominant rolls the short: the old contract goes to zero.
+        assert!(super::super::summarize(&cfg, &engine, &mut extras, "sn2701").unwrap());
+        let published = super::super::publication::positions(&engine, &extras).unwrap();
+        let targets = &published[&format!("{}-summary", cfg.strategy_group().unwrap())].targets;
+        assert_eq!(
+            targets,
+            &BTreeMap::from([
+                ("SHFE:sn2612".to_owned(), 0),
+                ("SHFE:sn2701".to_owned(), -1)
+            ])
+        );
+    }
 }

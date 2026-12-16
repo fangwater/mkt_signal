@@ -116,14 +116,24 @@ fn summarize(
     // The contract the frequencies last decided on: they decide only on live
     // bars, while the dominant row can lag a day after an off-session restart
     // (it would roll the product back). Without any decision the product
-    // keeps its own contract, and only a product never formed takes the dominant.
-    let decided = engine
-        .decided_contract()
-        .map(|(at, contract)| (at, contract.to_owned()))
-        .into_iter()
-        .chain(extras.decided_contracts())
-        .max_by_key(|(at, _)| *at)
-        .map(|(_, contract)| contract);
+    // keeps its own contract, and only a product never formed takes the
+    // dominant. A product decided by the day alone follows the dominant of the
+    // trading day its decisions apply to, so it rolls with the day.
+    let intraday = cfg.trading()
+        || extras::INTERVALS
+            .into_iter()
+            .any(|interval| extras.trading(interval));
+    let decided = if cfg.trades_day() && !intraday {
+        Some(contract.to_owned()).filter(|contract| !contract.is_empty())
+    } else {
+        engine
+            .decided_contract()
+            .map(|(at, contract)| (at, contract.to_owned()))
+            .into_iter()
+            .chain(extras.decided_contracts())
+            .max_by_key(|(at, _)| *at)
+            .map(|(_, contract)| contract)
+    };
     let held = extras.summary().ledger.contract.clone();
     let contract = decided
         .as_deref()
