@@ -33,10 +33,18 @@ pub struct Settings {
     /// their defaults (see [`super::exec_params`]).
     #[serde(default)]
     pub params_redis: Option<super::exec_params::RedisSource>,
+    /// Native exchange spreads for ctaker (default). `false` executes every
+    /// target as single legs, e.g. while a broker or exchange rejects them.
+    #[serde(default = "native_spreads_default")]
+    pub native_spreads: bool,
+}
+fn native_spreads_default() -> bool {
+    true
 }
 impl Settings {
     pub(crate) fn spreads_enabled(&self, venue: Venue) -> bool {
-        venue != Venue::Cffex
+        self.native_spreads
+            && venue != Venue::Cffex
             && matches!(
                 self.algorithm,
                 ExecutionAlgorithm::Ctaker | ExecutionAlgorithm::CtakerSpreadFok
@@ -281,6 +289,7 @@ impl YidaSettings {
             algorithm: self.algorithm,
             chase: self.chase,
             params_redis: None,
+            native_spreads: false,
         }
     }
 }

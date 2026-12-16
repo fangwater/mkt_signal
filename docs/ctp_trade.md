@@ -39,7 +39,9 @@ CTP Exec 的两种 ctaker 策略默认在大商所、上期所、能源中心、
 | `ctaker`（省略时默认） | FAK | FAK | FAK |
 | `ctaker_spread_fok` | FOK | FAK | FAK |
 
-只使用已有的 `algorithm` 选择策略。若用过上一版待发布包的配置，须删除 `native_spreads`、`dce_spreads`、`shfe_spread_tif` 和 `ine_spread_tif`，配置解析会拒绝未知字段。已有默认 ctaker 配置无需修改。
+只使用已有的 `algorithm` 选择策略。`[exec]` 的 `native_spreads`（默认 `true`）是总开关：设为 `false` 时不登记任何组合合约，所有目标按普通单腿执行，用于柜台或交易所拒绝组合委托时。若用过上一版待发布包的配置，须删除 `dce_spreads`、`shfe_spread_tif` 和 `ine_spread_tif`，配置解析会拒绝未知字段。已有默认 ctaker 配置无需修改。
+
+2026-12-16 夜盘（交易日 20261217）创元首次实盘报出大商所展期组合 `SP v2701&v2705`（买入、第一腿平仓、`IsSwapOrder=1`、FAK），14 次全部被拒：`40035:已撤单报单被拒绝DCE:定单状态检查不合法`。CTP 文档的大商所套利单与互换单示例都只用当日有效（GFD），未说明组合能否附加 FAK；在仿真确认之前，创元设置 `native_spreads = false`。
 
 策略在生成两腿委托时决定成交方式。原生组合委托沿用两腿一致的属性。两腿属性冲突或交易所不支持时，组合在本地拒绝，两个单腿都不发送。柜台拒绝后遵守原有退避。重启查询按柜台回报中的实际属性恢复历史订单。
 

@@ -13,6 +13,7 @@ fn config() -> Config {
         algorithm: ExecutionAlgorithm::Ctaker,
         chase: Default::default(),
         params_redis: None,
+        native_spreads: true,
     });
     c
 }
@@ -241,6 +242,8 @@ fn spread_support_follows_the_execution_algorithm_without_venue_settings() {
         ("algorithm='ctaker'", true),
         ("algorithm='ctaker_spread_fok'", true),
         ("algorithm='chase'", false),
+        ("native_spreads=false", false),
+        ("algorithm='ctaker_spread_fok'\nnative_spreads=false", false),
     ] {
         let settings: Settings = toml::from_str(&format!(
             "source_id='test'\nquote_max_age_ms=1000\nretry_interval_ms=500\n{options}"
