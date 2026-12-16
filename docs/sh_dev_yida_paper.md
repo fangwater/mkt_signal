@@ -31,6 +31,15 @@ yida-trader `5a8d9011…`（发布 `TotalOpenPrice` 开仓成本）、persist_ma
 时改调 `GetDataState { exchange }` 取更早交易日继续查，只有其他错误码才告警。lc2701 随即按 20261123 14:59–15:00 估值
 （90500／90520），持仓合约估值 11/11。两次均仅重启 Viz，创元 trader PID 不变。
 
+2026-11-30 19:29 交易端退出（状态码 1，未自动重启）：已恢复后的实时账户回报 `LoginCount != 1`，触发专用账户检查
+`trading_blocked`，随后登录／恢复超时按“已锁定原生不一致”退出。当天此前柜台每 3 小时 `server_restarted`，冷启动均正常。
+原始账户事件未入日志，无法区分其他使用者登录还是仿真重置。2026-12-16 10:33 通过环境脚本 `stop trader` / `start trader`
+人工恢复一次：登录、完整恢复正常，柜台交易日 `20261215`，0 条委托，30 条持仓（共 814 手），与 11-27 快照完全不同（仿真再次重置）；
+L1 已连接，Viz 正常。Manager 组已在 11-25 退役（`retire:unbind-sh-dev-20261125-retire-yida-paper01-rb`，策略为空）。
+目标准入仍被拒（`exec target admission requires recovered account and ready MD`）：仿真 L1 实时回放的是交易日 `20261130`
+夜盘，与柜台交易日 `20261215` 不一致，`execution_quote` 按设计丢弃这些行情，执行端不会激活行情代次。这是仿真侧数据问题，
+在柜台与行情交易日一致之前，该账户只能观察，不能执行目标。
+
 服务由 Ubuntu 用户的 systemd 管理，已开启 user linger，退出 SSH 后继续运行。交易端只在冷启动状态码 75（柜台重启、登录／恢复超时）时由 drop-in `10-cold-restart.conf` 在 60 秒后重启，与创元 CTP 相同；登录／认证错误等其他退出不自动重启，避免重复提交。persist_manager 与 Viz 失败时自动重启。所有启停都通过环境内脚本，不直接操作监管器。
 
 当前执行范围为 `SHFE:rb2701`，单笔和绝对目标上限均为 1 手。Manager 组
