@@ -1351,7 +1351,10 @@ pub async fn run() -> Result<()> {
     let publisher = config
         .publication
         .clone()
-        .map(|settings| publication::Publisher::start(settings, &args.data_directory))
+        .map(|settings| {
+            let products: Vec<&str> = UNIVERSE.iter().map(|p| p.code).collect();
+            publication::Publisher::start(settings, &products, &args.data_directory)
+        })
         .transpose()?;
     let shared: Shared = Arc::new(RwLock::new(json!({"name": NAME, "ready": false})));
     let notify = Arc::new(tokio::sync::Notify::new());

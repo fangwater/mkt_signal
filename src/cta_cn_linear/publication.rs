@@ -1,6 +1,8 @@
 //! Publishes each daily decision to a native Manager account, as
-//! cn-futures-01 does: a Manager login binds the strategy group and its
-//! member and mints the group's publish token; the token then carries every
+//! cn-futures-01 does: one strategy member per product (`<group>-<product>`)
+//! in one strategy group, so each product keeps its own strategy NAV. A
+//! Manager login binds the group and members and mints the group's publish
+//! token; the token then carries every
 //! target batch. A decision is retried until Manager acknowledges it, and the
 //! acknowledged decision survives restarts.
 use anyhow::{bail, ensure, Context, Result};
@@ -25,9 +27,8 @@ pub struct Settings {
     /// Manager API base, e.g. `http://127.0.0.1:18211/api`.
     pub manager_url: String,
     pub source_id: String,
+    /// Members are `<strategy_group>-<product>`, one per product.
     pub strategy_group: String,
-    /// The group's one member; carries the whole decision.
-    pub member: String,
     /// Environment variable (or private token file name) of the group's publish token.
     pub token_env: String,
     /// `KEY=value` file with CN_FUTURES_ADMIN_USERNAME / CN_FUTURES_ADMIN_PASSWORD.
@@ -47,13 +48,8 @@ impl Settings {
                     .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
         };
         ensure!(
-            id(&self.source_id) && id(&self.strategy_group) && id(&self.member),
-            "publication source, group and member must be plain identifiers"
-        );
-        ensure!(
-            self.member
-                .starts_with(&format!("{}-", self.strategy_group)),
-            "publication.member must be named after its strategy group"
+            id(&self.source_id) && id(&self.strategy_group),
+            "publication source and group must be plain identifiers"
         );
         ensure!(
             !self.token_env.is_empty()
@@ -128,9 +124,10 @@ impl Drop for Publisher {
 }
 
 impl Publisher {
-    pub fn start(settings: Settings, data: &Path) -> Result<Self> {
+    /// `products` is the fixed product universe; each is one member.
+    pub fn start(settings: Settings, products: &[&str], data: &Path) -> Result<Self> {
         settings.validate()?;
-        let client = Client::new(settings, data)?;
+        let client = Client::new(settings, products, data)?;
         let status = Arc::new(Mutex::new(json!({"state": "pending"})));
         let (tx, rx) = watch::channel(None);
         let task = tokio::spawn(client.run(rx, status.clone()));
@@ -149,6 +146,8 @@ impl Publisher {
 struct Client {
     http: reqwest::Client,
     settings: Settings,
+    /// Product code (upper case) -> member strategy name.
+    members: BTreeMap<String, String>,
     base: String,
     outbox_path: PathBuf,
     tokens: PathBuf,
@@ -165,7 +164,16 @@ struct Watermark {
 }
 
 impl Client {
-    fn new(settings: Settings, data: &Path) -> Result<Self> {
+    fn new(settings: Settings, products: &[&str], data: &Path) -> Result<Self> {
+        let members = products
+            .iter()
+            .map(|p| {
+                (
+                    p.to_ascii_uppercase(),
+                    format!("{}-{}", settings.strategy_group, p.to_ascii_lowercase()),
+                )
+            })
+            .collect();
         let outbox_path = data.join("manager_publication.json");
         let outbox = match std::fs::read(&outbox_path) {
             Ok(bytes) => {
@@ -192,6 +200,7 @@ impl Client {
                 .timeout(Duration::from_secs(15))
                 .build()?,
             base: settings.manager_url.trim_end_matches('/').to_owned(),
+            members,
             settings,
             outbox_path,
             tokens: data.join("tokens"),
@@ -237,24 +246,59 @@ impl Client {
         }
     }
 
+    fn member_names(&self) -> BTreeSet<String> {
+        self.members.values().cloned().collect()
+    }
+
+    /// Each product member's contracts; a product without a target trades zero.
+    fn split(
+        &self,
+        targets: &BTreeMap<String, i64>,
+    ) -> Result<BTreeMap<String, BTreeMap<String, i64>>> {
+        let mut strategies: BTreeMap<String, BTreeMap<String, i64>> = self
+            .members
+            .values()
+            .map(|name| (name.clone(), BTreeMap::new()))
+            .collect();
+        for (market, &lots) in targets {
+            let symbol = market.split_once(':').map_or(market.as_str(), |(_, s)| s);
+            let product: String = symbol
+                .chars()
+                .take_while(char::is_ascii_alphabetic)
+                .collect::<String>()
+                .to_ascii_uppercase();
+            let member = self
+                .members
+                .get(&product)
+                .with_context(|| format!("{market} belongs to no configured product"))?;
+            strategies
+                .get_mut(member)
+                .context("member roster")?
+                .insert(market.clone(), lots);
+        }
+        Ok(strategies)
+    }
+
     async fn deliver(&mut self, decision: &Decision, signature: &str) -> Result<String> {
         let settings = self.settings.clone();
-        if self.token().is_none()
-            || !self
-                .watermark()
-                .await
-                .is_ok_and(|w| w.members.contains(&settings.member))
-        {
-            self.bind().await?;
+        let members = self.member_names();
+        let strategies = self.split(&decision.targets)?;
+        let bound = match self.token() {
+            Some(_) => self.watermark().await.ok(),
+            None => None,
+        };
+        if bound.as_ref().is_none_or(|w| w.members != members) {
+            // A missing or rejected token, or an incomplete roster.
+            self.bind(bound.is_none()).await?;
         }
         let watermark = self.watermark().await?;
         ensure!(
             watermark.source_id == settings.source_id
                 && watermark.strategy_group == settings.strategy_group
-                && watermark.members == BTreeSet::from([settings.member.clone()]),
-            "Manager group {} must hold exactly {}",
+                && watermark.members == members,
+            "Manager group {} must hold exactly {:?}",
             settings.strategy_group,
-            settings.member
+            members
         );
         let now_us = chrono::Utc::now().timestamp_micros();
         let decided_us = (decision.decided_ms * 1000).min(now_us);
@@ -268,8 +312,8 @@ impl Client {
             "expected_revision": watermark.revision,
             "decision_us": now_us,
             "trading_day": next_trading_day(decision.signal_day),
-            "signal_times": {&settings.member: decided_us},
-            "strategies": {&settings.member: decision.targets},
+            "signal_times": members.iter().map(|m| (m.clone(), decided_us)).collect::<BTreeMap<_, _>>(),
+            "strategies": strategies,
         });
         let token = self.token().context("missing publish token")?;
         let response = self
@@ -339,24 +383,27 @@ impl Client {
             })
     }
 
-    /// Creates the strategy, binds the group and member (initializing a new
-    /// ledger if needed) and mints a token when none is stored.
-    async fn bind(&mut self) -> Result<()> {
+    /// Creates the member strategies, binds the group and its members
+    /// (initializing a new ledger if needed) and mints a token when none is
+    /// stored or the stored one was rejected.
+    async fn bind(&mut self, mint: bool) -> Result<()> {
         let s = self.settings.clone();
+        let members = self.member_names();
         let note = format!("automatic binding by {}", s.strategy_group);
         let catalog = self
             .call(Method::GET, "/catalog/position-strategies", None)
             .await?;
-        let known = catalog
+        let known: BTreeSet<String> = catalog
             .as_array()
             .context("decode position strategies")?
             .iter()
-            .any(|row| row["strategy_name"] == json!(s.member));
-        if !known {
+            .filter_map(|row| row["strategy_name"].as_str().map(str::to_owned))
+            .collect();
+        for name in members.difference(&known) {
             self.call(
                 Method::POST,
                 "/catalog/position-strategies",
-                Some(json!({"strategy_name": s.member, "targets": {}})),
+                Some(json!({"strategy_name": name, "targets": {}})),
             )
             .await?;
         }
@@ -364,10 +411,15 @@ impl Client {
         match self.call(Method::GET, &netting_path, None).await {
             Ok(netting) => {
                 let portfolio = &netting["portfolio"];
-                let bound = portfolio["strategy_groups"][&s.strategy_group]["members"]
+                let bound: BTreeSet<String> = portfolio["strategy_groups"][&s.strategy_group]
+                    ["members"]
                     .as_array()
-                    .is_some_and(|m| m.iter().any(|v| v == &json!(s.member)));
-                if !bound {
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|v| v.as_str().map(str::to_owned))
+                    .collect();
+                let missing: Vec<_> = members.difference(&bound).cloned().collect();
+                if !missing.is_empty() {
                     let revision = portfolio["revision"].as_i64().context("netting revision")?;
                     self.call(
                         Method::POST,
@@ -376,7 +428,7 @@ impl Client {
                             "event_id": format!("auto-bind-{}-r{revision}", s.strategy_group),
                             "expected_revision": revision,
                             "strategy_group": s.strategy_group,
-                            "members": [s.member],
+                            "members": missing,
                             "contracts": {},
                             "note": note,
                         })),
@@ -389,7 +441,7 @@ impl Client {
                     Method::POST,
                     &netting_path,
                     Some(json!({
-                        "strategy_groups": {&s.strategy_group: [s.member]},
+                        "strategy_groups": {&s.strategy_group: members},
                         "contracts": {}, "positions": {}, "note": note,
                     })),
                 )
@@ -397,7 +449,7 @@ impl Client {
             }
             Err(e) => return Err(e),
         }
-        if self.token().is_none() {
+        if mint {
             let minted = self
                 .call(
                     Method::POST,
@@ -550,17 +602,40 @@ mod tests {
             manager_url: "http://127.0.0.1:18211/api".into(),
             source_id: "cn-futures-paper01".into(),
             strategy_group: "cn-futures-linear-01".into(),
-            member: "cn-futures-linear-01-summary".into(),
             token_env: "CN_CTA_LINEAR_01_PUBLISH_TOKEN".into(),
             manager_login: "/tmp/login".into(),
         };
         settings.validate().unwrap();
         assert!(Settings {
-            member: "other".into(),
-            ..settings
+            token_env: "lower".into(),
+            ..settings.clone()
         }
         .validate()
         .is_err());
+        let client = Client::new(settings, &["J", "JM", "SF"], Path::new("/nonexistent")).unwrap();
+        let split = client
+            .split(&BTreeMap::from([
+                ("DCE:j2701".to_owned(), 10),
+                ("DCE:jm2705".to_owned(), -3),
+            ]))
+            .unwrap();
+        assert_eq!(
+            split,
+            BTreeMap::from([
+                (
+                    "cn-futures-linear-01-j".to_owned(),
+                    BTreeMap::from([("DCE:j2701".to_owned(), 10)])
+                ),
+                (
+                    "cn-futures-linear-01-jm".to_owned(),
+                    BTreeMap::from([("DCE:jm2705".to_owned(), -3)])
+                ),
+                ("cn-futures-linear-01-sf".to_owned(), BTreeMap::new()),
+            ])
+        );
+        assert!(client
+            .split(&BTreeMap::from([("SHFE:cu2701".to_owned(), 1)]))
+            .is_err());
         let record = json!({"signal_day": 20261215, "targets": {"DCE:j2701": 10}});
         assert_eq!(Decision::from_record(1, &record).unwrap(), a);
     }

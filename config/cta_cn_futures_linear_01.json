@@ -17,7 +17,6 @@
     "manager_url": "http://127.0.0.1:18211/api",
     "source_id": "cn-futures-paper01",
     "strategy_group": "cn-futures-linear-01",
-    "member": "cn-futures-linear-01-summary",
     "token_env": "CN_CTA_LINEAR_01_PUBLISH_TOKEN",
     "manager_login": "/home/fanghaizhou/.config/cn-futures-cta-manager/admin-login.env"
   }
