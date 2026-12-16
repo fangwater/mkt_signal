@@ -191,7 +191,21 @@ fn spec_of(cfg: &Config) -> FrequencySpec {
             .collect(),
     }
 }
-fn day_spec(day: Option<DayConfig>) -> FrequencySpec {
+/// The day frequency in request form: the momentum vote (if any) as a rule
+/// with sign 1 and NQ off, then the new-library rules.
+fn day_spec(day: Option<&DayConfig>) -> FrequencySpec {
+    let momentum = day.and_then(|d| d.factor).map(|factor| RuleSpec {
+        factor: json!(factor).as_str().expect("day factor name").to_owned(),
+        sign: 1,
+        nq: "关闭".into(),
+        id: None,
+    });
+    let rules = day.into_iter().flat_map(|d| &d.rules).map(|rule| RuleSpec {
+        factor: rule.factor.clone(),
+        sign: rule.sign,
+        nq: rule.nq.clone(),
+        id: rule.id.clone(),
+    });
     FrequencySpec {
         enabled: day.is_some_and(|d| d.enabled),
         lots_per_rule: None,
@@ -199,18 +213,7 @@ fn day_spec(day: Option<DayConfig>) -> FrequencySpec {
         entry: None,
         exits: None,
         combination: None,
-        rules: day
-            .into_iter()
-            .map(|d| RuleSpec {
-                factor: json!(d.factor)
-                    .as_str()
-                    .expect("day factor name")
-                    .to_owned(),
-                sign: 1,
-                nq: "关闭".into(),
-                id: None,
-            })
-            .collect(),
+        rules: momentum.into_iter().chain(rules).collect(),
     }
 }
 
@@ -223,29 +226,45 @@ fn parse_day(spec: &FrequencySpec, symbol: &str) -> Result<DayConfig> {
             && spec.combination.is_none(),
         "day uses the product's v3 thresholds and lots"
     );
-    let [rule] = spec.rules.as_slice() else {
-        anyhow::bail!("day requires exactly one rule")
-    };
+    let mut factor = None;
+    let mut rules = Vec::new();
+    for rule in &spec.rules {
+        if let Ok(momentum) = serde_json::from_value::<super::momentum::Factor>(json!(rule.factor))
+        {
+            ensure!(factor.is_none(), "day takes at most one momentum factor");
+            ensure!(
+                rule.sign == 1 && matches!(rule.nq.as_str(), "关" | "关闭") && rule.id.is_none(),
+                "the momentum day factor requires sign=1, NQ off and no id"
+            );
+            ensure!(momentum.supports(symbol), "invalid day factor for {symbol}");
+            factor = Some(momentum);
+        } else {
+            rules.push(Rule {
+                symbol: symbol.to_owned(),
+                factor: rule.factor.clone(),
+                id: rule.id.clone(),
+                sign: rule.sign,
+                nq: rule.nq.clone(),
+            });
+        }
+    }
     ensure!(
-        rule.sign == 1 && matches!(rule.nq.as_str(), "关" | "关闭") && rule.id.is_none(),
-        "day requires sign=1, NQ off and no id"
+        factor.is_some() || !rules.is_empty(),
+        "day requires its momentum factor or new-library rules"
     );
-    let day = DayConfig {
+    super::day_rules::validate(symbol, &rules)?;
+    Ok(DayConfig {
         enabled: spec.enabled,
-        factor: serde_json::from_value(json!(rule.factor))?,
-    };
-    ensure!(
-        day.factor.supports(symbol),
-        "invalid day factor for {symbol}"
-    );
-    Ok(day)
+        factor,
+        rules,
+    })
 }
 
 /// The stored configuration of one product, in request form.
 pub(super) fn product_spec(cfg: &Config, active: bool) -> ProductSpec {
     let mut frequencies = BTreeMap::new();
     if cfg.day.is_some() {
-        frequencies.insert("day".to_owned(), Some(day_spec(cfg.day)));
+        frequencies.insert("day".to_owned(), Some(day_spec(cfg.day.as_ref())));
     }
     if cfg.enabled || !cfg.rules.is_empty() {
         frequencies.insert("1h".to_owned(), Some(spec_of(cfg)));
@@ -484,7 +503,7 @@ impl Group {
                 (*name, spec_of(&cfg.for_interval(interval)))
             })
             .collect();
-        frequencies.insert("day", day_spec(cfg.day));
+        frequencies.insert("day", day_spec(cfg.day.as_ref()));
         Some(json!({
             "name": cfg.name, "exchange": cfg.exchange, "symbol": cfg.symbol,
             "enabled": cfg.active(), "strategy_group": cfg.strategy_group().ok(),

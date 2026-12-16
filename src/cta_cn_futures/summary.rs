@@ -45,6 +45,10 @@ pub fn mean(engine: &Engine, extras: &Extras) -> Option<f64> {
         sum += momentum;
         count += 1;
     }
+    for position in extras.day.rule_positions() {
+        sum += f64::from(position);
+        count += 1;
+    }
     (count > 0).then(|| sum / count as f64)
 }
 

@@ -138,13 +138,16 @@ impl PublicationConfig {
     }
 }
 
+/// Hourly history a product added at runtime loads.
+const NEW_PRODUCT_HISTORY_DAYS: i64 = 240;
+
 fn one_lot() -> i32 {
     1
 }
 fn enabled_by_default() -> bool {
     true
 }
-#[derive(Clone, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct Rule {
     pub symbol: String,
@@ -158,6 +161,11 @@ pub struct Rule {
 impl Rule {
     pub fn key(&self) -> &str {
         self.id.as_deref().unwrap_or(&self.factor)
+    }
+
+    /// The new-library factor of an intraday rule; `None` for cn_features.
+    pub fn new_factor(&self) -> Option<super::newlib::Factor> {
+        super::newlib::Factor::intraday(&self.factor)
     }
 
     pub fn formula_name(&self) -> String {
@@ -178,9 +186,11 @@ impl Rule {
     }
 }
 impl Config {
+    /// The cn_features formulas of the rules (new-library rules excluded).
     pub fn factor_names(&self) -> Vec<String> {
         self.rules
             .iter()
+            .filter(|rule| rule.new_factor().is_none())
             .map(Rule::formula_name)
             .collect::<BTreeSet<_>>()
             .into_iter()
@@ -188,7 +198,7 @@ impl Config {
     }
 
     pub fn trades_day(&self) -> bool {
-        self.active && self.day.is_some_and(|day| day.enabled)
+        self.active && self.day.as_ref().is_some_and(|day| day.enabled)
     }
 
     pub fn strategy_group(&self) -> Result<String> {
@@ -274,6 +284,8 @@ impl Config {
         cfg.additional_products.clear();
         cfg.publication = None;
         cfg.data_directory = self.data_directory.join("products").join(symbol);
+        // Long hourly windows (240 bars of the new library) warm up in time.
+        cfg.history_days = cfg.history_days.max(NEW_PRODUCT_HISTORY_DAYS);
         cfg.attach_to(self);
         cfg.set_active(false);
         cfg.validate()?;
@@ -408,12 +420,17 @@ impl Config {
     pub fn validate(&self) -> Result<()> {
         let cfg = self;
         cfg.strategy_group()?;
-        if let Some(day) = cfg.day {
+        if let Some(day) = &cfg.day {
             ensure!(
-                cfg.interval == "1h" && day.factor.supports(&cfg.symbol),
+                cfg.interval == "1h" && day.factor.is_none_or(|f| f.supports(&cfg.symbol)),
                 "invalid day factor for {}",
                 cfg.symbol
             );
+            ensure!(
+                day.factor.is_some() || !day.rules.is_empty(),
+                "day needs its momentum factor or rules"
+            );
+            super::day_rules::validate(&cfg.symbol, &day.rules)?;
             ensure!(
                 !day.enabled || cfg.summarizes(),
                 "day requires v3 aggregation"
@@ -505,6 +522,20 @@ impl Config {
             );
             rule.gates()
                 .with_context(|| format!("rule {} has invalid NQ {:?}", rule.key(), rule.nq))?;
+            if let Some(factor) = rule.new_factor() {
+                ensure!(
+                    cfg.interval == "1h" && cfg.position_algorithm == PositionAlgorithm::V2,
+                    "new-library factor {} needs the 1h frequency with v2",
+                    rule.factor
+                );
+                ensure!(
+                    cfg.history_days >= factor.hourly_history_days(),
+                    "new-library factor {} needs history_days >= {} (the product has {})",
+                    rule.factor,
+                    factor.hourly_history_days(),
+                    cfg.history_days
+                );
+            }
         }
         let names = cfg.factor_names();
         if !names.is_empty() {

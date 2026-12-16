@@ -2,12 +2,14 @@
 mod api;
 mod binding;
 mod config;
+mod day_rules;
 mod engine;
 mod extras;
 mod hfq;
 mod history;
 mod live;
 mod momentum;
+mod newlib;
 mod panel;
 mod publication;
 mod recovery;
@@ -273,7 +275,7 @@ async fn preflight(cfg: &Config, main: &history::Dominant, ledger: Ledger) -> Re
         frequencies["day"] = momentum::preflight(cfg, main)?;
     }
     Ok(
-        json!({"exchange":cfg.exchange,"symbol":cfg.symbol,"contract":main.contract,"multiplier":multiple,"source_minute_rows":archive.rows.len(),"hours":engine.hours,"ready_rules":engine.latest.iter().filter(|r|r.ready).count(),"total_rules":cfg.rules.len(),"last_end_ms":engine.last_end_ms,"hfq_basis_trading_day":archive.basis_day,"hfq_generation":archive.generation,"session_snapshot":context.snapshot_as_of,"source":"grpc_hfq","positions_preserved":true,"frequencies":frequencies}),
+        json!({"exchange":cfg.exchange,"symbol":cfg.symbol,"contract":main.contract,"multiplier":multiple,"source_minute_rows":archive.rows.len(),"hours":engine.hours,"ready_rules":engine.latest.iter().filter(|r|r.ready).count(),"total_rules":cfg.rules.len(),"rules":engine.latest,"last_end_ms":engine.last_end_ms,"hfq_basis_trading_day":archive.basis_day,"hfq_generation":archive.generation,"session_snapshot":context.snapshot_as_of,"source":"grpc_hfq","positions_preserved":true,"frequencies":frequencies}),
     )
 }
 struct ClosedHour {

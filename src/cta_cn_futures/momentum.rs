@@ -21,11 +21,16 @@ const VOLUME_WINDOW: usize = 20;
 const LISTING_MASK: usize = 120;
 const RUBBER: [&str; 3] = ["RU", "NR", "BR"];
 
-#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct DayConfig {
     pub enabled: bool,
-    pub factor: Factor,
+    /// The fractional momentum vote; absent when the day has only rules.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub factor: Option<Factor>,
+    /// New-library rules on the daily HFQ bar, one vote each.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rules: Vec<super::config::Rule>,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -267,6 +272,14 @@ pub struct Cutoff {
     exact: bool,
 }
 impl Cutoff {
+    /// The newest closed day a signal may come from.
+    pub fn through(&self) -> u32 {
+        self.through
+    }
+    /// Whether that day must already be on file.
+    pub fn exact(&self) -> bool {
+        self.exact
+    }
     pub fn for_market(main: &Dominant) -> Self {
         let local = chrono::Utc::now() + chrono::Duration::hours(8);
         let date = local
@@ -390,15 +403,22 @@ fn load(
 }
 
 pub fn preflight(cfg: &Config, main: &Dominant) -> Result<Value> {
-    let factor = cfg.day.context("missing day configuration")?.factor;
-    let (_, vote) = load(&cfg.symbol, factor, Cutoff::for_market(main), None)?
-        .context("missing day history")?;
-    ensure!(
-        vote.position.is_some(),
-        "{} day vote unready: {vote:?}",
-        cfg.symbol
-    );
-    Ok(json!({"enabled":true,"factor":factor,"factor_ready":true,"vote":vote}))
+    let day = cfg.day.as_ref().context("missing day configuration")?;
+    let cutoff = Cutoff::for_market(main);
+    let mut view = json!({"enabled":true,"factor":day.factor,"factor_ready":true});
+    if let Some(factor) = day.factor {
+        let (_, vote) = load(&cfg.symbol, factor, cutoff, None)?.context("missing day history")?;
+        ensure!(
+            vote.position.is_some(),
+            "{} day vote unready: {vote:?}",
+            cfg.symbol
+        );
+        view["vote"] = json!(vote);
+    }
+    if !day.rules.is_empty() {
+        view["rules"] = super::day_rules::preflight(&cfg.symbol, &day.rules, cutoff)?;
+    }
+    Ok(view)
 }
 
 type Job = tokio::task::JoinHandle<Result<Option<(Stamp, Vote)>>>;
@@ -413,20 +433,47 @@ pub struct Daily {
     error: Option<String>,
     pub pending: bool,
     trading_day: u32,
+    /// What the configuration asks for: the momentum vote, the rules.
+    wants: (bool, bool),
+    rules: super::day_rules::RuleDaily,
 }
 
 impl Daily {
     pub fn reset(&mut self) {
+        self.reset_vote();
+        self.rules.reset();
+        self.pending = false;
+        self.trading_day = 0;
+        self.wants = (false, false);
+    }
+    fn reset_vote(&mut self) {
         if let Some(job) = self.job.take() {
             job.abort();
         }
-        *self = Self::default();
+        self.key = None;
+        self.next = None;
+        self.stamp = None;
+        self.vote = None;
+        self.error = None;
     }
 
+    /// Every configured part has a decision from an earlier day.
     pub fn applicable(&self) -> bool {
-        self.vote
-            .as_ref()
-            .is_some_and(|v| v.signal_day < self.trading_day)
+        let (vote, rules) = self.wants;
+        (vote || rules)
+            && (!vote
+                || self
+                    .vote
+                    .as_ref()
+                    .is_some_and(|v| v.signal_day < self.trading_day))
+            && (!rules || self.rules.positions(self.trading_day).is_some())
+    }
+    /// The rules' positions in force today (empty without rules).
+    pub fn rule_positions(&self) -> Vec<i8> {
+        if !self.wants.1 {
+            return Vec::new();
+        }
+        self.rules.positions(self.trading_day).unwrap_or_default()
     }
     pub fn position(&self) -> Option<f64> {
         self.vote
@@ -435,27 +482,40 @@ impl Daily {
             .position
     }
     pub fn view(&self, cfg: &Config, live: bool) -> Value {
-        json!({"enabled":cfg.day.is_some_and(|d| d.enabled),"trading":cfg.trades_day(),
-            "factor":cfg.day.map(|d| d.factor), "factor_ready":self.vote.as_ref().is_some_and(|v| v.position.is_some()),
-            "live_ready":live && self.position().is_some(),"vote":self.vote,"error":self.error})
+        let day = cfg.day.as_ref();
+        json!({"enabled":day.is_some_and(|d| d.enabled),"trading":cfg.trades_day(),
+            "factor":day.and_then(|d| d.factor), "factor_ready":self.vote.as_ref().is_some_and(|v| v.position.is_some()),
+            "live_ready":live && self.applicable(),"vote":self.vote,"error":self.error,
+            "rules":day.map(|d| &d.rules),"rule_state":self.rules.view(),
+            "rule_positions":self.rules.positions(self.trading_day)})
     }
 
     // All directory scans, metadata checks and Parquet reads stay off Tokio's
     // two worker threads. Retry failed reads without reusing a prior day's vote.
     pub async fn poll(&mut self, cfg: &Config, main: &Dominant) {
-        let Some(day) = cfg.day.filter(|_| cfg.trades_day()) else {
+        let Some(day) = cfg.day.as_ref().filter(|_| cfg.trades_day()) else {
             self.reset();
             return;
         };
         let cutoff = Cutoff::for_market(main);
-        let key = (day.factor, cutoff);
-        if self.key != Some(key) {
-            self.reset();
-            self.key = Some(key);
-        }
+        self.wants = (day.factor.is_some(), !day.rules.is_empty());
         if self.trading_day != main.trading_day {
             self.trading_day = main.trading_day;
             self.pending = true;
+        }
+        if day.rules.is_empty() {
+            self.rules.reset();
+        } else if self.rules.poll(&cfg.symbol, &day.rules, cutoff).await {
+            self.pending = true;
+        }
+        let Some(factor) = day.factor else {
+            self.reset_vote();
+            return;
+        };
+        let key = (factor, cutoff);
+        if self.key != Some(key) {
+            self.reset_vote();
+            self.key = Some(key);
         }
         let now = tokio::time::Instant::now();
         if let Some(task) = self.job.take_if(|t| t.is_finished()) {
@@ -480,7 +540,7 @@ impl Daily {
             let symbol = cfg.symbol.clone();
             let stamp = self.stamp.clone();
             self.job = Some(tokio::task::spawn_blocking(move || {
-                load(&symbol, day.factor, cutoff, stamp.as_deref())
+                load(&symbol, factor, cutoff, stamp.as_deref())
             }));
         }
     }
@@ -635,5 +695,53 @@ mod tests {
         assert_eq!(summary::mean(&engine, &extras), Some(0.3));
         extras.day.reset();
         assert_eq!(summary::mean(&engine, &extras), Some(0.));
+    }
+
+    #[test]
+    fn each_new_library_day_rule_is_one_vote_from_the_next_trading_day() {
+        let mut cfg: Config = serde_json::from_str(include_str!(
+            "../../tests/fixtures/cta_cn_futures_legacy.json"
+        ))
+        .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        cfg.data_directory = dir.path().into();
+        cfg.rules.truncate(1);
+        let engine = Engine::new(&cfg, Ledger::default()).unwrap();
+        let mut extras = Extras::new(&cfg).unwrap();
+        extras.day.wants = (true, true);
+        extras.day.vote = Some(Vote {
+            signal_day: 20261211,
+            raw: None,
+            z: None,
+            signals: vec![],
+            position: Some(0.6),
+        });
+        let state = |position| super::super::day_rules::RuleState {
+            factor: "px_oc_signcorr15".into(),
+            id: None,
+            raw: None,
+            z: None,
+            quantile: None,
+            ready: true,
+            long_gate: true,
+            short_gate: true,
+            position,
+        };
+        extras
+            .day
+            .rules
+            .set_outcome(super::super::day_rules::Outcome {
+                signal_day: 20261214,
+                bars: 1,
+                rules: vec![state(-1), state(-1)],
+            });
+        extras.day.trading_day = 20261214;
+        // The rules decided on 20261214 wait for the next trading day.
+        assert!(!extras.day.applicable());
+        assert_eq!(summary::mean(&engine, &extras), Some(0.3));
+        extras.day.trading_day = 20261215;
+        assert!(extras.day.applicable());
+        // The hourly factor (0), the momentum vote (0.6) and two rules (-1, -1).
+        assert!((summary::mean(&engine, &extras).unwrap() - (0.6 - 2.) / 4.).abs() < 1e-12);
     }
 }

@@ -1,4 +1,5 @@
 use super::config::{Config, Rule};
+use super::newlib;
 use crate::cta_factor_calc::{
     config::{Interval, Parameters},
     engine::{Field, Nq, Transform},
@@ -26,6 +27,76 @@ pub(super) fn parameters(interval: Interval, nq: bool) -> Parameters {
         params.normalize_min_periods = 60;
     }
     params
+}
+
+impl Bar {
+    /// An HFQ bar assembled from stored bar columns (parity checks).
+    #[cfg(test)]
+    pub(super) fn from_columns(
+        start_ms: i64,
+        trading_day: u32,
+        trade: [f64; FUTURES_TRADE_FIELD_COUNT],
+        book: Book5,
+        mid: f64,
+        twap: f64,
+    ) -> Self {
+        Self {
+            start_ms,
+            end_ms: start_ms + 3_600_000,
+            trading_day,
+            minutes: 60,
+            trade,
+            book,
+            mid,
+            twap,
+            additive_hfq: true,
+        }
+    }
+}
+
+/// The new-library view of a closed bar.
+fn new_library_input(bar: &Bar) -> newlib::Input {
+    let v = &bar.trade;
+    let levels = |levels: &[cn_market_proto::BookLevel]| {
+        let mut out = [newlib::Level {
+            price: f64::NAN,
+            qty: f64::NAN,
+        }; 5];
+        for (slot, level) in out.iter_mut().zip(levels) {
+            *slot = newlib::Level {
+                price: level.price.unwrap_or(f64::NAN),
+                qty: level.volume_lots.unwrap_or(f64::NAN),
+            };
+        }
+        out
+    };
+    newlib::Input {
+        open: v[0],
+        high: v[1],
+        low: v[2],
+        close: v[3],
+        amount: v[5],
+        avg_amount: v[6],
+        count: v[7],
+        buy_count: v[8],
+        sell_count: v[9],
+        buy_amount: v[10],
+        sell_amount: v[11],
+        large_order: v[14],
+        small_order: v[16],
+        large_buy: v[17],
+        large_sell: v[18],
+        medium_buy: v[19],
+        medium_sell: v[20],
+        small_buy: v[21],
+        small_sell: v[22],
+        vwap: v[23],
+        net_buy_large: v[29],
+        twap: bar.twap,
+        mid: bar.mid,
+        bids: levels(&bar.book.bids),
+        asks: levels(&bar.book.asks),
+    }
 }
 
 pub(super) fn hourly_entry(q: f64, long: f64, short: f64) -> f64 {
@@ -56,6 +127,8 @@ pub struct Bar {
     pub trade: [f64; FUTURES_TRADE_FIELD_COUNT],
     pub book: Book5,
     pub mid: f64,
+    /// Mean of the minutes' TWAP (NaN when none has one), as the HFQ hour bars.
+    pub twap: f64,
     additive_hfq: bool,
 }
 /// Aggregate native minutes. Hourly bars retain the existing CN segment
@@ -254,6 +327,16 @@ impl Bars {
                     .then_some(last.close)
             })
             .context("minute is missing a valid mid_price")?;
+        let twaps: Vec<f64> = rows
+            .iter()
+            .filter_map(|row| row.twap)
+            .filter(|v| v.is_finite())
+            .collect();
+        let twap = if twaps.is_empty() {
+            f64::NAN
+        } else {
+            twaps.iter().sum::<f64>() / twaps.len() as f64
+        };
         Ok(Some(Bar {
             start_ms: first.open_time_ms,
             end_ms: last.open_time_ms + 60_000,
@@ -262,6 +345,7 @@ impl Bars {
             trade: v,
             book,
             mid,
+            twap,
             additive_hfq: self.additive_hfq,
         }))
     }
@@ -321,6 +405,17 @@ struct ObservedRule {
     field: Field,
     gates: Option<(f64, f64)>,
     ready: bool,
+    /// New-library rules: the (long, short) NQ gates on the HFQ close,
+    /// already evaluated; their score was signed before the z-score.
+    close_gates: Option<(bool, bool)>,
+}
+
+/// Where a rule's raw factor comes from.
+#[derive(Clone, Copy)]
+enum Source {
+    /// Index into the cn_features plan's values.
+    Formula(usize),
+    New(newlib::Factor),
 }
 
 #[derive(Clone, Serialize)]
@@ -340,10 +435,17 @@ pub struct Engine {
     cfg: Config,
     signal: CtaPerpConfig,
     plan: Option<FuturesFactorPlan>,
-    formula_indices: Vec<usize>,
+    sources: Vec<Source>,
     formula: FuturesFusionState,
     transforms: Vec<Transform>,
+    /// New-library rules rank their own z-scores (with a tie tolerance).
+    ranks: Vec<newlib::Ranks>,
     nq: Nq,
+    /// New-library bar history and NQ on the HFQ close. Hourly gates use the
+    /// previous bar's close: `close_nq_previous` is that bar's state.
+    series: newlib::Series,
+    close_nq: newlib::CloseNq,
+    close_nq_previous: Option<newlib::NqState>,
     pub ledger: Ledger,
     pub last_decision_day: Option<u32>,
     pub latest: Vec<RuleState>,
@@ -385,17 +487,22 @@ impl Engine {
         );
         let interval = cfg.interval_kind()?;
         let factor_names = cfg.factor_names();
-        let formula_indices = cfg
+        let sources = cfg
             .rules
             .iter()
-            .map(|r| {
-                factor_names
+            .map(|r| match r.new_factor() {
+                Some(factor) => Ok(Source::New(factor)),
+                None => factor_names
                     .binary_search(&r.formula_name())
-                    .map_err(|_| anyhow::anyhow!("formula missing from plan: {}", r.factor))
+                    .map(Source::Formula)
+                    .map_err(|_| anyhow::anyhow!("formula missing from plan: {}", r.factor)),
             })
             .collect::<Result<_>>()?;
         let plan = if factor_names.is_empty() {
-            ensure!(!cfg.enabled, "empty frequency must be disabled");
+            ensure!(
+                !cfg.enabled || !cfg.rules.is_empty(),
+                "empty frequency must be disabled"
+            );
             None
         } else {
             Some(FuturesFactorPlan::from_factor_names(factor_names)?)
@@ -420,14 +527,18 @@ impl Engine {
                 strict_nq: false,
             },
             plan,
-            formula_indices,
+            sources,
             formula: FuturesFusionState::default(),
             transforms: cfg
                 .rules
                 .iter()
                 .map(|_| Transform::new(&parameters(interval, false), interval))
                 .collect(),
+            ranks: vec![newlib::Ranks::default(); cfg.rules.len()],
             nq: Nq::new(&parameters(interval, true)),
+            series: newlib::Series::default(),
+            close_nq: newlib::CloseNq::default(),
+            close_nq_previous: None,
             ledger,
             last_decision_day: None,
             latest: Vec::new(),
@@ -509,17 +620,50 @@ impl Engine {
             None => Vec::new(),
         };
         let nq = self.nq.observe(Some(hour.mid));
+        self.series.push(new_library_input(hour));
+        // An hourly bar's close-NQ gates use the previous bar's close.
+        let close_state = self.close_nq.observe(hour.trade[3]);
+        let gate_state = std::mem::replace(&mut self.close_nq_previous, close_state);
         self.last_end_ms = hour.end_ms;
         self.hours += 1;
         let mut points = Vec::new();
         let mut all_ready = true;
-        for ((rule, transform), &formula_index) in self
+        for (((rule, transform), &source), ranks) in self
             .cfg
             .rules
             .iter()
             .zip(&mut self.transforms)
-            .zip(&self.formula_indices)
+            .zip(&self.sources)
+            .zip(&mut self.ranks)
         {
+            if let Source::New(factor) = source {
+                // Direction first: a short factor's raw value is negated
+                // before its z-score and quantile.
+                let raw = self.series.value(factor);
+                let mut f =
+                    transform.observe_with_forward_fill(raw.map(|v| v * f64::from(rule.sign)));
+                f.raw = raw;
+                f.quantile = ranks.observe(f.value);
+                f.ready = f.value.is_some() && f.quantile.is_some();
+                let close_gates = Some(match rule.gates()? {
+                    None => (true, true),
+                    Some((long, short)) => gate_state
+                        .as_ref()
+                        .map_or((false, false), |state| state.gates(long, short)),
+                });
+                all_ready &= f.ready;
+                points.push(ObservedRule {
+                    rule: rule.clone(),
+                    ready: f.ready,
+                    field: f,
+                    gates: None,
+                    close_gates,
+                });
+                continue;
+            }
+            let Source::Formula(formula_index) = source else {
+                unreachable!()
+            };
             let raw = raw[formula_index];
             let f: Field = if self.cfg.interval == "1h" {
                 transform.observe_with_forward_fill(raw)
@@ -545,6 +689,7 @@ impl Engine {
                 field: f,
                 gates,
                 ready,
+                close_gates: None,
             });
         }
         // v2 holds an invalid factor at its previous position instead of
@@ -815,6 +960,20 @@ impl Engine {
                 flags.insert(point.rule.key().to_owned(), current);
                 continue;
             }
+            if let Some(gates) = point.close_gates {
+                // New library: the score was signed before ranking.
+                let thresholds = newlib::Thresholds {
+                    open_long: self.cfg.entry.factor_long_quantile,
+                    open_short: self.cfg.entry.factor_short_quantile,
+                    close_long: self.cfg.exits.factor_exit_quantile_long,
+                    close_short: self.cfg.exits.factor_exit_quantile_short,
+                };
+                flags.insert(
+                    point.rule.key().to_owned(),
+                    thresholds.next(current, point.field.quantile, gates),
+                );
+                continue;
+            }
             let raw_q = point.field.quantile.context("ready factor missing rank")?;
             let q = if point.rule.sign > 0 {
                 raw_q
@@ -978,6 +1137,7 @@ mod tests {
                         },
                         gates: None,
                         ready: true,
+                        close_gates: None,
                     }
                 })
                 .collect::<Vec<_>>()
@@ -1049,6 +1209,7 @@ mod tests {
                         },
                         gates: gated.then_some((0.5, 0.5)),
                         ready: q.is_some(),
+                        close_gates: None,
                     }
                 })
                 .collect::<Vec<_>>()

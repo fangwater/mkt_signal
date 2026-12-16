@@ -1,0 +1,15 @@
+{
+  "frequencies": {
+    "day": {
+      "enabled": true,
+      "rules": [
+        {
+          "factor": "sr_cb388dfcc7",
+          "sign": -1,
+          "NQ": "0.50/0.50"
+        }
+      ]
+    }
+  },
+  "dry_run": true
+}

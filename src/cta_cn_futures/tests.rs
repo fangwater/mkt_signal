@@ -3223,3 +3223,318 @@ fn day_rules_roundtrip_alongside_intraday_rules_and_reject_nq() {
         .is_err());
     }
 }
+
+/// Dumps every bar's raw / z / quantile / position of the new-library rules,
+/// hourly through the engine and daily through the day replay, from the
+/// research HFQ bar files, for an independent recomputation:
+/// `PARITY_OUT=/tmp/parity cargo test --lib new_library_parity_dump -- --ignored`.
+#[test]
+#[ignore = "reads the research HFQ bar files"]
+fn new_library_parity_dump() {
+    use super::{day_rules, engine::Bar, newlib};
+    use std::io::Write;
+    let out = std::path::PathBuf::from(std::env::var("PARITY_OUT").expect("PARITY_OUT"));
+    std::fs::create_dir_all(&out).unwrap();
+    let root = std::path::Path::new("/mnt/hdd-raid5-72t/liang_torch/cn_futures_data");
+    let files = |dir: std::path::PathBuf| {
+        let mut days: Vec<(u32, std::path::PathBuf)> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| {
+                let path = e.ok()?.path();
+                let day = path.file_stem()?.to_str()?.parse().ok()?;
+                Some((day, path))
+            })
+            .collect();
+        days.sort();
+        days
+    };
+    let rule = |symbol: &str, factor: &str, sign: i8, nq: &str| super::config::Rule {
+        symbol: symbol.into(),
+        factor: factor.into(),
+        id: None,
+        sign,
+        nq: nq.into(),
+    };
+    let index: &[(&str, i8, &str)] = &[
+        ("px_twapret_acf60", -1, "0.50/0.50"),
+        ("px_mid_trend240", -1, "0.20/0.80"),
+        ("px_mid_corr60", -1, "0.50/0.50"),
+        ("fl_lnet_turn5", 1, "关"),
+        ("bk5_slope_acf60", 1, "关"),
+        ("fl_amt_signcorr240", -1, "0.50/0.50"),
+        ("px_twap_acf60", -1, "0.50/0.50"),
+        ("fl_ls_share_stdterm_15_240", 1, "0.50/0.50"),
+        ("x_lrg_b5_pos90", 1, "0.20/0.80"),
+        ("fl_cnt_amt_signcorr15", 1, "0.20/0.80"),
+        ("fl_logavg_acf15", 1, "关"),
+        ("px_vwapret_persist15", -1, "0.20/0.80"),
+        ("fl_ls_tail240", 1, "0.50/0.50"),
+        ("px_upper_mean30", -1, "关"),
+    ];
+    let silicon: &[(&str, i8, &str)] = &[("lv4_pskew_skew5", -1, "0.20/0.80")];
+    let hourly: &[(&str, &str, &[(&str, i8, &str)])] = &[
+        ("ccfx", "IF", index),
+        ("ccfx", "IM", index),
+        ("xgfe", "LC", silicon),
+        ("xgfe", "SI", silicon),
+    ];
+    let base = config();
+    for &(venue, symbol, rules) in hourly {
+        let mut cfg = base.new_product(symbol).unwrap();
+        cfg.enabled = true;
+        cfg.set_active(true);
+        cfg.position_algorithm = crate::cta_perp::config::PositionAlgorithm::V2;
+        cfg.entry.factor_long_quantile = 0.9;
+        cfg.entry.factor_short_quantile = 0.1;
+        cfg.exits.factor_exit_quantile_long = 0.3;
+        cfg.exits.factor_exit_quantile_short = 0.7;
+        cfg.rules = rules
+            .iter()
+            .map(|(factor, sign, nq)| rule(symbol, factor, *sign, nq))
+            .collect();
+        let mut engine = Engine::new(&cfg, Ledger::default()).unwrap();
+        let mut csv = std::fs::File::create(out.join(format!("1h_{symbol}.csv"))).unwrap();
+        writeln!(csv, "day,ts,factor,raw,z,q,position").unwrap();
+        for (day, path) in files(root.join("baseline_data_1h_hfq").join(venue).join(symbol)) {
+            for (ts, bar) in day_rules::read_rows(&path).unwrap() {
+                let level = |l: &newlib::Level| BookLevel {
+                    price: l.price.is_finite().then_some(l.price),
+                    volume_lots: l.qty.is_finite().then_some(l.qty),
+                };
+                let mut trade = [0.; crate::factor_pub::cn_features::FUTURES_TRADE_FIELD_COUNT];
+                for (i, v) in [
+                    (0, bar.open),
+                    (1, bar.high),
+                    (2, bar.low),
+                    (3, bar.close),
+                    (5, bar.amount),
+                    (6, bar.avg_amount),
+                    (7, bar.count),
+                    (8, bar.buy_count),
+                    (9, bar.sell_count),
+                    (10, bar.buy_amount),
+                    (11, bar.sell_amount),
+                    (14, bar.large_order),
+                    (16, bar.small_order),
+                    (17, bar.large_buy),
+                    (18, bar.large_sell),
+                    (19, bar.medium_buy),
+                    (20, bar.medium_sell),
+                    (21, bar.small_buy),
+                    (22, bar.small_sell),
+                    (23, bar.vwap),
+                    (29, bar.net_buy_large),
+                ] {
+                    trade[i] = v;
+                }
+                let book = Book5 {
+                    bids: bar.bids.iter().map(level).collect(),
+                    asks: bar.asks.iter().map(level).collect(),
+                };
+                let hour = Bar::from_columns(ts * 1000, day, trade, book, bar.mid, bar.twap);
+                engine.observe(&hour, "X", 1., true).unwrap();
+                for state in &engine.latest {
+                    let f = |v: Option<f64>| v.map_or(String::new(), |v| format!("{v:.17e}"));
+                    writeln!(
+                        csv,
+                        "{day},{ts},{},{},{},{},{}",
+                        state.factor,
+                        f(state.raw),
+                        f(state.value),
+                        f(state.quantile),
+                        state.flag
+                    )
+                    .unwrap();
+                }
+            }
+        }
+    }
+    let daily: &[(&str, &str, (&str, i8, &str))] = &[
+        ("xgfe", "LC", ("sr_cb388dfcc7", -1, "0.50/0.50")),
+        ("xgfe", "PS", ("sr_cb388dfcc7", -1, "0.50/0.50")),
+        ("xdce", "A", ("px_oc_signcorr15", -1, "关")),
+        ("xsge", "RU", ("bk20_ntl_mean15", 1, "关")),
+    ];
+    for &(venue, symbol, (factor, sign, nq)) in daily {
+        let bars: Vec<(u32, newlib::Input)> =
+            files(root.join("baseline_data_1day_hfq").join(venue).join(symbol))
+                .into_iter()
+                .map(|(day, path)| (day, day_rules::read_rows(&path).unwrap().remove(0).1))
+                .collect();
+        let mut csv = std::fs::File::create(out.join(format!("day_{symbol}.csv"))).unwrap();
+        writeln!(csv, "day,ts,factor,raw,z,q,position").unwrap();
+        day_rules::replay(&bars, &[rule(symbol, factor, sign, nq)], |day, states| {
+            let f = |v: Option<f64>| v.map_or(String::new(), |v| format!("{v:.17e}"));
+            for state in states {
+                writeln!(
+                    csv,
+                    "{day},0,{},{},{},{},{}",
+                    state.factor,
+                    f(state.raw),
+                    f(state.z),
+                    f(state.quantile),
+                    state.position
+                )
+                .unwrap();
+            }
+        })
+        .unwrap();
+    }
+}
+
+#[test]
+fn new_library_rule_files_build_hourly_and_daily_through_the_api() {
+    use super::api::{build, product_spec, FactorsRequest};
+    let base = config();
+    let hourly: &[(&str, &[&str], usize, usize)] = &[
+        (
+            include_str!("../../config/cta_cn_futures_rules/IF.json"),
+            &["IF"],
+            14,
+            14,
+        ),
+        (
+            include_str!("../../config/cta_cn_futures_rules/IH_IC_IM.json"),
+            &["IH", "IC", "IM"],
+            13,
+            13,
+        ),
+        (
+            include_str!("../../config/cta_cn_futures_rules/LC.json"),
+            &["LC"],
+            9,
+            1,
+        ),
+        (
+            include_str!("../../config/cta_cn_futures_rules/PS.json"),
+            &["PS"],
+            1,
+            1,
+        ),
+    ];
+    for &(body, symbols, rules, new_rules) in hourly {
+        let request: FactorsRequest = serde_json::from_str(body).unwrap();
+        for symbol in symbols {
+            let product = base.new_product(symbol).unwrap();
+            let next = build(&product, &request.frequencies, false).unwrap();
+            assert_eq!(next.rules.len(), rules);
+            assert_eq!(
+                next.rules
+                    .iter()
+                    .filter(|r| r.new_factor().is_some())
+                    .count(),
+                new_rules
+            );
+            // Only cn_features formulas go to the plan.
+            assert_eq!(next.factor_names().len(), rules - new_rules);
+            Engine::new(&next, Ledger::default()).unwrap();
+            let spec = product_spec(&next, true);
+            assert_eq!(spec.frequencies["1h"].as_ref().unwrap().rules.len(), rules);
+        }
+    }
+    let daily: &[(&str, &[&str], bool, usize)] = &[
+        (
+            include_str!("../../config/cta_cn_futures_rules/A_B_M_Y_OI_RM_day.json"),
+            &["A", "B", "M", "Y", "OI", "RM"],
+            true,
+            1,
+        ),
+        (
+            include_str!("../../config/cta_cn_futures_rules/RU_NR_BR_day.json"),
+            &["RU", "NR", "BR"],
+            true,
+            1,
+        ),
+        (
+            include_str!("../../config/cta_cn_futures_rules/LC_PS_SI_day.json"),
+            &["LC", "PS", "SI"],
+            false,
+            1,
+        ),
+    ];
+    for &(body, symbols, momentum, rules) in daily {
+        let request: FactorsRequest = serde_json::from_str(body).unwrap();
+        for symbol in symbols {
+            let product = base.new_product(symbol).unwrap();
+            let next = build(&product, &request.frequencies, false).unwrap();
+            let day = next.day.as_ref().unwrap();
+            assert_eq!(day.factor.is_some(), momentum);
+            assert_eq!(day.rules.len(), rules);
+            assert!(day.rules.iter().all(|r| r.symbol == *symbol));
+            let spec = product_spec(&next, true);
+            assert_eq!(spec.frequencies["day"], request.frequencies["day"]);
+        }
+    }
+}
+
+#[test]
+fn new_library_rules_need_the_hourly_v2_frequency() {
+    use super::api::{build, FactorsRequest};
+    let request: FactorsRequest =
+        serde_json::from_str(include_str!("../../config/cta_cn_futures_rules/PS.json")).unwrap();
+    let product = config().new_product("SI").unwrap();
+    let mut spec = request.frequencies["1h"].clone().unwrap();
+    spec.position_algorithm = Some(crate::cta_perp::config::PositionAlgorithm::V1);
+    assert!(build(
+        &product,
+        &BTreeMap::from([("1h".into(), Some(spec.clone()))]),
+        false
+    )
+    .is_err());
+    spec.position_algorithm = Some(crate::cta_perp::config::PositionAlgorithm::V2);
+    assert!(build(
+        &product,
+        &BTreeMap::from([("5min".into(), Some(spec.clone()))]),
+        false
+    )
+    .is_err());
+    assert!(build(
+        &product,
+        &BTreeMap::from([("1h".into(), Some(spec))]),
+        false
+    )
+    .is_ok());
+    // factor_trades_018 is only the cn_features formula.
+    let mut cfg = product.clone();
+    cfg.rules = vec![super::config::Rule {
+        symbol: "SI".into(),
+        factor: "factor_trades_018".into(),
+        id: None,
+        sign: 1,
+        nq: "关".into(),
+    }];
+    assert!(cfg.rules[0].new_factor().is_none());
+    assert_eq!(cfg.factor_names(), ["cn_features_factor_trades_018"]);
+}
+
+#[test]
+fn new_library_hourly_rule_warms_up_and_holds_one_lot_positions() {
+    let mut cfg = config().new_product("SI").unwrap();
+    cfg.enabled = true;
+    cfg.set_active(true);
+    cfg.position_algorithm = crate::cta_perp::config::PositionAlgorithm::V2;
+    cfg.rules = ["px_upper_mean30", "px_mid_corr60"]
+        .into_iter()
+        .map(|factor| super::config::Rule {
+            symbol: "SI".into(),
+            factor: factor.into(),
+            id: None,
+            sign: -1,
+            nq: "0.50/0.50".into(),
+        })
+        .collect();
+    let mut engine = Engine::new(&cfg, Ledger::default()).unwrap();
+    let mut hours = 0;
+    while !engine.ready() {
+        assert!(hours < 200, "never ready");
+        engine.observe(&hour(hours), "si2701", 1., true).unwrap();
+        hours += 1;
+    }
+    // z needs 60 raw values (30 + 59 bars for the mean), ranks 24 z-scores.
+    assert!(hours >= 30 + 59 + 23, "{hours}");
+    for i in hours..hours + 100 {
+        engine.observe(&hour(i), "si2701", 1., true).unwrap();
+        assert!(engine.latest.iter().all(|r| matches!(r.flag, -1..=1)));
+    }
+    assert_eq!(engine.factor_positions().len(), 2);
+}

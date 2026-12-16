@@ -1,0 +1,68 @@
+{
+  "frequencies": {
+    "1h": {
+      "enabled": true,
+      "position_algorithm": "v2",
+      "entry": {
+        "factor_long_quantile": 0.9,
+        "factor_short_quantile": 0.1,
+        "nq_change_enabled": true,
+        "nq_long_quantile": 0.5,
+        "nq_short_quantile": 0.5
+      },
+      "exits": {
+        "factor_exit_quantile_long": 0.3,
+        "factor_exit_quantile_short": 0.7
+      },
+      "rules": [
+        {
+          "factor": "baseline_053",
+          "sign": 1,
+          "NQ": "关"
+        },
+        {
+          "factor": "baseline_090",
+          "sign": 1,
+          "NQ": "关"
+        },
+        {
+          "factor": "baseline_191",
+          "sign": 1,
+          "NQ": "关"
+        },
+        {
+          "factor": "factor_094",
+          "sign": -1,
+          "NQ": "0.50/0.50"
+        },
+        {
+          "factor": "factor_099",
+          "sign": -1,
+          "NQ": "0.20/0.80"
+        },
+        {
+          "factor": "factor_110",
+          "sign": -1,
+          "NQ": "0.20/0.80"
+        },
+        {
+          "factor": "td_ti_015",
+          "sign": -1,
+          "NQ": "关"
+        },
+        {
+          "factor": "td_ti_029",
+          "sign": -1,
+          "NQ": "0.50/0.50"
+        },
+        {
+          "factor": "lv4_pskew_skew5",
+          "sign": -1,
+          "NQ": "0.20/0.80"
+        }
+      ],
+      "lots_per_rule": 2
+    }
+  },
+  "dry_run": true
+}

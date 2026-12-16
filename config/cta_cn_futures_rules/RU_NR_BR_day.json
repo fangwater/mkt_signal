@@ -2,7 +2,18 @@
   "frequencies": {
     "day": {
       "enabled": true,
-      "rules": [{"factor": "robust_mom_10d", "sign": 1, "NQ": "关闭"}]
+      "rules": [
+        {
+          "factor": "robust_mom_10d",
+          "sign": 1,
+          "NQ": "关闭"
+        },
+        {
+          "factor": "bk20_ntl_mean15",
+          "sign": 1,
+          "NQ": "关"
+        }
+      ]
     }
   },
   "dry_run": true
