@@ -46,9 +46,45 @@ pub enum Command {
         price: f64,
     },
     Connections {},
+    /// Read-only: queue the account's commission and margin queries for these
+    /// active futures ("VENUE:symbol"); results appear in `state` instruments.
+    QueryRates {
+        contracts: Vec<String>,
+    },
     State {},
     Reconcile {},
     Shutdown {},
+}
+
+/// Upper bound on one `query_rates` command; CTP serves one rate query per
+/// flow-control slot, so a large batch would stall trading prerequisites.
+#[cfg(any(feature = "ctp-sdk", test))]
+const MAX_RATE_QUERY_CONTRACTS: usize = 64;
+
+/// Validates `query_rates` contracts: 1..=64 distinct native futures.
+#[cfg(any(feature = "ctp-sdk", test))]
+fn rate_query_contracts(contracts: &[String]) -> Result<Vec<(crate::model::Venue, &str)>> {
+    anyhow::ensure!(
+        (1..=MAX_RATE_QUERY_CONTRACTS).contains(&contracts.len()),
+        "query_rates takes 1..={MAX_RATE_QUERY_CONTRACTS} contracts"
+    );
+    let mut parsed = Vec::with_capacity(contracts.len());
+    for market in contracts {
+        let (exchange, symbol) = market
+            .split_once(':')
+            .with_context(|| format!("query_rates contract without venue: {market}"))?;
+        let venue = crate::model::Venue::parse(exchange)?;
+        anyhow::ensure!(
+            persist_common::cn_futures::is_future_symbol(venue, symbol),
+            "query_rates contract is not a native future: {market}"
+        );
+        anyhow::ensure!(
+            !parsed.contains(&(venue, symbol)),
+            "duplicate query_rates contract: {market}"
+        );
+        parsed.push((venue, symbol));
+    }
+    Ok(parsed)
 }
 
 #[cfg(any(feature = "ctp-sdk", feature = "yida-sdk"))]
@@ -1053,6 +1089,16 @@ pub fn run_with_strategy<S: crate::ctp::strategy::Strategy>(
                                 stopping = true;
                                 Ok(json!({"type":"shutdown","venue_orders_cancelled":false}))
                             }
+                            Ok(Command::QueryRates { contracts }) => (|| {
+                                let parsed = rate_query_contracts(&contracts)?;
+                                for &(venue, symbol) in &parsed {
+                                    session.require_active_future(venue, symbol)?;
+                                }
+                                for &(venue, symbol) in &parsed {
+                                    session.request_rates(venue, symbol, now)?;
+                                }
+                                Ok(json!({"type":"rates_requested","contracts":contracts}))
+                            })(),
                             Ok(Command::Reconcile {}) => {
                                 session.restart_queries(Instant::now()).map(|_| {
                                     reconcile_after_account_retry = false;
@@ -1261,6 +1307,28 @@ mod tests {
     fn unknown_and_malformed_commands_fail() {
         assert!(serde_json::from_str::<Command>(r#"{"op":"flatten"}"#).is_err());
         assert!(serde_json::from_str::<Command>(r#"{"op":"state","password":"x"}"#).is_err());
+        assert!(serde_json::from_str::<Command>(r#"{"op":"query_rates"}"#).is_err());
+        assert!(matches!(
+            serde_json::from_str::<Command>(r#"{"op":"query_rates","contracts":["SHFE:hc2705"]}"#),
+            Ok(Command::QueryRates { contracts }) if contracts == ["SHFE:hc2705"]
+        ));
+    }
+    #[test]
+    fn rate_query_contracts_are_bounded_distinct_futures() {
+        let ok = ["SHFE:hc2705", "CZCE:SA701", "DCE:j2701"].map(String::from);
+        let parsed = rate_query_contracts(&ok).unwrap();
+        assert_eq!(parsed.len(), 3);
+        assert_eq!(parsed[1].1, "SA701");
+        assert!(rate_query_contracts(&[]).is_err());
+        for bad in ["hc2705", "XXX:hc2705", "SHFE:hc2705-C-3000", "SHFE:"] {
+            assert!(rate_query_contracts(&[bad.to_owned()]).is_err(), "{bad}");
+        }
+        let dup = ["SHFE:hc2705", "SHFE:hc2705"].map(String::from);
+        assert!(rate_query_contracts(&dup).is_err());
+        let many: Vec<String> = (0..=MAX_RATE_QUERY_CONTRACTS)
+            .map(|i| format!("SHFE:rb{}", 2701 + i))
+            .collect();
+        assert!(rate_query_contracts(&many).is_err());
     }
     #[test]
     fn flow_directory_cannot_be_shared_concurrently() {

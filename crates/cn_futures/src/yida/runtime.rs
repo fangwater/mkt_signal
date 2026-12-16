@@ -468,6 +468,11 @@ pub fn run(config: Config, execute: bool) -> Result<()> {
                                     })?;
                                     Ok(json!({"type":"cancel_submitted_locally","key":key}))
                                 }
+                                Command::QueryRates { .. } => {
+                                    anyhow::bail!(
+                                        "query_rates is available on the CTP runtime only"
+                                    )
+                                }
                                 Command::Connections {} => Ok(
                                     json!({"type":"connections","connections":session.connections.values().collect::<Vec<_>>()}),
                                 ),

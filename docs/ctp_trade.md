@@ -171,9 +171,12 @@ target/release/ctp-md --config /absolute/private/md.toml --connect --duration-se
 
 交易 stdin 接收单行 JSON。`state` 返回完整账户及已加载的报单规则；`reconcile` 重新获取目录与账户对账；`shutdown` 退出而不撤单。仅交易模式在 EOF 时退出；合并行情模式在 EOF 后继续运行，可用 `shutdown` 或 SIGINT/SIGTERM 正常停止。
 
+`query_rates` 为 1–64 个不重复的活跃期货（`交易所:合约`）排队查询本账户手续费和保证金，`--read-only` 下也可用，不下单、不撤单。立即回复 `rates_requested`；查询按 CTP 流控逐个完成，结果出现在之后 `state` 的报单规则中。合约不在当日目录时整条拒绝。环境内 `scripts/ctp_query_rates.py 交易所:合约 …` 经私有 FIFO 向运行中的 trader 发送该命令，从 `logs/trader.log` 读取结果，把 `cn-reference import-account-rates` 可导入的回执写到 `data/rate_queries/`，不需要停机。易达拒绝该命令。
+
 ```json
 {"op":"state"}
 {"op":"reconcile"}
+{"op":"query_rates","contracts":["SHFE:hc2705","CZCE:SA701"]}
 {"op":"shutdown"}
 ```
 
