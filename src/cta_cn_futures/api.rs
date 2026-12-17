@@ -121,6 +121,14 @@ pub(super) struct FactorsRequest {
     #[serde(default)]
     pub dry_run: bool,
 }
+/// Product lots only; every other setting of each product is kept.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct LotsRequest {
+    pub products: BTreeMap<String, i32>,
+    #[serde(default)]
+    pub dry_run: bool,
+}
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct SwitchRequest {
@@ -489,6 +497,8 @@ impl Group {
             "name": stored[&self.primary].name,
             "sector_order": super::sectors::NAMES.iter().chain([&super::sectors::OTHER]).collect::<Vec<_>>(),
             "sectors": stored[&self.primary].sectors,
+            "valuation_lots": {"label": "品种手数", "max_per_lot": 1, "min": 1, "max": 100,
+                "write": "products/lots"},
             "products": products.iter().map(|cfg| {
                 let mut item = json!({
                     "exchange": cfg.exchange, "symbol": cfg.symbol,
@@ -521,7 +531,7 @@ impl Group {
             .as_f64()
             .zip(live["multiplier"].as_f64())
             .map(|(price, multiplier)| f64::from(lots) * price * multiplier);
-        json!({"lots": lots, "contract": contract, "price": live["price"],
+        json!({"lots": lots, "max_lots": lots, "contract": contract, "price": live["price"],
             "price_ms": live["price_ms"], "multiplier": live["multiplier"],
             "max_notional": max_notional})
     }
@@ -986,6 +996,61 @@ async fn factors(
     ))
 }
 
+/// Sets `aggregate.lots` of the listed products in one write. A v3 product
+/// republishes its target at once with the new lots.
+async fn lots(
+    State(group): State<Group>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> ApiResult {
+    let ip = admit(&group, &headers)?;
+    let request: LotsRequest = parse(&body, "POST /api/products/lots")?;
+    let _write = group.writes.lock().await;
+    let stored = group.stored();
+    let mut violations = Vec::new();
+    if request.products.is_empty() {
+        violations.push(violation("", None, "no products listed"));
+    }
+    let mut configs = BTreeMap::new();
+    for (symbol, &lots) in &request.products {
+        let symbol = symbol.to_ascii_uppercase();
+        let Some(cfg) = stored.get(&symbol) else {
+            violations.push(violation(
+                &symbol,
+                None,
+                "product is not configured in this instance",
+            ));
+            continue;
+        };
+        let mut next = cfg.clone();
+        next.aggregate.lots = Some(lots);
+        match next.validate() {
+            Ok(()) => {
+                configs.insert(symbol, next);
+            }
+            Err(error) => violations.push(violation(&symbol, None, format!("{error:#}"))),
+        }
+    }
+    if !violations.is_empty() {
+        return Err(rejected(violations));
+    }
+    if request.dry_run {
+        return Ok(validated());
+    }
+    let roster = group.roster(&stored);
+    Ok(Json(
+        group
+            .commit(
+                Plan {
+                    configs,
+                    roster,
+                    ..Plan::default()
+                },
+                ip,
+            )
+            .await,
+    ))
+}
 async fn switch(
     State(group): State<Group>,
     headers: HeaderMap,
@@ -1091,6 +1156,8 @@ fn endpoints() -> Value {
             "body":{"frequencies":{"1h":hour,"5min":null},"aggregate":{"algorithm":"v3","lots":2,
                 "combination":{"open_long":0.5,"open_short":-0.5,"close_long":-0.2,"close_short":0.2}},
                 "recompute":true,"dry_run":false}},
+        "POST /api/products/lots": {"purpose":"set the product lots (aggregate.lots) of the listed products, keeping every other setting",
+            "body":{"products":{"A":2,"SI":12},"dry_run":false}},
         "POST /api/products/switch": {"purpose":"take products on (true) or off (false) the roster; off flattens to zero",
             "body":{"products":{"FU":false,"V":true},"recompute":true,"dry_run":false}},
         "POST /api/recompute": {"purpose":"re-decide the newest closed bar now; an empty body means every product and frequency",
@@ -1159,6 +1226,10 @@ pub(super) fn router(group: Group) -> Router {
         .route(
             "/api/products/:symbol/factors",
             post(factors).fallback(method_not_allowed("POST /api/products/:symbol/factors")),
+        )
+        .route(
+            "/api/products/lots",
+            post(lots).fallback(method_not_allowed("POST /api/products/lots")),
         )
         .route(
             "/api/products/switch",

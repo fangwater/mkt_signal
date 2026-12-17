@@ -1173,19 +1173,20 @@ fn product_index(view: &Value) -> Value {
         })
         .collect();
     json!({"name": instance_name(), "products": products,
-        "valuation_lots_label": "最大手数",
+        "valuation_lots": {"label": "k", "max_per_lot": F, "min": 0, "max": 1000, "write": "config"},
         "valuation_basis": format!("最大手数 = 5 × k（{} 个因子仓位同向满仓），最大持仓金额 = 最大手数 × 信号日主力合约成交均价 × 合约乘数；按每个品种都满仓估算（多空同额）。", F)})
 }
 
 /// The most a product can hold: every factor position at ±1, `F × k` lots.
 fn valuation(view: &Value, p: &Product) -> Value {
     let row = &view["products"][p.code];
-    let lots = row["k"].as_i64().map(|k| k * F as i64);
+    let k = row["k"].as_i64();
+    let lots = k.map(|k| k * F as i64);
     let price = row["price"].as_f64();
     let contract = row["contract"]
         .as_str()
         .map(|market| market.split_once(':').map_or(market, |(_, c)| c));
-    json!({"lots": lots, "contract": contract, "price": price,
+    json!({"lots": k, "max_lots": lots, "contract": contract, "price": price,
         "price_day": view["signal_day"], "multiplier": p.multiplier,
         "max_notional": lots.zip(price).map(|(lots, price)| lots as f64 * price * p.multiplier)})
 }
@@ -1714,7 +1715,10 @@ mod tests {
         // The most FG can hold: 5 × k lots at the signal day's price.
         v["products"]["FG"]["price"] = json!(1000.0);
         let fg = &product_index(&v)["products"][4]["valuation"];
-        assert_eq!(fg["lots"], json!(10));
+        assert_eq!(
+            (fg["lots"].clone(), fg["max_lots"].clone()),
+            (json!(2), json!(10))
+        );
         assert_eq!(fg["contract"], json!("fg2601"));
         assert_eq!(fg["max_notional"], json!(200_000.0));
         assert_eq!(

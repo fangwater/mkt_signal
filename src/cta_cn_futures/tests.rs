@@ -849,7 +849,7 @@ async fn the_page_and_reads_are_open_but_every_write_needs_the_access_token() {
     let lots = cfg.product_lots();
     assert_eq!(
         index["products"][0]["valuation"],
-        serde_json::json!({"lots": lots, "contract": "sn2701", "price": 250000.0,
+        serde_json::json!({"lots": lots, "max_lots": lots, "contract": "sn2701", "price": 250000.0,
             "price_ms": 1, "multiplier": 1.0, "max_notional": f64::from(lots) * 250000.0})
     );
     let response = get("/api/products/sn").await.unwrap();
@@ -2995,6 +2995,37 @@ async fn a_new_product_is_validated_written_listed_and_started_without_a_restart
         .await
         .unwrap();
     assert_eq!(started.lock().unwrap().len(), 1);
+    // Lots alone: every other setting is kept; an invalid entry refuses all.
+    received.lock().unwrap().clear();
+    let before = products.read().unwrap()["SC"]
+        .stored
+        .read()
+        .unwrap()
+        .clone();
+    for refused in [json!({"SC":3,"ZZ":1}), json!({"SC":0}), json!({})] {
+        let response = post("/products/lots", json!({"products":refused}))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 400, "{refused}");
+    }
+    assert!(received.lock().unwrap().is_empty());
+    let body: serde_json::Value = post("/products/lots", json!({"products":{"sc":3}}))
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(body["products"]["SC"]["ok"], true, "{body}");
+    let log = std::mem::take(&mut *received.lock().unwrap());
+    let after = log.iter().find(|cfg| cfg.symbol == "SC").unwrap();
+    assert_eq!(after.product_lots(), 3);
+    let mut expected = before;
+    expected.aggregate.lots = Some(3);
+    assert_eq!(
+        serde_json::to_value(after).unwrap(),
+        serde_json::to_value(&expected).unwrap()
+    );
+    assert!(log.iter().all(|cfg| cfg.symbol == "SC"));
 }
 
 #[test]

@@ -22,6 +22,11 @@
     .hint,.badge{color:var(--muted);font-size:12px;line-height:1.5}.badge{font-weight:400;margin-left:8px}.status{font-size:12px;color:var(--muted);min-height:18px;margin:10px 0;white-space:pre-wrap;line-height:1.6}.status.ok{color:var(--ok)}.status.err{color:var(--danger)}
     textarea{display:block;width:100%;min-height:420px;resize:vertical;font:13px/1.65 Menlo,Consolas,monospace;tab-size:2;margin-top:12px}
     #dirty{align-self:center;color:var(--muted);font-size:12px}
+    .stats{display:flex;flex-wrap:wrap;gap:12px;margin:0 0 14px}.stat{background:#0c142b;border:1px solid #1b294c;border-radius:10px;padding:10px 16px;min-width:200px}.stat small{display:block;color:var(--muted);font-size:12px}.stat b{display:block;font-size:20px;font-weight:650;margin:4px 0;font-variant-numeric:tabular-nums}
+    .valuation td{font-variant-numeric:tabular-nums}.valuation input{width:76px;padding:4px 8px;text-align:right}.valuation input.invalid{border-color:var(--danger)}.valuation .was{display:block;color:var(--muted);font-size:11px;margin-top:2px}
+    .valuation tr.changed td{background:#13284a}.valuation tr.current td:first-child .link{color:var(--accent)}.valuation tbody tr:hover td,.valuation tr:hover td{background:#0f1f3d}
+    .link{background:none;border:none;padding:0;color:var(--text);font-weight:650;cursor:pointer}.link:hover{color:var(--accent)}
+    .share{display:inline-block;width:64px;height:6px;border-radius:3px;background:#1b294c;vertical-align:middle;margin-right:8px;overflow:hidden}.share i{display:block;height:100%;background:var(--accent)}
     body[data-native-futures] #account-risk,body[data-native-futures] main>nav,body[data-native-futures] details.panel{display:none}
     @media(max-width:960px){.kv-table{grid-template-columns:1fr}.kv-desc{padding:0 4px 10px}header,main{padding-left:12px;padding-right:12px}}
     @media(max-width:480px){.field{min-width:0;flex:1 1 130px}.toolbar>.actions{width:100%}.section-header{align-items:flex-start;flex-wrap:wrap}textarea{min-height:420px;font-size:12px}}
@@ -43,9 +48,10 @@
   <div id="frequency-tabs" class="subnav" role="tablist" aria-label="配置频段"></div>
   <div id="message" class="status" role="status" aria-live="polite"></div>
   <section id="sector-valuation" class="panel" hidden>
-    <div class="section-header"><h2>板块持仓估算 <span id="sector-valuation-title" class="badge"></span></h2></div>
+    <div class="section-header"><h2>板块持仓估算 <span id="sector-valuation-title" class="badge"></span></h2><div class="actions"><button id="sector-valuation-reset" class="ghost" type="button" hidden>撤销修改</button><button id="sector-valuation-save" type="button" hidden>保存手数</button></div></div>
+    <div id="sector-valuation-stats" class="stats"></div>
+    <div class="status-scroll"><table id="sector-valuation-table" class="status-table valuation"></table></div>
     <p id="sector-valuation-hint" class="hint"></p>
-    <div class="status-scroll"><table id="sector-valuation-table" class="status-table"></table></div>
   </section>
   <section id="account-risk" class="panel">
     <div class="section-header"><h2>账户风控</h2><button id="reload-account-risk" class="ghost" type="button">读取账户阈值</button></div>
@@ -114,6 +120,11 @@ const nativeMode=document.body.dataset.nativeFutures==='true';
 const nativeBase=location.pathname.replace(/products\/[a-z0-9]+\/$/,''),nativePath=location.pathname.slice(nativeBase.length);
 const nativeInstance=nativeBase.match(/^(.*\/)(\d{2})\/$/),currentInstance=nativeInstance?.[2];
 const nativeKind=nativeInstance?.[1].match(/\/(time-series|cross-sectional)\/$/)?.[1];
+// Sector table lot edits (declared before any setBusy call).
+let valuationIndex=null,valuationSector='',valuationSectorOf=null,valuationEdits={};
+const valuationDirty=()=>Object.keys(valuationEdits).length>0;
+const money=v=>v==null?'—':'¥'+Math.round(v).toLocaleString('zh-CN');
+const plain=v=>v==null?'—':Number(v).toLocaleString('zh-CN',{maximumFractionDigits:3});
 const instanceName=id=>'cn-futures-'+(nativeKind??'time-series')+'-'+id;
 const accessKey='cta-cn-futures-panel-access:'+nativeBase;
 if(nativeMode){const access=new URLSearchParams(location.hash.slice(1)).get('access');if(access&&/^[a-f0-9]{64}$/.test(access)){localStorage.setItem(accessKey,access);history.replaceState(null,'',location.pathname+location.search);}prepareNative();}
@@ -123,8 +134,8 @@ let nativeFrequency='1h';
 let accountRisk=[],riskDirty=false,riskBusy=false;
 function message(text,error=false){$('message').textContent=text;$('message').className='status '+(error?'err':'ok');}
 function changed(){dirty=true;$('dirty').textContent='有未保存修改';}
-function hasChanges(){return dirty||groupsDirty||riskDirty;}
-function setBusy(value){busy=value;document.querySelector('main').setAttribute('aria-busy',String(value));for(const el of document.querySelectorAll('input,select,button,textarea'))el.disabled=value;if(!value){for(const button of $('frequency-tabs').children)button.disabled=!button.dataset.name;$('save').disabled=!draft;}for(const el of $('account-risk').querySelectorAll('input,button'))el.disabled=value||riskBusy;if(nativeMode){$('strategy-type').disabled=true;for(const id of ['strategy-group','symbol-group'])$(id).disabled=value||$(id).options.length<2;nativeReadOnly();}}
+function hasChanges(){return dirty||groupsDirty||riskDirty||valuationDirty();}
+function setBusy(value){busy=value;document.querySelector('main').setAttribute('aria-busy',String(value));for(const el of document.querySelectorAll('input,select,button,textarea'))el.disabled=value;if(!value){for(const button of $('frequency-tabs').children)button.disabled=!button.dataset.name;$('save').disabled=!draft;}for(const el of $('account-risk').querySelectorAll('input,button'))el.disabled=value||riskBusy;if(nativeMode){$('strategy-type').disabled=true;for(const id of ['strategy-group','symbol-group'])$(id).disabled=value||$(id).options.length<2;nativeReadOnly();const count=Object.keys(valuationEdits).length;$('sector-valuation-save').disabled=value||!count;$('sector-valuation-reset').disabled=value||!count;}}
 // Domestic futures pages only display: every change goes through scripts/cta_cn_futures_ctl.py.
 const nativeWriteButtons=['save','validate','format','recompute','product-switch','add-product','save-product'];
 // An instance that accepts panel writes (catalog.writable) unlocks only its switch and lots.
@@ -421,21 +432,87 @@ async function nativeIndex(base){
 }
 async function nativeProducts(base){return (await nativeIndex(base)).products;}
 // Each product held at its full lots in the held (else dominant) contract,
-// at the latest minute close: the most the sector, and the instance, can hold.
+// at the latest price: the most the sector, and the instance, can hold.
+// Lots are edited in the table and saved together after a confirmation.
+function valuationSpec(){return valuationIndex?.valuation_lots||{label:'品种手数',max_per_lot:1,min:1,max:100};}
+function valuationCanWrite(){return !!valuationSpec().write&&!!localStorage.getItem(accessKey);}
+// The row as it would be with the edited lots.
+function valuationRow(item){
+  const v=item.valuation,spec=valuationSpec(),lots=valuationEdits[item.symbol]??v.lots,maxLots=lots==null?null:lots*(spec.max_per_lot||1);
+  const perLot=v.price!=null&&v.multiplier!=null?v.price*v.multiplier:null;
+  return {lots,maxLots,perLot,notional:perLot!=null&&maxLots!=null?perLot*maxLots:null};
+}
 function renderSectorValuation(index,sector,sectorOf){
-  const products=index.products,live=products.filter(item=>item.enabled!==false&&item.valuation),members=live.filter(item=>sectorOf(item)===sector);
+  if(index){valuationIndex=index;valuationSector=sector;valuationSectorOf=sectorOf;}
+  index=valuationIndex;sector=valuationSector;sectorOf=valuationSectorOf;
+  const live=index.products.filter(item=>item.enabled!==false&&item.valuation),members=live.filter(item=>sectorOf(item)===sector);
   $('sector-valuation').hidden=!members.length;if(!members.length)return;
-  const money=v=>v==null?'—':'¥'+Math.round(v).toLocaleString('zh-CN'),number=v=>v==null?'—':Number(v).toLocaleString('zh-CN',{maximumFractionDigits:3});
-  const total=list=>list.some(item=>item.valuation.max_notional!=null)?list.reduce((sum,item)=>sum+(item.valuation.max_notional??0),0):null,unpriced=list=>list.filter(item=>item.valuation.max_notional==null).map(item=>item.symbol);
-  const row=(tag,values,className)=>{const tr=document.createElement('tr');if(className)tr.className=className;for(const value of values){const cell=document.createElement(tag);cell.textContent=value;tr.append(cell);}return tr;};
-  const rows=members.map(item=>{const v=item.valuation,tr=row('td',[item.symbol,v.contract||'—',v.lots,number(v.price),number(v.multiplier),money(v.max_notional)]);
-    if(v.price_ms)tr.cells[3].title='分钟收盘 '+new Date(v.price_ms).toLocaleString('zh-CN',{hour12:false});else if(v.price_day)tr.cells[3].title='信号日 '+v.price_day+' 成交均价';return tr;});
-  const missing=unpriced(members),allMissing=unpriced(live);
-  rows.push(row('td',['板块合计','',members.reduce((sum,item)=>sum+item.valuation.lots,0),'','',money(total(members))],'total'));
-  $('sector-valuation-table').replaceChildren(row('th',['品种','合约',index.valuation_lots_label||'品种手数','最新价','合约乘数','最大持仓金额']),...rows);
+  const spec=valuationSpec(),writable=valuationCanWrite(),scaled=(spec.max_per_lot||1)!==1;
+  const sum=list=>{const rows=list.map(valuationRow).filter(r=>r.notional!=null);return rows.length?rows.reduce((t,r)=>t+r.notional,0):null;};
+  const sectorTotal=sum(members),allTotal=sum(live);
+  const cell=(tr,tag,content,className)=>{const el=document.createElement(tag);if(content instanceof Node)el.append(content);else el.textContent=content??'';if(className)el.className=className;tr.append(el);return el;};
+  const head=document.createElement('tr');
+  for(const name of ['品种','合约',spec.label,...(scaled?['最大手数']:[]),'最新价','合约乘数','每手金额','最大持仓金额','板块占比'])cell(head,'th',name);
+  const rows=members.map(item=>{
+    const v=item.valuation,r=valuationRow(item),tr=document.createElement('tr'),edited=item.symbol in valuationEdits;
+    tr.className=[edited?'changed':'',item.path===nativePath?'current':''].join(' ').trim();
+    const name=document.createElement('button');name.type='button';name.className='link';name.textContent=item.symbol;name.title='打开 '+item.exchange+' · '+item.symbol;
+    name.onclick=()=>{if(busy||item.path===nativePath||!leaveNative(name,null,'放弃未保存修改，切换品种？'))return;navigate(nativeBase+item.path);};
+    cell(tr,'td',name);cell(tr,'td',v.contract||'—');
+    if(writable){
+      const input=document.createElement('input');input.type='number';input.step='1';input.min=spec.min??1;input.max=spec.max??100;input.value=r.lots??'';input.setAttribute('aria-label',item.symbol+' '+spec.label);
+      input.oninput=()=>{const n=Number(input.value);
+        if(input.value.trim()===''||n===v.lots)delete valuationEdits[item.symbol];else valuationEdits[item.symbol]=n;
+        const ok=input.value.trim()===''||(Number.isInteger(n)&&n>=(spec.min??1)&&n<=(spec.max??100));input.classList.toggle('invalid',!ok);
+        const focus=item.symbol;renderSectorValuation();const again=$('sector-valuation-table').querySelector('input[aria-label^="'+focus+' "]');if(again){again.focus();again.classList.toggle('invalid',!ok);}};
+      const box=cell(tr,'td',input);if(edited){const was=document.createElement('small');was.className='was';was.textContent='原 '+v.lots;box.append(was);}
+    }else cell(tr,'td',r.lots??'—');
+    if(scaled)cell(tr,'td',r.maxLots??'—');
+    const price=cell(tr,'td',plain(v.price));
+    if(v.price_ms)price.title='分钟收盘 '+new Date(v.price_ms).toLocaleString('zh-CN',{hour12:false});else if(v.price_day)price.title='信号日 '+v.price_day+' 成交均价';
+    cell(tr,'td',plain(v.multiplier));cell(tr,'td',money(r.perLot));cell(tr,'td',money(r.notional));
+    const share=r.notional!=null&&sectorTotal?r.notional/sectorTotal:null,bar=document.createElement('span');
+    bar.className='share';if(share!=null){const fill=document.createElement('i');fill.style.width=(share*100).toFixed(1)+'%';bar.append(fill);}
+    const shareCell=cell(tr,'td',bar);shareCell.append(share==null?'—':(share*100).toFixed(1)+'%');
+    return tr;
+  });
+  const total=document.createElement('tr');total.className='total';
+  cell(total,'td','板块合计');cell(total,'td','');cell(total,'td',members.reduce((t,item)=>t+(valuationRow(item).lots??0),0));
+  if(scaled)cell(total,'td',members.reduce((t,item)=>t+(valuationRow(item).maxLots??0),0));
+  cell(total,'td','');cell(total,'td','');cell(total,'td','');cell(total,'td',money(sectorTotal));cell(total,'td','');
+  $('sector-valuation-table').replaceChildren(head,...rows,total);
   $('sector-valuation-title').textContent=sector+' · '+members.length+' 个在线品种';
-  $('sector-valuation-hint').textContent=(index.valuation_basis||'最大持仓金额 = 品种手数 × 最新分钟收盘价 × 合约乘数，按每个品种都满仓估算（多空同额）；换月期间只计持有合约，已平的旧合约不计。')+'全部板块合计 '+money(total(live))+'。'
-    +(missing.length?' 本板块缺少价格：'+missing.join('、')+'，未计入。':'')+(allMissing.length&&allMissing.length!==missing.length?' 其他板块缺少价格：'+allMissing.filter(s=>!missing.includes(s)).join('、')+'。':'');
+  const tile=(label,value,note)=>{const box=document.createElement('div');box.className='stat';const small=document.createElement('small');small.textContent=label;const b=document.createElement('b');b.textContent=value;box.append(small,b);if(note){const n=document.createElement('small');n.textContent=note;box.append(n);}return box;};
+  const missing=members.filter(item=>valuationRow(item).notional==null).map(item=>item.symbol),others=live.filter(item=>sectorOf(item)!==sector&&valuationRow(item).notional==null).map(item=>item.symbol);
+  $('sector-valuation-stats').replaceChildren(tile(sector+' 最大持仓',money(sectorTotal),missing.length?'缺价格未计：'+missing.join('、'):''),tile('全部板块最大持仓',money(allTotal),live.length+' 个在线品种'+(others.length?'；缺价格未计：'+others.join('、'):'')));
+  const count=Object.keys(valuationEdits).length;
+  $('sector-valuation-save').hidden=$('sector-valuation-reset').hidden=!spec.write||!localStorage.getItem(accessKey);
+  $('sector-valuation-save').disabled=busy||!count;$('sector-valuation-reset').disabled=busy||!count;
+  $('sector-valuation-save').textContent=count?'保存手数（'+count+'）':'保存手数';
+  $('sector-valuation-hint').textContent=(index.valuation_basis||'最大持仓金额 = 品种手数 × 最新分钟收盘价 × 合约乘数，按每个品种都满仓估算（多空同额）；换月期间只计持有合约。')
+    +(spec.write?(localStorage.getItem(accessKey)?' 在表中修改'+spec.label+'后点“保存手数”，确认后立即生效。':' 用带令牌的链接打开本页后可在表中修改'+spec.label+'。'):'');
+}
+async function saveValuationLots(){
+  if(busy||!valuationDirty())return;const spec=valuationSpec(),products=valuationIndex.products;
+  const changes=Object.entries(valuationEdits).map(([symbol,lots])=>({symbol,lots,was:products.find(item=>item.symbol===symbol)?.valuation?.lots}));
+  const bad=changes.find(c=>!Number.isInteger(c.lots)||c.lots<(spec.min??1)||c.lots>(spec.max??100));
+  if(bad){message(bad.symbol+' 的'+spec.label+'须为 '+(spec.min??1)+'–'+(spec.max??100)+' 的整数',true);return;}
+  if(!confirm(instanceName(currentInstance)+' 修改'+spec.label+'：\n'+changes.map(c=>c.symbol+'  '+c.was+' → '+c.lots).join('\n')+'\n\n保存后目标立即按新手数推送，确认？'))return;
+  setBusy(true);const done=[],failed=[];
+  try{
+    if(spec.write==='products/lots'){
+      const result=await api('products/lots',{method:'POST',body:JSON.stringify({products:Object.fromEntries(changes.map(c=>[c.symbol,c.lots]))})});
+      for(const c of changes){const row=result.products?.[c.symbol];(row?.error?failed:done).push(c.symbol+(row?.error?'：'+row.error:''));}
+    }else{
+      for(const c of changes){try{await api('config',{method:'POST',body:JSON.stringify({symbol:c.symbol,lots:c.lots})});done.push(c.symbol);}catch(error){failed.push(c.symbol+'：'+error.message);}}
+    }
+  }catch(error){failed.push(error.message);}
+  finally{
+    valuationEdits={};
+    try{if(changes.some(c=>c.symbol===catalog?.symbol)){catalog=await api('products/'+catalog.symbol);renderCatalog();}await loadNativeNav(draft);}catch{}
+    setBusy(false);
+    message((done.length?'已保存 '+done.join('、'):'')+(failed.length?(done.length?'；':'')+'未保存 '+failed.join('；'):''),failed.length>0);
+  }
 }
 let nativeSectorProducts=[],nativeComboSource='default',nativeEffectiveCombo={};
 function sectorSummary(settings){
@@ -472,8 +549,8 @@ async function loadNativeNav(doc){
   renderSectorValuation(index,sector,sectorOf);
   if(index.sectors){const note=document.createElement('span');note.className='hint';note.style.alignSelf='center';note.textContent=sectorSummary(index.sectors[sector]);tabs.append(note);}
 }
-function leaveNative(select,original,prompt){if(!dirty||confirm(prompt))return true;select.value=original;return false;}
-function navigate(url){dirty=false;location.assign(url);}
+function leaveNative(select,original,prompt){if(!(dirty||valuationDirty())||confirm(prompt))return true;if(original!==null)select.value=original;return false;}
+function navigate(url){dirty=false;valuationEdits={};location.assign(url);}
 async function switchInstance(){
   const next=$('strategy-group').value;if(!nativeInstance||next===currentInstance||!leaveNative($('strategy-group'),currentInstance,'放弃未保存修改，切换实例？'))return;
   const base=nativeInstance[1]+next+'/';let products;
@@ -561,6 +638,8 @@ $('reload').onclick=load;$('recompute').onclick=nativeRecompute;$('save-product'
 $('format').onclick=()=>{if(!draft||busy)return;try{const doc=clone(draft);if(nativeMode){doc.rules=nativeRules();$('factor-json').value=JSON.stringify(factorRows(doc),null,2);updateCount(doc.rules);}else{doc.factor_rules=parseRules();$('factor-json').value=JSON.stringify(factorRows(doc),null,2);updateCount(doc.factor_rules);}changed();message('JSON 已格式化，尚未保存');}catch(error){message(error.message,true);}};
 for(const id of ['factor-json','enabled','max-pos','native-lots',...comboFields,'entry-long','entry-short','exit-long','exit-short','spread-long','spread-short'])$(id).addEventListener('input',changed);
 window.addEventListener('hashchange',()=>{if(nativeMode||!catalog||busy)return;const requested=decodeURIComponent(location.hash.slice(1)),next=catalog.plan.combinations[requested];if(!next||next.name===draft?.name)return;if(dirty&&!confirm('放弃未保存修改，切换频段？')){const url=new URL(location.href);url.hash=draft.name;history.replaceState(null,'',url);return;}show(next);message('');});
+$('sector-valuation-save').addEventListener('click',saveValuationLots);
+$('sector-valuation-reset').addEventListener('click',()=>{valuationEdits={};renderSectorValuation();});
 window.addEventListener('beforeunload',event=>{if(hasChanges()){event.preventDefault();event.returnValue='';}});
 load().then(async()=>{if(!nativeMode||!draft)return;setBusy(true);try{await loadNativeNav(draft);}finally{setBusy(false);}});
 </script>
