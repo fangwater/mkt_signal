@@ -531,7 +531,9 @@ impl Group {
             .as_f64()
             .zip(live["multiplier"].as_f64())
             .map(|(price, multiplier)| f64::from(lots) * price * multiplier);
-        json!({"lots": lots, "max_lots": lots, "contract": contract, "price": live["price"],
+        json!({"lots": lots, "max_lots": lots,
+            "min_lots": super::order_limits::minimum_open(&cfg.symbol),
+            "contract": contract, "price": live["price"],
             "price_ms": live["price_ms"], "multiplier": live["multiplier"],
             "max_notional": max_notional})
     }

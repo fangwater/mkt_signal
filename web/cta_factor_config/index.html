@@ -434,6 +434,8 @@ async function nativeProducts(base){return (await nativeIndex(base)).products;}
 // Each product held at its full lots in the held (else dominant) contract,
 // at the latest price: the most the sector, and the instance, can hold.
 // Lots are edited in the table and saved together after a confirmation.
+// The fewest lots a product may hold: the exchange minimum opening order where it is above the instance floor.
+const valuationMin=item=>Math.max(valuationSpec().min??1,item.valuation?.min_lots??0);
 function valuationSpec(){return valuationIndex?.valuation_lots||{label:'品种手数',max_per_lot:1,min:1,max:100};}
 function valuationCanWrite(){return !!valuationSpec().write&&!!localStorage.getItem(accessKey);}
 // The row as it would be with the edited lots.
@@ -460,13 +462,13 @@ function renderSectorValuation(index,sector,sectorOf){
     name.onclick=()=>{if(busy||item.path===nativePath||!leaveNative(name,null,'放弃未保存修改，切换品种？'))return;navigate(nativeBase+item.path);};
     cell(tr,'td',name);cell(tr,'td',v.contract||'—');
     if(writable){
-      const input=document.createElement('input');input.type='number';input.step='1';input.min=spec.min??1;input.max=spec.max??100;input.value=r.lots??'';input.setAttribute('aria-label',item.symbol+' '+spec.label);
+      const input=document.createElement('input');input.type='number';input.step='1';input.min=valuationMin(item);input.max=spec.max??100;input.value=r.lots??'';input.setAttribute('aria-label',item.symbol+' '+spec.label);
       input.oninput=()=>{const n=Number(input.value);
         if(input.value.trim()===''||n===v.lots)delete valuationEdits[item.symbol];else valuationEdits[item.symbol]=n;
-        const ok=input.value.trim()===''||(Number.isInteger(n)&&n>=(spec.min??1)&&n<=(spec.max??100));input.classList.toggle('invalid',!ok);
+        const ok=input.value.trim()===''||(Number.isInteger(n)&&n>=valuationMin(item)&&n<=(spec.max??100));input.classList.toggle('invalid',!ok);
         const focus=item.symbol;renderSectorValuation();const again=$('sector-valuation-table').querySelector('input[aria-label^="'+focus+' "]');if(again){again.focus();again.classList.toggle('invalid',!ok);}};
-      const box=cell(tr,'td',input);if(edited){const was=document.createElement('small');was.className='was';was.textContent='原 '+v.lots;box.append(was);}
-    }else cell(tr,'td',r.lots??'—');
+      const box=cell(tr,'td',input);const notes=[edited?'原 '+v.lots:'',v.min_lots>1?'最少 '+v.min_lots+' 手':''].filter(Boolean);if(notes.length){const was=document.createElement('small');was.className='was';was.textContent=notes.join(' · ');box.append(was);}
+    }else{const box=cell(tr,'td',String(r.lots??'—'));if(v.min_lots>1){const min=document.createElement('small');min.className='was';min.textContent='最少 '+v.min_lots+' 手';box.append(min);}}
     if(scaled)cell(tr,'td',r.maxLots??'—');
     const price=cell(tr,'td',plain(v.price));
     if(v.price_ms)price.title='分钟收盘 '+new Date(v.price_ms).toLocaleString('zh-CN',{hour12:false});else if(v.price_day)price.title='信号日 '+v.price_day+' 成交均价';
@@ -494,10 +496,12 @@ function renderSectorValuation(index,sector,sectorOf){
 }
 async function saveValuationLots(){
   if(busy||!valuationDirty())return;const spec=valuationSpec(),products=valuationIndex.products;
-  const changes=Object.entries(valuationEdits).map(([symbol,lots])=>({symbol,lots,was:products.find(item=>item.symbol===symbol)?.valuation?.lots}));
-  const bad=changes.find(c=>!Number.isInteger(c.lots)||c.lots<(spec.min??1)||c.lots>(spec.max??100));
-  if(bad){message(bad.symbol+' 的'+spec.label+'须为 '+(spec.min??1)+'–'+(spec.max??100)+' 的整数',true);return;}
-  if(!confirm(instanceName(currentInstance)+' 修改'+spec.label+'：\n'+changes.map(c=>c.symbol+'  '+c.was+' → '+c.lots).join('\n')+'\n\n保存后目标立即按新手数推送，确认？'))return;
+  const changes=Object.entries(valuationEdits).map(([symbol,lots])=>{const item=products.find(item=>item.symbol===symbol);return {symbol,lots,was:item?.valuation?.lots,min:item?valuationMin(item):(spec.min??1),open:item?.valuation?.min_lots??1};});
+  const bad=changes.find(c=>!Number.isInteger(c.lots)||c.lots<c.min||c.lots>(spec.max??100));
+  if(bad){message(bad.symbol+' 的'+spec.label+'须为 '+bad.min+'–'+(spec.max??100)+' 的整数'+(bad.open>1?'（交易所最小开仓 '+bad.open+' 手）':''),true);return;}
+  // Raising lots while holding opens the difference, which the exchange refuses below its minimum.
+  const small=changes.filter(c=>c.open>1&&c.lots>c.was&&c.lots-c.was<c.open).map(c=>c.symbol+' 加 '+(c.lots-c.was)+' 手 < 最小开仓 '+c.open+' 手');
+  if(!confirm(instanceName(currentInstance)+' 修改'+spec.label+'：\n'+changes.map(c=>c.symbol+'  '+c.was+' → '+c.lots).join('\n')+(small.length?'\n\n注意：'+small.join('；')+'，有持仓时这笔加仓会被交易所拒单。':'')+'\n\n保存后目标立即按新手数推送，确认？'))return;
   setBusy(true);const done=[],failed=[];
   try{
     if(spec.write==='products/lots'){

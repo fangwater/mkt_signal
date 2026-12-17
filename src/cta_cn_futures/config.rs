@@ -267,7 +267,8 @@ impl Config {
             .unwrap_or_default()
     }
     /// Lots of the v3 product position: the product's own, else its
-    /// sector's, else the largest its frequencies configure.
+    /// sector's, else the largest its frequencies configure, raised to the
+    /// exchange minimum opening order.
     pub fn product_lots(&self) -> i32 {
         self.aggregate
             .lots
@@ -276,7 +277,10 @@ impl Config {
                 self.frequencies
                     .values()
                     .filter_map(|frequency| frequency.lots_per_rule)
-                    .chain([self.lots_per_rule])
+                    .chain([
+                        self.lots_per_rule,
+                        super::order_limits::minimum_open(&self.symbol),
+                    ])
                     .max()
                     .unwrap_or(1)
             })
@@ -633,6 +637,24 @@ impl Config {
         ensure!(
             (1..=100).contains(&cfg.product_lots()),
             "product lots must be 1..100"
+        );
+        let minimum = super::order_limits::minimum_open(&cfg.symbol);
+        ensure!(
+            !cfg.summarizes() || cfg.product_lots() >= minimum,
+            "product lots {} are below the exchange minimum opening order of {minimum} lots for {}",
+            cfg.product_lots(),
+            cfg.symbol
+        );
+        ensure!(
+            cfg.summarizes()
+                || cfg
+                    .frequencies
+                    .values()
+                    .filter_map(|frequency| frequency.lots_per_rule)
+                    .chain([cfg.lots_per_rule])
+                    .all(|lots| lots >= minimum),
+            "lots_per_rule is below the exchange minimum opening order of {minimum} lots for {}",
+            cfg.symbol
         );
         ensure!(
             [

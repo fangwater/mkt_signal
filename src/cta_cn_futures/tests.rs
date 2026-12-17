@@ -849,7 +849,7 @@ async fn the_page_and_reads_are_open_but_every_write_needs_the_access_token() {
     let lots = cfg.product_lots();
     assert_eq!(
         index["products"][0]["valuation"],
-        serde_json::json!({"lots": lots, "max_lots": lots, "contract": "sn2701", "price": 250000.0,
+        serde_json::json!({"lots": lots, "max_lots": lots, "min_lots": 1, "contract": "sn2701", "price": 250000.0,
             "price_ms": 1, "multiplier": 1.0, "max_notional": f64::from(lots) * 250000.0})
     );
     let response = get("/api/products/sn").await.unwrap();
@@ -3792,4 +3792,29 @@ fn a_day_only_product_binds_its_summary_member() {
         wanted[0].members,
         ["cn-futures-time-series-01-oi-summary".to_owned()].into()
     );
+}
+
+#[test]
+fn product_lots_respect_the_exchange_minimum_opening_order() {
+    let mut product = config().new_product("PS").unwrap();
+    let mut rule = config().rules.remove(0);
+    rule.symbol = "PS".into();
+    product.rules.push(rule);
+    product.aggregate.algorithm = super::config::AggregateAlgorithm::V3;
+    // Without lots of its own the product holds the minimum.
+    assert_eq!(product.product_lots(), 5);
+    product.validate().unwrap();
+    product.aggregate.lots = Some(4);
+    let error = format!("{:#}", product.validate().unwrap_err());
+    assert!(
+        error.contains("minimum opening order of 5 lots for PS"),
+        "{error}"
+    );
+    product.aggregate.lots = Some(5);
+    product.validate().unwrap();
+    // Per-frequency lots count only without v3.
+    product.aggregate.algorithm = super::config::AggregateAlgorithm::PerFrequency;
+    assert!(product.validate().is_err());
+    product.lots_per_rule = 5;
+    product.validate().unwrap();
 }
