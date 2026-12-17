@@ -118,7 +118,7 @@ cd /home/fanghaizhou/sh_dev_service_tunnel
 `http://<腾讯云公网IP>/cta-cn-futures/<实例>/`（2026-11-25 起按实例分路径，`/cta-cn-futures/` 跳转到 `01`）。
 2026-12-17 起路径按类型拆分为 `/cta-cn-futures/<time-series|cross-sectional>/<编号>/`：Nginx 用
 `map "$cta_kind/$cta_instance"` 把 `time-series/01`、`cross-sectional/01`、`time-series/02` 转发到云端回环
-19401 / 19402 / 19403，每类各有一个 `instances.json`，旧的 `01 / 02 / 03` 以 308 跳转（`02`→截面 01，`03`→时序 02）。
+19401 / 19402 / 19403，每类各有一个 `instances.json`；旧的 `01 / 02 / 03` 路径已停用（404）。
 新增实例需同时扩展 `map`、对应类型的 `instances.json`、隧道映射和 SSH `PermitListen`。
 部署须先 `sudo nginx -t` 且以其退出码决定是否 reload（2026-12-17 一次把 `nginx -t` 接到管道导致坏配置未被拦下，
 reload 失败、线上沿用旧配置，随即还原）。Nginx 正则中的 `{n}` 须写成字符类（如 `[0-9][0-9]`）或整体加引号。

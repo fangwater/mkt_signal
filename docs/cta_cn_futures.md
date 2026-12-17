@@ -1,8 +1,34 @@
 # 国内期货 CTA 目标手数进程
 
-最后更新：2026-12-15
+最后更新：2026-12-17
 
-国内 CTA 按实例隔离。`01` 位于 `/home/fanghaizhou/cta-cn_futures-01`，通过环境脚本由 PM2 管理。
+国内 CTA 按类型和编号隔离，每个实例一个目录和同名 PM2 进程：
+
+| 实例（PM2 / 目录 `~/<实例>`） | 程序 | 端口 | 面板 | Manager 账户 / 策略组 |
+| --- | --- | --- | --- | --- |
+| `cn-futures-time-series-01` | `cta-cn-futures` | 19401 | `/cta-cn-futures/time-series/01/` | 创元实盘 `sh_dev_chuangyuan01_ctp` / `cn-futures-time-series-01-<品种>`，成员 `<组>-summary` |
+| `cn-futures-time-series-02` | `cta-cn-futures` | 19403 | `/cta-cn-futures/time-series/02/` | `cn-futures-paper02` / `cn-futures-time-series-02`（IF）与 `…-<品种>` |
+| `cn-futures-cross-sectional-01` | `cta-cn-linear` | 19402 | `/cta-cn-futures/cross-sectional/01/` | `cn-futures-paper01` / `cn-futures-cross-sectional-01`，成员 `<组>-<品种>` |
+
+控制脚本 `scripts/cta_cn_futures_ctl.py -i time-series/01|time-series/02|cross-sectional/01`。
+
+## 实例命名与板块参数（2026-12-17）
+
+用户要求时序、截面分开并统一命名，清理旧编号：
+
+- 时序程序的实例名 `cn-futures-time-series-NN` 直接作为策略组名（附加品种 `-<品种>`）；截面程序只接受
+  `cn-futures-cross-sectional-NN`（配置 `config/cn_futures_cross_sectional_01.json`）。旧名 `cta-cn_futures-NN`
+  只为测试样例保留解析。面板、nginx 与 ctl 不再接受 `01/02/03`。
+- 主配置新增 `sectors`（化工、黑色、有色、油脂、贵金属、橡胶、硅、股指、国债），每个板块可设 v3 组合阈值
+  `combination` 与手数 `lots`；品种自身 `aggregate` 优先，其次板块，最后默认。`GET /api/products/<品种>` 返回
+  `sector`、`sector_settings`、`product_combination`。修改 `sectors` 需改主配置并重启。时序 01 设 `油脂` 0.3/−0.3/0.1/−0.1，
+  时序 02 设 `油脂`、`硅`、`股指` 同值；各品种手数仍在自身 `aggregate.lots`。
+- 迁移（12:19–12:24 午休）：时序 01 停 worker，创元 41 个旧组 `cn-futures-01*` 全部 stop，33 个无持仓的随即 retire；
+  目录改名、只保留名单上 17 个品种（其余配置移到 `config.retired-rename-20261217/`）；新 worker 绑定 17 个新组。
+  当时发现两处缺陷并修复（arbmm `76091d89`）：只有日频规则的 v3 品种不绑定成员；绑定后新启动的发布器不立即推送。
+  修复前用新组令牌按 worker 当前仓位手动推送，账户逐合约净目标与迁移前一致（版本 8260 → 8368）。8 个有持仓的旧组
+  待执行端开盘后内部对冲归属、账本为 0 后再 retire。paper01、paper02 按新名改写自身事件后重建并回填（保留 12-01 起历史），
+  备份在 Manager `run/cn-futures/run/rename-20261217/`。缺口告警改为 `cta-cn-futures-gap-alert@time-series-01`。
 
 ## 01 日频投票
 
@@ -427,14 +453,13 @@ Market Replay 由休市时段的后台任务处理。主力 REST 查询继续独
 公网配置面板按类型分开（2026-12-17）：`http://124.223.189.200/cta-cn-futures/<类型>/<编号>/`，
 类型为 `time-series`（时序）或 `cross-sectional`（截面），各自编号：
 
-| 面板路径 | 实例 | 本机端口 | 旧路径 |
-| --- | --- | --- | --- |
-| `time-series/01` | cn-01，创元实盘 | 19401 | `01` |
-| `time-series/02` | cn-02，paper02 | 19403 | `03` |
-| `cross-sectional/01` | linear-01，paper01 | 19402 | `02` |
+| 面板路径 | 实例 | 本机端口 |
+| --- | --- | --- |
+| `time-series/01` | `cn-futures-time-series-01`，创元实盘 | 19401 |
+| `time-series/02` | `cn-futures-time-series-02`，paper02 | 19403 |
+| `cross-sectional/01` | `cn-futures-cross-sectional-01`，paper01 | 19402 |
 
-旧的 `/cta-cn-futures/01|02|03/…`（页面、品种页和 API）以 308 跳转到新路径，`/cta-cn-futures/` 跳到 `time-series/01`。
-页面显示的实例名为 `cn-futures-<类型>-<编号>`，浏览器里按旧路径保存的写入凭据首次打开新路径时自动沿用。
+`/cta-cn-futures/` 跳到 `time-series/01`；旧编号路径不再提供。写入凭据按面板路径分别保存在浏览器中。
 主品种在实例根路径，附加品种在 `products/<小写品种>/`。
 页面顶部的「实例」「品种」下拉框直接切换：品种列表来自 worker 的 `GET /api/products`，实例列表来自
 Nginx 的 `/cta-cn-futures/<类型>/instances.json`，只列同类型实例。切到另一实例时保留同一品种，没有则回到该实例主品种；目标实例
@@ -469,7 +494,7 @@ GET `/api/config` 无需授权；POST `/api/preview`、`/api/config` 需要实�
 仅通过环境本地脚本：
 
 ```bash
-cd /home/fanghaizhou/cta-cn_futures-01
+cd /home/fanghaizhou/cn-futures-time-series-01
 ./scripts/cta_cn_futures_process.sh status
 ./scripts/cta_cn_futures_process.sh preflight --execute
 ./scripts/cta_cn_futures_process.sh restart --execute
