@@ -5,11 +5,11 @@
   time-series/01      cn-futures-time-series-01，创元实盘时序 CTA，http://127.0.0.1:19401，下面的全部命令
   time-series/02      cn-futures-time-series-02，时序 CTA（新因子库，推送 paper02），
                       http://127.0.0.1:19403，命令同 time-series/01，例如 ctl -i time-series/02 status
-  cross-sectional/01  cn-futures-cross-sectional-01，黑色截面期限结构（线性，推送 paper01），
-                      http://127.0.0.1:19402，支持 list / show / status / online / flatten / roster / aggregate --lots，例如
+  cross-sectional/01  cn-futures-cross-sectional-01，截面组合（化工/黑色/有色/油脂/硅/全商品，45 个商品，推送 paper01），
+                      http://127.0.0.1:19402，支持 list / show / status / online / flatten / roster，例如
         ctl -i cross-sectional/01 list
-        ctl -i cross-sectional/01 flatten SA            # SA 目标为 0（仍参加截面中位数）
-        ctl -i cross-sectional/01 aggregate HC --lots 3 # k：仓位之和为 1 时的手数
+        ctl -i cross-sectional/01 flatten SA            # SA 在所有组合的目标为 0（仍参加中位数）
+                      每个组合满仓的名义金额是配置里的 notional_per_product，没有逐品种手数可改。
 公网面板 http://<云端>/cta-cn-futures/<类型>/<编号>/，与此处名称一致。
 
 所有操作都通过 worker 的控制接口（默认 http://127.0.0.1:19401）完成，本脚本不直接改任何文件。
@@ -710,8 +710,9 @@ def cmd_manager(client: Client, args) -> int:
 
 
 # ---------------------------------------------------------------- instance 02
-# The linear instance holds one position per product: round(k x the sum of the
-# five daily factor positions). Its only settings are each product's k and switch.
+# The cross-sectional instance: per-portfolio positions sized by notional; a
+# product's target is the sum over the portfolios holding it. Its only panel
+# setting is each product's switch.
 
 
 def linear_rows(client: Client):
@@ -721,12 +722,14 @@ def linear_rows(client: Client):
 
 
 def linear_line(symbol: str, row: dict, enabled: bool) -> str:
-    units = row.get("position_units")
-    lots = row.get("target_lots")
+    lots = row.get("net_lots")
+    parts = "  ".join(
+        f"{held.get('label', name)} {held.get('units', 0):+.2f}={held.get('lots', 0):+d}手"
+        for name, held in (row.get("portfolios") or {}).items()
+    )
     return (
-        f"  {symbol:<3} {'在线' if enabled else '下线'}  k={row.get('k')}  "
-        f"预估仓位之和 {'-' if units is None else format(units, '+.1f')}  "
-        f"预估 {'-' if lots is None else format(lots, '+d')} 手 {row.get('contract') or ''}"
+        f"  {symbol:<3} {'在线' if enabled else '下线'}  "
+        f"目标 {'-' if lots is None else format(lots, '+d')} 手 {row.get('contract') or ''}  {parts}"
     )
 
 
@@ -753,9 +756,9 @@ def linear_show(client: Client, args) -> int:
     for values in status.get("rows") or []:
         cells = dict(zip(columns, values))
         print(
-            f"  {cells.get('因子'):<8} 因子值 {cells.get('因子值')}  中位数 {cells.get('当日中位数')}  "
+            f"  {cells.get('组合')} {cells.get('因子')}  因子值 {cells.get('因子值')}  中位数 {cells.get('组合中位数')}  "
             f"当前信号 {cells.get('当前信号')}  近5日 {cells.get('近5日信号')}  "
-            f"预估仓位 {cells.get('预估仓位')}  预估手数 {cells.get('预估手数')}"
+            f"仓位 {cells.get('仓位')}  目标手数 {cells.get('目标手数')}"
         )
     return 0
 
@@ -818,16 +821,7 @@ def linear_roster(client: Client, args) -> int:
 
 
 def linear_aggregate(client: Client, args) -> int:
-    symbol = args.symbol.upper()
-    if args.algorithm or any(
-        getattr(args, key) is not None for key in ("open_long", "open_short", "close_long", "close_short")
-    ):
-        sys.exit("截面实例只有品种手数 k 可改：ctl -i cross-sectional/01 aggregate 品种 --lots N")
-    if args.lots is None or not args.lots.isdigit():
-        sys.exit("--lots 填非负整数（k：仓位之和为 1 时的手数）")
-    return linear_write(
-        client, args, {symbol: {"lots": int(args.lots)}}, f"{symbol} 品种手数 k 改为 {args.lots}，确认？"
-    )
+    sys.exit("截面组合按名义金额折手（配置 notional_per_product），没有逐品种的手数或合成参数可改")
 
 
 LINEAR_HANDLERS = {

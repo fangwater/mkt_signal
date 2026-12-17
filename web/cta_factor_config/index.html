@@ -438,7 +438,7 @@ function valuationSpec(){return valuationIndex?.valuation_lots||{label:'品种�
 function valuationCanWrite(){return !!valuationSpec().write;}
 // The row as it would be with the edited lots.
 function valuationRow(item){
-  const v=item.valuation,spec=valuationSpec(),lots=valuationEdits[item.symbol]??v.lots,maxLots=lots==null?null:lots*(spec.max_per_lot||1);
+  const v=item.valuation,spec=valuationSpec(),lots=valuationEdits[item.symbol]??v.lots,maxLots=lots==null?null:Math.abs(lots)*(spec.max_per_lot||1);
   const perLot=v.price!=null&&v.multiplier!=null?v.price*v.multiplier:null;
   return {lots,maxLots,perLot,notional:perLot!=null&&maxLots!=null?perLot*maxLots:null};
 }
@@ -452,7 +452,7 @@ function renderSectorValuation(index,sector,sectorOf){
   const sectorTotal=sum(members),allTotal=sum(live);
   const cell=(tr,tag,content,className)=>{const el=document.createElement(tag);if(content instanceof Node)el.append(content);else el.textContent=content??'';if(className)el.className=className;tr.append(el);return el;};
   const head=document.createElement('tr');
-  for(const name of ['品种','合约',spec.label,...(scaled?['最大手数']:[]),'最新价','合约乘数','每手金额','最大持仓金额','板块占比'])cell(head,'th',name);
+  for(const name of ['品种','合约',spec.label,...(scaled?['最大手数']:[]),'最新价','合约乘数','每手金额',spec.notional_label||'最大持仓金额','板块占比'])cell(head,'th',name);
   const rows=members.map(item=>{
     const v=item.valuation,r=valuationRow(item),tr=document.createElement('tr'),edited=item.symbol in valuationEdits;
     tr.className=[edited?'changed':'',item.path===nativePath?'current':''].join(' ').trim();
@@ -484,7 +484,7 @@ function renderSectorValuation(index,sector,sectorOf){
   $('sector-valuation-title').textContent=sector+' · '+members.length+' 个在线品种';
   const tile=(label,value,note)=>{const box=document.createElement('div');box.className='stat';const small=document.createElement('small');small.textContent=label;const b=document.createElement('b');b.textContent=value;box.append(small,b);if(note){const n=document.createElement('small');n.textContent=note;box.append(n);}return box;};
   const missing=members.filter(item=>valuationRow(item).notional==null).map(item=>item.symbol),others=live.filter(item=>sectorOf(item)!==sector&&valuationRow(item).notional==null).map(item=>item.symbol);
-  $('sector-valuation-stats').replaceChildren(tile(sector+' 最大持仓',money(sectorTotal),missing.length?'缺价格未计：'+missing.join('、'):''),tile('全部板块最大持仓',money(allTotal),live.length+' 个在线品种'+(others.length?'；缺价格未计：'+others.join('、'):'')));
+  $('sector-valuation-stats').replaceChildren(tile(sector+' '+(spec.notional_label||'最大持仓金额'),money(sectorTotal),missing.length?'缺价格未计：'+missing.join('、'):''),tile('全部板块'+(spec.notional_label||'最大持仓金额'),money(allTotal),live.length+' 个在线品种'+(others.length?'；缺价格未计：'+others.join('、'):'')));
   const count=Object.keys(valuationEdits).length;
   $('sector-valuation-save').hidden=$('sector-valuation-reset').hidden=!spec.write;
   $('sector-valuation-save').disabled=busy||!count;$('sector-valuation-reset').disabled=busy||!count;

@@ -1,18 +1,186 @@
 {
   "name": "cn-futures-cross-sectional-01",
   "bind": "127.0.0.1:19402",
-  "lots": {
-    "AO": 2,
-    "FG": 2,
-    "HC": 2,
-    "J": 2,
-    "JM": 2,
-    "RB": 2,
-    "SA": 2,
-    "SF": 2,
-    "SH": 2,
-    "SM": 2
-  },
+  "notional_per_product": 1000000.0,
+  "portfolios": [
+    {
+      "id": "chemical",
+      "label": "化工",
+      "products": [
+        "TA",
+        "PX",
+        "PR",
+        "EG",
+        "PF",
+        "MA",
+        "L",
+        "PP",
+        "V",
+        "PG",
+        "PL"
+      ],
+      "legs": [
+        {
+          "factor": "high_amplitude_5d",
+          "side": "short_above",
+          "weight": 1.0
+        }
+      ]
+    },
+    {
+      "id": "black",
+      "label": "黑色",
+      "products": [
+        "RB",
+        "HC",
+        "J",
+        "JM",
+        "FG",
+        "SA",
+        "AO",
+        "SH",
+        "SF",
+        "SM"
+      ],
+      "legs": [
+        {
+          "factor": "near_next",
+          "side": "long_above",
+          "weight": 0.3333333333333333
+        },
+        {
+          "factor": "main_simple_20d",
+          "side": "long_above",
+          "weight": 0.3333333333333333
+        },
+        {
+          "factor": "high_amplitude_5d",
+          "side": "short_above",
+          "weight": 0.3333333333333333
+        }
+      ]
+    },
+    {
+      "id": "nonferrous",
+      "label": "有色",
+      "products": [
+        "CU",
+        "BC",
+        "AL",
+        "AD",
+        "ZN",
+        "NI",
+        "SN",
+        "SS",
+        "PT"
+      ],
+      "legs": [
+        {
+          "factor": "high_amplitude_5d",
+          "side": "short_above",
+          "weight": 1.0
+        }
+      ]
+    },
+    {
+      "id": "oils",
+      "label": "油脂",
+      "products": [
+        "A",
+        "B",
+        "M",
+        "Y",
+        "OI",
+        "RM"
+      ],
+      "legs": [
+        {
+          "factor": "high_amplitude_5d",
+          "side": "short_above",
+          "weight": 1.0
+        }
+      ]
+    },
+    {
+      "id": "silicon",
+      "label": "硅",
+      "products": [
+        "LC",
+        "PS",
+        "SI"
+      ],
+      "legs": [
+        {
+          "factor": "momentum_40d",
+          "side": "long_above",
+          "weight": 0.5
+        },
+        {
+          "factor": "high_amplitude_5d",
+          "side": "short_above",
+          "weight": 0.5
+        }
+      ]
+    },
+    {
+      "id": "commodities",
+      "label": "全商品",
+      "products": [
+        "TA",
+        "PX",
+        "PR",
+        "EG",
+        "PF",
+        "MA",
+        "L",
+        "PP",
+        "V",
+        "PG",
+        "PL",
+        "RB",
+        "HC",
+        "J",
+        "JM",
+        "FG",
+        "SA",
+        "AO",
+        "SH",
+        "SF",
+        "SM",
+        "CU",
+        "BC",
+        "AL",
+        "AD",
+        "ZN",
+        "NI",
+        "SN",
+        "SS",
+        "PT",
+        "A",
+        "B",
+        "M",
+        "Y",
+        "OI",
+        "RM",
+        "AU",
+        "AG",
+        "PD",
+        "RU",
+        "NR",
+        "BR",
+        "LC",
+        "PS",
+        "SI"
+      ],
+      "legs": [
+        {
+          "factor": "high_amplitude_5d",
+          "side": "short_above",
+          "weight": 1.0
+        }
+      ]
+    }
+  ],
   "disabled": [],
   "publication": {
     "manager_url": "http://127.0.0.1:18211/api",
