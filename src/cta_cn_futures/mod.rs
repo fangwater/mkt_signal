@@ -943,6 +943,7 @@ pub async fn run() -> Result<()> {
         access_digest,
         primary: root.symbol.clone(),
         products: handles.clone(),
+        reports: reports.clone(),
         writes: Arc::default(),
         binder: binding::Binder::new(&root)?
             .map(|binder| Arc::new(tokio::sync::Mutex::new(binder))),
@@ -1702,6 +1703,14 @@ async fn run_worker(worker: Worker) -> Result<()> {
             .gap_start
             .or_else(|| stream.gaps.first().map(|&(start, _)| start)));
         report["history_repair_error"] = json!(repair_error);
+        // Raw price of the dominant contract's latest closed minute, for the
+        // panel's notional estimate.
+        let last_minute = stream.recent.back().or(stream.minutes.last());
+        report["valuation"] = json!({"contract":current.contract,
+            "price":last_minute.map(|row| row.close),
+            "price_ms":last_minute.map(|row| row.open_time_ms),
+            "multiplier":stream.input.as_ref().map(|input| input.multiple)
+                .or(stream.resume.as_ref().map(|(_, multiple)| *multiple))});
         *state.write().unwrap_or_else(|p| p.into_inner()) = report;
 
         // Slow gRPC is expected. It never replaces or advances the local anchor.

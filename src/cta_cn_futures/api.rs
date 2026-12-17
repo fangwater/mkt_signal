@@ -418,6 +418,8 @@ pub(super) struct Group {
     pub access_digest: [u8; 32],
     pub primary: String,
     pub products: Arc<RwLock<BTreeMap<String, Handle>>>,
+    /// Each product's live state report (read for the notional estimate).
+    pub reports: super::Reports,
     pub writes: Arc<tokio::sync::Mutex<()>>,
     /// Automatic Manager binding; `None` without a Manager login.
     pub binder: Option<Arc<tokio::sync::Mutex<super::binding::Binder>>>,
@@ -487,12 +489,41 @@ impl Group {
             "name": stored[&self.primary].name,
             "sector_order": super::sectors::NAMES.iter().chain([&super::sectors::OTHER]).collect::<Vec<_>>(),
             "sectors": stored[&self.primary].sectors,
-            "products": products.iter().map(|cfg| json!({
-                "exchange": cfg.exchange, "symbol": cfg.symbol,
-                "sector": super::sectors::label(&cfg.symbol),
-                "path": cfg.panel_path(), "enabled": cfg.active(),
-            })).collect::<Vec<_>>(),
+            "products": products.iter().map(|cfg| {
+                let mut item = json!({
+                    "exchange": cfg.exchange, "symbol": cfg.symbol,
+                    "sector": super::sectors::label(&cfg.symbol),
+                    "path": cfg.panel_path(), "enabled": cfg.active(),
+                });
+                item["valuation"] = self.valuation(cfg);
+                item
+            }).collect::<Vec<_>>(),
         })
+    }
+    /// The most a product can hold: its lots in the held (else dominant)
+    /// contract at the latest minute close; `max_notional` is null until a
+    /// price and multiplier are known.
+    fn valuation(&self, cfg: &Config) -> Value {
+        let report = self
+            .reports
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(&cfg.symbol)
+            .map(|report| report.read().unwrap_or_else(|p| p.into_inner()).clone())
+            .unwrap_or_default();
+        let live = &report["valuation"];
+        let contract = report["summary"]["contract"]
+            .as_str()
+            .filter(|held| !held.is_empty())
+            .or_else(|| live["contract"].as_str());
+        let lots = cfg.product_lots();
+        let max_notional = live["price"]
+            .as_f64()
+            .zip(live["multiplier"].as_f64())
+            .map(|(price, multiplier)| f64::from(lots) * price * multiplier);
+        json!({"lots": lots, "contract": contract, "price": live["price"],
+            "price_ms": live["price_ms"], "multiplier": live["multiplier"],
+            "max_notional": max_notional})
     }
     /// One product for the page: every frequency resolved (an unconfigured one
     /// shows the defaults it would start from) plus the fixed windows.

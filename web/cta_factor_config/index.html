@@ -42,6 +42,11 @@
   <div id="sector-products" class="subnav" role="tablist" aria-label="板块品种" hidden></div>
   <div id="frequency-tabs" class="subnav" role="tablist" aria-label="配置频段"></div>
   <div id="message" class="status" role="status" aria-live="polite"></div>
+  <section id="sector-valuation" class="panel" hidden>
+    <div class="section-header"><h2>板块持仓估算 <span id="sector-valuation-title" class="badge"></span></h2></div>
+    <p id="sector-valuation-hint" class="hint"></p>
+    <div class="status-scroll"><table id="sector-valuation-table" class="status-table"></table></div>
+  </section>
   <section id="account-risk" class="panel">
     <div class="section-header"><h2>账户风控</h2><button id="reload-account-risk" class="ghost" type="button">读取账户阈值</button></div>
     <p class="hint">最大杠杆按账户净权益的倍数设置，所有频段共用。现货、永续及在途订单共同占用额度；双所账户分别计算。保存后自动生效，超限仍允许减仓。</p>
@@ -415,6 +420,23 @@ async function nativeIndex(base){
   const index=await api('products',{},new URL(base,location.href));if(!Array.isArray(index.products)||!index.products.length)throw Error('品种列表为空');return index;
 }
 async function nativeProducts(base){return (await nativeIndex(base)).products;}
+// Each product held at its full lots in the held (else dominant) contract,
+// at the latest minute close: the most the sector, and the instance, can hold.
+function renderSectorValuation(products,sector,sectorOf){
+  const live=products.filter(item=>item.enabled!==false&&item.valuation),members=live.filter(item=>sectorOf(item)===sector);
+  $('sector-valuation').hidden=!members.length;if(!members.length)return;
+  const money=v=>v==null?'—':'¥'+Math.round(v).toLocaleString('zh-CN'),number=v=>v==null?'—':Number(v).toLocaleString('zh-CN',{maximumFractionDigits:3});
+  const total=list=>list.reduce((sum,item)=>sum+(item.valuation.max_notional??0),0),unpriced=list=>list.filter(item=>item.valuation.max_notional==null).map(item=>item.symbol);
+  const row=(tag,values,className)=>{const tr=document.createElement('tr');if(className)tr.className=className;for(const value of values){const cell=document.createElement(tag);cell.textContent=value;tr.append(cell);}return tr;};
+  const rows=members.map(item=>{const v=item.valuation,tr=row('td',[item.symbol,v.contract||'—',v.lots,number(v.price),number(v.multiplier),money(v.max_notional)]);
+    if(v.price_ms)tr.cells[3].title='分钟收盘 '+new Date(v.price_ms).toLocaleString('zh-CN',{hour12:false});return tr;});
+  const missing=unpriced(members),allMissing=unpriced(live);
+  rows.push(row('td',['板块合计','',members.reduce((sum,item)=>sum+item.valuation.lots,0),'','',money(total(members))],'total'));
+  $('sector-valuation-table').replaceChildren(row('th',['品种','合约','品种手数','最新价','合约乘数','最大持仓金额']),...rows);
+  $('sector-valuation-title').textContent=sector+' · '+members.length+' 个在线品种';
+  $('sector-valuation-hint').textContent='最大持仓金额 = 品种手数 × 最新分钟收盘价 × 合约乘数，按每个品种都满仓估算（多空同额）；换月期间只计持有合约，已平的旧合约不计。全部板块合计 '+money(total(live))+'。'
+    +(missing.length?' 本板块缺少价格：'+missing.join('、')+'，未计入。':'')+(allMissing.length&&allMissing.length!==missing.length?' 其他板块缺少价格：'+allMissing.filter(s=>!missing.includes(s)).join('、')+'。':'');
+}
 let nativeSectorProducts=[],nativeComboSource='default',nativeEffectiveCombo={};
 function sectorSummary(settings){
   if(!settings)return '板块参数：未设置，使用全局默认';
@@ -447,6 +469,7 @@ async function loadNativeNav(doc){
     button.onclick=()=>{if(busy||item.path===nativePath||!leaveNative(button,null,'放弃未保存修改，切换品种？'))return;navigate(nativeBase+item.path);};
     return button;
   }));
+  renderSectorValuation(products,sector,sectorOf);
   if(index.sectors){const note=document.createElement('span');note.className='hint';note.style.alignSelf='center';note.textContent=sectorSummary(index.sectors[sector]);tabs.append(note);}
 }
 function leaveNative(select,original,prompt){if(!dirty||confirm(prompt))return true;select.value=original;return false;}

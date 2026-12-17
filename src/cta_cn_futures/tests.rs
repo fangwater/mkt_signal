@@ -806,6 +806,15 @@ async fn the_page_and_reads_are_open_but_every_write_needs_the_access_token() {
     let group = Group {
         access_digest: digest,
         primary: "SN".into(),
+        // A held contract, the dominant's latest close and the multiplier.
+        reports: Arc::new(RwLock::new(BTreeMap::from([(
+            "SN".to_owned(),
+            Arc::new(RwLock::new(serde_json::json!({
+                "summary": {"contract": "sn2701"},
+                "valuation": {"contract": "sn2702", "price": 250000.0,
+                    "price_ms": 1, "multiplier": 1.0},
+            }))),
+        )]))),
         products: Arc::new(RwLock::new(BTreeMap::from([(
             "SN".to_owned(),
             Handle {
@@ -837,6 +846,12 @@ async fn the_page_and_reads_are_open_but_every_write_needs_the_access_token() {
     let index: serde_json::Value = get("/api/products").await.unwrap().json().await.unwrap();
     assert_eq!(index["products"][0]["symbol"], "SN");
     assert_eq!(index["products"][0]["path"], "");
+    let lots = cfg.product_lots();
+    assert_eq!(
+        index["products"][0]["valuation"],
+        serde_json::json!({"lots": lots, "contract": "sn2701", "price": 250000.0,
+            "price_ms": 1, "multiplier": 1.0, "max_notional": f64::from(lots) * 250000.0})
+    );
     let response = get("/api/products/sn").await.unwrap();
     assert_eq!(response.status(), 200);
     let detail: serde_json::Value = response.json().await.unwrap();
@@ -2451,6 +2466,7 @@ async fn writes_validate_everything_first_and_send_the_roster_to_the_primary_fir
         access_digest: sha2::Sha256::digest(b"secret").into(),
         primary: primary.clone(),
         products: Arc::new(RwLock::new(handles)),
+        reports: Default::default(),
         writes: Arc::default(),
         binder: None,
         spawner: None,
@@ -2893,6 +2909,7 @@ async fn a_new_product_is_validated_written_listed_and_started_without_a_restart
         access_digest: sha2::Sha256::digest(b"secret").into(),
         primary: primary.clone(),
         products: products.clone(),
+        reports: Default::default(),
         writes: Arc::default(),
         binder: None,
         spawner: Some(spawner),
