@@ -1,6 +1,16 @@
 # 隔离核心分配登记(jp-meta-elvpn / sg)
 
-最后更新于 2026-12-11 09:21 UTC。**部署、迁移、下线任何绑核进程时，请同步更新本表。**
+最后更新于 2026-12-17 08:16 UTC。**部署、迁移、下线任何绑核进程时，请同步更新本表。**
+
+2026-12-17 08:10 UTC，JP 冷部署 `binance_fr_arb05`，账户别名 `ltpinvestment02`
+（Binance UID 1266646414），组合保证金、单向 USDⓈ-M。制品复制自 `binance_fr_arb01`
+在线的 `arbmm 341407c1` 构建，Config、Viz、信号面板预留回环 `20035/20135/20335`，
+交易出口沿用两槽 `172.31.35.231`。API 限 IP、禁提现，PM 交易权限开启；部署时 PM 权益为 0，
+资金在现货钱包。账户监控 `fr_am_bn_arb05` PID 3890662 经环境脚本启动，CPU `0-5`。
+NAV 登记 schema `binance_fr_arb05`（起算 08:11:15 UTC）及 REST 出口，重启
+`crypto-nav-manager` 后风险、FR 总览及 CTA Manager 总览均为 live。交易链路、Config、
+Viz 及 4191 网关路由未启用，Delist 待交易启用后纳入。回执见
+`~/crypto_nav_manager/maintenance-backups/fr-account-bind-20261217T081115Z-arb05/`。
 
 2026-12-11 09:20 UTC，JP 的 `binance_fr_arb01`（`ltp048_virtual`）启用 Binance PM FR 实盘。
 正套配置使用 `binance_fr_arb04` 名单中 Binance 现货近 20 个完整 UTC 日均成交额高于

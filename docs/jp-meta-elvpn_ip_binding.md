@@ -1,6 +1,11 @@
 # jp-meta-elvpn IP 绑定
 
-最后更新于 2026-12-11 09:21 UTC。**分配、改写 `trade_engine.toml local_ips`、新开或下线任何用独立 source IP 的环境时，请同步更新本文件。**
+最后更新于 2026-12-17 08:16 UTC。**分配、改写 `trade_engine.toml local_ips`、新开或下线任何用独立 source IP 的环境时，请同步更新本文件。**
+
+2026-12-17 08:10 UTC，JP 冷部署 `binance_fr_arb05`（`ltpinvestment02`），
+`trade_engine.toml local_ips` 两槽 `172.31.35.231`，与其他 Binance FR 共用。绑定该地址的
+签名只读请求成功（API 限 IP），账户监控连接均从该源地址发出；NAV 登记相同 REST 出口占用。
+交易链路处于停止状态。[部署记录](core_allocation.md)
 
 2026-12-11 09:20 UTC，JP 的 `binance_fr_arb01`（`ltp048_virtual`）启用 Binance PM FR 实盘。
 交易引擎沿用两槽 `172.31.35.231`。验收时交易引擎和账户监控至 Binance 的连接
