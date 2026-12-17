@@ -167,7 +167,7 @@ crypto_cta_manager `docs/paper_accounts.md`）。推送方式与 01 相同：配
 | cn-02 | `cta-cn_futures-02` | 19403 | `/cta-cn-futures/time-series/02/` | `cn-futures-paper02` / `cn-futures-02`（IF）与 `cn-futures-02-<小写品种>`，成员 `<组>-summary` |
 
 linear-02（paper02 上的 linear-01 副本）当天退役：PM2 删除，目录改名 `cta-cn_futures-linear-02.retired-20261216`。
-同名目录里 11-24～11-27 推送易达 paper 的旧 cn-02（19402，已停用）原样归档到 `~/cta-cn_futures-02.yida-20261127`。
+同名目录里 11-24～11-27 推送易达 paper 的旧 cn-02（19402，已停用）曾归档到 `~/cta-cn_futures-02.yida-20261127`，2026-12-17 按用户要求删除。
 
 ### cn-02
 
