@@ -1186,6 +1186,13 @@ async fn run_worker(worker: Worker) -> Result<()> {
     let mut parameter_job: Option<tokio::task::JoinHandle<Result<live::Context>>> = None;
     let mut next_parameters = next_fetch;
     let mut next_dominant = tokio::time::Instant::now() + Duration::from_secs(60);
+    // The latest raw minute close survives restarts, so the panel's notional
+    // estimate has a price before the first live minute closes.
+    let price_file = cfg.state_directory().join("last_price.json");
+    let mut last_price: Value = std::fs::read(&price_file)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or_default();
     let mut tick = tokio::time::interval(Duration::from_millis(100));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
@@ -1509,6 +1516,23 @@ async fn run_worker(worker: Worker) -> Result<()> {
                         for row in std::mem::take(&mut stream.minutes) {
                             stream.remember(row, market, &current);
                         }
+                        // The archive's latest priced minute seeds the
+                        // notional estimate when it is newer than the saved one.
+                        if let Some(row) = history_input
+                            .minutes
+                            .values()
+                            .rev()
+                            .find(|row| row.close.is_finite() && row.close > 0.)
+                        {
+                            if last_price["contract"] != json!(current.contract)
+                                || last_price["price_ms"]
+                                    .as_i64()
+                                    .is_none_or(|ms| ms < row.open_time_ms)
+                            {
+                                last_price = json!({"contract":current.contract,
+                                    "price":row.close,"price_ms":row.open_time_ms});
+                            }
+                        }
                         if stream.input.is_none() {
                             stream.resume = Some((market.clone(), history_input.multiple()?));
                         }
@@ -1704,11 +1728,23 @@ async fn run_worker(worker: Worker) -> Result<()> {
             .or_else(|| stream.gaps.first().map(|&(start, _)| start)));
         report["history_repair_error"] = json!(repair_error);
         // Raw price of the dominant contract's latest closed minute, for the
-        // panel's notional estimate.
-        let last_minute = stream.recent.back().or(stream.minutes.last());
+        // panel's notional estimate; the saved one until a minute closes.
+        if let Some(row) = stream.recent.back().or(stream.minutes.last()) {
+            if last_price["price_ms"] != json!(row.open_time_ms) {
+                last_price = json!({"contract":current.contract,"price":row.close,
+                    "price_ms":row.open_time_ms});
+                if let Err(e) = atomic(&price_file, &last_price) {
+                    eprintln!(
+                        "{}",
+                        json!({"type":"last_price_write_failed","error":format!("{e:#}")})
+                    );
+                }
+            }
+        }
+        let priced = last_price["contract"] == json!(current.contract);
         report["valuation"] = json!({"contract":current.contract,
-            "price":last_minute.map(|row| row.close),
-            "price_ms":last_minute.map(|row| row.open_time_ms),
+            "price":if priced { last_price["price"].clone() } else { Value::Null },
+            "price_ms":if priced { last_price["price_ms"].clone() } else { Value::Null },
             "multiplier":stream.input.as_ref().map(|input| input.multiple)
                 .or(stream.resume.as_ref().map(|(_, multiple)| *multiple))});
         *state.write().unwrap_or_else(|p| p.into_inner()) = report;

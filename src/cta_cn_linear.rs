@@ -47,6 +47,8 @@ pub struct Product {
     venue_dir: &'static str,
     pub exchange: &'static str,
     pub tick: f64,
+    /// Contract size (exchange specification), for the notional estimate.
+    pub multiplier: f64,
 }
 
 const fn product(
@@ -55,6 +57,7 @@ const fn product(
     venue_dir: &'static str,
     exchange: &'static str,
     tick: f64,
+    multiplier: f64,
 ) -> Product {
     Product {
         code,
@@ -62,20 +65,21 @@ const fn product(
         venue_dir,
         exchange,
         tick,
+        multiplier,
     }
 }
 
 pub const UNIVERSE: [Product; 10] = [
-    product("RB", "螺纹钢", "xsge", "SHFE", 1.0),
-    product("HC", "热轧卷板", "xsge", "SHFE", 1.0),
-    product("J", "焦炭", "xdce", "DCE", 0.5),
-    product("JM", "焦煤", "xdce", "DCE", 0.5),
-    product("FG", "玻璃", "xzce", "CZCE", 1.0),
-    product("SA", "纯碱", "xzce", "CZCE", 1.0),
-    product("AO", "氧化铝", "xsge", "SHFE", 1.0),
-    product("SH", "烧碱", "xzce", "CZCE", 1.0),
-    product("SF", "硅铁", "xzce", "CZCE", 2.0),
-    product("SM", "锰硅", "xzce", "CZCE", 2.0),
+    product("RB", "螺纹钢", "xsge", "SHFE", 1.0, 10.0),
+    product("HC", "热轧卷板", "xsge", "SHFE", 1.0, 10.0),
+    product("J", "焦炭", "xdce", "DCE", 0.5, 100.0),
+    product("JM", "焦煤", "xdce", "DCE", 0.5, 60.0),
+    product("FG", "玻璃", "xzce", "CZCE", 1.0, 20.0),
+    product("SA", "纯碱", "xzce", "CZCE", 1.0, 20.0),
+    product("AO", "氧化铝", "xsge", "SHFE", 1.0, 20.0),
+    product("SH", "烧碱", "xzce", "CZCE", 1.0, 30.0),
+    product("SF", "硅铁", "xzce", "CZCE", 2.0, 5.0),
+    product("SM", "锰硅", "xzce", "CZCE", 2.0, 5.0),
 ];
 const P: usize = UNIVERSE.len();
 
@@ -958,6 +962,15 @@ impl Worker {
         let days = self.tape.product_days();
         let model = Model::build(&days)?;
         let mut view = model.snapshot(&self.config);
+        // The signal day's VWAP of each product's next contract, for the
+        // panel's notional estimate.
+        let signal_day = model.signal_day();
+        for (p, prod) in UNIVERSE.iter().enumerate() {
+            let price = model.leader[p][model.calendar.len() - 1]
+                .as_ref()
+                .and_then(|leader| days[p].get(&signal_day)?.get(leader)?.price());
+            view["products"][prod.code]["price"] = json!(price);
+        }
         let newest = days
             .iter()
             .filter_map(|d| d.keys().next_back().copied())
@@ -1155,10 +1168,26 @@ fn product_index(view: &Value) -> Value {
             json!({"symbol": p.code, "exchange": p.exchange,
                 "sector": crate::cta_cn_futures::sectors::label(p.code),
                 "enabled": view["products"][p.code]["enabled"].as_bool().unwrap_or(true),
+                "valuation": valuation(view, p),
                 "path": if i == 0 { String::new() } else { format!("products/{}/", p.code.to_lowercase()) }})
         })
         .collect();
-    json!({"name": instance_name(), "products": products})
+    json!({"name": instance_name(), "products": products,
+        "valuation_lots_label": "最大手数",
+        "valuation_basis": format!("最大手数 = 5 × k（{} 个因子仓位同向满仓），最大持仓金额 = 最大手数 × 信号日主力合约成交均价 × 合约乘数；按每个品种都满仓估算（多空同额）。", F)})
+}
+
+/// The most a product can hold: every factor position at ±1, `F × k` lots.
+fn valuation(view: &Value, p: &Product) -> Value {
+    let row = &view["products"][p.code];
+    let lots = row["k"].as_i64().map(|k| k * F as i64);
+    let price = row["price"].as_f64();
+    let contract = row["contract"]
+        .as_str()
+        .map(|market| market.split_once(':').map_or(market, |(_, c)| c));
+    json!({"lots": lots, "contract": contract, "price": price,
+        "price_day": view["signal_day"], "multiplier": p.multiplier,
+        "max_notional": lots.zip(price).map(|(lots, price)| lots as f64 * price * p.multiplier)})
 }
 
 /// `/api/products/<symbol>` for the shared read-only panel: one `day`
@@ -1682,6 +1711,16 @@ mod tests {
             .unwrap()
             .contains("预估 -10 手 CZCE:fg2601"));
         assert!(product_detail(&v, "XX").is_none());
+        // The most FG can hold: 5 × k lots at the signal day's price.
+        v["products"]["FG"]["price"] = json!(1000.0);
+        let fg = &product_index(&v)["products"][4]["valuation"];
+        assert_eq!(fg["lots"], json!(10));
+        assert_eq!(fg["contract"], json!("fg2601"));
+        assert_eq!(fg["max_notional"], json!(200_000.0));
+        assert_eq!(
+            UNIVERSE.map(|p| p.multiplier),
+            [10.0, 10.0, 100.0, 60.0, 20.0, 20.0, 20.0, 30.0, 5.0, 5.0]
+        );
         let off = m.snapshot(&Config {
             bind: String::new(),
             lots: UNIVERSE.iter().map(|p| (p.code.to_owned(), 2)).collect(),
