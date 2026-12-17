@@ -802,5 +802,25 @@ mod tests {
                 ("SHFE:sn2701".to_owned(), -1)
             ])
         );
+        // Off the roster it keeps the contract it holds: a stale hourly ledger
+        // (an old intraday decision) never rolls it back.
+        let stale = Engine::new(
+            &cfg,
+            Ledger {
+                contract: "sn2611".into(),
+                last_decision_ms: 99,
+                ..Ledger::default()
+            },
+        )
+        .unwrap();
+        cfg.set_active(false);
+        extras.set_active(false);
+        super::super::summarize(&cfg, &stale, &mut extras, "sn2612").unwrap();
+        let published = super::super::publication::positions(&stale, &extras).unwrap();
+        let targets = &published[&format!("{}-summary", cfg.strategy_group().unwrap())].targets;
+        assert_eq!(
+            targets.keys().collect::<Vec<_>>(),
+            ["SHFE:sn2612", "SHFE:sn2701"]
+        );
     }
 }

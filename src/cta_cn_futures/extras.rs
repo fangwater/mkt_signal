@@ -171,6 +171,7 @@ impl Extras {
     pub fn decided_contracts(&self) -> Vec<(i64, String)> {
         self.slots
             .values()
+            .filter(|slot| slot.config.trading())
             .filter_map(|slot| slot.engine.decided_contract())
             .map(|(at, contract)| (at, contract.to_owned()))
             .collect()

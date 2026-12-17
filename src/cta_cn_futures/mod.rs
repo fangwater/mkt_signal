@@ -126,8 +126,10 @@ fn summarize(
     let decided = if cfg.trades_day() && !intraday {
         Some(contract.to_owned()).filter(|contract| !contract.is_empty())
     } else {
+        // Only trading frequencies count: a stopped one keeps a stale contract.
         engine
             .decided_contract()
+            .filter(|_| cfg.trading())
             .map(|(at, contract)| (at, contract.to_owned()))
             .into_iter()
             .chain(extras.decided_contracts())
