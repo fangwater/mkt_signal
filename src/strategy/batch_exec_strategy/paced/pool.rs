@@ -566,6 +566,27 @@ mod tests {
         });
         p
     }
+
+    #[test]
+    fn hourly_parent_releases_across_the_full_hour() {
+        let mut p = parent(1, "hourly");
+        p.config.twap_minutes = 60;
+        p.config.validate().unwrap();
+        let start = RELEASE_US;
+        p.active_target.as_mut().unwrap().generation_time = start;
+        let end = p.paced_deadline().unwrap();
+        assert_eq!(end - start, 3_600_000_000);
+        assert_eq!(p.paced_wait_limit(), Some(end - RELEASE_US));
+
+        let mut plan = Schedule::new(start, end, 360, 1, 100).unwrap();
+        assert_eq!(plan.slots, 360);
+        for i in 0..360 {
+            plan.grant(start + i * RELEASE_US);
+            assert_eq!(plan.allowance(), i + 1);
+        }
+        assert_eq!(plan.maker_lots(end, 360, 360, 0, 1, 100), 0);
+    }
+
     fn working() -> (BatchExecStrategy, Rc<RefCell<StrategyManager>>) {
         let mut leader = parent(1, "a");
         let peer = parent(2, "b");

@@ -309,8 +309,8 @@ def normalize_exec_config(raw: Any) -> Dict[str, Any]:
         raise ValueError("algorithm must be batch, pov, ctaker, grid or paced_twap")
 
     minutes = integer(raw.get("twap_minutes", DEFAULT_CONFIG["twap_minutes"]), "twap_minutes", positive=True)
-    if minutes not in (3, 5, 12, 30):
-        raise ValueError("twap_minutes must be 3, 5, 12 or 30")
+    if minutes > 2_147_483_647:
+        raise ValueError("twap_minutes exceeds the Manager catalog's int32 range")
     anchor = str(raw["maker_price_anchor"]).strip()
     if anchor not in {"own_best", "opposite_best_plus_one_tick"}:
         raise ValueError("invalid maker_price_anchor")

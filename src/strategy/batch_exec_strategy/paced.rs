@@ -870,19 +870,21 @@ mod tests {
             algorithm: ExecAlgorithm::PacedTwap,
             ..Default::default()
         };
-        for k in [3, 5, 12, 30] {
+        for k in [1, 3, 4, 5, 12, 30, 60, 97, 1440, i32::MAX as u32] {
             let overrides: BatchExecConfigOverride =
                 serde_json::from_value(serde_json::json!({"twap_minutes":k})).unwrap();
             let config = overrides.apply_to(&c);
             config.validate().unwrap();
             assert_eq!(config.twap_minutes, k);
         }
-        assert!(BatchExecConfig {
-            twap_minutes: 4,
-            ..c.clone()
+        for twap_minutes in [0, i32::MAX as u32 + 1] {
+            assert!(BatchExecConfig {
+                twap_minutes,
+                ..c.clone()
+            }
+            .validate()
+            .is_err());
         }
-        .validate()
-        .is_err());
         let strategy =
             BatchExecStrategy::new(7, "test", "ETHUSDT", TradingVenue::BinanceFutures, c);
         let mut batch = BatchState {

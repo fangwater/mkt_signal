@@ -117,15 +117,18 @@ class ExecConfigServerTests(unittest.TestCase):
         legacy = {k: v for k, v in MODULE.DEFAULT_CONFIG.items() if k != "twap_minutes"}
         self.assertEqual(MODULE.normalize_exec_config(legacy)["twap_minutes"], 5)
         saved = store.save("paced", {**legacy, "algorithm": "paced_twap",
-            "symbol_overrides": {"BTCUSDT": {"twap_minutes": 12}}, "targets": {"BTCUSDT": 0.01}})
-        for minutes in (3, 5, 12, 30):
+            "symbol_overrides": {"BTCUSDT": {"twap_minutes": 17}}, "targets": {"BTCUSDT": 0.01}})
+        for minutes in (1, 3, 4, 5, 12, 30, 60, 97, 1440, 2_147_483_647):
             params = {key: saved[key] for key in MODULE.ORDER_PARAMETER_FIELDS}
             saved = store.save_order_parameters("paced", {**params, "twap_minutes": minutes}, saved["updated_at_us"])
             self.assertEqual(store.load("paced"), saved)
             self.assertEqual(saved["twap_minutes"], minutes)
-            self.assertEqual(saved["symbol_overrides"]["BTCUSDT"]["twap_minutes"], 12)
-        with self.assertRaisesRegex(ValueError, "twap_minutes"):
-            MODULE.normalize_exec_config({**legacy, "twap_minutes": 4})
+            self.assertEqual(saved["symbol_overrides"]["BTCUSDT"]["twap_minutes"], 17)
+        for invalid in (0, -1, 1.5, True, 2_147_483_648):
+            with self.assertRaisesRegex(ValueError, "twap_minutes"):
+                MODULE.normalize_exec_config({**legacy, "twap_minutes": invalid})
+            with self.assertRaisesRegex(ValueError, "twap_minutes"):
+                MODULE.normalize_symbol_overrides({"BTCUSDT": {"twap_minutes": invalid}})
 
     def test_standard_usdm_grid_save_preserves_market_isolation(self):
         with mock.patch.dict(MODULE.os.environ, {

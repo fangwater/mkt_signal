@@ -281,8 +281,9 @@ impl BatchExecConfig {
     pub fn validate(&self) -> Result<(), String> {
         self.pov.validate()?;
         self.grid.validate()?;
-        if !matches!(self.twap_minutes, 3 | 5 | 12 | 30) {
-            return Err("twap_minutes must be 3, 5, 12 or 30".into());
+        // Match the Manager catalog's positive PostgreSQL integer range.
+        if self.twap_minutes == 0 || self.twap_minutes > i32::MAX as u32 {
+            return Err("twap_minutes must be a positive 32-bit signed integer".into());
         }
         if !self.single_order_usdt.is_finite() || self.single_order_usdt <= 0.0 {
             return Err("single_order_usdt must be positive".to_string());
