@@ -1260,11 +1260,15 @@ async fn run_worker(worker: Worker) -> Result<()> {
                             let positions = publication::positions(&engine, extras)?;
                             publisher = publication::Publisher::start(&cfg, positions)
                                 .map_err(|err| format!("{err:#}"));
-                            if let Err(error) = &publisher {
-                                eprintln!(
+                            match &mut publisher {
+                                // A group bound just now holds no targets yet:
+                                // publish what the product holds at once.
+                                Ok(Some(started)) => started.republish(now, current.trading_day)?,
+                                Err(error) => eprintln!(
                                     "Manager publication unavailable for {}/{}: {error}",
                                     cfg.exchange, cfg.symbol
-                                );
+                                ),
+                                Ok(None) => {}
                             }
                         }
                     }

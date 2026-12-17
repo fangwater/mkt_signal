@@ -20,9 +20,9 @@ TARGET_FILES = ("targets.json", "targets_1min.json", "targets_5min.json", "targe
 
 def environment_name(cfg):
     name = cfg["name"]
-    if not re.fullmatch(r"cta-cn_futures-(?:0[1-9]|[1-9][0-9])", name):
-        raise RuntimeError("native CTA name must be cta-cn_futures-01..99")
-    if re.fullmatch(r"cta-cn_futures-\d{2}", BASE.name) and BASE.name != name:
+    if not re.fullmatch(r"(?:cn-futures-time-series|cta-cn_futures)-(?:0[1-9]|[1-9][0-9])", name):
+        raise RuntimeError("native CTA name must be cn-futures-time-series-01..99")
+    if re.fullmatch(r"(?:cn-futures-time-series|cta-cn_futures)-\d{2}", BASE.name) and BASE.name != name:
         raise RuntimeError("configuration belongs to another native CTA environment")
     return name
 

@@ -1,4 +1,4 @@
-//! `cn-futures-linear-01`: cross-sectional term-structure positions for the
+//! `cn-futures-cross-sectional-01`: cross-sectional term-structure positions for the
 //! ten black-sector products. Purely end-of-day: each closed trading day's
 //! native minute tape yields per-contract daily prices, five raw factors,
 //! cross-sectional signs and, for the next trading day, one linear position
@@ -23,7 +23,7 @@ use std::{
 
 pub mod publication;
 
-pub const NAME: &str = "cn-futures-linear-01";
+pub const NAME: &str = "cn-futures-cross-sectional-01";
 
 static INSTANCE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
 
@@ -129,7 +129,7 @@ pub struct Config {
     /// cross-section that every other product is compared with.
     #[serde(default)]
     pub disabled: BTreeSet<String>,
-    /// Instance name shown on the panel; defaults to `cn-futures-linear-01`.
+    /// Instance name shown on the panel; defaults to `cn-futures-cross-sectional-01`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
     /// Native Manager account that receives each decision; absent publishes nowhere.
@@ -168,11 +168,11 @@ impl Config {
         }
         if let Some(name) = &self.name {
             ensure!(
-                name.starts_with("cn-futures-linear-")
+                name.starts_with("cn-futures-cross-sectional-")
                     && name
                         .bytes()
                         .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-'),
-                "name must look like cn-futures-linear-NN"
+                "name must look like cn-futures-cross-sectional-NN"
             );
         }
         Ok(())
@@ -883,9 +883,9 @@ fn write_replay(m: &Model, dir: &Path) -> Result<Value> {
 // ---------------------------------------------------------------- service
 
 #[derive(Parser)]
-#[command(about = "cn-futures-linear-01 daily cross-sectional term-structure positions")]
+#[command(about = "cn-futures-cross-sectional-01 daily cross-sectional term-structure positions")]
 struct Args {
-    #[arg(long, default_value = "config/cta_cn_futures_linear_01.json")]
+    #[arg(long, default_value = "config/cn_futures_cross_sectional_01.json")]
     config: PathBuf,
     #[arg(long, default_value = "data")]
     data_directory: PathBuf,

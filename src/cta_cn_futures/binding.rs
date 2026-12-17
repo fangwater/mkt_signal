@@ -44,8 +44,9 @@ pub(super) fn wanted(stored: &BTreeMap<String, Config>) -> Vec<Want> {
         .filter(|&interval| cfg.for_interval(interval).trading())
         .collect();
         // v3 publishes one product member; otherwise one per frequency.
+        // A product decided by the day alone trades through its summary too.
         let members = if cfg.summarizes() {
-            (!trading.is_empty())
+            (!trading.is_empty() || cfg.trades_day())
                 .then(|| format!("{group}-summary"))
                 .into_iter()
                 .collect()

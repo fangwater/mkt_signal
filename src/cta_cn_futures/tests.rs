@@ -3718,3 +3718,30 @@ fn sector_settings_default_each_products_thresholds_and_lots() {
     product.sectors = primary.sectors.clone();
     assert!(product.validate().is_err());
 }
+
+#[test]
+fn a_day_only_product_binds_its_summary_member() {
+    let mut primary: Config =
+        serde_json::from_str(include_str!("../../config/cta_cn_futures_01.json")).unwrap();
+    primary.name = "cn-futures-time-series-01".into();
+    let mut oil = primary.new_product("OI").unwrap();
+    oil.set_active(true);
+    oil.day = Some(super::momentum::DayConfig {
+        enabled: true,
+        factor: None,
+        rules: vec![super::config::Rule {
+            symbol: "OI".into(),
+            factor: "px_oc_signcorr15".into(),
+            id: None,
+            sign: -1,
+            nq: "关".into(),
+        }],
+    });
+    assert!(!oil.trading() && oil.trades_day());
+    let stored = BTreeMap::from([("OI".to_owned(), oil)]);
+    let wanted = super::binding::wanted(&stored);
+    assert_eq!(
+        wanted[0].members,
+        ["cn-futures-time-series-01-oi-summary".to_owned()].into()
+    );
+}

@@ -601,7 +601,7 @@ mod tests {
         let settings = Settings {
             manager_url: "http://127.0.0.1:18211/api".into(),
             source_id: "cn-futures-paper01".into(),
-            strategy_group: "cn-futures-linear-01".into(),
+            strategy_group: "cn-futures-cross-sectional-01".into(),
             token_env: "CN_CTA_LINEAR_01_PUBLISH_TOKEN".into(),
             manager_login: "/tmp/login".into(),
         };
@@ -623,14 +623,17 @@ mod tests {
             split,
             BTreeMap::from([
                 (
-                    "cn-futures-linear-01-j".to_owned(),
+                    "cn-futures-cross-sectional-01-j".to_owned(),
                     BTreeMap::from([("DCE:j2701".to_owned(), 10)])
                 ),
                 (
-                    "cn-futures-linear-01-jm".to_owned(),
+                    "cn-futures-cross-sectional-01-jm".to_owned(),
                     BTreeMap::from([("DCE:jm2705".to_owned(), -3)])
                 ),
-                ("cn-futures-linear-01-sf".to_owned(), BTreeMap::new()),
+                (
+                    "cn-futures-cross-sectional-01-sf".to_owned(),
+                    BTreeMap::new()
+                ),
             ])
         );
         assert!(client

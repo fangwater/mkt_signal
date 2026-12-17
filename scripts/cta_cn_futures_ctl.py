@@ -1,12 +1,11 @@
 #!/usr/bin/env python3
 """国内期货 CTA 操作脚本：平仓、上线、改因子、改品种合成、立即重算、新增品种。
 
-三个实例，按类型分为时序（time-series）和截面（cross-sectional），用 --instance 选择
-（默认 time-series/01；旧编号 01 / 02 / 03 仍可用）：
-  time-series/01      （旧 01）cta-cn_futures-01，创元实盘时序 CTA，http://127.0.0.1:19401，下面的全部命令
-  time-series/02      （旧 03）cta-cn_futures-02，时序 CTA cn-02（新因子库，推送 paper02），
+三个实例，按类型分为时序（time-series）和截面（cross-sectional），用 --instance 选择（默认 time-series/01）：
+  time-series/01      cn-futures-time-series-01，创元实盘时序 CTA，http://127.0.0.1:19401，下面的全部命令
+  time-series/02      cn-futures-time-series-02，时序 CTA（新因子库，推送 paper02），
                       http://127.0.0.1:19403，命令同 time-series/01，例如 ctl -i time-series/02 status
-  cross-sectional/01  （旧 02）cta-cn_futures-linear-01，黑色截面期限结构（线性，推送 paper01），
+  cross-sectional/01  cn-futures-cross-sectional-01，黑色截面期限结构（线性，推送 paper01），
                       http://127.0.0.1:19402，支持 list / show / status / online / flatten / roster / aggregate --lots，例如
         ctl -i cross-sectional/01 list
         ctl -i cross-sectional/01 flatten SA            # SA 目标为 0（仍参加截面中位数）
@@ -17,8 +16,8 @@
 只依赖 Python 3.9+ 标准库。完整操作手册：`ctl manual`（写在本脚本里，无需其他文件）。
 
 前置条件
-  - worker（PM2 进程 cta-cn_futures-01）正在运行。
-  - 写入凭据默认读取 ~/cta-cn_futures-01/data/config-access-token（查询类命令不需要 token）。
+  - worker（PM2 进程 cn-futures-time-series-01）正在运行。
+  - 写入凭据默认读取 ~/cn-futures-time-series-01/data/config-access-token（查询类命令不需要 token）。
   - 接口地址已写死为 http://127.0.0.1:19401（只监听本机），所以要在部署 worker 的机器上运行。
   - 可用 --url / --token-file 或环境变量 CN_CTA_URL / CN_CTA_TOKEN_FILE 指向其他实例。
 
@@ -86,14 +85,13 @@ import urllib.request
 from pathlib import Path
 
 DEFAULT_URL = "http://127.0.0.1:19401"
-DEFAULT_TOKEN = Path.home() / "cta-cn_futures-01" / "data" / "config-access-token"
+DEFAULT_TOKEN = Path.home() / "cn-futures-time-series-01" / "data" / "config-access-token"
+# Named like the public panel paths /cta-cn-futures/<kind>/<NN>/.
 INSTANCES = {
-    "01": {"url": DEFAULT_URL, "dir": "cta-cn_futures-01", "linear": False},
-    "02": {"url": "http://127.0.0.1:19402", "dir": "cta-cn_futures-linear-01", "linear": True},
-    "03": {"url": "http://127.0.0.1:19403", "dir": "cta-cn_futures-02", "linear": False},
+    "time-series/01": {"url": DEFAULT_URL, "dir": "cn-futures-time-series-01", "linear": False},
+    "time-series/02": {"url": "http://127.0.0.1:19403", "dir": "cn-futures-time-series-02", "linear": False},
+    "cross-sectional/01": {"url": "http://127.0.0.1:19402", "dir": "cn-futures-cross-sectional-01", "linear": True},
 }
-# Kind-split names (2026-12-17), the same as the public panel paths.
-INSTANCE_NAMES = {"time-series/01": "01", "time-series/02": "03", "cross-sectional/01": "02"}
 # A delivered copy may carry the instances' access tokens here, for a user who
 # cannot read the token files; the repository copy keeps it empty (never commit
 # a token). An explicit --token-file or CN_CTA_TOKEN_FILE still takes precedence.
@@ -108,11 +106,11 @@ RESULTS = {
 }
 
 MANUAL = """\
-cta-cn_futures-01 操作手册
+cn-futures-time-series-01 操作手册
 ==========================
 
 下文 ctl 指本脚本：交付目录里的 `./ctl`（或 `python3 cta_cn_futures_ctl.py`）。
-实例：部署目录 ~/cta-cn_futures-01，PM2 进程 cta-cn_futures-01，接口 http://127.0.0.1:19401。
+实例：部署目录 ~/cn-futures-time-series-01，PM2 进程 cn-futures-time-series-01，接口 http://127.0.0.1:19401。
 
 
 一、基本规则
@@ -243,7 +241,7 @@ JSON 数组，每条一个因子：
   下线后 Exec 仍有持仓
       非交易时段推送的 0 在开盘后执行；查看 Manager 计划与 Exec 日志。
   cannot reach http://127.0.0.1:19401
-      worker 没有运行：`pm2 status cta-cn_futures-01`，日志 `pm2 logs cta-cn_futures-01`。
+      worker 没有运行：`pm2 status cn-futures-time-series-01`，日志 `pm2 logs cn-futures-time-series-01`。
 
 
 六、运维要点（部署 worker 新版本时）
@@ -254,9 +252,9 @@ JSON 数组，每条一个因子：
      回滚时三者一起恢复（新版本写过的记录旧版本读不了）。
   3. 配置：config/cta_cn_futures.json 的 publication.manager_login 指向 Manager 登录文件，
      缺少它自动绑定关闭，新成员不会绑定，相关组会一直等待、不推送。
-  4. 步骤：pm2 stop cta-cn_futures-01 → 换二进制 → source env.sh →
+  4. 步骤：pm2 stop cn-futures-time-series-01 → 换二进制 → source env.sh →
      ./cta-cn-futures --config config/cta_cn_futures.json --check → 同样加 --preflight →
-     pm2 start cta-cn_futures-01 → `ctl manager`（state ok）→ `ctl list` / `ctl status` 核对。
+     pm2 start cn-futures-time-series-01 → `ctl manager`（state ok）→ `ctl list` / `ctl status` 核对。
   5. 接口：本脚本调用 http://127.0.0.1:19401/api/...；`curl 127.0.0.1:19401/api` 列出全部接口和示例。
 """
 
@@ -846,14 +844,14 @@ LINEAR_HANDLERS = {
 def main() -> int:
     parser = argparse.ArgumentParser(
         prog="cta_cn_futures_ctl.py",
-        description="cta-cn_futures-01 操作脚本（下方为简要说明，完整手册见 `manual` 命令）",
+        description="cn-futures-time-series-01 操作脚本（下方为简要说明，完整手册见 `manual` 命令）",
         epilog=__doc__,
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     parser.add_argument(
-        "-i", "--instance", choices=sorted(INSTANCE_NAMES) + sorted(INSTANCES),
+        "-i", "--instance", choices=sorted(INSTANCES),
         default=os.environ.get("CN_CTA_INSTANCE", "time-series/01"),
-        help="实例：time-series/01 创元时序（默认）、time-series/02 cn-02、cross-sectional/01 黑色截面；旧编号 01/02/03 仍可用",
+        help="实例：time-series/01 创元时序（默认）、time-series/02 推送 paper02、cross-sectional/01 黑色截面",
     )
     parser.add_argument("--url", default=os.environ.get("CN_CTA_URL"), help="实例接口地址（默认按 --instance）")
     parser.add_argument(
@@ -967,7 +965,6 @@ def main() -> int:
     command("manual", "打印完整操作手册", "  ctl manual | less")
 
     args = parser.parse_args()
-    args.instance = INSTANCE_NAMES.get(args.instance, args.instance)
     instance = INSTANCES[args.instance]
     explicit = args.token_file or os.environ.get("CN_CTA_TOKEN_FILE")
     token_file = Path(explicit) if explicit else Path.home() / instance["dir"] / "data" / "config-access-token"

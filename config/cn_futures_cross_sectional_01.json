@@ -1,4 +1,5 @@
 {
+  "name": "cn-futures-cross-sectional-01",
   "bind": "127.0.0.1:19402",
   "lots": {
     "AO": 2,
@@ -16,8 +17,8 @@
   "publication": {
     "manager_url": "http://127.0.0.1:18211/api",
     "source_id": "cn-futures-paper01",
-    "strategy_group": "cn-futures-linear-01",
-    "token_env": "CN_CTA_LINEAR_01_PUBLISH_TOKEN",
+    "strategy_group": "cn-futures-cross-sectional-01",
+    "token_env": "CN_FUTURES_CROSS_SECTIONAL_01_PUBLISH_TOKEN",
     "manager_login": "/home/fanghaizhou/.config/cn-futures-cta-manager/admin-login.env"
   }
 }

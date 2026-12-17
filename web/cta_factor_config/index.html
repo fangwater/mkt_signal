@@ -108,11 +108,8 @@ const nativeMode=document.body.dataset.nativeFutures==='true';
 const nativeBase=location.pathname.replace(/products\/[a-z0-9]+\/$/,''),nativePath=location.pathname.slice(nativeBase.length);
 const nativeInstance=nativeBase.match(/^(.*\/)(\d{2})\/$/),currentInstance=nativeInstance?.[2];
 const nativeKind=nativeInstance?.[1].match(/\/(time-series|cross-sectional)\/$/)?.[1];
-const instanceName=id=>nativeKind?'cn-futures-'+nativeKind+'-'+id:'cta-cn_futures-'+id;
-const accessKey='cta-cn-futures-panel-access:'+nativeBase,legacyAccessKey='cta-cn-futures-panel-access';
-// Credentials saved under the numbered roots before 2026-12-17 follow their instance.
-const legacyBase={'/cta-cn-futures/time-series/01/':'/cta-cn-futures/01/','/cta-cn-futures/cross-sectional/01/':'/cta-cn-futures/02/','/cta-cn-futures/time-series/02/':'/cta-cn-futures/03/'}[nativeBase];
-if(nativeMode&&!localStorage.getItem(accessKey)){const old=legacyBase&&localStorage.getItem('cta-cn-futures-panel-access:'+legacyBase)||(legacyBase==='/cta-cn-futures/01/'?localStorage.getItem(legacyAccessKey):null);if(old)localStorage.setItem(accessKey,old);}
+const instanceName=id=>'cn-futures-'+(nativeKind??'time-series')+'-'+id;
+const accessKey='cta-cn-futures-panel-access:'+nativeBase;
 if(nativeMode){const access=new URLSearchParams(location.hash.slice(1)).get('access');if(access&&/^[a-f0-9]{64}$/.test(access)){localStorage.setItem(accessKey,access);history.replaceState(null,'',location.pathname+location.search);}prepareNative();}
 const prepIntervals=['1min','5min','15min','1h'];
 let catalog=null,draft=null,dirty=false,groupsDirty=false,busy=true,selectedWorker=nativeMode?'cta-cn-futures':new URL(location.href).searchParams.get('worker')||'cta-prep-binance-futures';
