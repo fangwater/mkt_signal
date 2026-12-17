@@ -1239,7 +1239,6 @@ fn product_detail(view: &Value, symbol: &str) -> Option<Value> {
             "native-window-params": "10 个黑色品种内比较：信号 = sign(因子 − 当日中位数)，仓位 = 前 5 个交易日信号均值，缺一天为空。20 日均量不足 1 万手或新上市前 120 个收益日，因子为空。预估手数 = k × 预估仓位，五个因子相加后取整即品种预估手数，下一交易日开盘执行。",
             "product-hint": null,
             "product-algorithm-desc": "品种手数 = round(k × 五个因子仓位之和)。",
-            "product-lots-desc": "k：仓位之和为 1 时的手数。",
             "factor-hint": null,
             "symbol-members": "下单合约为信号日成交量最大、未过交割月 15 日的合约，下一交易日首笔开盘成交。",
         },

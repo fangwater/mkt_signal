@@ -84,10 +84,9 @@
   </section>
   <section id="product-settings" class="panel" hidden>
     <div class="section-header"><h2>品种合成 <span id="product-position" class="badge"></span></h2><div class="actions"><button id="save-product" type="button">保存品种合成</button></div></div>
-    <p id="product-hint" class="hint">v3：品种只持有一个仓位。各频段因子仍按自己的频段计算；每根 1min bar 收盘（以及任一频段决策、手动操作）时，对所有在交易频段的因子仓位等权平均，按下列阈值决定方向，持有“品种手数”。</p>
+    <p id="product-hint" class="hint">v3：品种只持有一个仓位。各频段因子仍按自己的频段计算；每根 1min bar 收盘（以及任一频段决策、手动操作）时，对所有在交易频段的因子仓位等权平均，按下列阈值决定方向，持有“品种手数”（在上方板块表格中查看和修改）。</p>
     <div class="kv-table">
       <label for="product-algorithm" class="kv-key">合成方式</label><div class="kv-input"><select id="product-algorithm"><option value="v3">v3 · 全部频段合成一个仓位</option><option value="per_frequency">按频段 · 每个频段各自持仓</option><option value="linear">线性 · round(k × 因子仓位之和)</option></select></div><div id="product-algorithm-desc" class="kv-desc">v3 推送成员 &lt;组&gt;-summary，按频段推送 &lt;组&gt;-&lt;频段&gt;；切换后旧成员按 0 平仓。</div>
-      <label for="product-lots" class="kv-key">品种手数</label><div class="kv-input"><input id="product-lots" type="number" min="1" max="100" step="1"></div><div id="product-lots-desc" class="kv-desc">v3 的持仓手数，不低于交易所最小开仓手数；留空取各频段配置中的最大手数。</div>
       <label for="product-open-long" class="kv-key">合成开多阈值</label><div class="kv-input"><input id="product-open-long" type="number" min="-1" max="1" step="any"></div><div class="kv-desc">全部因子仓位均值高于此值时开多。</div>
       <label for="product-open-short" class="kv-key">合成开空阈值</label><div class="kv-input"><input id="product-open-short" type="number" min="-1" max="1" step="any"></div><div class="kv-desc">均值低于此值时开空。</div>
       <label for="product-close-long" class="kv-key">合成平多阈值</label><div class="kv-input"><input id="product-close-long" type="number" min="-1" max="1" step="any"></div><div class="kv-desc">持多且均值低于此值时平多，先平再开。</div>
@@ -138,13 +137,12 @@ function hasChanges(){return dirty||groupsDirty||riskDirty||valuationDirty();}
 function setBusy(value){busy=value;document.querySelector('main').setAttribute('aria-busy',String(value));for(const el of document.querySelectorAll('input,select,button,textarea'))el.disabled=value;if(!value){for(const button of $('frequency-tabs').children)button.disabled=!button.dataset.name;$('save').disabled=!draft;}for(const el of $('account-risk').querySelectorAll('input,button'))el.disabled=value||riskBusy;if(nativeMode){$('strategy-type').disabled=true;for(const id of ['strategy-group','symbol-group'])$(id).disabled=value||$(id).options.length<2;nativeReadOnly();const count=Object.keys(valuationEdits).length;$('sector-valuation-save').disabled=value||!count;$('sector-valuation-reset').disabled=value||!count;}}
 // Domestic futures pages only display: every change goes through scripts/cta_cn_futures_ctl.py.
 const nativeWriteButtons=['save','validate','format','recompute','product-switch','add-product','save-product'];
-// An instance that accepts panel writes (catalog.writable) unlocks only its switch and lots.
-const nativeWritable=['enabled','product-lots','save-product'];
+// An instance that accepts panel writes (catalog.writable) unlocks only its switch; lots are edited in the sector table.
+const nativeWritable=['enabled'];
 function nativeReadOnly(){
   const writable=catalog?.writable===true,open=id=>writable&&nativeWritable.includes(id);
   for(const id of nativeWriteButtons){if(open(id))continue;$(id).hidden=true;$(id).disabled=true;}
   for(const el of document.querySelectorAll('#strategy-settings input,#strategy-settings select,#product-settings input,#product-settings select'))el.disabled=!open(el.id)||busy;
-  if(writable){$('save-product').hidden=false;$('save-product').disabled=busy;$('save-product').textContent='保存品种手数';}
   $('factor-json').readOnly=true;$('factor-json').disabled=false;
 }
 // Native pages call the instance API at the instance root, whichever product page is open.
@@ -382,7 +380,7 @@ function showNative(doc){
   const linear=aggregate.algorithm==='linear';
   for(const id of ['product-open-long','product-open-short','product-close-long','product-close-short']){const cell=$(id).parentElement;for(const el of [cell.previousElementSibling,cell,cell.nextElementSibling])el.hidden=linear;}
 
-  $('product-algorithm').value=aggregate.algorithm||'v3';$('product-lots').value=aggregate.lots??'';$('product-lots').placeholder=String(catalog.product_lots);
+  $('product-algorithm').value=aggregate.algorithm||'v3';
   for(const [id,key] of [['product-open-long','open_long'],['product-open-short','open_short'],['product-close-long','close_long'],['product-close-short','close_short']])$(id).value=combo[key];
   nativeFrequency=doc.interval;$('current-frequency').textContent=market+' · '+doc.interval+(catalog.enabled?'':' · 已下线');
   $('product-switch').textContent=catalog.enabled?'下线品种':'上线品种';
@@ -599,12 +597,12 @@ $('enabled').addEventListener('change',()=>{
 });
 async function nativeSaveProduct(){
   if(busy||!catalog)return;
-  if(catalog.writable){let lots;try{lots=number('product-lots');if(!Number.isInteger(lots)||lots<0)throw Error('品种手数须为非负整数');}catch(error){message(error.message,true);return;}nativeWrite({lots},'已保存 '+catalog.symbol+' 手数');return;}if(dirty&&!confirm('有未保存的频段修改；只保存品种合成，继续？'))return;setBusy(true);
-  try{const symbol=catalog.symbol,lots=$('product-lots').value.trim();
+  if(catalog.writable)return;if(dirty&&!confirm('有未保存的频段修改；只保存品种合成，继续？'))return;setBusy(true);
+  try{const symbol=catalog.symbol,lots=catalog.aggregate?.lots;
     const combination={open_long:number('product-open-long'),open_short:number('product-open-short'),close_long:number('product-close-long'),close_short:number('product-close-short')};
     // Unchanged inherited thresholds stay inherited (from the sector or the defaults).
     const keep=nativeComboSource==='own'||Object.keys(combination).some(key=>combination[key]!==nativeEffectiveCombo[key]);
-    const aggregate={algorithm:$('product-algorithm').value,...(lots?{lots:Math.round(Number(lots))}:{}),...(keep?{combination}:{})};
+    const aggregate={algorithm:$('product-algorithm').value,...(lots!=null?{lots}:{}),...(keep?{combination}:{})};
     const result=await api('products/'+symbol+'/factors',{method:'POST',body:JSON.stringify({frequencies:{},aggregate})}),row=result.products?.[symbol];
     if(row?.error)throw Error(row.error);catalog=await api('products/'+symbol);dirty=false;renderCatalog();
     message('已保存品种合成：'+nativeSummary(row));}
