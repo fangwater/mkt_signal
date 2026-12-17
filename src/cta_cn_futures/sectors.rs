@@ -30,6 +30,14 @@ const PRODUCTS: [&[&str]; 9] = [
     &["T", "TF", "TL", "TS"],
 ];
 
+/// Products outside the table, listed after every sector on the panel.
+pub const OTHER: &str = "其他";
+
+/// The panel's sector of a product: its table sector, else [`OTHER`].
+pub fn label(symbol: &str) -> &'static str {
+    of(symbol).unwrap_or(OTHER)
+}
+
 /// The sector of a product code such as `RB` or `OI`; `None` outside the table.
 pub fn of(symbol: &str) -> Option<&'static str> {
     PRODUCTS

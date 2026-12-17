@@ -485,8 +485,11 @@ impl Group {
         products.sort_by_key(|cfg| (cfg.symbol != self.primary, cfg.symbol.clone()));
         json!({
             "name": stored[&self.primary].name,
+            "sector_order": super::sectors::NAMES.iter().chain([&super::sectors::OTHER]).collect::<Vec<_>>(),
+            "sectors": stored[&self.primary].sectors,
             "products": products.iter().map(|cfg| json!({
                 "exchange": cfg.exchange, "symbol": cfg.symbol,
+                "sector": super::sectors::label(&cfg.symbol),
                 "path": cfg.panel_path(), "enabled": cfg.active(),
             })).collect::<Vec<_>>(),
         })

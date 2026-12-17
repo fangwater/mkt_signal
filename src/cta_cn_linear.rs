@@ -1153,6 +1153,7 @@ fn product_index(view: &Value) -> Value {
         .enumerate()
         .map(|(i, p)| {
             json!({"symbol": p.code, "exchange": p.exchange,
+                "sector": crate::cta_cn_futures::sectors::label(p.code),
                 "enabled": view["products"][p.code]["enabled"].as_bool().unwrap_or(true),
                 "path": if i == 0 { String::new() } else { format!("products/{}/", p.code.to_lowercase()) }})
         })

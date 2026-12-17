@@ -39,6 +39,7 @@
 </header>
 <main aria-busy="true">
   <nav class="subnav" aria-label="页面导航"><a href="/delist/">返回 Delist</a><a href="/manager/">CTA Manager ↗</a></nav>
+  <div id="sector-products" class="subnav" role="tablist" aria-label="板块品种" hidden></div>
   <div id="frequency-tabs" class="subnav" role="tablist" aria-label="配置频段"></div>
   <div id="message" class="status" role="status" aria-live="polite"></div>
   <section id="account-risk" class="panel">
@@ -308,7 +309,7 @@ function nativeThresholds(mode,values){
 }
 function prepareNative(){
   $('strategy-type').replaceChildren(new Option(nativeKind==='cross-sectional'?'国内期货 截面':nativeKind==='time-series'?'国内期货 时序':'国内期货 Prep','cta-cn-futures'));$('strategy-group').replaceChildren(new Option('读取配置中…',''));
-  $('symbol-group').previousElementSibling.textContent='品种';$('strategy-group').previousElementSibling.textContent='实例';
+  $('symbol-group').previousElementSibling.textContent='板块';$('strategy-group').previousElementSibling.textContent='实例';
   $('strategy-settings').hidden=false;
   $('strategy-settings').querySelector('.hint').textContent='v0 汇总逐因子方向，v1 根据因子等权均值判断方向并使用本频段统一 NQ，v2 先按各因子 NQ 得到逐因子仓位再等权平均、按组合阈值持仓。关闭频段或下线品种时，持仓按 0 仓位平掉；保存后立即按新配置重算最后一根已收盘 bar。';
   const size=$('max-pos').parentElement,mode=$('native-position-algorithm').parentElement,lots=$('native-lots').parentElement;
@@ -407,19 +408,43 @@ function renderFactorStatus(status){
   if(status.total){const tr=document.createElement('tr');tr.className='total';status.total.forEach((v,i)=>tr.append(cell('td',v===null?'':v,i)));rows.push(tr);}
   table.replaceChildren(head,...rows);
 }
-async function nativeProducts(base){
-  const products=(await api('products',{},new URL(base,location.href))).products;if(!Array.isArray(products)||!products.length)throw Error('品种列表为空');return products;
+async function nativeIndex(base){
+  const index=await api('products',{},new URL(base,location.href));if(!Array.isArray(index.products)||!index.products.length)throw Error('品种列表为空');return index;
+}
+async function nativeProducts(base){return (await nativeIndex(base)).products;}
+let nativeSectorProducts=[];
+function sectorSummary(settings){
+  if(!settings)return '板块参数：未设置，使用全局默认';
+  const c=settings.combination,parts=[];
+  if(c)parts.push('开多 '+c.open_long+' / 开空 '+c.open_short+' / 平多 '+c.close_long+' / 平空 '+c.close_short);
+  if(settings.lots)parts.push('手数 '+settings.lots);
+  return '板块参数：'+(parts.join('；')||'未设置')+'（品种自身设置优先）';
 }
 async function nativeInstances(){
   if(!nativeInstance)return [];
   try{const response=await fetch(nativeInstance[1]+'instances.json',{cache:'no-store'});const list=response.ok?await response.json():null;return Array.isArray(list)&&list.includes(currentInstance)?list:[currentInstance];}catch{return [currentInstance];}
 }
 async function loadNativeNav(doc){
-  const [instances,products]=await Promise.all([nativeInstances(),nativeProducts(nativeBase).catch(error=>{message(error.message,true);return [{exchange:doc.exchange,symbol:doc.symbol,path:nativePath}];})]);
+  const [instances,index]=await Promise.all([nativeInstances(),nativeIndex(nativeBase).catch(error=>{message(error.message,true);return {products:[{exchange:doc.exchange,symbol:doc.symbol,path:nativePath}]};})]);
+  const products=index.products;
   $('strategy-group').replaceChildren(...(instances.length?instances.map(id=>new Option(instanceName(id),id)):[new Option(doc.name,'')]));
   if(currentInstance)$('strategy-group').value=currentInstance;
-  $('symbol-group').replaceChildren(...products.map(item=>new Option(item.exchange+' · '+item.symbol+(item.enabled===false?'（已下线）':''),item.path)));
-  $('symbol-group').value=nativePath;
+  // The top selector lists sectors; the products of the current sector are buttons in the page.
+  const sectorOf=item=>item.sector||'其他',order=index.sector_order||[];
+  const sectors=[...new Set(products.map(sectorOf))].sort((a,b)=>(order.indexOf(a)+1||99)-(order.indexOf(b)+1||99));
+  const current=products.find(item=>item.path===nativePath)||products[0],sector=sectorOf(current);
+  $('symbol-group').replaceChildren(...sectors.map(name=>new Option(name+'（'+products.filter(item=>sectorOf(item)===name).length+'）',name)));
+  $('symbol-group').value=sector;
+  nativeSectorProducts=products;
+  const tabs=$('sector-products');tabs.hidden=false;
+  tabs.replaceChildren(...products.filter(item=>sectorOf(item)===sector).map(item=>{
+    const button=document.createElement('button');button.type='button';button.role='tab';
+    button.textContent=item.symbol+(item.enabled===false?'（已下线）':'');button.title=item.exchange+' · '+item.symbol;
+    button.setAttribute('aria-selected',String(item.path===nativePath));
+    button.onclick=()=>{if(busy||item.path===nativePath||!leaveNative(button,null,'放弃未保存修改，切换品种？'))return;navigate(nativeBase+item.path);};
+    return button;
+  }));
+  if(index.sectors){const note=document.createElement('span');note.className='hint';note.style.alignSelf='center';note.textContent=sectorSummary(index.sectors[sector]);tabs.append(note);}
 }
 function leaveNative(select,original,prompt){if(!dirty||confirm(prompt))return true;select.value=original;return false;}
 function navigate(url){dirty=false;location.assign(url);}
@@ -430,8 +455,11 @@ async function switchInstance(){
   const item=products.find(row=>row.symbol===draft?.symbol);navigate(base+(item?item.path:''));
 }
 function switchProduct(){
-  const next=$('symbol-group').value;if(next===nativePath||!leaveNative($('symbol-group'),nativePath,'放弃未保存修改，切换品种？'))return;
-  navigate(nativeBase+next);
+  const sector=$('symbol-group').value,current=nativeSectorProducts.find(item=>item.path===nativePath);
+  if(!current||sector===(current.sector||'其他'))return;
+  if(!leaveNative($('symbol-group'),current.sector||'其他','放弃未保存修改，切换板块？'))return;
+  const members=nativeSectorProducts.filter(item=>(item.sector||'其他')===sector),next=members.find(item=>item.enabled!==false)||members[0];
+  if(next)navigate(nativeBase+next.path);
 }
 async function nativeAction(save){
   if(busy||!draft)return;setBusy(true);

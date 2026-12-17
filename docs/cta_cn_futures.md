@@ -461,7 +461,7 @@ Market Replay 由休市时段的后台任务处理。主力 REST 查询继续独
 
 `/cta-cn-futures/` 跳到 `time-series/01`；旧编号路径不再提供。写入凭据按面板路径分别保存在浏览器中。
 主品种在实例根路径，附加品种在 `products/<小写品种>/`。
-页面顶部的「实例」「品种」下拉框直接切换：品种列表来自 worker 的 `GET /api/products`，实例列表来自
+页面顶部为「实例」「板块」下拉框，板块下方是该板块的品种按钮，在页面内切换品种（2026-12-17）：板块按 `GET /api/products` 返回的 `sector`（表外为「其他」）分组，时序实例同时显示该板块的 `sectors` 参数；切换板块跳到该板块第一个在线品种。实例列表来自
 Nginx 的 `/cta-cn-futures/<类型>/instances.json`，只列同类型实例。切到另一实例时保留同一品种，没有则回到该实例主品种；目标实例
 不可达时停留在原页并提示。每个面板按频率配置因子、方向、NQ、开关、仓位算法及开平阈值。
 GET `/api/config` 无需授权；POST `/api/preview`、`/api/config` 需要实例凭据 `data/config-access-token`。
