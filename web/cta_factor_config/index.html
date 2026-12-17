@@ -357,7 +357,10 @@ function nativeSummary(row){return (row?.summary?nativeProductPosition(row.summa
 function showNative(doc){
   selectedWorker='cta-cn-futures';draft=clone(doc);dirty=false;groupsDirty=false;$('dirty').textContent='';
   const market=doc.exchange+' · '+doc.symbol;
-  const aggregate=catalog.aggregate||{},combo=aggregate.combination||{open_long:.5,open_short:-.5,close_long:-.2,close_short:.2},v3=(aggregate.algorithm||'v3')==='v3';
+  // Effective thresholds: the product's own, else its sector's, else the defaults.
+  const aggregate=catalog.aggregate||{},combo=catalog.product_combination||aggregate.combination||{open_long:.5,open_short:-.5,close_long:-.2,close_short:.2},v3=(aggregate.algorithm||'v3')==='v3';
+  nativeComboSource=aggregate.combination?'own':catalog.sector_settings?.combination?'sector':'default';nativeEffectiveCombo=combo;
+  $('product-open-long').parentElement.nextElementSibling.textContent='全部因子仓位均值高于此值时开多。当前阈值'+(nativeComboSource==='own'?'为品种自设':nativeComboSource==='sector'?'来自「'+catalog.sector+'」板块参数，修改后变为品种自设':'为全局默认')+'。';
   $('product-position').textContent=catalog.position_text??((v3?'v3':'按频段')+' · '+(aggregate.lots??catalog.product_lots)+' 手');
   // Instances with their own aggregation explain it themselves and have no combination thresholds.
   const linear=aggregate.algorithm==='linear';
@@ -412,7 +415,7 @@ async function nativeIndex(base){
   const index=await api('products',{},new URL(base,location.href));if(!Array.isArray(index.products)||!index.products.length)throw Error('品种列表为空');return index;
 }
 async function nativeProducts(base){return (await nativeIndex(base)).products;}
-let nativeSectorProducts=[];
+let nativeSectorProducts=[],nativeComboSource='default',nativeEffectiveCombo={};
 function sectorSummary(settings){
   if(!settings)return '板块参数：未设置，使用全局默认';
   const c=settings.combination,parts=[];
@@ -494,8 +497,10 @@ async function nativeSaveProduct(){
   if(busy||!catalog)return;
   if(catalog.writable){let lots;try{lots=number('product-lots');if(!Number.isInteger(lots)||lots<0)throw Error('品种手数须为非负整数');}catch(error){message(error.message,true);return;}nativeWrite({lots},'已保存 '+catalog.symbol+' 手数');return;}if(dirty&&!confirm('有未保存的频段修改；只保存品种合成，继续？'))return;setBusy(true);
   try{const symbol=catalog.symbol,lots=$('product-lots').value.trim();
-    const aggregate={algorithm:$('product-algorithm').value,...(lots?{lots:Math.round(Number(lots))}:{}),
-      combination:{open_long:number('product-open-long'),open_short:number('product-open-short'),close_long:number('product-close-long'),close_short:number('product-close-short')}};
+    const combination={open_long:number('product-open-long'),open_short:number('product-open-short'),close_long:number('product-close-long'),close_short:number('product-close-short')};
+    // Unchanged inherited thresholds stay inherited (from the sector or the defaults).
+    const keep=nativeComboSource==='own'||Object.keys(combination).some(key=>combination[key]!==nativeEffectiveCombo[key]);
+    const aggregate={algorithm:$('product-algorithm').value,...(lots?{lots:Math.round(Number(lots))}:{}),...(keep?{combination}:{})};
     const result=await api('products/'+symbol+'/factors',{method:'POST',body:JSON.stringify({frequencies:{},aggregate})}),row=result.products?.[symbol];
     if(row?.error)throw Error(row.error);catalog=await api('products/'+symbol);dirty=false;renderCatalog();
     message('已保存品种合成：'+nativeSummary(row));}
