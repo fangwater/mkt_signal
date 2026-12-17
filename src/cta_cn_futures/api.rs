@@ -796,6 +796,11 @@ async fn deliver(handle: &Handle, command: Command, receive: oneshot::Receiver<V
 
 fn admit(group: &Group, headers: &HeaderMap) -> std::result::Result<Option<String>, Failure> {
     panel::check_token(&group.access_digest, headers)?;
+    admit_open(headers)
+}
+/// Product lots need no credential (user decision, 2026-12-17); another
+/// site still cannot write through a visitor's browser.
+fn admit_open(headers: &HeaderMap) -> std::result::Result<Option<String>, Failure> {
     panel::same_origin(headers)
         .map_err(|e| (StatusCode::FORBIDDEN, Json(json!({"error":e.to_string()}))))?;
     Ok(headers
@@ -1005,7 +1010,7 @@ async fn lots(
     headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> ApiResult {
-    let ip = admit(&group, &headers)?;
+    let ip = admit_open(&headers)?;
     let request: LotsRequest = parse(&body, "POST /api/products/lots")?;
     let _write = group.writes.lock().await;
     let stored = group.stored();
@@ -1158,7 +1163,7 @@ fn endpoints() -> Value {
             "body":{"frequencies":{"1h":hour,"5min":null},"aggregate":{"algorithm":"v3","lots":2,
                 "combination":{"open_long":0.5,"open_short":-0.5,"close_long":-0.2,"close_short":0.2}},
                 "recompute":true,"dry_run":false}},
-        "POST /api/products/lots": {"purpose":"set the product lots (aggregate.lots) of the listed products, keeping every other setting",
+        "POST /api/products/lots": {"purpose":"set the product lots (aggregate.lots) of the listed products, keeping every other setting; no token needed",
             "body":{"products":{"A":2,"SI":12},"dry_run":false}},
         "POST /api/products/switch": {"purpose":"take products on (true) or off (false) the roster; off flattens to zero",
             "body":{"products":{"FU":false,"V":true},"recompute":true,"dry_run":false}},
@@ -1166,7 +1171,7 @@ fn endpoints() -> Value {
             "body":{"products":["RB"],"frequencies":["1h","5min"]}},
         "GET /api/manager": {"purpose":"automatic Manager binding status"},
         "POST /api/manager/sync": {"purpose":"bind Manager now (no body)"},
-        "authorization": "every POST needs Authorization: Bearer <contents of data/config-access-token>",
+        "authorization": "every POST except /api/products/lots needs Authorization: Bearer <contents of data/config-access-token>",
     })
 }
 fn usage(endpoint: &str) -> Value {

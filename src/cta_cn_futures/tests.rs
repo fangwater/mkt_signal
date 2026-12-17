@@ -2995,8 +2995,19 @@ async fn a_new_product_is_validated_written_listed_and_started_without_a_restart
         .await
         .unwrap();
     assert_eq!(started.lock().unwrap().len(), 1);
-    // Lots alone: every other setting is kept; an invalid entry refuses all.
+    // Lots alone, without a token: every other setting is kept; an invalid
+    // entry refuses all; another site cannot write.
     received.lock().unwrap().clear();
+    let cross = http
+        .post(format!("{url}/products/lots"))
+        .header("sec-fetch-site", "cross-site")
+        .json(&json!({"products":{"SC":3}}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(cross.status(), 403);
+    let post =
+        |path: &str, body: serde_json::Value| http.post(format!("{url}{path}")).json(&body).send();
     let before = products.read().unwrap()["SC"]
         .stored
         .read()

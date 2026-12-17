@@ -437,7 +437,7 @@ async function nativeProducts(base){return (await nativeIndex(base)).products;}
 // The fewest lots a product may hold: the exchange minimum opening order where it is above the instance floor.
 const valuationMin=item=>Math.max(valuationSpec().min??1,item.valuation?.min_lots??0);
 function valuationSpec(){return valuationIndex?.valuation_lots||{label:'品种手数',max_per_lot:1,min:1,max:100};}
-function valuationCanWrite(){return !!valuationSpec().write&&!!localStorage.getItem(accessKey);}
+function valuationCanWrite(){return !!valuationSpec().write;}
 // The row as it would be with the edited lots.
 function valuationRow(item){
   const v=item.valuation,spec=valuationSpec(),lots=valuationEdits[item.symbol]??v.lots,maxLots=lots==null?null:lots*(spec.max_per_lot||1);
@@ -488,11 +488,11 @@ function renderSectorValuation(index,sector,sectorOf){
   const missing=members.filter(item=>valuationRow(item).notional==null).map(item=>item.symbol),others=live.filter(item=>sectorOf(item)!==sector&&valuationRow(item).notional==null).map(item=>item.symbol);
   $('sector-valuation-stats').replaceChildren(tile(sector+' 最大持仓',money(sectorTotal),missing.length?'缺价格未计：'+missing.join('、'):''),tile('全部板块最大持仓',money(allTotal),live.length+' 个在线品种'+(others.length?'；缺价格未计：'+others.join('、'):'')));
   const count=Object.keys(valuationEdits).length;
-  $('sector-valuation-save').hidden=$('sector-valuation-reset').hidden=!spec.write||!localStorage.getItem(accessKey);
+  $('sector-valuation-save').hidden=$('sector-valuation-reset').hidden=!spec.write;
   $('sector-valuation-save').disabled=busy||!count;$('sector-valuation-reset').disabled=busy||!count;
   $('sector-valuation-save').textContent=count?'保存手数（'+count+'）':'保存手数';
   $('sector-valuation-hint').textContent=(index.valuation_basis||'最大持仓金额 = 品种手数 × 最新分钟收盘价 × 合约乘数，按每个品种都满仓估算（多空同额）；换月期间只计持有合约。')
-    +(spec.write?(localStorage.getItem(accessKey)?' 在表中修改'+spec.label+'后点“保存手数”，确认后立即生效。':' 用带令牌的链接打开本页后可在表中修改'+spec.label+'。'):'');
+    +(spec.write?' 在表中修改'+spec.label+'后点“保存手数”，确认后立即生效。':'');
 }
 async function saveValuationLots(){
   if(busy||!valuationDirty())return;const spec=valuationSpec(),products=valuationIndex.products;

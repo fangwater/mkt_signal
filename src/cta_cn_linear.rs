@@ -1019,7 +1019,6 @@ type Shared = Arc<RwLock<Value>>;
 /// worker reloads, then reported back once the worker has recomputed.
 struct Writer {
     config_path: PathBuf,
-    digest: [u8; 32],
     notify: Arc<tokio::sync::Notify>,
     lock: tokio::sync::Mutex<()>,
 }
@@ -1032,42 +1031,9 @@ struct Change {
     lots: Option<i64>,
 }
 
-/// The instance's panel credential; created private on first start.
-fn access_digest(data: &Path) -> Result<[u8; 32]> {
-    use sha2::{Digest, Sha256};
-    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-    let path = data.join("config-access-token");
-    if !path.exists() {
-        let mut file = fs::OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .mode(0o600)
-            .open(&path)?;
-        write!(
-            file,
-            "{}{}",
-            uuid::Uuid::new_v4().simple(),
-            uuid::Uuid::new_v4().simple()
-        )?;
-        file.sync_all()?;
-    }
-    let meta = fs::symlink_metadata(&path)?;
-    ensure!(
-        meta.is_file() && meta.permissions().mode() & 0o077 == 0,
-        "{} must be a private file",
-        path.display()
-    );
-    let token = fs::read_to_string(&path)?;
-    ensure!(
-        token.len() == 64 && token.bytes().all(|b| b.is_ascii_hexdigit()),
-        "invalid {}",
-        path.display()
-    );
-    Ok(Sha256::digest(token.as_bytes()).into())
-}
-
-fn authorize(digest: &[u8; 32], headers: &axum::http::HeaderMap) -> Result<(), String> {
-    use sha2::{Digest, Sha256};
+/// Panel writes need no credential (user decision, 2026-12-17); another
+/// site still cannot write through a visitor's browser.
+fn same_origin(headers: &axum::http::HeaderMap) -> Result<(), String> {
     let header = |name: &str| headers.get(name).and_then(|h| h.to_str().ok());
     if header("sec-fetch-site") == Some("cross-site") {
         return Err("cross-origin writes are forbidden".into());
@@ -1076,10 +1042,6 @@ fn authorize(digest: &[u8; 32], headers: &axum::http::HeaderMap) -> Result<(), S
         if origin.split("://").nth(1) != Some(host) {
             return Err("cross-origin writes are forbidden".into());
         }
-    }
-    let token = header("authorization").and_then(|h| h.strip_prefix("Bearer "));
-    if token.is_none_or(|t| <[u8; 32]>::from(Sha256::digest(t.as_bytes())) != *digest) {
-        return Err("缺少或错误的访问凭据：请先用带 #access= 的面板链接打开一次".into());
     }
     Ok(())
 }
@@ -1126,8 +1088,8 @@ async fn write_config(
     change: Change,
 ) -> (axum::http::StatusCode, Value) {
     use axum::http::StatusCode;
-    if let Err(e) = authorize(&writer.digest, headers) {
-        return (StatusCode::UNAUTHORIZED, json!({"error": e}));
+    if let Err(e) = same_origin(headers) {
+        return (StatusCode::FORBIDDEN, json!({"error": e}));
     }
     let code = match writer.apply(&change).await {
         Ok(code) => code,
@@ -1418,7 +1380,6 @@ pub async fn run() -> Result<()> {
     let notify = Arc::new(tokio::sync::Notify::new());
     let writer = Arc::new(Writer {
         config_path: args.config.clone(),
-        digest: access_digest(&args.data_directory)?,
         notify: notify.clone(),
         lock: tokio::sync::Mutex::new(()),
     });
@@ -1742,21 +1703,18 @@ mod tests {
     }
 
     #[test]
-    fn writes_need_the_token_and_the_same_origin() {
+    fn writes_need_only_the_same_origin() {
         use axum::http::HeaderMap;
-        use sha2::{Digest, Sha256};
-        let digest: [u8; 32] = Sha256::digest(b"abc").into();
         let mut h = HeaderMap::new();
-        assert!(authorize(&digest, &h).is_err());
-        h.insert("authorization", "Bearer abc".parse().unwrap());
+        assert!(same_origin(&h).is_ok());
         h.insert("host", "124.223.189.200".parse().unwrap());
         h.insert("origin", "http://124.223.189.200".parse().unwrap());
-        assert!(authorize(&digest, &h).is_ok());
+        assert!(same_origin(&h).is_ok());
         h.insert("origin", "http://evil.example".parse().unwrap());
-        assert!(authorize(&digest, &h).is_err());
+        assert!(same_origin(&h).is_err());
         h.remove("origin");
         h.insert("sec-fetch-site", "cross-site".parse().unwrap());
-        assert!(authorize(&digest, &h).is_err());
+        assert!(same_origin(&h).is_err());
     }
 
     #[tokio::test]
@@ -1773,7 +1731,6 @@ mod tests {
         fs::write(&path, serde_json::to_vec(&cfg).unwrap()).unwrap();
         let writer = Writer {
             config_path: path.clone(),
-            digest: [0; 32],
             notify: Arc::default(),
             lock: tokio::sync::Mutex::new(()),
         };
