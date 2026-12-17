@@ -116,8 +116,12 @@ cd /home/fanghaizhou/sh_dev_service_tunnel
 
 云端环境为 `/home/ubuntu/cta_cn_futures_public`，入口是
 `http://<腾讯云公网IP>/cta-cn-futures/<实例>/`（2026-11-25 起按实例分路径，`/cta-cn-futures/` 跳转到 `01`）。
-Nginx 用 `map` 把 `01 / 02 / 03` 分别转发到云端回环 19401 / 19402 / 19403，并提供页面切换用的 `instances.json`；
-新增实例需同时扩展 `map`、路径正则、`instances.json`、隧道映射和 SSH `PermitListen`。
+2026-12-17 起路径按类型拆分为 `/cta-cn-futures/<time-series|cross-sectional>/<编号>/`：Nginx 用
+`map "$cta_kind/$cta_instance"` 把 `time-series/01`、`cross-sectional/01`、`time-series/02` 转发到云端回环
+19401 / 19402 / 19403，每类各有一个 `instances.json`，旧的 `01 / 02 / 03` 以 308 跳转（`02`→截面 01，`03`→时序 02）。
+新增实例需同时扩展 `map`、对应类型的 `instances.json`、隧道映射和 SSH `PermitListen`。
+部署须先 `sudo nginx -t` 且以其退出码决定是否 reload（2026-12-17 一次把 `nginx -t` 接到管道导致坏配置未被拦下，
+reload 失败、线上沿用旧配置，随即还原）。Nginx 正则中的 `{n}` 须写成字符类（如 `[0-9][0-9]`）或整体加引号。
 线上文件末尾 include Manager 的 `/etc/nginx/snippets/cn-futures-manager.conf`，配置源已同步保留。
 以下为首次上线时的说明，路径前缀均已加上实例段。按用户最终要求复用 cta-prep 配置页面，
 Nginx 对外提供 `/cta-cn-futures/`、`GET/POST /cta-cn-futures/api/config` 和

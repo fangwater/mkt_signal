@@ -103,11 +103,16 @@
 'use strict';
 const $=id=>document.getElementById(id),clone=value=>JSON.parse(JSON.stringify(value));
 const nativeMode=document.body.dataset.nativeFutures==='true';
-// Native pages live at <instance root>/ or <instance root>/products/<p>/; public roots end in /<NN>/.
+// Native pages live at <instance root>/ or <instance root>/products/<p>/; public roots are
+// /cta-cn-futures/<time-series|cross-sectional>/<NN>/.
 const nativeBase=location.pathname.replace(/products\/[a-z0-9]+\/$/,''),nativePath=location.pathname.slice(nativeBase.length);
 const nativeInstance=nativeBase.match(/^(.*\/)(\d{2})\/$/),currentInstance=nativeInstance?.[2];
+const nativeKind=nativeInstance?.[1].match(/\/(time-series|cross-sectional)\/$/)?.[1];
+const instanceName=id=>nativeKind?'cn-futures-'+nativeKind+'-'+id:'cta-cn_futures-'+id;
 const accessKey='cta-cn-futures-panel-access:'+nativeBase,legacyAccessKey='cta-cn-futures-panel-access';
-if(nativeMode&&(currentInstance??'01')==='01'&&!localStorage.getItem(accessKey)&&localStorage.getItem(legacyAccessKey))localStorage.setItem(accessKey,localStorage.getItem(legacyAccessKey));
+// Credentials saved under the numbered roots before 2026-12-17 follow their instance.
+const legacyBase={'/cta-cn-futures/time-series/01/':'/cta-cn-futures/01/','/cta-cn-futures/cross-sectional/01/':'/cta-cn-futures/02/','/cta-cn-futures/time-series/02/':'/cta-cn-futures/03/'}[nativeBase];
+if(nativeMode&&!localStorage.getItem(accessKey)){const old=legacyBase&&localStorage.getItem('cta-cn-futures-panel-access:'+legacyBase)||(legacyBase==='/cta-cn-futures/01/'?localStorage.getItem(legacyAccessKey):null);if(old)localStorage.setItem(accessKey,old);}
 if(nativeMode){const access=new URLSearchParams(location.hash.slice(1)).get('access');if(access&&/^[a-f0-9]{64}$/.test(access)){localStorage.setItem(accessKey,access);history.replaceState(null,'',location.pathname+location.search);}prepareNative();}
 const prepIntervals=['1min','5min','15min','1h'];
 let catalog=null,draft=null,dirty=false,groupsDirty=false,busy=true,selectedWorker=nativeMode?'cta-cn-futures':new URL(location.href).searchParams.get('worker')||'cta-prep-binance-futures';
@@ -305,7 +310,7 @@ function nativeThresholds(mode,values){
   }
 }
 function prepareNative(){
-  $('strategy-type').replaceChildren(new Option('国内期货 Prep','cta-cn-futures'));$('strategy-group').replaceChildren(new Option('读取配置中…',''));
+  $('strategy-type').replaceChildren(new Option(nativeKind==='cross-sectional'?'国内期货 截面':nativeKind==='time-series'?'国内期货 时序':'国内期货 Prep','cta-cn-futures'));$('strategy-group').replaceChildren(new Option('读取配置中…',''));
   $('symbol-group').previousElementSibling.textContent='品种';$('strategy-group').previousElementSibling.textContent='实例';
   $('strategy-settings').hidden=false;
   $('strategy-settings').querySelector('.hint').textContent='v0 汇总逐因子方向，v1 根据因子等权均值判断方向并使用本频段统一 NQ，v2 先按各因子 NQ 得到逐因子仓位再等权平均、按组合阈值持仓。关闭频段或下线品种时，持仓按 0 仓位平掉；保存后立即按新配置重算最后一根已收盘 bar。';
@@ -414,7 +419,7 @@ async function nativeInstances(){
 }
 async function loadNativeNav(doc){
   const [instances,products]=await Promise.all([nativeInstances(),nativeProducts(nativeBase).catch(error=>{message(error.message,true);return [{exchange:doc.exchange,symbol:doc.symbol,path:nativePath}];})]);
-  $('strategy-group').replaceChildren(...(instances.length?instances.map(id=>new Option('cta-cn_futures-'+id,id)):[new Option(doc.name,'')]));
+  $('strategy-group').replaceChildren(...(instances.length?instances.map(id=>new Option(instanceName(id),id)):[new Option(doc.name,'')]));
   if(currentInstance)$('strategy-group').value=currentInstance;
   $('symbol-group').replaceChildren(...products.map(item=>new Option(item.exchange+' · '+item.symbol+(item.enabled===false?'（已下线）':''),item.path)));
   $('symbol-group').value=nativePath;
@@ -424,7 +429,7 @@ function navigate(url){dirty=false;location.assign(url);}
 async function switchInstance(){
   const next=$('strategy-group').value;if(!nativeInstance||next===currentInstance||!leaveNative($('strategy-group'),currentInstance,'放弃未保存修改，切换实例？'))return;
   const base=nativeInstance[1]+next+'/';let products;
-  setBusy(true);try{products=await nativeProducts(base);}catch{$('strategy-group').value=currentInstance;message('cta-cn_futures-'+next+' 当前不可用（进程未运行或网关未连通），仍停留在 '+currentInstance,true);return;}finally{setBusy(false);}
+  setBusy(true);try{products=await nativeProducts(base);}catch{$('strategy-group').value=currentInstance;message(instanceName(next)+' 当前不可用（进程未运行或网关未连通），仍停留在 '+currentInstance,true);return;}finally{setBusy(false);}
   const item=products.find(row=>row.symbol===draft?.symbol);navigate(base+(item?item.path:''));
 }
 function switchProduct(){

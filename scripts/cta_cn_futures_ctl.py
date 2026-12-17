@@ -1,15 +1,17 @@
 #!/usr/bin/env python3
 """国内期货 CTA 操作脚本：平仓、上线、改因子、改品种合成、立即重算、新增品种。
 
-三个实例，用 --instance 选择（默认 01）：
-  01  cta-cn_futures-01        时序 CTA，http://127.0.0.1:19401，下面的全部命令
-  02  cta-cn_futures-linear-01 黑色截面期限结构（线性），http://127.0.0.1:19402，
-      支持 list / show / status / online / flatten / roster / aggregate --lots，例如
-        ctl -i 02 list
-        ctl -i 02 flatten SA            # SA 目标为 0（仍参加截面中位数）
-        ctl -i 02 aggregate HC --lots 3 # k：仓位之和为 1 时的手数
-  03  cta-cn_futures-02        时序 CTA cn-02（新因子库，推送 paper02），
-      http://127.0.0.1:19403，命令同 01，例如 ctl -i 03 status
+三个实例，按类型分为时序（time-series）和截面（cross-sectional），用 --instance 选择
+（默认 time-series/01；旧编号 01 / 02 / 03 仍可用）：
+  time-series/01      （旧 01）cta-cn_futures-01，创元实盘时序 CTA，http://127.0.0.1:19401，下面的全部命令
+  time-series/02      （旧 03）cta-cn_futures-02，时序 CTA cn-02（新因子库，推送 paper02），
+                      http://127.0.0.1:19403，命令同 time-series/01，例如 ctl -i time-series/02 status
+  cross-sectional/01  （旧 02）cta-cn_futures-linear-01，黑色截面期限结构（线性，推送 paper01），
+                      http://127.0.0.1:19402，支持 list / show / status / online / flatten / roster / aggregate --lots，例如
+        ctl -i cross-sectional/01 list
+        ctl -i cross-sectional/01 flatten SA            # SA 目标为 0（仍参加截面中位数）
+        ctl -i cross-sectional/01 aggregate HC --lots 3 # k：仓位之和为 1 时的手数
+公网面板 http://<云端>/cta-cn-futures/<类型>/<编号>/，与此处名称一致。
 
 所有操作都通过 worker 的控制接口（默认 http://127.0.0.1:19401）完成，本脚本不直接改任何文件。
 只依赖 Python 3.9+ 标准库。完整操作手册：`ctl manual`（写在本脚本里，无需其他文件）。
@@ -90,6 +92,8 @@ INSTANCES = {
     "02": {"url": "http://127.0.0.1:19402", "dir": "cta-cn_futures-linear-01", "linear": True},
     "03": {"url": "http://127.0.0.1:19403", "dir": "cta-cn_futures-02", "linear": False},
 }
+# Kind-split names (2026-12-17), the same as the public panel paths.
+INSTANCE_NAMES = {"time-series/01": "01", "time-series/02": "03", "cross-sectional/01": "02"}
 # A delivered copy may carry the instances' access tokens here, for a user who
 # cannot read the token files; the repository copy keeps it empty (never commit
 # a token). An explicit --token-file or CN_CTA_TOKEN_FILE still takes precedence.
@@ -820,7 +824,7 @@ def linear_aggregate(client: Client, args) -> int:
     if args.algorithm or any(
         getattr(args, key) is not None for key in ("open_long", "open_short", "close_long", "close_short")
     ):
-        sys.exit("实例 02 只有品种手数 k 可改：ctl -i 02 aggregate 品种 --lots N")
+        sys.exit("截面实例只有品种手数 k 可改：ctl -i cross-sectional/01 aggregate 品种 --lots N")
     if args.lots is None or not args.lots.isdigit():
         sys.exit("--lots 填非负整数（k：仓位之和为 1 时的手数）")
     return linear_write(
@@ -847,8 +851,9 @@ def main() -> int:
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     parser.add_argument(
-        "-i", "--instance", choices=sorted(INSTANCES), default=os.environ.get("CN_CTA_INSTANCE", "01"),
-        help="实例：01 时序 CTA（默认），02 黑色截面期限结构",
+        "-i", "--instance", choices=sorted(INSTANCE_NAMES) + sorted(INSTANCES),
+        default=os.environ.get("CN_CTA_INSTANCE", "time-series/01"),
+        help="实例：time-series/01 创元时序（默认）、time-series/02 cn-02、cross-sectional/01 黑色截面；旧编号 01/02/03 仍可用",
     )
     parser.add_argument("--url", default=os.environ.get("CN_CTA_URL"), help="实例接口地址（默认按 --instance）")
     parser.add_argument(
@@ -962,6 +967,7 @@ def main() -> int:
     command("manual", "打印完整操作手册", "  ctl manual | less")
 
     args = parser.parse_args()
+    args.instance = INSTANCE_NAMES.get(args.instance, args.instance)
     instance = INSTANCES[args.instance]
     explicit = args.token_file or os.environ.get("CN_CTA_TOKEN_FILE")
     token_file = Path(explicit) if explicit else Path.home() / instance["dir"] / "data" / "config-access-token"

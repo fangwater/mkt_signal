@@ -137,8 +137,8 @@ crypto_cta_manager `docs/paper_accounts.md`）。推送方式与 01 相同：配
 
 | 实例 | 目录 / PM2 | HTTP | 面板 | Manager 账户 / 策略组 |
 | --- | --- | --- | --- | --- |
-| linear-01 | `cta-cn_futures-linear-01` | 19402 | `/cta-cn-futures/02/` | `cn-futures-paper01` / `cn-futures-linear-01`（每品种一个成员 `<组>-<小写品种>`） |
-| cn-02 | `cta-cn_futures-02` | 19403 | `/cta-cn-futures/03/` | `cn-futures-paper02` / `cn-futures-02`（IF）与 `cn-futures-02-<小写品种>`，成员 `<组>-summary` |
+| linear-01 | `cta-cn_futures-linear-01` | 19402 | `/cta-cn-futures/cross-sectional/01/` | `cn-futures-paper01` / `cn-futures-linear-01`（每品种一个成员 `<组>-<小写品种>`） |
+| cn-02 | `cta-cn_futures-02` | 19403 | `/cta-cn-futures/time-series/02/` | `cn-futures-paper02` / `cn-futures-02`（IF）与 `cn-futures-02-<小写品种>`，成员 `<组>-summary` |
 
 linear-02（paper02 上的 linear-01 副本）当天退役：PM2 删除，目录改名 `cta-cn_futures-linear-02.retired-20261216`。
 同名目录里 11-24～11-27 推送易达 paper 的旧 cn-02（19402，已停用）原样归档到 `~/cta-cn_futures-02.yida-20261127`。
@@ -165,7 +165,7 @@ paper02 从交易日 20261201 回填：用导出的逐 bar 规则仓位按 v3 �
 每交易日主力合约），39 个批次经 `cn_futures_paper_backfill` 写入（账本锚点 11-30 20:59:59），
 各品种 `positions_summary.json` 与小时引擎 `positions.json`（逐规则滞回仓位）预写为回放终态后启动实盘，
 回放与输入备份在 Manager `run/cn-futures/run/paper02-cn02-backfill-20261201/`。
-`scripts/cta_cn_futures_ctl.py -i 03` 控制 cn-02，命令同 01。
+`scripts/cta_cn_futures_ctl.py -i time-series/02`（旧写法 `-i 03`）控制 cn-02，命令同 01。
 
 ## 历史配置
 
@@ -424,10 +424,20 @@ Market Replay 由休市时段的后台任务处理。主力 REST 查询继续独
 
 ## 配置面板与状态
 
-公网配置面板为 `http://124.223.189.200/cta-cn-futures/<实例>/`，旧地址 `/cta-cn-futures/` 跳转到 `01`。
-主品种在实例根路径，附加品种在 `products/<小写品种>/`；本机分别为 `127.0.0.1:19401/` 与 `19402/`。
+公网配置面板按类型分开（2026-12-17）：`http://124.223.189.200/cta-cn-futures/<类型>/<编号>/`，
+类型为 `time-series`（时序）或 `cross-sectional`（截面），各自编号：
+
+| 面板路径 | 实例 | 本机端口 | 旧路径 |
+| --- | --- | --- | --- |
+| `time-series/01` | cn-01，创元实盘 | 19401 | `01` |
+| `time-series/02` | cn-02，paper02 | 19403 | `03` |
+| `cross-sectional/01` | linear-01，paper01 | 19402 | `02` |
+
+旧的 `/cta-cn-futures/01|02|03/…`（页面、品种页和 API）以 308 跳转到新路径，`/cta-cn-futures/` 跳到 `time-series/01`。
+页面显示的实例名为 `cn-futures-<类型>-<编号>`，浏览器里按旧路径保存的写入凭据首次打开新路径时自动沿用。
+主品种在实例根路径，附加品种在 `products/<小写品种>/`。
 页面顶部的「实例」「品种」下拉框直接切换：品种列表来自 worker 的 `GET /api/products`，实例列表来自
-Nginx 的 `/cta-cn-futures/instances.json`。切到另一实例时保留同一品种，没有则回到该实例主品种；目标实例
+Nginx 的 `/cta-cn-futures/<类型>/instances.json`，只列同类型实例。切到另一实例时保留同一品种，没有则回到该实例主品种；目标实例
 不可达时停留在原页并提示。每个面板按频率配置因子、方向、NQ、开关、仓位算法及开平阈值。
 GET `/api/config` 无需授权；POST `/api/preview`、`/api/config` 需要实例凭据 `data/config-access-token`。
 同一实例的所有品种共用这一份凭据（2026-11-25 起，`data/products/<品种>/config-access-token` 不再使用），
