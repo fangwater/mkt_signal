@@ -81,7 +81,7 @@ impl Summary {
     pub fn configure(&mut self, cfg: &Config) {
         self.enabled = cfg.summarizes();
         self.lots = cfg.product_lots();
-        self.combination = cfg.aggregate.combination.clone();
+        self.combination = cfg.product_combination();
     }
     pub fn enabled(&self) -> bool {
         self.enabled

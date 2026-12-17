@@ -3642,3 +3642,79 @@ fn new_library_hourly_rule_warms_up_and_holds_one_lot_positions() {
     }
     assert_eq!(engine.factor_positions().len(), 2);
 }
+
+#[test]
+fn time_series_names_are_their_strategy_groups() {
+    let mut cfg = config();
+    cfg.name = "cn-futures-time-series-01".into();
+    assert_eq!(cfg.strategy_group().unwrap(), "cn-futures-time-series-01");
+    let product = cfg.new_product("RB").unwrap();
+    assert_eq!(
+        product.strategy_group().unwrap(),
+        "cn-futures-time-series-01-rb"
+    );
+    assert_eq!(
+        cfg.product_file_name("RB"),
+        "cn_futures_time_series_01_rb.json"
+    );
+    for bad in [
+        "cn-futures-time-series-00",
+        "cn-futures-time-series-1",
+        "cn-futures-cross-sectional-01",
+    ] {
+        cfg.name = bad.into();
+        assert!(cfg.strategy_group().is_err(), "{bad}");
+    }
+    // The earlier naming still maps to its groups.
+    cfg.name = "cta-cn_futures-02".into();
+    assert_eq!(cfg.strategy_group().unwrap(), "cn-futures-02");
+}
+
+#[test]
+fn sector_settings_default_each_products_thresholds_and_lots() {
+    use crate::cta_perp::config::CombinationConfig;
+    let mut primary = config();
+    let oils = CombinationConfig {
+        open_long: 0.3,
+        open_short: -0.3,
+        close_long: 0.1,
+        close_short: -0.1,
+    };
+    primary.sectors.insert(
+        "油脂".into(),
+        super::sectors::Sector {
+            combination: Some(oils.clone()),
+            lots: Some(2),
+        },
+    );
+    primary.validate().unwrap();
+    let mut oil = primary.new_product("OI").unwrap();
+    let rubber = primary.new_product("RU").unwrap();
+    assert!(oil.sectors.is_empty());
+    assert_eq!(oil.product_combination(), oils);
+    assert_eq!(oil.product_lots(), 2);
+    assert_eq!(rubber.product_combination(), CombinationConfig::default());
+    // The product's own settings win over its sector's.
+    oil.aggregate.lots = Some(4);
+    assert_eq!(oil.product_lots(), 4);
+    let mut own = oils.clone();
+    own.open_long = 0.6;
+    oil.aggregate.combination = own.clone();
+    assert_eq!(oil.product_combination(), own);
+    // Unknown sectors and invalid thresholds are rejected.
+    let mut bad = primary.clone();
+    bad.sectors.insert("能化".into(), Default::default());
+    assert!(bad.validate().is_err());
+    let mut bad = primary.clone();
+    bad.sectors.get_mut("油脂").unwrap().combination = Some(CombinationConfig {
+        open_long: 0.1,
+        open_short: -0.1,
+        close_long: 0.3,
+        close_short: -0.3,
+    });
+    assert!(bad.validate().is_err());
+    // Additional products never carry sector settings themselves.
+    let mut product = primary.new_product("A").unwrap();
+    product.sectors = primary.sectors.clone();
+    assert!(product.validate().is_err());
+}

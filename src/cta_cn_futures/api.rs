@@ -511,6 +511,9 @@ impl Group {
             "configured": configured.frequencies.keys().collect::<Vec<_>>(),
             "frequencies": frequencies,
             "aggregate": cfg.aggregate,
+            "sector": super::sectors::of(&cfg.symbol),
+            "sector_settings": cfg.sector(),
+            "product_combination": cfg.product_combination(),
             "product_lots": cfg.product_lots(),
             "window_parameters": panel::window_parameters(),
         }))

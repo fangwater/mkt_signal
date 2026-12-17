@@ -47,6 +47,10 @@ pub struct Config {
     /// How the product's frequencies form its one position (v3 by default).
     #[serde(default, skip_serializing_if = "Aggregate::is_default")]
     pub aggregate: Aggregate,
+    /// Primary only: per-sector defaults of the product combination and lots,
+    /// keyed by [`super::sectors::NAMES`].
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub sectors: BTreeMap<String, super::sectors::Sector>,
     #[serde(skip)]
     product_runtime: Option<ProductRuntime>,
     /// Runtime roster membership (`publication.products` of the group): a
@@ -90,6 +94,8 @@ struct ProductRuntime {
     state_directory: PathBuf,
     token_directory: PathBuf,
     publication: Option<PublicationConfig>,
+    /// The primary's settings for this product's sector.
+    sector: Option<super::sectors::Sector>,
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -201,22 +207,32 @@ impl Config {
         self.active && self.day.as_ref().is_some_and(|day| day.enabled)
     }
 
+    /// The Manager strategy group: `cn-futures-time-series-NN` names the group
+    /// itself (2026-12-17); the earlier `cta-cn_futures-NN[-<interval>]` maps
+    /// to `cn-futures-NN`. Additional products append `-<product>`.
     pub fn strategy_group(&self) -> Result<String> {
-        let tail = self
-            .name
-            .strip_prefix("cta-cn_futures-")
-            .context("native CTA name must be cta-cn_futures-NN")?;
-        let (instance, frequency) = tail
-            .split_once('-')
-            .map_or((tail, None), |(id, f)| (id, Some(f)));
-        ensure!(
-            instance.len() == 2
-                && instance.bytes().all(|b| b.is_ascii_digit())
-                && instance != "00"
-                && frequency.is_none_or(|f| f == self.interval),
-            "native CTA requires instance 01..99 and its own frequency suffix"
-        );
-        let mut group = format!("cn-futures-{instance}");
+        let instance_ok = |instance: &str| {
+            instance.len() == 2 && instance.bytes().all(|b| b.is_ascii_digit()) && instance != "00"
+        };
+        let mut group = if let Some(instance) = self.name.strip_prefix("cn-futures-time-series-") {
+            ensure!(
+                instance_ok(instance),
+                "time-series CTA requires instance 01..99"
+            );
+            self.name.clone()
+        } else {
+            let tail = self.name.strip_prefix("cta-cn_futures-").context(
+                "native CTA name must be cn-futures-time-series-NN (or the earlier cta-cn_futures-NN)",
+            )?;
+            let (instance, frequency) = tail
+                .split_once('-')
+                .map_or((tail, None), |(id, f)| (id, Some(f)));
+            ensure!(
+                instance_ok(instance) && frequency.is_none_or(|f| f == self.interval),
+                "native CTA requires instance 01..99 and its own frequency suffix"
+            );
+            format!("cn-futures-{instance}")
+        };
         if self.is_additional_product() {
             group.push('-');
             group.push_str(&self.symbol.to_ascii_lowercase());
@@ -234,16 +250,36 @@ impl Config {
     pub fn summarizes(&self) -> bool {
         self.aggregate.algorithm == AggregateAlgorithm::V3
     }
-    /// Lots of the v3 product position.
+    /// The sector defaults this product inherits from the primary.
+    pub fn sector(&self) -> Option<&super::sectors::Sector> {
+        match &self.product_runtime {
+            Some(product) => product.sector.as_ref(),
+            None => super::sectors::of(&self.symbol).and_then(|name| self.sectors.get(name)),
+        }
+    }
+    /// v3 thresholds: the product's own when set, else its sector's.
+    pub fn product_combination(&self) -> CombinationConfig {
+        if !self.aggregate.combination.is_default() {
+            return self.aggregate.combination.clone();
+        }
+        self.sector()
+            .and_then(|sector| sector.combination.clone())
+            .unwrap_or_default()
+    }
+    /// Lots of the v3 product position: the product's own, else its
+    /// sector's, else the largest its frequencies configure.
     pub fn product_lots(&self) -> i32 {
-        self.aggregate.lots.unwrap_or_else(|| {
-            self.frequencies
-                .values()
-                .filter_map(|frequency| frequency.lots_per_rule)
-                .chain([self.lots_per_rule])
-                .max()
-                .unwrap_or(1)
-        })
+        self.aggregate
+            .lots
+            .or(self.sector().and_then(|sector| sector.lots))
+            .unwrap_or_else(|| {
+                self.frequencies
+                    .values()
+                    .filter_map(|frequency| frequency.lots_per_rule)
+                    .chain([self.lots_per_rule])
+                    .max()
+                    .unwrap_or(1)
+            })
     }
     /// Whether this frequency may hold a position: enabled and on the roster.
     pub fn trading(&self) -> bool {
@@ -282,6 +318,7 @@ impl Config {
         cfg.frequencies.clear();
         cfg.day = None;
         cfg.additional_products.clear();
+        cfg.sectors.clear();
         cfg.publication = None;
         cfg.data_directory = self.data_directory.join("products").join(symbol);
         // Long hourly windows (240 bars of the new library) warm up in time.
@@ -310,6 +347,9 @@ impl Config {
             state_directory: primary.data_directory.join("products").join(&self.symbol),
             token_directory: primary.token_directory(),
             publication,
+            sector: super::sectors::of(&self.symbol)
+                .and_then(|name| primary.sectors.get(name))
+                .cloned(),
         });
     }
     pub fn state_directory(&self) -> &Path {
@@ -570,6 +610,26 @@ impl Config {
         }
         cfg.combination.validate()?;
         cfg.aggregate.combination.validate()?;
+        ensure!(
+            cfg.sectors.is_empty() || !cfg.is_additional_product(),
+            "sector settings belong to the primary configuration"
+        );
+        for (name, sector) in &cfg.sectors {
+            ensure!(
+                super::sectors::NAMES.contains(&name.as_str()),
+                "unknown sector {name}"
+            );
+            if let Some(combination) = &sector.combination {
+                combination
+                    .validate()
+                    .with_context(|| format!("sector {name} thresholds"))?;
+            }
+            ensure!(
+                sector.lots.is_none_or(|lots| (1..=100).contains(&lots)),
+                "sector {name} lots must be 1..100"
+            );
+        }
+        cfg.product_combination().validate()?;
         ensure!(
             (1..=100).contains(&cfg.product_lots()),
             "product lots must be 1..100"

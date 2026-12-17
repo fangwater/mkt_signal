@@ -13,6 +13,7 @@ mod newlib;
 mod panel;
 mod publication;
 mod recovery;
+mod sectors;
 mod summary;
 #[cfg(test)]
 mod tests;
