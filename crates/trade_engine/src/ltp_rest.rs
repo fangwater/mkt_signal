@@ -1477,6 +1477,66 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn ltp_history_retries_short_totals_and_deduplicates_split_boundaries() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let end = chrono::Utc::now().timestamp_millis();
+        let begin = end - 1000;
+        let mid = begin + 500;
+        let server = tokio::spawn(async move {
+            for (start, stop, total, timestamps) in [
+                (begin, end, 3, vec![end]),
+                (begin, mid, 2, vec![begin, mid]),
+                (mid, end, 2, vec![mid, end]),
+            ] {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut request = Vec::new();
+                while !request.windows(4).any(|bytes| bytes == b"\r\n\r\n") {
+                    let mut buffer = [0; 4096];
+                    let count = socket.read(&mut buffer).await.unwrap();
+                    assert!(count > 0);
+                    request.extend_from_slice(&buffer[..count]);
+                }
+                let request = String::from_utf8(request).unwrap();
+                assert!(request.contains(&format!(
+                    "?begin={start}&end={stop}&exchange=BINANCE&page=1&pageSize=1000"
+                )));
+                let list: Vec<_> = timestamps
+                    .into_iter()
+                    .map(|ts| {
+                        json!({
+                            "transactionId":ts.to_string(),"portfolioId":"123",
+                            "exchangeType":"BINANCE","createAt":ts.to_string()
+                        })
+                    })
+                    .collect();
+                let body = json!({"code":200000,"data":{"page":1,"pageSize":1000,"pageNum":1,"totalSize":total,"list":list}}).to_string();
+                socket.write_all(format!("HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",body.len(),body).as_bytes()).await.unwrap();
+            }
+        });
+        let client = LtpRestClient {
+            base_url: format!("http://{address}"),
+            creds: LtpCredentials {
+                api_key: "fixture".into(),
+                secret_key: "fixture".into(),
+            },
+            portfolio_id: "123".into(),
+            http: reqwest::Client::builder()
+                .timeout(Duration::from_secs(2))
+                .build()
+                .unwrap(),
+        };
+        let rows = client
+            .fetch_transaction_history("BINANCE", begin, end)
+            .await
+            .unwrap();
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[1]["transactionId"], mid.to_string());
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
     async fn ltp_financial_and_history_requests_use_documented_paths_and_binding() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

@@ -10,6 +10,34 @@ const PAGE_SIZE: usize = 1000;
 const MAX_PAGES: usize = 100;
 const PAGE_INTERVAL: Duration = Duration::from_millis(2100);
 
+// A missing tail can be retried with narrower time bounds. Other errors
+// (identity, scope, timestamp, transport) must still fail the whole window.
+#[derive(Debug)]
+struct ShortPageSet {
+    expected: usize,
+    received: usize,
+}
+impl std::fmt::Display for ShortPageSet {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "execution pagination totalSize mismatch: expected {}, received {}",
+            self.expected, self.received
+        )
+    }
+}
+impl std::error::Error for ShortPageSet {}
+
+fn split_window(begin: i64, end: i64) -> Option<[(i64, i64); 2]> {
+    // Overlap at the split and deduplicate by transaction ID. Never retry
+    // an identical window, even if many trades share one millisecond.
+    if end - begin < 2 {
+        return None;
+    }
+    let mid = begin + (end - begin) / 2;
+    Some([(begin, mid), (mid, end)])
+}
+
 impl LtpRestClient {
     /// Fetches a bounded, complete RapidX execution window. The official
     /// Uses Unix ms consistently with execution `createAt`.
@@ -22,14 +50,30 @@ impl LtpRestClient {
         let ranges = history_ranges(begin_ms, end_ms, chrono::Utc::now().timestamp_millis())?;
         let mut rows = Vec::new();
         let mut ids = std::collections::HashMap::<String, Value>::new();
-        for (index, (path, begin, end)) in ranges.into_iter().enumerate() {
-            if index > 0 {
+        let mut pending: Vec<_> = ranges.into_iter().rev().collect();
+        let mut attempts = 0;
+        while let Some((path, begin, end)) = pending.pop() {
+            anyhow::ensure!(attempts < 32, "execution window split limit exceeded");
+            if attempts > 0 {
                 tokio::time::sleep(PAGE_INTERVAL).await;
             }
-            for row in self
+            attempts += 1;
+            let complete = match self
                 .fetch_transaction_window(path, exchange, begin, end)
-                .await?
+                .await
             {
+                Ok(complete) => complete,
+                Err(error) if error.is::<ShortPageSet>() => {
+                    let Some(parts) = split_window(begin, end) else {
+                        return Err(error);
+                    };
+                    log::warn!("{error}; retrying narrower execution windows begin_ms={begin} end_ms={end}");
+                    pending.extend(parts.into_iter().rev().map(|(a, b)| (path, a, b)));
+                    continue;
+                }
+                Err(error) => return Err(error),
+            };
+            for row in complete {
                 let id = row["transactionId"]
                     .as_str()
                     .context("missing execution identity")?
@@ -93,9 +137,17 @@ impl LtpRestClient {
             expected_total = Some(parsed.total);
             all.extend(parsed.rows);
             if page >= parsed.pages {
-                if all.len() != parsed.total {
-                    return Err(anyhow!("execution pagination totalSize mismatch"));
+                if all.len() < parsed.total {
+                    return Err(ShortPageSet {
+                        expected: parsed.total,
+                        received: all.len(),
+                    }
+                    .into());
                 }
+                anyhow::ensure!(
+                    all.len() == parsed.total,
+                    "execution pagination exceeded totalSize"
+                );
                 return Ok(all);
             }
         }
@@ -249,6 +301,13 @@ mod tests {
         format!(
             r#"{{"code":200000,"data":{{"page":{page},"pageSize":1000,"pageNum":{pages},"totalSize":{total},"list":[{{"transactionId":"{id}","portfolioId":"p","exchangeType":"BINANCE","createAt":"10","fee":"x"}}]}}}}"#
         )
+    }
+    #[test]
+    fn split_retries_cover_the_boundary_and_terminate() {
+        assert_eq!(split_window(10, 15), Some([(10, 12), (12, 15)]));
+        assert_eq!(split_window(10, 12), Some([(10, 11), (11, 12)]));
+        assert_eq!(split_window(10, 11), None);
+        assert_eq!(split_window(10, 10), None);
     }
     #[test]
     fn validates_stable_paginated_rows() {
