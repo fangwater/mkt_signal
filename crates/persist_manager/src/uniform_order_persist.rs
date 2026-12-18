@@ -171,6 +171,10 @@ impl UniformOrderPersistor {
         }
     }
 
+    pub(crate) fn pending_projections(&self) -> Result<u64> {
+        Ok(crate::rapidx_uniform::marker(&self.store)?.map_or(0, |m| m.pending_orders))
+    }
+
     pub(crate) fn poll_normalized(&self) -> Result<usize> {
         crate::rapidx_uniform::poll(&self.store)
     }

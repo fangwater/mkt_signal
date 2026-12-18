@@ -10,11 +10,10 @@ use hyperliquid_account_fact::HyperliquidAccountFactPersistor;
 use order_queue_position::OrderQueuePositionPersistor;
 use order_update::{OrderUpdatePersistor, OrderUpdateUnmatchedPersistor};
 use polling::PollStats;
-use rapidx_execution::{RapidXExecutionPersistor, RapidXStatementPersistor, RapidXRolePersistor};
+use rapidx_execution::{RapidXExecutionPersistor, RapidXRolePersistor, RapidXStatementPersistor};
 use sync::{serve_sync_source, PersistSyncConfig};
 use trade_update::{TradeUpdatePersistor, TradeUpdateUnmatchedPersistor};
 use uniform_order_persist::{PendingUniformOrder, UniformOrderPersistor};
-
 
 // 固定配置（需要调整就改这里）
 pub const DEFAULT_DB_PATH: &str = "data/persist_manager";
@@ -75,7 +74,9 @@ impl PersistManager {
         let sync_config = PersistSyncConfig::from_env()?;
         let sync_enabled = sync_config.as_ref().is_some_and(PersistSyncConfig::enabled);
         let sync_cqg_trades = sync_enabled
-            && sync_config.as_ref().is_some_and(|config| config.cqg_trade_updates);
+            && sync_config
+                .as_ref()
+                .is_some_and(|config| config.cqg_trade_updates);
 
         // Keep retired column families open so schema removals do not make an
         // existing writable database impossible to reopen.
@@ -186,6 +187,9 @@ async fn run_persistors(
     );
     let mut uniform_pending: VecDeque<PendingUniformOrder> = VecDeque::new();
     let mut invalid_payloads = 0usize;
+    let mut next_projection_report = std::time::Instant::now();
+    let mut reported_pending = false;
+    let mut projection_errors = 0_u64;
 
     loop {
         let mut stats = PollStats::default();
@@ -201,11 +205,40 @@ async fn run_persistors(
         stats.merge(uniform_order.poll_available(&mut uniform_pending));
         stats.merge(cn_native.poll_available());
         if let Err(error) = uniform_order.poll_normalized() {
-            log::warn!("RapidX uniform projection pending: {error:#}");
+            projection_errors = projection_errors.saturating_add(1);
+            if projection_errors == 1 {
+                log::error!("RapidX uniform projection failed: {error:#}");
+            }
+        }
+        let now = std::time::Instant::now();
+        if now >= next_projection_report {
+            next_projection_report = now + std::time::Duration::from_secs(60);
+            if projection_errors > 1 {
+                log::error!(
+                    "RapidX uniform projection errors in the last minute: {projection_errors}"
+                );
+            }
+            projection_errors = 0;
+            match uniform_order.pending_projections() {
+                Ok(0) => {
+                    if reported_pending {
+                        info!("RapidX uniform projection backlog cleared");
+                        reported_pending = false;
+                    }
+                }
+                Ok(count) => {
+                    log::warn!("RapidX uniform projection pending orders={count}");
+                    reported_pending = true;
+                }
+                Err(error) => log::error!("RapidX uniform pending count unavailable: {error:#}"),
+            }
         }
         if stats.invalid_payloads != 0 {
             invalid_payloads += stats.invalid_payloads;
-            log::warn!("rejected {} invalid persistence IPC payloads, total={invalid_payloads}", stats.invalid_payloads);
+            log::warn!(
+                "rejected {} invalid persistence IPC payloads, total={invalid_payloads}",
+                stats.invalid_payloads
+            );
         }
 
         if stats.receive_error {

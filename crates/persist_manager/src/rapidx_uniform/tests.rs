@@ -163,7 +163,14 @@ fn new_orders_wait_for_executions_and_keep_duplicate_ws_rest_idempotent() {
     )
     .unwrap();
     assert_eq!(marker(&f.source).unwrap().unwrap().pending_orders, 1);
-    assert!(poll(&f.source).is_err());
+    assert_eq!(poll(&f.source).unwrap(), 0);
+    assert!(f
+        .source
+        .scan_range(STATE_CF, b"D", b"E", Some(1))
+        .unwrap()
+        .is_empty());
+    assert_eq!(poll(&f.source).unwrap(), 0);
+    assert_eq!(marker(&f.source).unwrap().unwrap().pending_orders, 1);
     assert!(fills(&f.source).is_empty());
     let ws = execution("a", 100.0, 1.0, Some("MAKER"), false);
     enqueue_fact(&f.source, &ws, false).unwrap();
@@ -235,6 +242,69 @@ fn conflicts_or_incomplete_repair_do_not_overwrite_good_uniform_rows() {
     assert!(build_repair_plan(&f.source, &f.plan, "123", "BINANCE", None).is_err());
     assert_eq!(f.source.scan(UNIFORM, None, false, None).unwrap(), before);
     assert!(marker(&f.source).unwrap().is_none());
+}
+
+#[test]
+fn incomplete_order_wakes_on_partial_then_complete_evidence_after_restart() {
+    let f = fixture();
+    initialize(&f);
+    persist_lifecycle(
+        &f.source,
+        b"00000000000000090000",
+        &lifecycle(999.0, 3.0),
+        false,
+    )
+    .unwrap();
+    assert_eq!(poll(&f.source).unwrap(), 0);
+    let Fixture {
+        source,
+        plan,
+        directory,
+    } = f;
+    drop(source);
+    let store = RocksDbStore::open_with_existing_cfs_and_tuning(
+        directory.0.join("source").to_str().unwrap(),
+        &crate::required_column_families()
+            .iter()
+            .map(|s| s.to_string())
+            .collect::<Vec<_>>(),
+        false,
+        &Default::default(),
+    )
+    .unwrap();
+    let dirty = || {
+        store
+            .scan_range(STATE_CF, b"D", b"E", Some(1))
+            .unwrap()
+            .len()
+    };
+    assert_eq!(dirty(), 0);
+    for (tx, qty) in [("a", 1.0), ("b", 2.0)] {
+        enqueue_fact(
+            &store,
+            &execution(tx, 100.0, qty, Some("MAKER"), false),
+            false,
+        )
+        .unwrap();
+        assert_eq!(dirty(), 1);
+        poll(&store).unwrap();
+        assert_eq!(dirty(), 0);
+        if tx == "a" {
+            assert_eq!(marker(&store).unwrap().unwrap().pending_orders, 1);
+            assert!(fills(&store).is_empty());
+        }
+    }
+    assert_eq!(marker(&store).unwrap().unwrap().pending_orders, 0);
+    assert_eq!(
+        fills(&store)
+            .iter()
+            .map(|r| r.record.amount_update)
+            .sum::<f64>(),
+        3.0
+    );
+    drop(store);
+    drop(plan);
+    drop(directory);
 }
 
 #[test]

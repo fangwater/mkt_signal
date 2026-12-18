@@ -4,6 +4,19 @@ use crate::{rapidx_execution::ExecutionRecord, rapidx_role::ExecutionRoleRecord,
 use anyhow::{ensure, Context, Result};
 use std::collections::BTreeMap;
 
+/// Only new execution evidence can satisfy this condition. Keep invariant
+/// violations and storage errors on the ordinary error path.
+#[derive(Debug)]
+pub struct IncompleteExecutions;
+
+impl std::fmt::Display for IncompleteExecutions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("waiting for complete factual executions")
+    }
+}
+
+impl std::error::Error for IncompleteExecutions {}
+
 pub const MAX_ORDER_ROWS: usize = 8192;
 pub const MAX_ORDER_BYTES: usize = 64 * 1024 * 1024;
 
@@ -426,10 +439,12 @@ pub fn normalize_new(
     let actual: f64 = unique.values().copied().sum();
     let expected: f64 = rows.iter().map(|r| r.value.record.amount_update).sum();
     ensure!(
-        actual.is_finite()
-            && expected.is_finite()
-            && actual + expected.abs().max(actual.abs()) * 1e-12 >= expected,
-        "waiting for complete factual executions"
+        actual.is_finite() && expected.is_finite(),
+        "non-finite aggregate execution quantity"
+    );
+    ensure!(
+        actual + expected.abs().max(actual.abs()) * 1e-12 >= expected,
+        IncompleteExecutions
     );
     let mut templates = rows.to_vec();
     for row in &mut templates {

@@ -1047,8 +1047,20 @@ pub(crate) fn poll(store: &RocksDbStore) -> Result<usize> {
             if value.len() == 8 && i64::from_le_bytes(value.as_slice().try_into()?) > now {
                 return Ok(0);
             }
-            match project_one(store, key[1..].try_into()?) {
+            let hash: &[u8; 32] = key[1..].try_into()?;
+            match project_one(store, hash) {
                 Ok(count) => Ok(count),
+                Err(error) if error.is::<normalize::IncompleteExecutions>() => {
+                    // This single owner writes D atomically with each new lifecycle,
+                    // execution or role. Keep Q and pending_orders intact until a
+                    // successful projection, including across owner restarts.
+                    ensure!(
+                        store.get(STATE_CF, &tagged(b'Q', hash))?.is_some(),
+                        "missing uniform pending receipt"
+                    );
+                    store.delete(STATE_CF, key)?;
+                    Ok(0)
+                }
                 Err(error) => {
                     store.put(STATE_CF, key, &now.saturating_add(2_000_000).to_le_bytes())?;
                     Err(error)
