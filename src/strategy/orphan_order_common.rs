@@ -76,6 +76,8 @@ pub struct OrphanOrderOwner {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct OrphanQueryState {
+    exec_due: Option<Instant>,
+    awaiting_response: bool,
     query_count: u8,
     ticks_until_next_query: u32,
     consecutive_not_found: u8,
@@ -83,6 +85,37 @@ struct OrphanQueryState {
 }
 
 impl OrphanQueryState {
+    // The Exec strategy clock varies by host and skips ticks under load.
+    // Schedule from actual dispatch, never burst to catch up after a stall.
+    fn exec_query_due(&mut self, now: Instant) -> bool {
+        let Some(due) = self.exec_due else {
+            return false;
+        };
+        if now < due {
+            return false;
+        }
+        self.query_count = self.query_count.saturating_add(1);
+        let seconds = match self.query_count {
+            1 => 3,
+            2 => 4,
+            3 => 5,
+            4 => 6,
+            5 => 8,
+            _ => 30,
+        };
+        self.exec_due = Some(now + Duration::from_secs(seconds));
+        self.awaiting_response = false;
+        true
+    }
+
+    fn accept_absence(&mut self, now_us: i64) -> bool {
+        if self.exec_due.is_some() && !std::mem::take(&mut self.awaiting_response) {
+            return false;
+        }
+        self.record_not_found(now_us);
+        true
+    }
+
     fn record_not_found(&mut self, now_us: i64) {
         if self.consecutive_not_found == 0 {
             self.first_not_found_at_us = now_us;
@@ -91,6 +124,7 @@ impl OrphanQueryState {
     }
 
     fn reset_not_found(&mut self) {
+        self.awaiting_response = false;
         self.consecutive_not_found = 0;
         self.first_not_found_at_us = 0;
     }
@@ -255,6 +289,18 @@ impl OrphanOrderTracker {
             return;
         }
         self.track_order_id(client_order_id);
+        if owner.source_role == OrphanStrategyRole::Exec {
+            let cqg = MonitorChannel::try_order_manager()
+                .and_then(|orders| orders.borrow().get(client_order_id))
+                .is_some_and(|order| order.venue.is_cqg());
+            if !cqg {
+                self.query_states
+                    .get_mut(&client_order_id)
+                    .unwrap()
+                    .exec_due
+                    .get_or_insert_with(|| Instant::now() + Duration::from_secs(2));
+            }
+        }
         self.order_owners.insert(client_order_id, owner);
     }
 
@@ -284,6 +330,9 @@ impl OrphanOrderTracker {
         let Some(query_state) = self.query_states.get_mut(&client_order_id) else {
             return false;
         };
+        if query_state.exec_due.is_some() {
+            return query_state.exec_query_due(Instant::now());
+        }
         if query_state.ticks_until_next_query > 0 {
             query_state.ticks_until_next_query -= 1;
             return false;
@@ -383,7 +432,9 @@ impl OrphanOrderTracker {
         let Some(state) = self.query_states.get_mut(&client_order_id) else {
             return;
         };
-        state.record_not_found(now_us);
+        if !state.accept_absence(now_us) {
+            return;
+        }
         let confirmed =
             state.has_confirmed_not_found(policy.max_attempts, now_us, terminal_not_before_us);
         let count = state.consecutive_not_found;
@@ -416,6 +467,10 @@ impl OrphanOrderTracker {
     }
 
     fn commit_query_due_now(&mut self, client_order_id: i64) -> Option<CommitQueryAction> {
+        self.commit_query_at(client_order_id, Instant::now())
+    }
+
+    fn commit_query_at(&mut self, client_order_id: i64, now: Instant) -> Option<CommitQueryAction> {
         let policy = self.commit_query_policy_for_order(client_order_id);
         let query_max_ticks = self.query_max_ticks;
         let keep_querying_when_unresolved = MonitorChannel::try_order_manager()
@@ -428,6 +483,15 @@ impl OrphanOrderTracker {
         let Some(query_state) = self.query_states.get_mut(&client_order_id) else {
             return None;
         };
+        if query_state.exec_due.is_some() {
+            let budget_exhausted = query_state.query_count >= policy.max_attempts;
+            return query_state
+                .exec_query_due(now)
+                .then_some(CommitQueryAction::Query {
+                    query_count: query_state.query_count,
+                    budget_exhausted,
+                });
+        }
         if query_state.query_count == 0 {
             query_state.ticks_until_next_query =
                 query_state.ticks_until_next_query.min(policy.base_ticks);
@@ -517,6 +581,9 @@ impl OrphanOrderTracker {
                         strategy_role, strategy_id, client_order_id, request_query_id, err
                     );
                     return false;
+                }
+                if let Some(state) = self.query_states.get_mut(&client_order_id) {
+                    state.awaiting_response = true;
                 }
                 info!(
                     "{}: strategy_id={} query sent client_order_id={} request_query_id={}",
@@ -1337,6 +1404,8 @@ impl OrphanOrderTracker {
         self.query_states
             .entry(client_order_id)
             .or_insert_with(|| OrphanQueryState {
+                exec_due: None,
+                awaiting_response: false,
                 query_count: 0,
                 ticks_until_next_query: initial_query_ticks,
                 consecutive_not_found: 0,
@@ -1757,37 +1826,31 @@ mod tests {
             },
         );
 
-        let waits = [
-            COMMIT_QUERY_BASE_TICKS,
-            COMMIT_QUERY_BASE_TICKS * 4,
-            query_max_ticks,
-            query_max_ticks,
-            query_max_ticks,
-            query_max_ticks,
-        ];
-        for (expected_query_count, wait_ticks) in (1..=COMMIT_QUERY_MAX_ATTEMPTS).zip(waits) {
-            for _ in 0..wait_ticks {
-                assert_eq!(tracker.commit_query_due_now(client_order_id), None);
+        use std::time::Duration;
+        let mut due = tracker.query_states[&client_order_id].exec_due.unwrap();
+        for (n, delay) in [3, 4, 5, 6, 8, 30, 30].into_iter().enumerate() {
+            let early = due - Duration::from_millis(1);
+            for _ in 0..500 {
+                assert_eq!(tracker.commit_query_at(client_order_id, early), None);
+            }
+            if n == 2 {
+                due += Duration::from_secs(65);
             }
             assert_eq!(
-                tracker.commit_query_due_now(client_order_id),
+                tracker.commit_query_at(client_order_id, due),
                 Some(CommitQueryAction::Query {
-                    query_count: expected_query_count,
-                    budget_exhausted: false,
+                    query_count: n as u8 + 1,
+                    budget_exhausted: n >= 6,
                 })
             );
+            assert_eq!(tracker.commit_query_at(client_order_id, due), None);
+            let state = tracker.query_states.get_mut(&client_order_id).unwrap();
+            assert!(!state.accept_absence(1_000_000));
+            state.awaiting_response = true;
+            assert!(state.accept_absence(1_000_000));
+            assert!(!state.accept_absence(1_000_000));
+            due += Duration::from_secs(delay);
         }
-
-        for _ in 0..query_max_ticks {
-            assert_eq!(tracker.commit_query_due_now(client_order_id), None);
-        }
-        assert_eq!(
-            tracker.commit_query_due_now(client_order_id),
-            Some(CommitQueryAction::Query {
-                query_count: COMMIT_QUERY_MAX_ATTEMPTS + 1,
-                budget_exhausted: true,
-            })
-        );
         tracker.close_commit_order_after_query_budget("test", 1, client_order_id);
         assert!(tracker.contains(client_order_id));
     }
@@ -1796,6 +1859,8 @@ mod tests {
     fn exec_not_found_requires_confirmations_and_grace() {
         let first_not_found_at_us = 1_000_000;
         let mut state = OrphanQueryState {
+            exec_due: None,
+            awaiting_response: false,
             query_count: 2,
             ticks_until_next_query: 0,
             consecutive_not_found: 0,
@@ -1844,6 +1909,8 @@ mod tests {
         );
 
         let mut state = OrphanQueryState {
+            exec_due: None,
+            awaiting_response: false,
             query_count: COMMIT_QUERY_MAX_ATTEMPTS,
             ticks_until_next_query: 0,
             consecutive_not_found: 0,
@@ -1873,6 +1940,8 @@ mod tests {
     #[test]
     fn non_not_found_response_resets_exec_convergence_evidence() {
         let mut state = OrphanQueryState {
+            exec_due: None,
+            awaiting_response: false,
             query_count: 3,
             ticks_until_next_query: 0,
             consecutive_not_found: COMMIT_QUERY_MAX_ATTEMPTS,

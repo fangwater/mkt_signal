@@ -133,7 +133,25 @@ pub fn normalize(
     portfolio: &str,
     exchange: &str,
 ) -> Result<Vec<StoredUniformOrder>> {
-    let mut result = normalize_physical(rows, executions, roles, portfolio, exchange)?;
+    normalized_rows(rows, executions, roles, portfolio, exchange, None)
+}
+
+fn normalized_rows(
+    rows: &[Lifecycle],
+    executions: &[ExecutionRecord],
+    roles: &[ExecutionRoleRecord],
+    portfolio: &str,
+    exchange: &str,
+    verified_start_ms: Option<i64>,
+) -> Result<Vec<StoredUniformOrder>> {
+    let mut result = normalize_physical(
+        rows,
+        executions,
+        roles,
+        portfolio,
+        exchange,
+        verified_start_ms,
+    )?;
     let original = &rows[0].value.record;
     if original.from_key.starts_with(crate::paced::PREFIX) {
         // Normalization may replace an aggregate lifecycle delta with several
@@ -157,6 +175,7 @@ fn normalize_physical(
     roles: &[ExecutionRoleRecord],
     portfolio: &str,
     exchange: &str,
+    verified_start_ms: Option<i64>,
 ) -> Result<Vec<StoredUniformOrder>> {
     ensure!(
         !rows.is_empty()
@@ -241,7 +260,7 @@ fn normalize_physical(
             .checked_mul(1000)
             .context("execution time overflow")?;
         ensure!(
-            execution.timestamp_ms >= earliest_order_ms,
+            execution.timestamp_ms >= verified_start_ms.unwrap_or(earliest_order_ms),
             "execution predates order creation"
         );
         ensure!(
@@ -413,6 +432,53 @@ fn normalize_physical(
     Ok(result)
 }
 
+// A single terminal lifecycle event can report the LAST trade of a burst.
+// For an early trade require the complete order in both independent feeds.
+// The ordinary identity, role, order and side validation still runs below.
+fn corroborated_burst(rows: &[Lifecycle], executions: &[ExecutionRecord]) -> Result<Option<i64>> {
+    let [row] = rows else { return Ok(None) };
+    let r = &row.value.record;
+    let end = r.update_ts / 1000;
+    let start = r.create_ts.min(r.update_ts) / 1000;
+    if r.status != 3 // FILLED in the uniform record
+        || end <= 0 || start <= 0 || r.amount_init <= 0.0
+        || !r.amount_init.is_finite() || !r.amount_update.is_finite()
+        || (r.amount_update - r.amount_init).abs() > r.amount_init * 1e-12
+        || !executions.iter().any(|e| e.execution.timestamp_ms < start)
+    {
+        return Ok(None);
+    }
+    let mut evidence = BTreeMap::new();
+    let mut first = i64::MAX;
+    let mut last = 0;
+    for fact in executions {
+        let e = &fact.execution;
+        first = first.min(e.timestamp_ms);
+        last = last.max(e.timestamp_ms);
+        let (other, seen) = evidence.entry(&e.transaction_id).or_insert((fact, 0u8));
+        ensure!(
+            same_execution(other, fact)?,
+            "conflicting WS/REST execution"
+        );
+        *seen |= if e.rest { 1 } else { 2 };
+    }
+    if evidence.len() < 2
+        || end.saturating_sub(first) > 5
+        || last != end
+        || r.create_ts.saturating_sub(first.saturating_mul(1000)) > 5000
+    {
+        return Ok(None);
+    }
+    let mut qty = 0.;
+    for (fact, seen) in evidence.values() {
+        if *seen != 3 {
+            return Ok(None);
+        }
+        qty += number(&fact.execution.quantity)?;
+    }
+    Ok(((qty - r.amount_init).abs() <= r.amount_init * 1e-12).then_some(first))
+}
+
 /// New orders use execution facts exclusively. Lifecycle messages establish
 /// attribution and a quantity-completeness floor, never a guessed fill price.
 pub fn normalize_new(
@@ -427,6 +493,24 @@ pub fn normalize_new(
         || rows[0].value.record.ttype == crate::UNIFORM_ORDER_TYPE_INTERNAL_CROSS
     {
         return normalize(rows, executions, roles, portfolio, exchange);
+    }
+    ensure!(
+        executions.len() <= MAX_ORDER_ROWS,
+        "uniform execution group too large"
+    );
+    if let Some(start) = corroborated_burst(rows, executions)? {
+        // Preserve actual execution times and quantities, including when a
+        // priced aggregate lifecycle row spans multiple trade milliseconds.
+        let mut template = rows[0].clone();
+        template.value.record.amount_update = 0.;
+        return normalized_rows(
+            &[template],
+            executions,
+            roles,
+            portfolio,
+            exchange,
+            Some(start),
+        );
     }
     // First validate all identities/conflicts using the same bounded matcher.
     normalize(rows, executions, roles, portfolio, exchange)?;

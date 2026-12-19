@@ -395,7 +395,15 @@ fn project_order(store: &RocksDbStore, hash: &[u8; 32], durable: bool) -> Result
     let mut last = allocation_key(store)?;
     let mut writes = Vec::new();
     let mut deletes = Vec::new();
-    let mut changed = false;
+    // A newly appended backfill can predate a reader's latest daily FIFO
+    // checkpoint. Invalidate that checkpoint even on its first projection.
+    let mut changed = previous.is_empty()
+        && normalized.iter().any(|row| {
+            let r = &row.record;
+            r.amount_update > 0.
+                && r.update_ts > 0
+                && r.update_ts < last.saturating_sub(86_400_000_000)
+        });
     let mut logical_keys = BTreeSet::new();
     for mut row in normalized {
         if !row.role_present {

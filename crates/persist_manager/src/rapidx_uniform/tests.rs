@@ -469,3 +469,51 @@ fn archived_execution_roles_fill_a_gap_without_changing_priced_lifecycle() {
     assert_eq!(result[0].record.amount_update.to_bits(), 1_f64.to_bits());
     assert_eq!(f.source.get(UNIFORM, key).unwrap().unwrap(), source);
 }
+
+#[test]
+fn late_terminal_burst_reprojects_once_and_invalidates_daily_reader() {
+    let f = fixture();
+    initialize(&f);
+    let mut row = uniform_fill::decode(&lifecycle(100., 3.)).unwrap();
+    row.record.create_ts = 102705;
+    row.record.update_ts = 100000;
+    row.record.amount_init = 3.;
+    row.record.status = 3;
+    persist_lifecycle(
+        &f.source,
+        format!("{:020}", 90000).as_bytes(),
+        &uniform_fill::encode(&row).unwrap(),
+        false,
+    )
+    .unwrap();
+    f.source.put(STATE_CF, b"last_key", b"90000000000").unwrap();
+    let before = marker(&f.source).unwrap().unwrap().rewrite_epoch;
+    for rest in [false, true] {
+        let mut a = execution("a", 100., 1., Some("MAKER"), rest);
+        a.execution.timestamp_ms = 98;
+        for fact in [a, execution("b", 100., 2., Some("TAKER"), rest)] {
+            enqueue_fact(&f.source, &fact, false).unwrap();
+        }
+        if !rest {
+            assert!(poll(&f.source).is_err());
+            assert!(fills(&f.source).is_empty());
+        }
+    }
+    poll(&f.source).unwrap();
+    let m = marker(&f.source).unwrap().unwrap();
+    assert_eq!(m.pending_orders, 0);
+    assert_eq!(m.rewrite_epoch, before + 1);
+    assert_eq!(fills(&f.source).len(), 2);
+    assert_eq!(
+        fills(&f.source)
+            .iter()
+            .map(|r| r.record.amount_update)
+            .sum::<f64>(),
+        3.
+    );
+    assert_eq!(poll(&f.source).unwrap(), 0);
+    assert_eq!(
+        marker(&f.source).unwrap().unwrap().rewrite_epoch,
+        m.rewrite_epoch
+    );
+}

@@ -298,3 +298,39 @@ fn paced_execution_evidence_splits_one_lifecycle_update_into_factual_trade_share
         );
     }
 }
+
+#[test]
+fn only_complete_dual_feed_terminal_burst_can_precede_lifecycle() {
+    let mut row = lifecycle(100., 3., Some(FillLiquidity::Unknown));
+    row.value.record.create_ts = 102_705;
+    let facts = |first: i64| {
+        [true, false]
+            .into_iter()
+            .flat_map(|rest| {
+                let mut a = execution("a", 100., 1., Some("MAKER"), rest);
+                a.execution.timestamp_ms = first;
+                [a, execution("b", 100., 2., Some("TAKER"), rest)]
+            })
+            .collect::<Vec<_>>()
+    };
+    let verify = |r: &Lifecycle, e: &[ExecutionRecord]| {
+        normalize_new(std::slice::from_ref(r), e, &[], "123", "BINANCE")
+    };
+    let mut input = facts(98);
+    let out = verify(&row, &input).unwrap();
+    assert_eq!(out.len(), 2);
+    assert_eq!(out.iter().map(|x| x.record.amount_update).sum::<f64>(), 3.);
+    assert_eq!(out[0].record.update_ts, 98_000);
+    assert_eq!(out[0].record.create_ts, 102_705);
+    assert_eq!(out[1].record.update_ts, 100_000);
+    assert!(verify(&row, &input[..3]).is_err());
+    assert!(verify(&row, &facts(97)).is_err());
+    assert!(normalize(&[row.clone()], &input, &[], "123", "BINANCE").is_err());
+    input[0].execution.price = "101".into();
+    assert!(verify(&row, &input).is_err());
+    let mut partial = row.clone();
+    partial.value.record.status = 2;
+    assert!(verify(&partial, &facts(98)).is_err());
+    row.value.record.amount_init = 4.;
+    assert!(verify(&row, &facts(98)).is_err());
+}
