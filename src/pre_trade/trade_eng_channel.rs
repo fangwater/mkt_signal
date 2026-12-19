@@ -719,6 +719,19 @@ impl std::fmt::Display for CqgDispatchUncertain {
 
 impl std::error::Error for CqgDispatchUncertain {}
 
+// Ok(0) means that no subscriber accepted the sample. This is proof
+// of non-delivery only for a channel with replay disabled. A send error
+// can occur after delivery and must retain its concrete type.
+fn check_order_delivery(exchange: &str, delivered: usize) -> Result<()> {
+    if matches!(exchange, "binance" | "okex") {
+        anyhow::ensure!(
+            delivered > 0,
+            "{exchange} trade engine did not receive order request"
+        );
+    }
+    Ok(())
+}
+
 impl TradeEngChannel {
     fn new(exchange: &str, internal_open_terminate_enabled: bool) -> Result<Self> {
         let order_req_service = build_service_name(&format!("order_reqs/{}", exchange));
@@ -737,10 +750,10 @@ impl TradeEngChannel {
             .publish_subscribe::<TradeRequestIpcPayload>()
             .subscriber_max_buffer_size(TRADE_ENG_SUBSCRIBER_MAX_BUFFER_SIZE)
             .open_or_create()?;
-        if exchange == "cqg" {
+        if matches!(exchange, "cqg" | "binance" | "okex") {
             anyhow::ensure!(
                 req_service.static_config().history_size() == 0,
-                "CQG order requests must not be replayed to new subscribers"
+                "{exchange} order requests must not be replayed to new subscribers"
             );
         }
 
@@ -812,9 +825,7 @@ impl TradeEngChannel {
         TradeRequestIpcPayload::write_to_uninit_slot(sample.payload_mut(), &bytes[..copy_len])
             .ok_or_else(|| anyhow!("order request exceeds ipc payload: len={}", bytes.len()))?;
         let sample = unsafe { sample.assume_init() };
-        sample.send()?;
-
-        Ok(())
+        check_order_delivery(&self.exchange, sample.send()?)
     }
 
     fn publish_prepared_order_request(&self, request: &PreparedTradeRequest) -> Result<()> {
@@ -849,6 +860,7 @@ impl TradeEngChannel {
             }
             Err(error) => return Err(error.into()),
         };
+        check_order_delivery(&self.exchange, delivered)?;
         if cqg {
             anyhow::ensure!(delivered != 0, "CQG trade engine is not subscribed");
             super::cqg_routing::note_trade_published(request);
@@ -1300,6 +1312,16 @@ fn execution_type_from_status(status: OrderStatus) -> ExecutionType {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn zero_recipients_is_not_a_successful_binance_or_okx_dispatch() {
+        for exchange in ["binance", "okex"] {
+            let err = check_order_delivery(exchange, 0).unwrap_err();
+            assert!(!err.is::<iceoryx2::port::SendError>());
+            assert!(check_order_delivery(exchange, 1).is_ok());
+        }
+        assert!(check_order_delivery("gate", 0).is_ok());
+    }
 
     #[test]
     fn cqg_listing_venues_use_the_native_trade_engine_slot() {

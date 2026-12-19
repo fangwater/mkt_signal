@@ -3133,12 +3133,18 @@ impl BatchExecStrategy {
             .ok_or_else(|| "missing local child order".to_string())?;
         let req_bin = order.get_order_request_bytes()?;
         let now_ts = get_timestamp_us();
-        TradeEngHub::publish_order_request_for(
-            client_order_id,
-            order.venue.trade_engine_exchange(),
-            &req_bin,
-        )
-        .map_err(|err| err.to_string())?;
+        let exchange = order.venue.trade_engine_exchange();
+        let result = TradeEngHub::publish_order_request_for(client_order_id, exchange, &req_bin);
+        // Only a definite non-dispatch can release a child and its pooled
+        // manifest. Keep uncertain sends reserved for the normal query path.
+        if let Err(err) = result {
+            if !uncertain_child_dispatch(exchange, &err) {
+                return Err(err.to_string());
+            }
+            warn!(
+                "BatchExecStrategy: uncertain order delivery order_id={client_order_id} err={err}"
+            );
+        }
         OrderRateLimiter::record(OrderRateBucket::Exec, client_order_id, now_ts);
         Ok(())
     }
@@ -4099,9 +4105,23 @@ impl Strategy for BatchExecStrategy {
     }
 }
 
+fn uncertain_child_dispatch(exchange: &str, err: &anyhow::Error) -> bool {
+    matches!(exchange, "binance" | "okex") && err.is::<iceoryx2::port::SendError>()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn uncertain_child_is_retained_but_definite_non_dispatch_is_released() {
+        let uncertain = anyhow::Error::new(iceoryx2::port::SendError::ConnectionCorrupted);
+        let definite = anyhow::anyhow!("zero recipients");
+        for exchange in ["binance", "okex"] {
+            assert!(uncertain_child_dispatch(exchange, &uncertain));
+            assert!(!uncertain_child_dispatch(exchange, &definite));
+        }
+    }
 
     #[test]
     fn clear_quantity_is_explicit_and_ignores_notional_tolerance() {
