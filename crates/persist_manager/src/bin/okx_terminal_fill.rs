@@ -1,5 +1,6 @@
 //! Reconcile one or two explicitly reviewed native OKX terminal reports.
-//! Only a single full execution with an existing NEW record is supported.
+//! Each execution needs a matching NEW. An explicit unassigned review uses
+//! a raw NEW only when the entire uniform history has no record for that client.
 //! Dry-run by default. Apply offline with a fresh checkpoint and plan digest.
 use anyhow::{ensure, Context, Result};
 use clap::Parser;
@@ -40,7 +41,11 @@ struct Review {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Fact {
+    /// A uniform NEW by default. Only the explicit unassigned mode accepts
+    /// an order_updates_unmatched key and the signed order creation time.
     new_key: String,
+    #[serde(default)]
+    unassigned_created_us: Option<i64>,
     trade_key: String,
     client: i64,
     order: i64,
@@ -52,33 +57,19 @@ struct Fact {
     maker: bool,
     fill_us: i64,
 }
-fn terminal(
-    mut original: StoredUniformOrder,
-    t: &TradeUpdateRecord,
-    f: &Fact,
-) -> Result<StoredUniformOrder> {
-    let r = &mut original.record;
+fn validate_trade(t: &TradeUpdateRecord, f: &Fact) -> Result<()> {
     ensure!(
-        original.provenance.is_none() && r.extension.is_none() && t.extension.is_none(),
-        "unexpected extension"
-    );
-    ensure!(
-        r.status == 1
-            && r.amount_update == 0.
-            && r.client_order_id == f.client
+        t.extension.is_none()
             && t.client_order_id == f.client
             && f.client > 0
             && t.order_id == f.order
             && f.order > 0,
-        "order mismatch"
+        "trade identity mismatch"
     );
     ensure!(
         t.venue == 3
-            && r.venue == 3
-            && r.symbol == f.symbol.as_bytes()
-            && f.symbol.ends_with("USDT")
             && t.symbol == f.symbol
-            && r.side == f.side
+            && f.symbol.ends_with("USDT")
             && t.side == f.side
             && matches!(f.side, 1 | 2),
         "market mismatch"
@@ -90,18 +81,38 @@ fn terminal(
             && t.is_maker == f.maker
             && f.quantity.is_finite()
             && f.quantity > 0.
-            && r.amount_init == f.quantity
             && t.cumulative_filled_quantity == f.quantity,
         "execution mismatch"
     );
-    // TradeUpdate stores the enum discriminant, uniform stores OrderStatus::to_u8().
     ensure!(
         t.order_status == Some(order_common::OrderStatus::Filled as u8)
             && t.trade_time == f.fill_us
-            && f.fill_us >= r.create_ts
-            && r.create_ts > 0
             && t.recv_ts_us > 0,
         "not a verified terminal trade"
+    );
+    Ok(())
+}
+fn terminal(
+    mut original: StoredUniformOrder,
+    t: &TradeUpdateRecord,
+    f: &Fact,
+) -> Result<StoredUniformOrder> {
+    validate_trade(t, f)?;
+    let r = &mut original.record;
+    ensure!(
+        f.unassigned_created_us.is_none()
+            && original.provenance.is_none()
+            && r.extension.is_none()
+            && r.status == 1
+            && r.amount_update == 0.
+            && r.client_order_id == f.client
+            && r.venue == 3
+            && r.symbol == f.symbol.as_bytes()
+            && r.side == f.side
+            && r.amount_init == f.quantity
+            && f.fill_us >= r.create_ts
+            && r.create_ts > 0,
+        "invalid uniform NEW"
     );
     if r.from_key.starts_with(paced::PREFIX) {
         let plan = paced::Partition::parse(&r.from_key)?;
@@ -131,6 +142,76 @@ fn terminal(
     original.bbo_spread.clear();
     Ok(original)
 }
+/// Match the complete native OKX limit NEW layout. Reject even a different
+/// optional client string, TIF, partial quantity, execution type or extension.
+fn expected_new(f: &Fact, created: i64) -> Result<Vec<u8>> {
+    use bytes::BufMut;
+    let mut raw = Vec::new();
+    raw.put_i64_le(key(&f.new_key)?);
+    raw.put_i64_le(created);
+    raw.put_u32_le(f.symbol.len().try_into()?);
+    raw.extend_from_slice(f.symbol.as_bytes());
+    raw.put_i64_le(f.order);
+    raw.put_i64_le(f.client);
+    raw.put_u8(0); // numeric client only
+    raw.put_u8(f.side);
+    raw.put_u8(order_common::OrderType::Limit.to_u8());
+    raw.put_u8(0); // GTC
+    raw.put_f64_le(f.price);
+    raw.put_f64_le(f.quantity);
+    raw.put_f64_le(0.);
+    for _ in 0..2 {
+        // native status and execution type, both NEW
+        raw.put_u8(0);
+        raw.put_u32_le(3);
+        raw.extend_from_slice(b"NEW");
+    }
+    raw.put_u8(3); // OKX perpetual
+    Ok(raw)
+}
+
+fn unassigned(raw: &[u8], t: &TradeUpdateRecord, f: &Fact) -> Result<StoredUniformOrder> {
+    let created = f
+        .unassigned_created_us
+        .context("missing explicit unassigned review")?;
+    ensure!(
+        created > 0 && created <= f.fill_us && f.maker && raw == expected_new(f, created)?,
+        "unexpected raw NEW"
+    );
+    validate_trade(t, f)?;
+    let from = b"external_account_fill:okx_unassigned".to_vec();
+    Ok(StoredUniformOrder {
+        received_at_us: t.recv_ts_us,
+        record: persist_common::UnifiedOrderRecord {
+            symbol_len: f.symbol.len().try_into()?,
+            symbol: f.symbol.as_bytes().to_vec(),
+            create_ts: created,
+            update_ts: t.trade_time,
+            signal_ts: 0,
+            submit_ts: 0,
+            local_ts: t.recv_ts_us,
+            mkt_ts: 0,
+            client_order_id: t.client_order_id,
+            venue: t.venue,
+            ttype: order_common::OrderType::Limit.to_u8(),
+            side: t.side,
+            price: t.price,
+            price_offset: 0.,
+            amount_init: f.quantity,
+            amount_update: t.cumulative_filled_quantity,
+            status: order_common::OrderStatus::Filled.to_u8(),
+            from_key_len: from.len().try_into()?,
+            from_key: from,
+            signal_bbo: None,
+            fill_liquidity: FillLiquidity::Maker,
+            extension: None,
+        },
+        bbo_spread: String::new(),
+        provenance: None,
+        role_present: true,
+    })
+}
+
 const CF: &str = "uniform_orders";
 fn key(k: &str) -> Result<i64> {
     ensure!(
@@ -165,6 +246,14 @@ fn plan(db: &DB, review: &Review, manifest: &[u8]) -> Result<(String, Vec<Vec<u8
     let mut h = Sha256::new();
     h.update(manifest);
     let mut values = vec![];
+    let unowned = review
+        .fills
+        .iter()
+        .any(|f| f.unassigned_created_us.is_some());
+    ensure!(
+        !unowned || review.fills.len() == 1,
+        "unassigned review must be isolated"
+    );
     let mut first = i64::MAX;
     for f in &review.fills {
         ensure!(
@@ -180,15 +269,24 @@ fn plan(db: &DB, review: &Review, manifest: &[u8]) -> Result<(String, Vec<Vec<u8
             "invalid chronology"
         );
         first = first.min(start);
-        let a = db.get_cf(u, &f.new_key)?.context("missing NEW")?;
+        let new_cf = if unowned {
+            db.cf_handle("order_updates_unmatched")
+                .context("missing unmatched orders")?
+        } else {
+            u
+        };
+        let a = db.get_cf(new_cf, &f.new_key)?.context("missing NEW")?;
         let b = db.get_cf(raw, &f.trade_key)?.context("missing trade")?;
         let t = decode_trade_update(&b)?;
-        let original = decode(&a)?;
-        ensure!(
-            original.received_at_us == start && t.recv_ts_us == key(&f.trade_key)?,
-            "key mismatch"
-        );
-        let value = encode(&terminal(original, &t, f)?)?.to_vec();
+        ensure!(t.recv_ts_us == key(&f.trade_key)?, "trade key mismatch");
+        let filled = if unowned {
+            unassigned(&a, &t, f)?
+        } else {
+            let original = decode(&a)?;
+            ensure!(original.received_at_us == start, "NEW key mismatch");
+            terminal(original, &t, f)?
+        };
+        let value = encode(&filled)?.to_vec();
         h.update(Sha256::digest(a));
         h.update(Sha256::digest(b));
         h.update(Sha256::digest(&value));
@@ -197,12 +295,18 @@ fn plan(db: &DB, review: &Review, manifest: &[u8]) -> Result<(String, Vec<Vec<u8
     // A late replay, another partial fill, or any second lifecycle row invalidates the plan.
     let mut seen = BTreeSet::new();
     let lo = format!("{:020}", first.saturating_sub(60_000_000).max(0));
-    for item in db.iterator_cf(u, IteratorMode::From(lo.as_bytes(), Direction::Forward)) {
+    let scan = if unowned {
+        IteratorMode::Start
+    } else {
+        IteratorMode::From(lo.as_bytes(), Direction::Forward)
+    };
+    for item in db.iterator_cf(u, scan) {
         let (k, v) = item?;
         let id = decode(&v)?.record.client_order_id;
         if ids.contains(&id) {
             ensure!(
-                seen.insert(id)
+                !unowned
+                    && seen.insert(id)
                     && review
                         .fills
                         .iter()
@@ -211,7 +315,7 @@ fn plan(db: &DB, review: &Review, manifest: &[u8]) -> Result<(String, Vec<Vec<u8
             );
         }
     }
-    ensure!(seen == ids, "missing original");
+    ensure!(unowned || seen == ids, "missing original");
     Ok((hex::encode(h.finalize()), values))
 }
 fn offline(root: &Path) -> Result<()> {
@@ -370,6 +474,7 @@ mod tests {
             extension: None,
         };
         let f = Fact {
+            unassigned_created_us: None,
             new_key: format!("{:020}", 35),
             trade_key: format!("{:020}", 60),
             client: 10,
@@ -393,6 +498,32 @@ mod tests {
             t,
             f,
         )
+    }
+    #[test]
+    fn raw_pair_requires_explicit_review_and_never_assigns_an_owner() {
+        let (a, mut t, mut f) = fixture();
+        let mut raw = expected_new(&f, 30).unwrap();
+        assert!(unassigned(&raw, &t, &f).is_err());
+        f.unassigned_created_us = Some(30);
+        assert!(terminal(a, &t, &f).is_err());
+        let r = unassigned(&raw, &t, &f).unwrap();
+        let decoded = decode(&encode(&r).unwrap()).unwrap();
+        assert_eq!(
+            decoded.record.from_key,
+            b"external_account_fill:okx_unassigned"
+        );
+        assert_eq!(decoded.record.amount_update, 1.);
+        assert_eq!(
+            (decoded.record.create_ts, decoded.record.update_ts),
+            (30, 50)
+        );
+        for i in 0..raw.len() {
+            raw[i] ^= 1;
+            assert!(unassigned(&raw, &t, &f).is_err());
+            raw[i] ^= 1;
+        }
+        t.cumulative_filled_quantity = 0.5;
+        assert!(unassigned(&raw, &t, &f).is_err());
     }
     #[test]
     fn preserves_frozen_owners_and_execution_time() {
