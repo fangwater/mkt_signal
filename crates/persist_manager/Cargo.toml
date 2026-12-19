@@ -68,6 +68,11 @@ name = "rapidx_uniform_repair"
 path = "src/bin/rapidx_uniform_repair.rs"
 required-features = ["runtime"]
 
+[[bin]]
+name = "okx_terminal_fill"
+path = "src/bin/okx_terminal_fill.rs"
+required-features = ["runtime"]
+
 [dependencies]
 sha2 = "0.10"
 anyhow = "1.0"
