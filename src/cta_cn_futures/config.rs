@@ -222,12 +222,16 @@ impl Config {
         let instance_ok = |instance: &str| {
             instance.len() == 2 && instance.bytes().all(|b| b.is_ascii_digit()) && instance != "00"
         };
-        let mut group = if let Some(instance) = self.name.strip_prefix("cn-futures-time-series-") {
+        let mut group = if let Some(tail) = self.name.strip_prefix("cn-futures-time-series-") {
+            // A minute frequency's configuration appends its own interval.
+            let (instance, frequency) = tail
+                .split_once('-')
+                .map_or((tail, None), |(id, f)| (id, Some(f)));
             ensure!(
-                instance_ok(instance),
-                "time-series CTA requires instance 01..99"
+                instance_ok(instance) && frequency.is_none_or(|f| f == self.interval),
+                "time-series CTA requires instance 01..99 and its own frequency suffix"
             );
-            self.name.clone()
+            format!("cn-futures-time-series-{instance}")
         } else {
             let tail = self.name.strip_prefix("cta-cn_futures-").context(
                 "native CTA name must be cn-futures-time-series-NN (or the earlier cta-cn_futures-NN)",

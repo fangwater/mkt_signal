@@ -3720,10 +3720,25 @@ fn time_series_names_are_their_strategy_groups() {
         cfg.product_file_name("RB"),
         "cn_futures_time_series_01_rb.json"
     );
+    // A minute frequency keeps the instance's groups.
+    let minute = cfg.for_interval(crate::cta_factor_calc::config::Interval::Minute);
+    assert_eq!(minute.name, "cn-futures-time-series-01-1min");
+    assert_eq!(
+        minute.strategy_group().unwrap(),
+        "cn-futures-time-series-01"
+    );
+    assert_eq!(
+        product
+            .for_interval(crate::cta_factor_calc::config::Interval::Minute)
+            .strategy_group()
+            .unwrap(),
+        "cn-futures-time-series-01-rb"
+    );
     for bad in [
         "cn-futures-time-series-00",
         "cn-futures-time-series-1",
         "cn-futures-cross-sectional-01",
+        "cn-futures-time-series-01-5min",
     ] {
         cfg.name = bad.into();
         assert!(cfg.strategy_group().is_err(), "{bad}");
