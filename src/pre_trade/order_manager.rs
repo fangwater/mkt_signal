@@ -29,8 +29,9 @@ use trade_engine::okex::{
 };
 use trade_engine::trade_request::{
     BinanceCancelOrderParams, BinanceMarginBorrow, BinanceModifyOrderParams, BinanceNewOrderParams,
-    BitgetCancelOrderParams, BitgetNewOrderParams, GateCancelOrderParams, GateNewOrderParams,
-    HyperliquidCancelOrderParams, HyperliquidNewOrderParams, PreparedTradeRequest,
+    BitgetCancelOrderParams, BitgetNewOrderParams, FuturesReprice, GateCancelOrderParams,
+    GateNewOrderParams, HyperliquidCancelOrderParams, HyperliquidNewOrderParams,
+    PreparedTradeRequest,
 };
 use trade_signal::MktChannel;
 
@@ -1167,6 +1168,32 @@ impl PreTradeOrderRequestExt for Order {
                 .request_bytes(req_type, get_timestamp_us(), self.client_order_id)
                 .ok_or_else(|| "failed to build Binance futures modify request".to_string())
             }
+            TradingVenue::GateFutures | TradingVenue::BitgetFutures => {
+                use trade_engine::trade_request::TradeRequestType;
+                let (req, symbol) = if self.venue == TradingVenue::GateFutures {
+                    (
+                        TradeRequestType::GateFuturesModifyOrder,
+                        gate_currency_pair_from_symbol(&self.symbol),
+                    )
+                } else {
+                    (
+                        TradeRequestType::BitgetModifyUMOrder,
+                        self.symbol.to_ascii_uppercase(),
+                    )
+                };
+                FuturesReprice {
+                    symbol: &symbol,
+                    order_id: self.exchange_order_id.unwrap_or_default(),
+                    price: price_qv,
+                }
+                .request_bytes(req, get_timestamp_us(), self.client_order_id)
+                .ok_or_else(|| {
+                    format!(
+                        "invalid {:?} futures amend price, symbol or order ID",
+                        self.venue
+                    )
+                })
+            }
             TradingVenue::OkexFutures => OkexModifyOrderRequest::create_um(
                 get_timestamp_us(),
                 self.client_order_id,
@@ -2125,6 +2152,74 @@ mod tests {
 
         assert_eq!(params.price_match, BinancePriceMatch::None);
         assert_eq!(params.price_qv, price_qv);
+    }
+
+    #[test]
+    fn fair_cross_small_venue_amend_is_price_only() {
+        for venue in [TradingVenue::GateFutures, TradingVenue::BitgetFutures] {
+            let mut order = Order::new(
+                venue,
+                42,
+                OrderType::Limit,
+                "BTCUSDT".into(),
+                Side::Buy,
+                2.,
+                65000.,
+                false,
+                1.,
+                None,
+                true,
+            );
+            let price = QuantizedValue::from_decimal(65001.5).unwrap();
+            let initial = order.get_order_modify_bytes(price);
+            if venue == TradingVenue::GateFutures {
+                assert!(initial.is_err());
+            } else {
+                let msg = TradeRequestMsg::parse(&initial.unwrap()).unwrap();
+                let raw = trade_engine::bitget_ws::build_order_payload(&msg, 71).unwrap();
+                let body: serde_json::Value = serde_json::from_str(&raw).unwrap();
+                assert_eq!(body["args"][0]["clientOid"], "42");
+                assert_eq!(body["args"][0]["symbol"], "BTCUSDT");
+            }
+            order.set_exchange_order_id(9988);
+            let bytes = order.get_order_modify_bytes(price).unwrap();
+            let msg = TradeRequestMsg::parse(&bytes).unwrap();
+            assert_eq!(msg.client_order_id, 42);
+            let (raw, expected) = if venue == TradingVenue::GateFutures {
+                (
+                    trade_engine::gate_ws::build_api_payload(&msg, 72).unwrap(),
+                    TradeRequestType::GateFuturesModifyOrder,
+                )
+            } else {
+                (
+                    trade_engine::bitget_ws::build_order_payload(&msg, 72).unwrap(),
+                    TradeRequestType::BitgetModifyUMOrder,
+                )
+            };
+            assert_eq!(msg.req_type, expected);
+            let body: serde_json::Value = serde_json::from_str(&raw).unwrap();
+            if venue == TradingVenue::GateFutures {
+                assert_eq!(body["channel"], "futures.order_amend");
+                assert_eq!(body["payload"]["req_id"], "72");
+                assert_eq!(
+                    body["payload"]["req_param"],
+                    serde_json::json!({"order_id":"9988","price":"65001.5","settle":"USDT"})
+                );
+            } else {
+                assert_eq!(body["id"], "72");
+                assert_eq!(body["category"], "usdt-futures");
+                assert_eq!(body["topic"], "modify-order");
+                assert_eq!(
+                    body["args"][0],
+                    serde_json::json!({"symbol":"BTCUSDT","orderId":"9988","price":"65001.5","autoCancel":"no","pxAmendType":"no"})
+                );
+            }
+            assert!(order
+                .get_order_modify_bytes(QuantizedValue::zero())
+                .is_err());
+            order.order_type = OrderType::Market;
+            assert!(order.get_order_modify_bytes(price).is_err());
+        }
     }
 
     #[test]

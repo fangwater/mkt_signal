@@ -42,6 +42,7 @@ pub enum TradeRequestType {
     GateUnifiedCancelOrder = 5202,              // Gate 统一账户撤单请求
     GateFuturesNewOrder = 5203,                 // Gate U 本位合约下单请求
     GateFuturesCancelOrder = 5204,              // Gate U 本位合约撤单请求
+    GateFuturesModifyOrder = 5205,              // USDT futures WebSocket price amendment
     BybitNewMarginOrder = 5301,                 // Bybit 统一账户现货杠杆下单请求
     BybitNewUMOrder = 5302,                     // Bybit 统一账户 U 本位下单请求
     BybitCancelMarginOrder = 5303,              // Bybit 统一账户现货杠杆撤单请求
@@ -54,6 +55,7 @@ pub enum TradeRequestType {
     BitgetCancelSpotOrder = 5406,               // Bitget UTA Spot 撤单请求
     BitgetNewCoinFuturesOrder = 5407,           // Bitget UTA COIN-FUTURES 下单请求
     BitgetCancelCoinFuturesOrder = 5408,        // Bitget UTA COIN-FUTURES 撤单请求
+    BitgetModifyUMOrder = 5409,                 // USDT futures WebSocket price amendment
     HyperliquidNewMarginOrder = 5501,           // Hyperliquid 现货下单请求
     HyperliquidNewUMOrder = 5502,               // Hyperliquid 永续下单请求
     HyperliquidCancelMarginOrder = 5503,        // Hyperliquid 现货按 cloid 撤单请求
@@ -104,6 +106,7 @@ impl TryFrom<u32> for TradeRequestType {
             5202 => Ok(TradeRequestType::GateUnifiedCancelOrder),
             5203 => Ok(TradeRequestType::GateFuturesNewOrder),
             5204 => Ok(TradeRequestType::GateFuturesCancelOrder),
+            5205 => Ok(TradeRequestType::GateFuturesModifyOrder),
             5301 => Ok(TradeRequestType::BybitNewMarginOrder),
             5302 => Ok(TradeRequestType::BybitNewUMOrder),
             5303 => Ok(TradeRequestType::BybitCancelMarginOrder),
@@ -116,6 +119,7 @@ impl TryFrom<u32> for TradeRequestType {
             5406 => Ok(TradeRequestType::BitgetCancelSpotOrder),
             5407 => Ok(TradeRequestType::BitgetNewCoinFuturesOrder),
             5408 => Ok(TradeRequestType::BitgetCancelCoinFuturesOrder),
+            5409 => Ok(TradeRequestType::BitgetModifyUMOrder),
             5501 => Ok(TradeRequestType::HyperliquidNewMarginOrder),
             5502 => Ok(TradeRequestType::HyperliquidNewUMOrder),
             5503 => Ok(TradeRequestType::HyperliquidCancelMarginOrder),

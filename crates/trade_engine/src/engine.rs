@@ -632,7 +632,14 @@ fn exec_trade_request_allowed(
         ),
         TradingVenue::OkexMargin => matches!(request, OkexNewMarginOrder | OkexCancelMarginOrder),
         TradingVenue::BybitFutures => matches!(request, BybitNewUMOrder | BybitCancelUMOrder),
-        TradingVenue::BitgetFutures => matches!(request, BitgetNewUMOrder | BitgetCancelUMOrder),
+        TradingVenue::BitgetFutures => matches!(
+            request,
+            BitgetNewUMOrder | BitgetCancelUMOrder | BitgetModifyUMOrder
+        ),
+        TradingVenue::GateFutures => matches!(
+            request,
+            GateFuturesNewOrder | GateFuturesCancelOrder | GateFuturesModifyOrder
+        ),
         venue if venue.is_cqg() => matches!(request, CqgNewOrder | CqgCancelOrder),
         _ => false,
     }
@@ -697,6 +704,13 @@ fn exec_query_request_allowed(
                 | BitgetAccountBalanceSnapshot
                 | BitgetPositionsSnapshot
                 | BitgetUsdtAvailableSnapshot
+        ),
+        TradingVenue::GateFutures => matches!(
+            request,
+            GateFuturesOrderQuery
+                | GateUnifiedBalanceSnapshot
+                | GateUnifiedPositionsSnapshot
+                | GateUnifiedUsdtAvailableSnapshot
         ),
         venue if venue.is_cqg() => matches!(request, CqgOrderStatus | CqgHistoricalOrders),
         _ => false,
@@ -1596,7 +1610,43 @@ impl TradeEngine {
         exchange: Exchange,
         shutdown: CancellationToken,
     ) -> Result<()> {
-        let exec_venue = runtime_common::exec_market::configured_venue()?;
+        self.run_inner(exchange, shutdown, None).await
+    }
+
+    /// The caller supplies a futures venue per runtime. Never switch the
+    /// process-wide Exec market to launch the next account.
+    pub async fn run_futures_observer(
+        self,
+        venue: order_common::TradingVenue,
+        shutdown: CancellationToken,
+    ) -> Result<()> {
+        use order_common::TradingVenue;
+        anyhow::ensure!(
+            matches!(
+                venue,
+                TradingVenue::BinanceFutures
+                    | TradingVenue::BitgetFutures
+                    | TradingVenue::GateFutures
+            ),
+            "unsupported futures observer market"
+        );
+        let exchange =
+            Exchange::from_str(venue.trade_engine_exchange()).context("unknown exchange")?;
+        self.run_inner(exchange, shutdown, Some(venue)).await
+    }
+
+    async fn run_inner(
+        self,
+        exchange: Exchange,
+        shutdown: CancellationToken,
+        observer: Option<order_common::TradingVenue>,
+    ) -> Result<()> {
+        let configured = runtime_common::exec_market::configured_venue()?;
+        anyhow::ensure!(
+            configured.is_none() || observer.is_none(),
+            "observer conflicts with Exec"
+        );
+        let exec_venue = observer.or(configured);
         if let Some(venue) = exec_venue {
             anyhow::ensure!(
                 venue.trade_engine_exchange() == exchange.as_str(),
@@ -1630,6 +1680,9 @@ impl TradeEngine {
         }
         // Resolve once at startup; the request hot path needs no allocation.
         let exec_markets = exec_venue.map(|venue| {
+            if observer.is_some() {
+                return [Some(venue), None];
+            }
             let markets = runtime_common::exec_market::runtime_venues(venue, exec_backend);
             [Some(venue), markets.get(1).copied()]
         });
@@ -1649,12 +1702,13 @@ impl TradeEngine {
         }
 
         let canonical_exchange = exchange.as_str();
-        let read_only = match std::env::var("TRADE_ENGINE_READ_ONLY") {
-            Ok(value) => parse_bool_env(&value)
-                .ok_or_else(|| anyhow!("TRADE_ENGINE_READ_ONLY must be a boolean"))?,
-            Err(std::env::VarError::NotPresent) => false,
-            Err(err) => return Err(anyhow!("invalid TRADE_ENGINE_READ_ONLY: {err}")),
-        };
+        let read_only = observer.is_some()
+            || match std::env::var("TRADE_ENGINE_READ_ONLY") {
+                Ok(value) => parse_bool_env(&value)
+                    .ok_or_else(|| anyhow!("TRADE_ENGINE_READ_ONLY must be a boolean"))?,
+                Err(std::env::VarError::NotPresent) => false,
+                Err(err) => return Err(anyhow!("invalid TRADE_ENGINE_READ_ONLY: {err}")),
+            };
         if read_only {
             info!("trade_engine read-only mode: all trade requests are rejected; queries remain enabled");
         }
@@ -1791,7 +1845,11 @@ impl TradeEngine {
         let health_registry = WsHealthRegistry::default();
 
         // 初始化 REST dispatcher（用于 Binance）
-        let (binance_um_in_play, binance_spot_in_play) = configured_binance_ws_markets();
+        let (binance_um_in_play, binance_spot_in_play) = if observer.is_some() {
+            (true, false)
+        } else {
+            configured_binance_ws_markets()
+        };
         let binance_um_ip_whitelist_mode = exchange == Exchange::Binance
             && !use_ltp_backend
             && binance_um_in_play
@@ -2412,45 +2470,47 @@ impl TradeEngine {
             let mut futures_endpoints = Vec::with_capacity(local_ips.len());
 
             for (idx, ip) in local_ips.into_iter().enumerate() {
-                let spot_cmd_queue = WsCommandQueue::new();
-                let spot_state = StdRc::new(RefCell::new(Default::default()));
-                let spot_client = TradeWsClient::new(
-                    idx,
-                    exchange,
-                    exchange,
-                    false,
-                    ip,
-                    WsConstants::GATE_SPOT_WS_URL.to_string(),
-                    connect_timeout_ms,
-                    ping_interval_ms,
-                    max_inflight,
-                    None,
-                    None,
-                    Some(crate::gate_ws::GateWsKind::SpotUnified),
-                    Some(query_resp_sink.clone()),
-                    spot_cmd_queue.clone(),
-                    trade_resp_sink.clone(),
-                    internal_open_terminates.clone(),
-                    internal_open_terminate_summary.clone(),
-                    shutdown.clone(),
-                    spot_state.clone(),
-                    false,
-                    health_registry.clone(),
-                );
-                let spot_client = spot_client
-                    .with_tcp_loss_act(ws_route_dispatch)
-                    .with_health_market(HEALTH_MARKET_SPOT);
-                info!(
-                    "spawning gate spot ws client id={} ip={} max_inflight={}",
-                    idx,
-                    spot_client.local_ip(),
-                    max_inflight
-                );
-                let handle = tokio::task::spawn_local(async move {
-                    spot_client.run().await;
-                });
-                worker_handles.push(("gate_spot_ws_client", handle));
-                spot_endpoints.push(WsEndpointHandle::new(spot_cmd_queue, spot_state));
+                if observer.is_none() {
+                    let spot_cmd_queue = WsCommandQueue::new();
+                    let spot_state = StdRc::new(RefCell::new(Default::default()));
+                    let spot_client = TradeWsClient::new(
+                        idx,
+                        exchange,
+                        exchange,
+                        false,
+                        ip,
+                        WsConstants::GATE_SPOT_WS_URL.to_string(),
+                        connect_timeout_ms,
+                        ping_interval_ms,
+                        max_inflight,
+                        None,
+                        None,
+                        Some(crate::gate_ws::GateWsKind::SpotUnified),
+                        Some(query_resp_sink.clone()),
+                        spot_cmd_queue.clone(),
+                        trade_resp_sink.clone(),
+                        internal_open_terminates.clone(),
+                        internal_open_terminate_summary.clone(),
+                        shutdown.clone(),
+                        spot_state.clone(),
+                        false,
+                        health_registry.clone(),
+                    );
+                    let spot_client = spot_client
+                        .with_tcp_loss_act(ws_route_dispatch)
+                        .with_health_market(HEALTH_MARKET_SPOT);
+                    info!(
+                        "spawning gate spot ws client id={} ip={} max_inflight={}",
+                        idx,
+                        spot_client.local_ip(),
+                        max_inflight
+                    );
+                    let handle = tokio::task::spawn_local(async move {
+                        spot_client.run().await;
+                    });
+                    worker_handles.push(("gate_spot_ws_client", handle));
+                    spot_endpoints.push(WsEndpointHandle::new(spot_cmd_queue, spot_state));
+                }
 
                 let fut_cmd_queue = WsCommandQueue::new();
                 let fut_state = StdRc::new(RefCell::new(Default::default()));
@@ -3037,6 +3097,7 @@ impl TradeEngine {
                             msg.req_type,
                             TradeRequestType::GateFuturesNewOrder
                                 | TradeRequestType::GateFuturesCancelOrder
+                                | TradeRequestType::GateFuturesModifyOrder
                         )
                     {
                         gate_futures_ws_endpoints.as_mut()
@@ -4940,6 +5001,51 @@ mod tests {
             assert_eq!(response.order_id, 0);
             assert_eq!(response.executed_qty, 0.0);
         }
+    }
+
+    #[test]
+    fn fair_cross_modify_market_routing_and_read_only_rejection() {
+        use order_common::TradingVenue::*;
+        use QueryRequestType::*;
+        use TradeRequestType::*;
+        let routes = [
+            (
+                BitgetFutures,
+                BitgetModifyUMOrder,
+                BitgetUMQuery,
+                Exchange::Bitget,
+            ),
+            (
+                GateFutures,
+                GateFuturesModifyOrder,
+                GateFuturesOrderQuery,
+                Exchange::Gate,
+            ),
+            (
+                BinanceFutures,
+                BinanceWsModifyUMOrder,
+                BinanceWsUMQuery,
+                Exchange::Binance,
+            ),
+        ];
+        for (venue, request, query, exchange) in routes {
+            assert!(crate::trade_type_mapping::TradeTypeMapping::is_websocket(
+                request
+            ));
+            for (other, _, _, _) in routes {
+                assert_eq!(exec_trade_request_allowed(other, request), venue == other);
+                assert_eq!(exec_query_request_allowed(other, query), venue == other);
+            }
+            let msg = TradeRequestMsg::create(request, 123, 456, b"{}").unwrap();
+            let rejected = read_only_trade_rejection(&msg, exchange);
+            assert_eq!(rejected.status, 403);
+            assert_eq!(rejected.req_type, request);
+            assert_eq!(rejected.client_order_id, 456);
+        }
+        assert!(!exec_query_request_allowed(
+            GateFutures,
+            GateUnifiedOrderQuery
+        ));
     }
 
     #[test]

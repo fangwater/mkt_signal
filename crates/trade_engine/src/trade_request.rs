@@ -2295,6 +2295,69 @@ pub struct GateUnifiedCancelOrderRequest {
     pub params: Bytes, // JSON 参数（req_param）
 }
 
+/// Price-only amendment. The venue retains the original side, cumulative fills,
+/// remaining quantity and time in force. The header holds the original client ID.
+#[derive(Debug, Clone, Copy)]
+pub struct FuturesReprice<'a> {
+    pub symbol: &'a str,
+    pub order_id: i64,
+    pub price: QuantizedValue,
+}
+
+impl<'a> FuturesReprice<'a> {
+    fn valid(&self, req: TradeRequestType, client_id: i64) -> bool {
+        let (tick, exp) = self.price.get_tick_parts();
+        let valid_market = match req {
+            TradeRequestType::GateFuturesModifyOrder => {
+                self.order_id > 0 && self.symbol.ends_with("_USDT")
+            }
+            TradeRequestType::BitgetModifyUMOrder => {
+                self.order_id >= 0 && self.symbol.ends_with("USDT")
+            }
+            _ => false,
+        };
+        valid_market
+            && client_id > 0
+            && self.symbol.len() > 4
+            && tick > 0
+            && self.price.get_count() > 0
+            && (-18..=18).contains(&exp)
+    }
+
+    pub fn request_bytes(
+        &self,
+        req: TradeRequestType,
+        now_us: i64,
+        client_id: i64,
+    ) -> Option<Bytes> {
+        let len = 2 + self.symbol.len() + 8 + 20;
+        if !self.valid(req, client_id) || len > TRADE_REQ_PARAMS_CAP {
+            return None;
+        }
+        trade_request_bytes_with_params(req, now_us, client_id, len, |buf| {
+            write_string(buf, self.symbol)?;
+            buf.put_i64_le(self.order_id);
+            write_qv(buf, self.price);
+            Some(())
+        })
+    }
+
+    pub fn parse(msg: &'a TradeRequestMsg) -> Option<Self> {
+        let raw = &msg.params;
+        let mut offset = 0;
+        let symbol = read_str(raw, &mut offset)?;
+        let order_id = i64::from_le_bytes(raw.get(offset..offset + 8)?.try_into().ok()?);
+        offset += 8;
+        let price = read_qv(raw, &mut offset)?;
+        let params = Self {
+            symbol,
+            order_id,
+            price,
+        };
+        (offset == raw.len() && params.valid(msg.req_type, msg.client_order_id)).then_some(params)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GateCancelOrderParams {
     pub symbol: String,

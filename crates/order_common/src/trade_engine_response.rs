@@ -170,6 +170,8 @@ pub trait TradeEngineResponse {
                 | TradeRequestType::BinanceWsModifyUMOrder
                 | TradeRequestType::BinanceModifyCmOrder
                 | TradeRequestType::BinancePmModifyCmOrder
+                | TradeRequestType::GateFuturesModifyOrder
+                | TradeRequestType::BitgetModifyUMOrder
                 | TradeRequestType::OkexModifyUMOrder,
             ) => TradeRequestKind::Modify,
             _ => TradeRequestKind::Other,
@@ -220,7 +222,14 @@ pub trait TradeEngineResponse {
     }
 
     fn is_action_result_unknown(&self) -> bool {
-        self.is_hyperliquid_action_ambiguous()
+        // An asynchronous amendment ACK is not an order update.
+        (self.status() == 202
+            && matches!(
+                TradeRequestType::try_from(self.req_type()),
+                Ok(TradeRequestType::GateFuturesModifyOrder
+                    | TradeRequestType::BitgetModifyUMOrder)
+            ))
+            || self.is_hyperliquid_action_ambiguous()
             || (matches!(
                 self.request_kind(),
                 TradeRequestKind::Open | TradeRequestKind::Cancel | TradeRequestKind::Modify
@@ -571,6 +580,24 @@ mod tests {
             assert!(response.is_modify_request());
             assert!(!response.is_open_request());
             assert!(!response.is_cancel_request());
+        }
+    }
+
+    #[test]
+    fn futures_reprice_keeps_order_identity() {
+        for (market, req) in [
+            (Exchange::Gate, TradeRequestType::GateFuturesModifyOrder),
+            (Exchange::Bitget, TradeRequestType::BitgetModifyUMOrder),
+        ] {
+            assert_eq!(TradeRequestType::try_from(req as u32), Ok(req));
+            assert!(!req.is_new_order());
+            let ack = TradeEngineResponseMessage::new(202, req as u32, market as u32, 42, 0);
+            assert!(ack.is_modify_request());
+            assert!(!ack.is_open_request() && !ack.is_cancel_request());
+            assert!(ack.is_action_result_unknown());
+            let reject = TradeEngineResponseMessage::new(400, req as u32, market as u32, 42, 1);
+            assert!(!reject.is_action_result_unknown() && !reject.is_request_success());
+            assert!(!reject.is_open_rejected());
         }
     }
 

@@ -20,6 +20,7 @@ const CHANNEL_SPOT_ORDER_CANCEL: &str = "spot.order_cancel";
 const CHANNEL_SPOT_ORDER_STATUS: &str = "spot.order_status";
 const CHANNEL_FUTURES_ORDER_PLACE: &str = "futures.order_place";
 const CHANNEL_FUTURES_ORDER_CANCEL: &str = "futures.order_cancel";
+pub(crate) const CHANNEL_FUTURES_ORDER_AMEND: &str = "futures.order_amend";
 const CHANNEL_FUTURES_ORDER_STATUS: &str = "futures.order_status";
 const EVENT_API: &str = "api";
 
@@ -91,6 +92,7 @@ pub fn build_api_payload(msg: &TradeRequestMsg, transport_id: i64) -> Result<Str
         TradeRequestType::GateUnifiedCancelOrder => CHANNEL_SPOT_ORDER_CANCEL,
         TradeRequestType::GateFuturesNewOrder => CHANNEL_FUTURES_ORDER_PLACE,
         TradeRequestType::GateFuturesCancelOrder => CHANNEL_FUTURES_ORDER_CANCEL,
+        TradeRequestType::GateFuturesModifyOrder => CHANNEL_FUTURES_ORDER_AMEND,
         _ => return Err(anyhow!("unsupported gate request type: {:?}", msg.req_type)),
     };
 
@@ -140,6 +142,14 @@ pub fn build_api_payload(msg: &TradeRequestMsg, transport_id: i64) -> Result<Str
                 )
             })?;
             push_gate_unified_cancel_req_param(&mut out, &params);
+        }
+        TradeRequestType::GateFuturesModifyOrder => {
+            let params = crate::trade_request::FuturesReprice::parse(msg)
+                .context("invalid Gate futures amendment")?;
+            let mut first = true;
+            push_i64_prefixed_text_field(&mut out, "order_id", "", params.order_id, &mut first);
+            push_json_field(&mut out, "settle", "USDT", &mut first);
+            push_qv_json_field(&mut out, "price", params.price, &mut first);
         }
         TradeRequestType::GateFuturesCancelOrder => {
             let params = GateCancelOrderParamsRef::from_bytes(&msg.params).ok_or_else(|| {

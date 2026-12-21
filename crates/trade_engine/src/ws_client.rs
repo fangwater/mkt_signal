@@ -230,7 +230,7 @@ fn format_ws_error(err: &WsError) -> String {
 }
 
 const DEFAULT_TRADE_ENGINE_TCP_USER_TIMEOUT_MS: u32 = 30_000;
-const DEFAULT_BINANCE_MODIFY_ACK_TIMEOUT_MS: u64 = 10_000;
+const DEFAULT_MODIFY_ACK_TIMEOUT_MS: u64 = 10_000;
 const DEFAULT_HYPERLIQUID_POST_TIMEOUT_MS: u64 = 10_000;
 const DEFAULT_HYPERLIQUID_NEW_ORDER_QUEUE_TTL_US: i64 = 2_000_000;
 
@@ -1481,7 +1481,7 @@ impl TradeWsClient {
                             }
                             self.fail_hyperliquid_trades_after_disconnect();
                             self.fail_hyperliquid_queries_after_disconnect();
-                            self.fail_binance_modifies_after_disconnect();
+                            self.fail_modifies_after_disconnect();
                             if self.use_ltp_backend {
                                 for meta in Self::drain_trade_inflight(&mut self.inflight) {
                                     self.publish_ltp_ambiguous(&meta, "connection lost before action acknowledgement");
@@ -1569,7 +1569,7 @@ impl TradeWsClient {
         tcp_health_interval.tick().await;
         let action_timeout_poll = self
             .hyperliquid_post_timeout
-            .min(Duration::from_millis(DEFAULT_BINANCE_MODIFY_ACK_TIMEOUT_MS))
+            .min(Duration::from_millis(DEFAULT_MODIFY_ACK_TIMEOUT_MS))
             .min(Duration::from_millis(1_000));
         let mut action_timeout_interval = time::interval(action_timeout_poll);
         action_timeout_interval.set_missed_tick_behavior(time::MissedTickBehavior::Delay);
@@ -1587,7 +1587,7 @@ impl TradeWsClient {
                     let _ = ws.close(None).await;
                     return Ok(());
                 }
-                _ = action_timeout_interval.tick(), if self.exchange == Exchange::Hyperliquid || self.exchange == Exchange::Binance || self.use_ltp_backend => {
+                _ = action_timeout_interval.tick(), if matches!(self.exchange, Exchange::Hyperliquid | Exchange::Binance | Exchange::Bitget | Exchange::Gate) || self.use_ltp_backend => {
                     if self.use_ltp_backend {
                         for meta in Self::take_expired_trade_inflight(&mut self.inflight, Instant::now(), Duration::from_secs(10)) {
                             self.publish_ltp_ambiguous(&meta, "action acknowledgement timed out");
@@ -1595,7 +1595,7 @@ impl TradeWsClient {
                     } else if self.exchange == Exchange::Hyperliquid {
                         self.expire_hyperliquid_posts(Instant::now());
                     } else {
-                        self.expire_binance_modifies(Instant::now());
+                        self.expire_modifies(Instant::now());
                     }
                 }
                 cmd = self.next_command() => {
@@ -1917,7 +1917,10 @@ impl TradeWsClient {
                     "trade ws client id={} send failed for order {}: {}",
                     self.id, msg.client_order_id, err
                 );
-                if !self.use_ltp_backend && Self::requeue_after_send_failure(self.exchange) {
+                if !self.use_ltp_backend
+                    && !Self::is_native_modify(msg.req_type)
+                    && Self::requeue_after_send_failure(self.exchange)
+                {
                     self.pending.push_front(msg);
                 }
                 return Err(err);
@@ -2006,6 +2009,10 @@ impl TradeWsClient {
                 self.notify_rejected(msg, &format!("RapidX request rejected locally: {error:#}"));
                 return Ok(());
             }
+            Err(error) if Self::is_native_modify(msg.req_type) => {
+                self.notify_rejected(msg, &format!("invalid amendment: {error:#}"));
+                return Ok(());
+            }
             Err(error) if self.exchange == Exchange::Hyperliquid => {
                 let body = json!({
                     "transport": "ws",
@@ -2064,7 +2071,10 @@ impl TradeWsClient {
             );
         }
         let ws_send_start_time_us = get_timestamp_us();
-        if self.exchange == Exchange::Hyperliquid || self.use_ltp_backend {
+        if self.exchange == Exchange::Hyperliquid
+            || self.use_ltp_backend
+            || Self::is_native_modify(msg.req_type)
+        {
             self.track_inflight(msg, transport_id, ws_send_start_time_us);
             ws.send(Message::Text(payload)).await?;
         } else {
@@ -2754,7 +2764,16 @@ impl TradeWsClient {
             .collect()
     }
 
-    fn take_expired_binance_modify_inflight(
+    fn is_native_modify(req: TradeRequestType) -> bool {
+        matches!(
+            req,
+            TradeRequestType::BinanceWsModifyUMOrder
+                | TradeRequestType::GateFuturesModifyOrder
+                | TradeRequestType::BitgetModifyUMOrder
+        )
+    }
+
+    fn take_expired_modify_inflight(
         inflight: &mut FastHashMap<i64, TradeInflightMeta>,
         now: Instant,
         timeout: Duration,
@@ -2762,7 +2781,7 @@ impl TradeWsClient {
         let expired_ids: Vec<_> = inflight
             .iter()
             .filter_map(|(transport_id, meta)| {
-                (meta.req_type == TradeRequestType::BinanceWsModifyUMOrder
+                (Self::is_native_modify(meta.req_type)
                     && now.saturating_duration_since(meta.sent_at) >= timeout)
                     .then_some(*transport_id)
             })
@@ -2773,13 +2792,13 @@ impl TradeWsClient {
             .collect()
     }
 
-    fn take_all_binance_modify_inflight(
+    fn take_all_modify_inflight(
         inflight: &mut FastHashMap<i64, TradeInflightMeta>,
     ) -> Vec<TradeInflightMeta> {
         let transport_ids: Vec<_> = inflight
             .iter()
             .filter_map(|(transport_id, meta)| {
-                (meta.req_type == TradeRequestType::BinanceWsModifyUMOrder).then_some(*transport_id)
+                Self::is_native_modify(meta.req_type).then_some(*transport_id)
             })
             .collect();
         transport_ids
@@ -2846,7 +2865,8 @@ impl TradeWsClient {
             return None;
         }
         let transport_id = self.inflight.iter().find_map(|(transport_id, meta)| {
-            (meta.client_order_id == client_order_id).then_some(*transport_id)
+            (meta.client_order_id == client_order_id && !Self::is_native_modify(meta.req_type))
+                .then_some(*transport_id)
         })?;
         self.inflight.remove(&transport_id)
     }
@@ -2862,6 +2882,41 @@ impl TradeWsClient {
                 client_order_id
                     .and_then(|client_id| self.take_trade_inflight_by_client_order_id(client_id))
             })
+    }
+
+    // An amend and a cancel share a client ID. A late packet must not consume
+    // a different action's acknowledgement, even after the original timed out.
+    fn take_venue_response(
+        inflight: &mut FastHashMap<i64, TradeInflightMeta>,
+        transport: Option<i64>,
+        client: Option<i64>,
+        amend: Option<bool>,
+    ) -> Option<TradeInflightMeta> {
+        let id = match transport.filter(|id| *id > 0 && inflight.contains_key(id)) {
+            Some(id) => id,
+            // Preserve client-ID correlation for ordinary orders. An
+            // amendment always needs its own matching transport ID.
+            None if amend == Some(false) => {
+                let cid = client.filter(|id| *id > 0)?;
+                let mut possible = inflight.iter().filter_map(|(&key, meta)| {
+                    (meta.client_order_id == cid && !Self::is_native_modify(meta.req_type))
+                        .then_some(key)
+                });
+                let first = possible.next()?;
+                if possible.next().is_some() {
+                    return None;
+                }
+                first
+            }
+            None => return None,
+        };
+        let meta = inflight.get(&id)?;
+        if amend.is_some_and(|flag| flag != Self::is_native_modify(meta.req_type))
+            || client.is_some_and(|c| c != meta.client_order_id)
+        {
+            return None;
+        }
+        inflight.remove(&id)
     }
 
     fn warn_uncorrelated_trade_payload(&self, payload: &str) {
@@ -2981,7 +3036,7 @@ impl TradeWsClient {
         }
     }
 
-    fn binance_modify_ambiguous_outcome(
+    fn modify_ambiguous_outcome(
         exchange: Exchange,
         endpoint_id: usize,
         local_ip: IpAddr,
@@ -2994,7 +3049,7 @@ impl TradeWsClient {
             status: 503,
             body: json!({
                 "transport": "ws",
-                "exchange": "binance",
+                "exchange": exchange.as_str(),
                 "state": "ambiguous",
                 "requiresQuery": true,
                 "code": order_common::trade_error_code::ACTION_RESULT_UNKNOWN,
@@ -3012,8 +3067,8 @@ impl TradeWsClient {
         }
     }
 
-    fn publish_binance_modify_ambiguous(&self, meta: &TradeInflightMeta, reason: &str) {
-        let _ = self.resp_sink.send(Self::binance_modify_ambiguous_outcome(
+    fn publish_modify_ambiguous(&self, meta: &TradeInflightMeta, reason: &str) {
+        let _ = self.resp_sink.send(Self::modify_ambiguous_outcome(
             self.exchange,
             self.id,
             self.local_ip,
@@ -3022,46 +3077,46 @@ impl TradeWsClient {
         ));
     }
 
-    fn expire_binance_modifies(&mut self, now: Instant) {
-        let expired = Self::take_expired_binance_modify_inflight(
+    fn expire_modifies(&mut self, now: Instant) {
+        let expired = Self::take_expired_modify_inflight(
             &mut self.inflight,
             now,
-            Duration::from_millis(DEFAULT_BINANCE_MODIFY_ACK_TIMEOUT_MS),
+            Duration::from_millis(DEFAULT_MODIFY_ACK_TIMEOUT_MS),
         );
         if expired.is_empty() {
             return;
         }
         warn!(
-            "trade ws client id={} marking {} Binance modify actions ambiguous after ACK timeout",
+            "trade ws client id={} marking {} modify actions ambiguous after ACK timeout",
             self.id,
             expired.len()
         );
         for meta in expired {
-            self.publish_binance_modify_ambiguous(
+            self.publish_modify_ambiguous(
                 &meta,
-                "Binance order.modify acknowledgement timed out; order query required",
+                "Modify acknowledgement timed out; order query required",
             );
         }
         self.update_health_queue_depths();
     }
 
-    fn fail_binance_modifies_after_disconnect(&mut self) {
-        if self.exchange != Exchange::Binance || self.inflight.is_empty() {
+    fn fail_modifies_after_disconnect(&mut self) {
+        if self.use_ltp_backend || self.inflight.is_empty() {
             return;
         }
-        let failed = Self::take_all_binance_modify_inflight(&mut self.inflight);
+        let failed = Self::take_all_modify_inflight(&mut self.inflight);
         if failed.is_empty() {
             return;
         }
         warn!(
-            "trade ws client id={} marking {} Binance modify actions ambiguous after disconnect",
+            "trade ws client id={} marking {} modify actions ambiguous after disconnect",
             self.id,
             failed.len()
         );
         for meta in failed {
-            self.publish_binance_modify_ambiguous(
+            self.publish_modify_ambiguous(
                 &meta,
-                "Binance WS disconnected after order.modify send; order query required",
+                "WS disconnected after modify send; order query required",
             );
         }
     }
@@ -3181,8 +3236,15 @@ impl TradeWsClient {
                 return;
             }
             if let Some(resp) = bitget_ws::BitgetWsOrderResponse::from_json_str(payload) {
-                let Some(meta) = self.take_trade_inflight(Some(resp.id), resp.client_order_id())
-                else {
+                let amend =
+                    (!resp.topic.is_empty()).then_some(resp.topic == bitget_ws::MODIFY_ORDER);
+                let meta = Self::take_venue_response(
+                    &mut self.inflight,
+                    Some(resp.id),
+                    resp.client_order_id(),
+                    amend,
+                );
+                let Some(meta) = meta else {
                     self.warn_uncorrelated_trade_payload(payload);
                     return;
                 };
@@ -3736,7 +3798,14 @@ impl TradeWsClient {
         ws_open_update_enabled: bool,
         resp: &bitget_ws::BitgetWsOrderResponse,
     ) {
-        let status = if resp.is_success() { 206 } else { 400 };
+        let is_modify = req_type == TradeRequestType::BitgetModifyUMOrder;
+        let status = if !resp.is_success() {
+            400
+        } else if is_modify {
+            202
+        } else {
+            206
+        };
         if !Self::should_publish_ws_open_update(req_type, status, ws_open_update_enabled) {
             return;
         }
@@ -3764,7 +3833,11 @@ impl TradeWsClient {
             body: body_payload,
             exchange: self.exchange,
             order_id: resp.order_id_i64(),
-            order_status_u8: if resp.is_success() { 1 } else { 0 },
+            order_status_u8: if resp.is_success() && !is_modify {
+                1
+            } else {
+                0
+            },
             order_update_time: resp.create_time_ms,
             executed_qty: 0.0,
             response_price: 0.0,
@@ -3774,6 +3847,14 @@ impl TradeWsClient {
     fn extract_correlated(&mut self, payload: &str) -> Option<(TradeRequestType, i64)> {
         if let Ok(json_val) = serde_json::from_str::<Value>(payload) {
             if let Some(id) = Self::extract_client_order_id(&json_val) {
+                // Unrecognised frames cannot establish an amendment outcome.
+                if self
+                    .inflight
+                    .get(&id)
+                    .is_some_and(|m| Self::is_native_modify(m.req_type))
+                {
+                    return None;
+                }
                 if let Some(meta) = self.take_trade_inflight_by_transport_id(id) {
                     return Some((meta.req_type, meta.client_order_id));
                 }
@@ -3877,6 +3958,7 @@ impl TradeWsClient {
             && channel != "spot.order_cancel"
             && channel != "futures.order_place"
             && channel != "futures.order_cancel"
+            && channel != gate_ws::CHANNEL_FUTURES_ORDER_AMEND
         {
             return false;
         }
@@ -3885,17 +3967,20 @@ impl TradeWsClient {
             return true;
         }
 
-        let Some(meta) = self.take_trade_inflight(
-            Self::extract_gate_request_id(&json_val),
-            Self::extract_gate_client_order_id(&json_val),
-        ) else {
+        let client = Self::extract_gate_client_order_id(&json_val);
+        let amend = channel == gate_ws::CHANNEL_FUTURES_ORDER_AMEND;
+        let meta = Self::take_venue_response(
+            &mut self.inflight,
+            Self::gate_transport_id(&json_val),
+            client,
+            Some(amend),
+        );
+        let Some(meta) = meta else {
             self.warn_uncorrelated_trade_payload(payload);
             return true;
         };
-        let client_order_id =
-            Self::extract_gate_client_order_id(&json_val).unwrap_or(meta.client_order_id);
         self.publish_gate_ws_response(
-            client_order_id,
+            meta.client_order_id,
             meta.req_type,
             meta.ws_open_update_enabled,
             &json_val,
@@ -4181,53 +4266,23 @@ impl TradeWsClient {
         })
     }
 
-    fn extract_gate_request_id(val: &Value) -> Option<i64> {
-        fn parse_i64_value(v: &Value) -> Option<i64> {
-            if let Some(n) = v.as_i64() {
-                return Some(n);
-            }
-            if let Some(n) = v.as_u64() {
-                return Some(n as i64);
-            }
-            if let Some(s) = v.as_str() {
-                let s = s.trim();
-                if let Ok(parsed) = s.parse::<i64>() {
-                    return Some(parsed);
-                }
-                if let Some(rest) = s.strip_prefix("t-") {
-                    if let Ok(parsed) = rest.parse::<i64>() {
-                        return Some(parsed);
-                    }
-                }
-            }
-            None
-        }
+    fn gate_transport_id(val: &Value) -> Option<i64> {
+        [
+            "/request_id",
+            "/payload/request_id",
+            "/payload/req_id",
+            "/header/request_id",
+            "/req_id",
+        ]
+        .into_iter()
+        .filter_map(|key| val.pointer(key))
+        .find_map(|v| v.as_i64().or_else(|| v.as_str()?.parse().ok()))
+    }
 
-        if let Some(id) = val.pointer("/payload/request_id").and_then(parse_i64_value) {
-            return Some(id);
-        }
-        if let Some(id) = val.pointer("/payload/req_id").and_then(parse_i64_value) {
-            return Some(id);
-        }
-        if let Some(id) = val.get("request_id").and_then(parse_i64_value) {
-            return Some(id);
-        }
-        if let Some(id) = val.pointer("/header/request_id").and_then(parse_i64_value) {
-            return Some(id);
-        }
-        if let Some(text) = val.pointer("/data/result/text").and_then(parse_i64_value) {
-            return Some(text);
-        }
-        if let Some(order_id) = val
-            .pointer("/data/result/order_id")
-            .and_then(parse_i64_value)
-        {
-            return Some(order_id);
-        }
-        if let Some(order_id) = val.pointer("/data/result/id").and_then(parse_i64_value) {
-            return Some(order_id);
-        }
-        None
+    fn extract_gate_request_id(val: &Value) -> Option<i64> {
+        Self::gate_transport_id(val)
+            .or_else(|| Self::extract_gate_client_order_id(val))
+            .or_else(|| Some(Self::extract_gate_order_id(val)).filter(|id| *id > 0))
     }
 
     fn extract_gate_client_order_id(val: &Value) -> Option<i64> {
@@ -4278,7 +4333,7 @@ impl TradeWsClient {
             })
             .unwrap_or(0);
 
-        let has_errs = val.get("data").and_then(|d| d.get("errs")).is_some();
+        let has_errs = val.pointer("/data/errs").is_some_and(|e| !e.is_null());
 
         if has_errs && (200..300).contains(&(status as u32)) {
             return 400;
@@ -4369,6 +4424,21 @@ impl TradeWsClient {
             .unwrap_or(0)
     }
 
+    fn gate_live_amend_price(resp: &Value) -> Option<f64> {
+        let result = resp.pointer("/data/result")?;
+        if Self::extract_gate_ack(resp) == Some(true)
+            || Self::extract_gate_status(resp) != 200
+            || Self::extract_gate_order_id(resp) <= 0
+            || result.get("status")?.as_str()? != "open"
+        {
+            return None;
+        }
+        let raw = result.get("price")?;
+        raw.as_f64()
+            .or_else(|| raw.as_str()?.parse().ok())
+            .filter(|px| px.is_finite() && *px > 0.)
+    }
+
     fn publish_gate_ws_response(
         &self,
         client_order_id: i64,
@@ -4377,7 +4447,14 @@ impl TradeWsClient {
         resp: &Value,
         channel: &str,
     ) {
-        let status = Self::extract_gate_status(resp);
+        let mut status = Self::extract_gate_status(resp);
+        let mut response_price = 0.;
+        if req_type == TradeRequestType::GateFuturesModifyOrder && (200..300).contains(&status) {
+            response_price = Self::gate_live_amend_price(resp).unwrap_or_default();
+            if response_price == 0. {
+                status = 202;
+            }
+        }
         if !Self::should_publish_ws_open_update(req_type, status, ws_open_update_enabled) {
             return;
         }
@@ -4404,7 +4481,7 @@ impl TradeWsClient {
             order_status_u8,
             order_update_time,
             executed_qty: 0.0,
-            response_price: 0.0,
+            response_price,
         });
     }
 
@@ -5223,6 +5300,99 @@ mod tests {
     }
 
     #[test]
+    fn fair_cross_ack_is_not_amend_confirmation() {
+        let mut gate = serde_json::json!({"request_id":"7","header":{"status":"200"},"ack":true,
+            "data":{"result":{"id":"567","price":"32.5","status":"open","text":"t-42"}}});
+        assert_eq!(TradeWsClient::gate_transport_id(&gate), Some(7));
+        assert_eq!(TradeWsClient::extract_gate_client_order_id(&gate), Some(42));
+        assert_eq!(TradeWsClient::gate_live_amend_price(&gate), None);
+        gate["ack"] = false.into();
+        assert_eq!(TradeWsClient::gate_live_amend_price(&gate), Some(32.5));
+        gate["data"]["result"]["status"] = "finished".into();
+        assert_eq!(TradeWsClient::gate_live_amend_price(&gate), None);
+        let bg=crate::bitget_ws::BitgetWsOrderResponse::from_json_str(
+            r#"{"event":"trade","id":"7","topic":"modify-order","args":[{"orderId":"567","clientOid":"42"}],"code":"0","msg":"Success"}"#).unwrap();
+        assert_eq!(bg.id, 7);
+        assert_eq!(bg.client_order_id(), Some(42));
+        assert!(bg.is_success());
+    }
+
+    #[test]
+    fn fair_cross_fallback_identifies_only_unambiguous_ordinary_actions() {
+        use TradeRequestType::*;
+        let mut map = fast_hash_map();
+        for (id, req_type) in [(7, BitgetModifyUMOrder), (8, BitgetCancelUMOrder)] {
+            map.insert(
+                id,
+                TradeInflightMeta {
+                    req_type,
+                    client_order_id: 42,
+                    ws_open_update_enabled: false,
+                    sent_at: Instant::now(),
+                },
+            );
+        }
+        assert!(TradeWsClient::take_venue_response(&mut map, None, Some(42), None).is_none());
+        assert!(
+            TradeWsClient::take_venue_response(&mut map, Some(7), Some(42), Some(false)).is_none()
+        );
+        assert_eq!(
+            TradeWsClient::take_venue_response(&mut map, None, Some(42), Some(false))
+                .unwrap()
+                .req_type,
+            BitgetCancelUMOrder
+        );
+        assert!(
+            TradeWsClient::take_venue_response(&mut map, None, Some(42), Some(false)).is_none()
+        );
+        assert_eq!(
+            TradeWsClient::take_venue_response(&mut map, Some(7), Some(42), Some(true))
+                .unwrap()
+                .req_type,
+            BitgetModifyUMOrder
+        );
+    }
+
+    #[test]
+    fn fair_cross_late_amend_cannot_consume_cancel() {
+        use TradeRequestType::*;
+        for (amend, cancel) in [
+            (GateFuturesModifyOrder, GateFuturesCancelOrder),
+            (BitgetModifyUMOrder, BitgetCancelUMOrder),
+        ] {
+            let mut map = fast_hash_map();
+            for (id, req_type) in [(7, amend), (8, cancel)] {
+                map.insert(
+                    id,
+                    TradeInflightMeta {
+                        req_type,
+                        client_order_id: 42,
+                        ws_open_update_enabled: false,
+                        sent_at: Instant::now(),
+                    },
+                );
+            }
+            for (id, client) in [(None, 42), (Some(8), 42), (Some(7), 45)] {
+                assert!(
+                    TradeWsClient::take_venue_response(&mut map, id, Some(client), Some(true))
+                        .is_none()
+                );
+            }
+            assert_eq!(TradeWsClient::take_all_modify_inflight(&mut map).len(), 1);
+            assert!(
+                TradeWsClient::take_venue_response(&mut map, Some(7), Some(42), Some(true))
+                    .is_none()
+            );
+            assert_eq!(
+                TradeWsClient::take_venue_response(&mut map, Some(8), Some(42), Some(false))
+                    .unwrap()
+                    .req_type,
+                cancel
+            );
+        }
+    }
+
+    #[test]
     fn binance_modify_timeout_is_ambiguous_and_does_not_drain_other_actions() {
         let now = Instant::now();
         let mut inflight = fast_hash_map();
@@ -5245,7 +5415,7 @@ mod tests {
             },
         );
 
-        let expired = TradeWsClient::take_expired_binance_modify_inflight(
+        let expired = TradeWsClient::take_expired_modify_inflight(
             &mut inflight,
             now,
             Duration::from_secs(10),
@@ -5254,7 +5424,7 @@ mod tests {
         assert_eq!(expired[0].client_order_id, 42);
         assert!(inflight.contains_key(&8));
 
-        let outcome = TradeWsClient::binance_modify_ambiguous_outcome(
+        let outcome = TradeWsClient::modify_ambiguous_outcome(
             Exchange::Binance,
             3,
             IpAddr::V4(Ipv4Addr::LOCALHOST),

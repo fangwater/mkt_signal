@@ -13,9 +13,12 @@ pub fn build_login_payload(creds: &BitgetCredentials) -> Result<String> {
         .with_context(|| "serialize bitget login payload")
 }
 
+pub(crate) const MODIFY_ORDER: &str = "modify-order";
+
 pub fn build_order_payload(msg: &TradeRequestMsg, transport_id: i64) -> Result<String> {
     let req_type = msg.req_type;
     let topic = match req_type {
+        TradeRequestType::BitgetModifyUMOrder => MODIFY_ORDER,
         TradeRequestType::BitgetNewMarginOrder
         | TradeRequestType::BitgetNewUMOrder
         | TradeRequestType::BitgetNewSpotOrder
@@ -69,6 +72,20 @@ pub fn build_order_payload(msg: &TradeRequestMsg, transport_id: i64) -> Result<S
             })?;
             push_bitget_cancel_order_arg(&mut out, &params);
         }
+        TradeRequestType::BitgetModifyUMOrder => {
+            let params = crate::trade_request::FuturesReprice::parse(msg)
+                .context("invalid Bitget futures amendment")?;
+            let mut first = true;
+            push_json_field(&mut out, "symbol", params.symbol, &mut first);
+            if params.order_id > 0 {
+                push_i64_string_field(&mut out, "orderId", params.order_id, &mut first);
+            } else {
+                push_i64_string_field(&mut out, "clientOid", msg.client_order_id, &mut first);
+            }
+            push_qv_json_field(&mut out, "price", params.price, &mut first);
+            push_json_field(&mut out, "autoCancel", "no", &mut first);
+            push_json_field(&mut out, "pxAmendType", "no", &mut first);
+        }
         _ => unreachable!("unsupported bitget request type checked above"),
     }
 
@@ -81,9 +98,9 @@ fn bitget_category(req_type: TradeRequestType) -> Result<&'static str> {
         TradeRequestType::BitgetNewMarginOrder | TradeRequestType::BitgetCancelMarginOrder => {
             Ok("margin")
         }
-        TradeRequestType::BitgetNewUMOrder | TradeRequestType::BitgetCancelUMOrder => {
-            Ok("usdt-futures")
-        }
+        TradeRequestType::BitgetNewUMOrder
+        | TradeRequestType::BitgetCancelUMOrder
+        | TradeRequestType::BitgetModifyUMOrder => Ok("usdt-futures"),
         TradeRequestType::BitgetNewSpotOrder | TradeRequestType::BitgetCancelSpotOrder => {
             Ok("spot")
         }
@@ -244,7 +261,10 @@ impl BitgetWsOrderResponse {
         if !is_trade_event && !is_error_event {
             return None;
         }
-        if !topic.is_empty() && topic != "place-order" && topic != "cancel-order" {
+        if !matches!(
+            topic.as_str(),
+            "" | "place-order" | "cancel-order" | MODIFY_ORDER
+        ) {
             return None;
         }
         let first = obj

@@ -49,6 +49,7 @@ impl TradeTypeMapping {
             | TradeRequestType::GateUnifiedCancelOrder
             | TradeRequestType::GateFuturesNewOrder
             | TradeRequestType::GateFuturesCancelOrder
+            | TradeRequestType::GateFuturesModifyOrder
             | TradeRequestType::BybitNewMarginOrder
             | TradeRequestType::BybitNewUMOrder
             | TradeRequestType::BybitCancelMarginOrder
@@ -61,6 +62,7 @@ impl TradeTypeMapping {
             | TradeRequestType::BitgetCancelSpotOrder
             | TradeRequestType::BitgetNewCoinFuturesOrder
             | TradeRequestType::BitgetCancelCoinFuturesOrder
+            | TradeRequestType::BitgetModifyUMOrder
             | TradeRequestType::HyperliquidNewMarginOrder
             | TradeRequestType::HyperliquidNewUMOrder
             | TradeRequestType::HyperliquidCancelMarginOrder
@@ -116,7 +118,8 @@ impl TradeTypeMapping {
             TradeRequestType::GateUnifiedNewOrder
             | TradeRequestType::GateUnifiedCancelOrder
             | TradeRequestType::GateFuturesNewOrder
-            | TradeRequestType::GateFuturesCancelOrder => {
+            | TradeRequestType::GateFuturesCancelOrder
+            | TradeRequestType::GateFuturesModifyOrder => {
                 unreachable!("Gate requests run via websocket; REST mapping not used")
             }
             TradeRequestType::BybitNewMarginOrder
@@ -132,7 +135,8 @@ impl TradeTypeMapping {
             | TradeRequestType::BitgetCancelUMOrder
             | TradeRequestType::BitgetCancelSpotOrder
             | TradeRequestType::BitgetNewCoinFuturesOrder
-            | TradeRequestType::BitgetCancelCoinFuturesOrder => {
+            | TradeRequestType::BitgetCancelCoinFuturesOrder
+            | TradeRequestType::BitgetModifyUMOrder => {
                 unreachable!("Bitget requests run via websocket; REST mapping not used")
             }
             TradeRequestType::CqgNewOrder | TradeRequestType::CqgCancelOrder => {
@@ -192,7 +196,8 @@ impl TradeTypeMapping {
             TradeRequestType::GateUnifiedNewOrder
             | TradeRequestType::GateUnifiedCancelOrder
             | TradeRequestType::GateFuturesNewOrder
-            | TradeRequestType::GateFuturesCancelOrder => {
+            | TradeRequestType::GateFuturesCancelOrder
+            | TradeRequestType::GateFuturesModifyOrder => {
                 unreachable!("Gate requests run via websocket; REST mapping not used")
             }
             TradeRequestType::BybitNewMarginOrder
@@ -208,7 +213,8 @@ impl TradeTypeMapping {
             | TradeRequestType::BitgetCancelUMOrder
             | TradeRequestType::BitgetCancelSpotOrder
             | TradeRequestType::BitgetNewCoinFuturesOrder
-            | TradeRequestType::BitgetCancelCoinFuturesOrder => {
+            | TradeRequestType::BitgetCancelCoinFuturesOrder
+            | TradeRequestType::BitgetModifyUMOrder => {
                 unreachable!("Bitget requests run via websocket; REST mapping not used")
             }
             TradeRequestType::CqgNewOrder | TradeRequestType::CqgCancelOrder => {
@@ -267,7 +273,8 @@ impl TradeTypeMapping {
             TradeRequestType::GateUnifiedNewOrder
             | TradeRequestType::GateUnifiedCancelOrder
             | TradeRequestType::GateFuturesNewOrder
-            | TradeRequestType::GateFuturesCancelOrder => {
+            | TradeRequestType::GateFuturesCancelOrder
+            | TradeRequestType::GateFuturesModifyOrder => {
                 unreachable!("Gate requests run via websocket; REST mapping not used")
             }
             TradeRequestType::BybitNewMarginOrder
@@ -283,7 +290,8 @@ impl TradeTypeMapping {
             | TradeRequestType::BitgetCancelUMOrder
             | TradeRequestType::BitgetCancelSpotOrder
             | TradeRequestType::BitgetNewCoinFuturesOrder
-            | TradeRequestType::BitgetCancelCoinFuturesOrder => {
+            | TradeRequestType::BitgetCancelCoinFuturesOrder
+            | TradeRequestType::BitgetModifyUMOrder => {
                 unreachable!("Bitget requests run via websocket; REST mapping not used")
             }
             TradeRequestType::CqgNewOrder | TradeRequestType::CqgCancelOrder => {
@@ -342,7 +350,8 @@ impl TradeTypeMapping {
             TradeRequestType::GateUnifiedNewOrder
             | TradeRequestType::GateUnifiedCancelOrder
             | TradeRequestType::GateFuturesNewOrder
-            | TradeRequestType::GateFuturesCancelOrder => {
+            | TradeRequestType::GateFuturesCancelOrder
+            | TradeRequestType::GateFuturesModifyOrder => {
                 unreachable!("Gate requests run via websocket; REST mapping not used")
             }
             TradeRequestType::BybitNewMarginOrder
@@ -358,7 +367,8 @@ impl TradeTypeMapping {
             | TradeRequestType::BitgetCancelUMOrder
             | TradeRequestType::BitgetCancelSpotOrder
             | TradeRequestType::BitgetNewCoinFuturesOrder
-            | TradeRequestType::BitgetCancelCoinFuturesOrder => {
+            | TradeRequestType::BitgetCancelCoinFuturesOrder
+            | TradeRequestType::BitgetModifyUMOrder => {
                 unreachable!("Bitget requests run via websocket; REST mapping not used")
             }
             TradeRequestType::CqgNewOrder | TradeRequestType::CqgCancelOrder => {
@@ -417,7 +427,8 @@ impl TradeTypeMapping {
             TradeRequestType::GateUnifiedNewOrder
             | TradeRequestType::GateUnifiedCancelOrder
             | TradeRequestType::GateFuturesNewOrder
-            | TradeRequestType::GateFuturesCancelOrder => {
+            | TradeRequestType::GateFuturesCancelOrder
+            | TradeRequestType::GateFuturesModifyOrder => {
                 unreachable!("Gate requests run via websocket; REST mapping not used")
             }
             TradeRequestType::BybitNewMarginOrder
@@ -433,7 +444,8 @@ impl TradeTypeMapping {
             | TradeRequestType::BitgetCancelUMOrder
             | TradeRequestType::BitgetCancelSpotOrder
             | TradeRequestType::BitgetNewCoinFuturesOrder
-            | TradeRequestType::BitgetCancelCoinFuturesOrder => {
+            | TradeRequestType::BitgetCancelCoinFuturesOrder
+            | TradeRequestType::BitgetModifyUMOrder => {
                 unreachable!("Bitget requests run via websocket; REST mapping not used")
             }
             TradeRequestType::CqgNewOrder | TradeRequestType::CqgCancelOrder => {
