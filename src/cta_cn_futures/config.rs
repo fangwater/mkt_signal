@@ -163,10 +163,18 @@ pub struct Rule {
     pub sign: i8,
     #[serde(rename = "NQ")]
     pub nq: String,
+    /// New-library rules: the raw factor's rolling-mean window in bars
+    /// before the z-score; absent (or 1) uses the raw value.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub smoothing: Option<usize>,
 }
 impl Rule {
     pub fn key(&self) -> &str {
         self.id.as_deref().unwrap_or(&self.factor)
+    }
+
+    pub fn smoothing(&self) -> usize {
+        self.smoothing.unwrap_or(1)
     }
 
     /// The new-library factor of an intraday rule; `None` for cn_features.
@@ -568,16 +576,32 @@ impl Config {
                 .with_context(|| format!("rule {} has invalid NQ {:?}", rule.key(), rule.nq))?;
             if let Some(factor) = rule.new_factor() {
                 ensure!(
-                    cfg.interval == "1h" && cfg.position_algorithm == PositionAlgorithm::V2,
-                    "new-library factor {} needs the 1h frequency with v2",
+                    matches!(cfg.interval.as_str(), "1h" | "1min")
+                        && cfg.position_algorithm == PositionAlgorithm::V2,
+                    "new-library factor {} needs the 1h or 1min frequency with v2",
                     rule.factor
                 );
+                let days = if cfg.interval == "1h" {
+                    factor.hourly_history_days()
+                } else {
+                    factor.minute_history_days()
+                };
                 ensure!(
-                    cfg.history_days >= factor.hourly_history_days(),
-                    "new-library factor {} needs history_days >= {} (the product has {})",
+                    cfg.history_days >= days,
+                    "new-library factor {} needs history_days >= {days} (the product has {})",
                     rule.factor,
-                    factor.hourly_history_days(),
                     cfg.history_days
+                );
+                ensure!(
+                    (1..=240).contains(&rule.smoothing()),
+                    "rule {} smoothing must be 1..240 bars",
+                    rule.key()
+                );
+            } else {
+                ensure!(
+                    rule.smoothing.is_none(),
+                    "rule {} smoothing applies to new-library factors only",
+                    rule.key()
                 );
             }
         }

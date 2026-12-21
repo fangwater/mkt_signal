@@ -67,6 +67,9 @@ pub(super) struct RuleSpec {
     pub nq: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub id: Option<String>,
+    /// New-library rules: rolling-mean window of the raw factor in bars.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub smoothing: Option<usize>,
 }
 /// One frequency's factor configuration; omitted settings keep their value.
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
@@ -195,6 +198,7 @@ fn spec_of(cfg: &Config) -> FrequencySpec {
                 sign: rule.sign,
                 nq: rule.nq.clone(),
                 id: rule.id.clone(),
+                smoothing: rule.smoothing,
             })
             .collect(),
     }
@@ -207,12 +211,14 @@ fn day_spec(day: Option<&DayConfig>) -> FrequencySpec {
         sign: 1,
         nq: "关闭".into(),
         id: None,
+        smoothing: None,
     });
     let rules = day.into_iter().flat_map(|d| &d.rules).map(|rule| RuleSpec {
         factor: rule.factor.clone(),
         sign: rule.sign,
         nq: rule.nq.clone(),
         id: rule.id.clone(),
+        smoothing: rule.smoothing,
     });
     FrequencySpec {
         enabled: day.is_some_and(|d| d.enabled),
@@ -253,6 +259,7 @@ fn parse_day(spec: &FrequencySpec, symbol: &str) -> Result<DayConfig> {
                 id: rule.id.clone(),
                 sign: rule.sign,
                 nq: rule.nq.clone(),
+                smoothing: rule.smoothing,
             });
         }
     }
@@ -333,6 +340,7 @@ pub(super) fn build(
                     id: rule.id.clone(),
                     sign: rule.sign,
                     nq: rule.nq.clone(),
+                    smoothing: rule.smoothing,
                 })
                 .collect()
         };

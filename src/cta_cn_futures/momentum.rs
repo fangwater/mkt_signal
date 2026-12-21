@@ -764,6 +764,7 @@ mod tests {
                 id: None,
                 sign: 1,
                 nq: "关".into(),
+                smoothing: None,
             }],
         });
         cfg.validate().unwrap();

@@ -1,7 +1,8 @@
 //! New-library factors (`factor_library.cn_futures`) computed on HFQ bars of
-//! their own frequency (hourly bars of the engine, daily bars of the day
-//! files), with the shared operators and the close-based NQ of the research
-//! formula document (2026-12-15).
+//! their own frequency (minute and hourly bars of the engine, daily bars of
+//! the day files), with the shared operators and the close-based NQ of the
+//! research formula documents (2026-12-15; the index 1-minute list of
+//! 2026-12-21).
 //!
 //! Every window counts bars of its own frequency and includes the current
 //! bar. A window with any missing input yields no value. Variances and
@@ -10,9 +11,9 @@ use std::collections::VecDeque;
 
 /// Population moments below this are treated as zero.
 const TINY: f64 = 1e-18;
-/// Bars of input kept: the longest reach (`px_mid_acfslow240`: 240 bars and
-/// a 20-bar lag) plus slack for the bar before a window.
-const KEPT_BARS: usize = 263;
+/// Bars of input kept: the longest reach (`fl_vol_amt_acfslow1440`: 1440
+/// bars and a 120-bar lag) plus slack for the bar before a window.
+const KEPT_BARS: usize = 1600;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Level {
@@ -34,6 +35,8 @@ pub struct Input {
     pub sell_count: f64,
     pub buy_amount: f64,
     pub sell_amount: f64,
+    pub buy_volume: f64,
+    pub sell_volume: f64,
     pub large_order: f64,
     pub medium_order: f64,
     pub small_order: f64,
@@ -47,6 +50,8 @@ pub struct Input {
     pub net_buy_small: f64,
     pub avg_amount: f64,
     pub vwap: f64,
+    pub buy_vwap: f64,
+    pub sell_vwap: f64,
     pub twap: f64,
     pub mid: f64,
     /// Level 0 is the best bid / ask, level 4 the fifth.
@@ -71,6 +76,8 @@ impl Default for Input {
             sell_count: f64::NAN,
             buy_amount: f64::NAN,
             sell_amount: f64::NAN,
+            buy_volume: f64::NAN,
+            sell_volume: f64::NAN,
             large_order: f64::NAN,
             medium_order: f64::NAN,
             small_order: f64::NAN,
@@ -84,6 +91,8 @@ impl Default for Input {
             net_buy_small: f64::NAN,
             avg_amount: f64::NAN,
             vwap: f64::NAN,
+            buy_vwap: f64::NAN,
+            sell_vwap: f64::NAN,
             twap: f64::NAN,
             mid: f64::NAN,
             bids: [nan; 5],
@@ -154,6 +163,88 @@ enum Atom {
     /// The previous bar's small order amount / amount (the old library's
     /// stored daily `cn_features_factor_trades_018` column).
     PreviousSmallShare,
+    // Index 1-minute list (2026-12-21).
+    /// Upper shadow ratio minus lower shadow ratio (`px_shadow`).
+    ShadowDifference,
+    /// (min(O, C) - L) / (H - L) (`px_lower`).
+    LowerShadow,
+    /// C / VWAP - 1 (`px_vwap`).
+    VwapDeviation,
+    /// VWAP / TWAP - 1, signed (`px_vwaptwap`).
+    VwapTwap,
+    /// Buy VWAP / sell VWAP - 1 (`px_bsvwap`).
+    BuySellVwap,
+    /// imb(small buy, small sell) (`fl_small`).
+    SmallImbalance,
+    /// imb(buy volume, sell volume) - imb(buy amount, sell amount) (`fl_vol_amt`).
+    VolumeAmountImbalance,
+    /// Bid cost below the mid minus ask cost above it (`bk5_cost`).
+    BookCost,
+    /// ln(five-level bid + ask quantity) (`bk5_log`).
+    BookLog,
+    /// Microprice / mid - 1 on the best levels (`bk_micro`).
+    Micro,
+    /// `bk_micro` - `px_vwap` (`x_mic_vw`).
+    MicroVwap,
+    /// (`x_lrg_b5` / `fl_small`) / `px_shadow`.
+    SrC186bc4347,
+}
+
+impl Atom {
+    /// Every atom, in declaration order (the per-bar cache index).
+    const ALL: [Atom; 51] = [
+        Self::CloseReturn,
+        Self::ShadowFlow,
+        Self::OpenClose,
+        Self::NotionalImbalance,
+        Self::FifthLevelSkew,
+        Self::TwapReturn,
+        Self::MidDeviation,
+        Self::LargeNetShare,
+        Self::SlopeDifference,
+        Self::AmountImbalance,
+        Self::TwapDeviation,
+        Self::LargeSmallShare,
+        Self::LargeBookImbalance,
+        Self::CountAmountImbalance,
+        Self::LogAverage,
+        Self::VwapReturn,
+        Self::LargeSmallImbalance,
+        Self::UpperShadow,
+        Self::MediumSmallImbalance,
+        Self::LargeMediumImbalance,
+        Self::LowDeviation,
+        Self::CloseLocation,
+        Self::SpreadVwap,
+        Self::VwapTwapGap,
+        Self::LargeSmallSlope,
+        Self::BookEntropy,
+        Self::BookDistance,
+        Self::NearFar,
+        Self::TrueRange,
+        Self::FifthLevelImbalance,
+        Self::GapReturn,
+        Self::QuantityImbalance,
+        Self::SmallQuantity,
+        Self::SmallNetShare,
+        Self::Sr2a6f599dd6,
+        Self::Sr27d9b3f6f1,
+        Self::Sr3bb3a5cd63,
+        Self::Sr3688a59eea,
+        Self::PreviousSmallShare,
+        Self::ShadowDifference,
+        Self::LowerShadow,
+        Self::VwapDeviation,
+        Self::VwapTwap,
+        Self::BuySellVwap,
+        Self::SmallImbalance,
+        Self::VolumeAmountImbalance,
+        Self::BookCost,
+        Self::BookLog,
+        Self::Micro,
+        Self::MicroVwap,
+        Self::SrC186bc4347,
+    ];
 }
 
 impl Atom {
@@ -199,6 +290,10 @@ enum Op {
     UpDown(usize),
     /// Correlation with another atom.
     CorrWith(Atom, usize),
+    /// (positive sum - negative magnitude) / (positive sum + negative magnitude).
+    Burst(usize),
+    /// Mean positive square over mean negative square.
+    Semivar(usize),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -253,10 +348,37 @@ pub enum Factor {
     XSmlB20Skew60,
     FlSnetTail60,
     CnFeaturesFactorTrades018,
+    // Index 1-minute list (2026-12-21).
+    XSmlB20Acfslow240,
+    Lv4PskewSkew240,
+    PxTwapretSemivar240,
+    Bk5SlopeTurn720,
+    BkMicroUpdown1440,
+    XMicVwTrend720,
+    PxTwapretPersist240,
+    PxVwaptwapTail240,
+    PxShadowUpdown240,
+    XLrgB5Acf15,
+    PxVwapretAcf1440,
+    SrC186bc4347,
+    PxMidTail1440,
+    CPxGapBk20SlopeW1440,
+    PxGapBurst240,
+    FlVolAmtAcfslow1440,
+    PxLowerCorr1440,
+    PxBsvwapAcf240,
+    FlSnetAcfslow240,
+    Bk5LogCorr1440,
+    Bk5CostSkew240,
+    Bk20DistTurn360,
+    PxShadowTrend720,
+    PxVwaptwapCorr1440,
+    Bk20CostSigncorr1440,
+    PxGapStdterm60_1440,
 }
 
 impl Factor {
-    pub const ALL: [Factor; 47] = [
+    pub const ALL: [Factor; 73] = [
         Self::SrCb388dfcc7,
         Self::PxOcSigncorr15,
         Self::Bk20NtlMean15,
@@ -304,6 +426,32 @@ impl Factor {
         Self::XSmlB20Skew60,
         Self::FlSnetTail60,
         Self::CnFeaturesFactorTrades018,
+        Self::XSmlB20Acfslow240,
+        Self::Lv4PskewSkew240,
+        Self::PxTwapretSemivar240,
+        Self::Bk5SlopeTurn720,
+        Self::BkMicroUpdown1440,
+        Self::XMicVwTrend720,
+        Self::PxTwapretPersist240,
+        Self::PxVwaptwapTail240,
+        Self::PxShadowUpdown240,
+        Self::XLrgB5Acf15,
+        Self::PxVwapretAcf1440,
+        Self::SrC186bc4347,
+        Self::PxMidTail1440,
+        Self::CPxGapBk20SlopeW1440,
+        Self::PxGapBurst240,
+        Self::FlVolAmtAcfslow1440,
+        Self::PxLowerCorr1440,
+        Self::PxBsvwapAcf240,
+        Self::FlSnetAcfslow240,
+        Self::Bk5LogCorr1440,
+        Self::Bk5CostSkew240,
+        Self::Bk20DistTurn360,
+        Self::PxShadowTrend720,
+        Self::PxVwaptwapCorr1440,
+        Self::Bk20CostSigncorr1440,
+        Self::PxGapStdterm60_1440,
     ];
 
     pub fn name(self) -> &'static str {
@@ -355,6 +503,32 @@ impl Factor {
             Self::XSmlB20Skew60 => "x_sml_b20_skew60",
             Self::FlSnetTail60 => "fl_snet_tail60",
             Self::CnFeaturesFactorTrades018 => "cn_features_factor_trades_018",
+            Self::XSmlB20Acfslow240 => "x_sml_b20_acfslow240",
+            Self::Lv4PskewSkew240 => "lv4_pskew_skew240",
+            Self::PxTwapretSemivar240 => "px_twapret_semivar240",
+            Self::Bk5SlopeTurn720 => "bk5_slope_turn720",
+            Self::BkMicroUpdown1440 => "bk_micro_updown1440",
+            Self::XMicVwTrend720 => "x_mic_vw_trend720",
+            Self::PxTwapretPersist240 => "px_twapret_persist240",
+            Self::PxVwaptwapTail240 => "px_vwaptwap_tail240",
+            Self::PxShadowUpdown240 => "px_shadow_updown240",
+            Self::XLrgB5Acf15 => "x_lrg_b5_acf15",
+            Self::PxVwapretAcf1440 => "px_vwapret_acf1440",
+            Self::SrC186bc4347 => "sr_c186bc4347",
+            Self::PxMidTail1440 => "px_mid_tail1440",
+            Self::CPxGapBk20SlopeW1440 => "c_px_gap_bk20_slope_w1440",
+            Self::PxGapBurst240 => "px_gap_burst240",
+            Self::FlVolAmtAcfslow1440 => "fl_vol_amt_acfslow1440",
+            Self::PxLowerCorr1440 => "px_lower_corr1440",
+            Self::PxBsvwapAcf240 => "px_bsvwap_acf240",
+            Self::FlSnetAcfslow240 => "fl_snet_acfslow240",
+            Self::Bk5LogCorr1440 => "bk5_log_corr1440",
+            Self::Bk5CostSkew240 => "bk5_cost_skew240",
+            Self::Bk20DistTurn360 => "bk20_dist_turn360",
+            Self::PxShadowTrend720 => "px_shadow_trend720",
+            Self::PxVwaptwapCorr1440 => "px_vwaptwap_corr1440",
+            Self::Bk20CostSigncorr1440 => "bk20_cost_signcorr1440",
+            Self::PxGapStdterm60_1440 => "px_gap_stdterm_60_1440",
         }
     }
 
@@ -381,7 +555,9 @@ impl Factor {
             | Op::Trend(w)
             | Op::Positive(w)
             | Op::Tail(w)
-            | Op::Std(w) => w + lagged,
+            | Op::Std(w)
+            | Op::Burst(w)
+            | Op::Semivar(w) => w + lagged,
             Op::Acf(w) | Op::Turn(w) | Op::Persist(w) | Op::Lead(w) => w + 1 + lagged,
             Op::AcfLag(w, lag) => w + lag + lagged,
             // The close return reaches the bar before the window.
@@ -396,6 +572,15 @@ impl Factor {
     /// a day of a product without night session, with room for holidays.
     pub fn hourly_history_days(self) -> i64 {
         ((self.bars() + 120 + 48) as f64 / 4.0 * 1.6).ceil() as i64
+    }
+
+    /// Calendar days of minute history that fill the factor window, a
+    /// 60-bar smoothing and the full z-score and quantile windows, at the
+    /// 240 minutes a day of an index future, with room for holidays.
+    pub fn minute_history_days(self) -> i64 {
+        let windows = Windows::MINUTE;
+        let bars = self.bars() + 60 + windows.z_window + windows.rank_window;
+        (bars as f64 / 240.0 * 1.6).ceil() as i64
     }
 
     fn formula(self) -> (Atom, Op) {
@@ -448,6 +633,32 @@ impl Factor {
             Self::XSmlB20Skew60 => (SmallQuantity, Op::Skew(60)),
             Self::FlSnetTail60 => (SmallNetShare, Op::Tail(60)),
             Self::CnFeaturesFactorTrades018 => (PreviousSmallShare, Op::Current),
+            Self::XSmlB20Acfslow240 => (SmallQuantity, Op::AcfLag(240, 20)),
+            Self::Lv4PskewSkew240 => (FifthLevelSkew, Op::Skew(240)),
+            Self::PxTwapretSemivar240 => (TwapReturn, Op::Semivar(240)),
+            Self::Bk5SlopeTurn720 => (SlopeDifference, Op::Turn(720)),
+            Self::BkMicroUpdown1440 => (Micro, Op::UpDown(1440)),
+            Self::XMicVwTrend720 => (MicroVwap, Op::Trend(720)),
+            Self::PxTwapretPersist240 => (TwapReturn, Op::Persist(240)),
+            Self::PxVwaptwapTail240 => (VwapTwap, Op::Tail(240)),
+            Self::PxShadowUpdown240 => (ShadowDifference, Op::UpDown(240)),
+            Self::XLrgB5Acf15 => (LargeBookImbalance, Op::Acf(15)),
+            Self::PxVwapretAcf1440 => (VwapReturn, Op::Acf(1440)),
+            Self::SrC186bc4347 => (SrC186bc4347, Op::Current),
+            Self::PxMidTail1440 => (MidDeviation, Op::Tail(1440)),
+            Self::CPxGapBk20SlopeW1440 => (GapReturn, Op::CorrWith(SlopeDifference, 1440)),
+            Self::PxGapBurst240 => (GapReturn, Op::Burst(240)),
+            Self::FlVolAmtAcfslow1440 => (VolumeAmountImbalance, Op::AcfLag(1440, 120)),
+            Self::PxLowerCorr1440 => (LowerShadow, Op::CorrReturn(1440)),
+            Self::PxBsvwapAcf240 => (BuySellVwap, Op::Acf(240)),
+            Self::FlSnetAcfslow240 => (SmallNetShare, Op::AcfLag(240, 20)),
+            Self::Bk5LogCorr1440 => (BookLog, Op::CorrReturn(1440)),
+            Self::Bk5CostSkew240 => (BookCost, Op::Skew(240)),
+            Self::Bk20DistTurn360 => (BookDistance, Op::Turn(360)),
+            Self::PxShadowTrend720 => (ShadowDifference, Op::Trend(720)),
+            Self::PxVwaptwapCorr1440 => (VwapTwap, Op::CorrReturn(1440)),
+            Self::Bk20CostSigncorr1440 => (BookCost, Op::SignCorr(1440)),
+            Self::PxGapStdterm60_1440 => (GapReturn, Op::StdTerm(60, 1440)),
         }
     }
 }
@@ -571,6 +782,43 @@ fn weighted_level(levels: &[Level; 5]) -> Option<f64> {
         .map(|(i, l)| i as f64 * l.qty)
         .sum::<f64>();
     safe_div(weighted, total)
+}
+
+/// (upper, lower) shadow ratios of a bar whose high is above its low.
+fn ranged_shadows(bar: &Input) -> Option<(f64, f64)> {
+    (bar.high - bar.low > 0.0).then(|| shadows(bar)).flatten()
+}
+
+/// Quantity-weighted mean price of one side; empty without quantity.
+fn side_price(levels: &[Level; 5]) -> Option<f64> {
+    let quantity = levels.iter().map(|l| l.qty).sum::<f64>();
+    if !exceeds(quantity, 0.0) {
+        return None;
+    }
+    finite(levels.iter().map(|l| l.price * l.qty).sum::<f64>() / quantity)
+}
+
+/// Microprice over the best mid, minus 1, from the best levels alone.
+fn micro(bar: &Input) -> Option<f64> {
+    let (bid, ask) = (bar.bids[0], bar.asks[0]);
+    if ![bid.price, ask.price, bid.qty, ask.qty]
+        .iter()
+        .all(|v| v.is_finite())
+        || bid.price <= 0.0
+        || ask.price <= 0.0
+        || bid.qty < 0.0
+        || ask.qty < 0.0
+        || ask.price < bid.price
+    {
+        return None;
+    }
+    let mid = (bid.price + ask.price) / 2.0;
+    let quantity = bid.qty + ask.qty;
+    if !exceeds(mid, 0.0) || !exceeds(quantity, 0.0) {
+        return None;
+    }
+    let price = (ask.price * bid.qty + bid.price * ask.qty) / quantity;
+    finite(price / mid - 1.0)
 }
 
 fn atom(kind: Atom, bars: &VecDeque<Input>, i: usize) -> Option<f64> {
@@ -768,15 +1016,68 @@ fn atom(kind: Atom, bars: &VecDeque<Input>, i: usize) -> Option<f64> {
             let value = ratio - flow * book_spread(bar)?;
             value.is_finite().then(|| sign(value).tanh())
         }
+        Atom::ShadowDifference => {
+            let (upper, lower) = ranged_shadows(bar)?;
+            finite(upper - lower)
+        }
+        Atom::LowerShadow => ranged_shadows(bar).map(|(_, lower)| lower),
+        Atom::VwapDeviation => deviation(bar.close, bar.vwap),
+        Atom::VwapTwap => deviation(bar.vwap, bar.twap),
+        Atom::BuySellVwap => deviation(bar.buy_vwap, bar.sell_vwap),
+        Atom::SmallImbalance => imbalance(bar.small_buy, bar.small_sell),
+        Atom::VolumeAmountImbalance => finite(
+            imbalance(bar.buy_volume, bar.sell_volume)?
+                - imbalance(bar.buy_amount, bar.sell_amount)?,
+        ),
+        Atom::BookCost => {
+            if !book_qualified(bar) {
+                return None;
+            }
+            let mid = (bar.bids[0].price + bar.asks[0].price) / 2.0;
+            if !exceeds(mid, 0.0) {
+                return None;
+            }
+            let (bid, ask) = (side_price(&bar.bids)?, side_price(&bar.asks)?);
+            finite((1.0 - bid / mid) - (ask / mid - 1.0))
+        }
+        Atom::BookLog => {
+            if !book_qualified(bar) {
+                return None;
+            }
+            let total = bar.bids.iter().chain(&bar.asks).map(|l| l.qty).sum::<f64>();
+            exceeds(total, 0.0).then(|| total.ln()).and_then(finite)
+        }
+        Atom::Micro => micro(bar),
+        Atom::MicroVwap => finite(micro(bar)? - deviation(bar.close, bar.vwap)?),
+        Atom::SrC186bc4347 => {
+            let large = atom(Atom::LargeBookImbalance, bars, i)?;
+            let small = imbalance(bar.small_buy, bar.small_sell)?;
+            let shadow = atom(Atom::ShadowDifference, bars, i)?;
+            safe_div(safe_div(large, small)?, shadow)
+        }
+    }
+}
+
+/// Per-bar atom values of a bar history, oldest first.
+trait Atoms {
+    fn count(&self) -> usize;
+    fn value(&self, kind: Atom, i: usize) -> Option<f64>;
+}
+impl Atoms for VecDeque<Input> {
+    fn count(&self) -> usize {
+        self.len()
+    }
+    fn value(&self, kind: Atom, i: usize) -> Option<f64> {
+        atom(kind, self, i)
     }
 }
 
 /// The atom over the `length` bars ending `lag` bars before the newest one,
 /// oldest first; `None` when the history is shorter or any value is missing.
-fn window(kind: Atom, bars: &VecDeque<Input>, length: usize, lag: usize) -> Option<Vec<f64>> {
-    let end = bars.len().checked_sub(lag)?;
+fn window(kind: Atom, bars: &impl Atoms, length: usize, lag: usize) -> Option<Vec<f64>> {
+    let end = bars.count().checked_sub(lag)?;
     let start = end.checked_sub(length)?;
-    (start..end).map(|i| atom(kind, bars, i)).collect()
+    (start..end).map(|i| bars.value(kind, i)).collect()
 }
 
 fn sign(value: f64) -> f64 {
@@ -855,10 +1156,10 @@ pub fn tail(values: &[f64]) -> Option<f64> {
     finite(extreme / total)
 }
 
-fn evaluate(factor: Factor, bars: &VecDeque<Input>) -> Option<f64> {
+fn evaluate(factor: Factor, bars: &impl Atoms) -> Option<f64> {
     let (kind, op) = factor.formula();
     match op {
-        Op::Current => atom(kind, bars, bars.len().checked_sub(1)?),
+        Op::Current => bars.value(kind, bars.count().checked_sub(1)?),
         Op::Mean(w) => finite(mean(&window(kind, bars, w, 0)?)),
         Op::Skew(w) => skew(&window(kind, bars, w, 0)?),
         Op::Acf(w) => {
@@ -907,17 +1208,18 @@ fn evaluate(factor: Factor, bars: &VecDeque<Input>) -> Option<f64> {
         Op::Std(w) => finite(variance(&window(kind, bars, w, 0)?).sqrt()),
         Op::UpDown(w) => {
             let values = window(kind, bars, w, 0)?;
-            let start = bars.len() - w;
+            let start = bars.count() - w;
             let (mut up, mut down) = (Vec::new(), Vec::new());
             for (k, value) in values.into_iter().enumerate() {
                 // A zero or missing return takes its slot on neither side.
-                match atom(Atom::CloseReturn, bars, start + k) {
+                match bars.value(Atom::CloseReturn, start + k) {
                     Some(r) if r > 0.0 => up.push(value),
                     Some(r) if r < 0.0 => down.push(value),
                     _ => {}
                 }
             }
-            if up.len() < 3 || down.len() < 3 {
+            let least = 3.max(w / 10);
+            if up.len() < least || down.len() < least {
                 return None;
             }
             finite(mean(&up) - mean(&down))
@@ -929,9 +1231,9 @@ fn evaluate(factor: Factor, bars: &VecDeque<Input>) -> Option<f64> {
             let values = window(kind, bars, w, 0)?;
             // The leftmost pair reaches the bar before the window, which may be missing.
             let before = bars
-                .len()
+                .count()
                 .checked_sub(w + 1)
-                .and_then(|i| atom(kind, bars, i));
+                .and_then(|i| bars.value(kind, i));
             let (mut same, mut pairs) = (0usize, 0usize);
             for (k, value) in values.iter().enumerate() {
                 let earlier = if k == 0 { before } else { Some(values[k - 1]) };
@@ -942,60 +1244,179 @@ fn evaluate(factor: Factor, bars: &VecDeque<Input>) -> Option<f64> {
                     same += usize::from(a == b);
                 }
             }
-            if (pairs as f64) < 3f64.max(w as f64 / 5.0) {
+            if pairs < 3.max(w / 5) {
                 return None;
             }
             Some(same as f64 / pairs as f64)
         }
+        Op::Burst(w) => {
+            let values = window(kind, bars, w, 0)?;
+            let rising = values.iter().filter(|v| **v > 0.0).sum::<f64>();
+            let falling = values.iter().filter(|v| **v < 0.0).map(|v| -v).sum::<f64>();
+            safe_div(rising - falling, rising + falling)
+        }
+        Op::Semivar(w) => {
+            let values = window(kind, bars, w, 0)?;
+            let n = values.len() as f64;
+            let square = |keep: fn(f64) -> bool| {
+                values
+                    .iter()
+                    .map(|&v| if keep(v) { v * v } else { 0.0 })
+                    .sum::<f64>()
+                    / n
+            };
+            safe_div(square(|v| v > 0.0), square(|v| v < 0.0))
+        }
     }
 }
 
-/// The bar history of one product at one frequency.
+/// The bar history of one product at one frequency, as every atom's value
+/// per bar. Each bar's atoms are computed once, when it arrives (with the
+/// bar before it still at hand), so long windows only read stored values.
 #[derive(Clone, Default)]
 pub struct Series {
-    bars: VecDeque<Input>,
+    atoms: VecDeque<[Option<f64>; Atom::ALL.len()]>,
+    /// The newest bar, which the next bar's lagged atoms read.
+    last: Option<Input>,
 }
 impl Series {
     pub fn push(&mut self, bar: Input) {
-        if self.bars.len() == KEPT_BARS {
-            self.bars.pop_front();
+        let pair: VecDeque<Input> = self.last.take().into_iter().chain([bar]).collect();
+        let i = pair.len() - 1;
+        self.atoms
+            .push_back(Atom::ALL.map(|kind| atom(kind, &pair, i)));
+        if self.atoms.len() > KEPT_BARS {
+            self.atoms.pop_front();
         }
-        self.bars.push_back(bar);
+        self.last = pair.into_iter().next_back();
     }
     /// The factor's raw value on the newest bar.
     pub fn value(&self, factor: Factor) -> Option<f64> {
-        evaluate(factor, &self.bars)
+        evaluate(factor, self)
+    }
+}
+impl Atoms for Series {
+    fn count(&self) -> usize {
+        self.atoms.len()
+    }
+    fn value(&self, kind: Atom, i: usize) -> Option<f64> {
+        self.atoms[i][kind as usize]
     }
 }
 
-const RANK_WINDOW: usize = 48;
-const RANK_MIN: usize = 24;
-/// z-scores this close count as equal. Mathematically equal z-scores (a
-/// discrete factor whose window repeats) differ in the last bits depending on
-/// summation order; without a tolerance their tie would be decided by rounding.
+/// The z-score and quantile windows of a frequency, in its own bars, each
+/// with the fewest valid values it needs.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Windows {
+    pub z_window: usize,
+    pub z_min: usize,
+    pub rank_window: usize,
+    pub rank_min: usize,
+    /// z-scores this close to the current one count as at or below it.
+    pub tie: f64,
+}
+impl Windows {
+    /// Hourly and daily research: z-score 120 (60), quantile 48 (24).
+    pub const HOUR: Self = Self {
+        z_window: 120,
+        z_min: 60,
+        rank_window: 48,
+        rank_min: 24,
+        tie: TIE,
+    };
+    /// Index 1-minute list (2026-12-21): z-score and quantile 2880 (1440),
+    /// compared exactly as the research does. `sr_c186bc4347` z-scores drift
+    /// by less than 1e-9 bar to bar; a tolerance merges distinct values.
+    pub const MINUTE: Self = Self {
+        z_window: 2880,
+        z_min: 1440,
+        rank_window: 2880,
+        rank_min: 1440,
+        tie: 0.0,
+    };
+}
+
+/// Hourly and daily z-scores this close count as equal. Mathematically equal
+/// z-scores (a discrete factor whose window repeats) differ in the last bits
+/// depending on summation order; without a tolerance their tie would be
+/// decided by rounding.
 const TIE: f64 = 1e-9;
 
-/// Inclusive rolling quantile of the z-score: the share of the last 48 finite
-/// values at or below the current one; empty below 24 values or without a
-/// current value.
-#[derive(Clone, Default)]
+/// Inclusive rolling quantile of the z-score: the share of the window's
+/// finite values at or below the current one; empty below the minimum count
+/// or without a current value. The default is the hourly 48 (24).
+#[derive(Clone)]
 pub struct Ranks {
     window: VecDeque<Option<f64>>,
+    length: usize,
+    min: usize,
+    tie: f64,
+}
+impl Default for Ranks {
+    fn default() -> Self {
+        Self::new(Windows::HOUR)
+    }
 }
 impl Ranks {
+    pub fn new(windows: Windows) -> Self {
+        Self {
+            window: VecDeque::with_capacity(windows.rank_window),
+            length: windows.rank_window,
+            min: windows.rank_min,
+            tie: windows.tie,
+        }
+    }
     pub fn observe(&mut self, z: Option<f64>) -> Option<f64> {
         let z = z.filter(|v| v.is_finite());
-        if self.window.len() == RANK_WINDOW {
+        if self.window.len() == self.length {
             self.window.pop_front();
         }
         self.window.push_back(z);
         let current = z?;
-        let values: Vec<f64> = self.window.iter().flatten().copied().collect();
-        if values.len() < RANK_MIN {
+        let (mut count, mut below) = (0usize, 0usize);
+        for value in self.window.iter().flatten() {
+            count += 1;
+            below += usize::from(*value <= current + self.tie);
+        }
+        if count < self.min {
             return None;
         }
-        let below = values.iter().filter(|v| **v <= current + TIE).count();
-        Some(below as f64 / values.len() as f64)
+        Some(below as f64 / count as f64)
+    }
+}
+
+/// Right-aligned rolling mean of a raw factor over its smoothing window,
+/// skipping missing values, with at least half the window (rounded down)
+/// valid. A window of 1 passes the raw value through.
+#[derive(Clone)]
+pub struct Smoother {
+    window: VecDeque<Option<f64>>,
+    length: usize,
+}
+impl Smoother {
+    pub fn new(length: usize) -> Self {
+        Self {
+            window: VecDeque::with_capacity(length),
+            length: length.max(1),
+        }
+    }
+    pub fn observe(&mut self, raw: Option<f64>) -> Option<f64> {
+        let raw = raw.filter(|v| v.is_finite());
+        if self.length == 1 {
+            return raw;
+        }
+        if self.window.len() == self.length {
+            self.window.pop_front();
+        }
+        self.window.push_back(raw);
+        let (mut count, mut sum) = (0usize, 0.0);
+        for value in self.window.iter().flatten() {
+            count += 1;
+            sum += value;
+        }
+        (count > 0 && count >= self.length / 2)
+            .then(|| sum / count as f64)
+            .and_then(finite)
     }
 }
 
@@ -1172,8 +1593,17 @@ mod tests {
         assert_eq!(Factor::PxVwapretPersist15.bars(), 17);
         assert_eq!(Factor::FlAmtSigncorr240.hourly_history_days(), 164);
         assert!(Factor::Lv4PskewSkew5.hourly_history_days() <= 120);
-        let longest = Factor::ALL.iter().map(|f| f.hourly_history_days()).max();
+        // The hourly and daily lists (all within 260 bars).
+        let longest = Factor::ALL
+            .iter()
+            .filter(|f| f.bars() <= 260)
+            .map(|f| f.hourly_history_days())
+            .max();
         assert!(longest <= Some(240));
+        // The index 1-minute list: 1440 + 120 lag, 60 smoothing, 2880 z, 2880 quantile.
+        assert_eq!(Factor::FlVolAmtAcfslow1440.bars(), 1560);
+        assert_eq!(Factor::PxGapStdterm60_1440.bars(), 1441);
+        assert_eq!(Factor::FlVolAmtAcfslow1440.minute_history_days(), 50);
     }
 
     #[test]
@@ -1207,11 +1637,11 @@ mod tests {
     #[test]
     fn signcorr_and_returns_need_every_bar() {
         // px_oc_signcorr15: sign(ln C/O) against ln(C_t/C_{t-1}).
-        let mut series = Series::default();
+        let mut inputs = Vec::new();
         let mut expected_x = Vec::new();
         let mut expected_r = Vec::new();
         let mut previous_close = 100.0;
-        series.push(Input {
+        inputs.push(Input {
             open: 100.0,
             close: previous_close,
             ..Input::default()
@@ -1224,7 +1654,7 @@ mod tests {
                 } else {
                     0.7 + i as f64 * 0.1
                 };
-            series.push(Input {
+            inputs.push(Input {
                 open,
                 close,
                 ..Input::default()
@@ -1233,11 +1663,15 @@ mod tests {
             expected_r.push((close / previous_close).ln());
             previous_close = close;
         }
+        let mut series = Series::default();
+        for bar in &inputs {
+            series.push(bar.clone());
+        }
         let value = series.value(Factor::PxOcSigncorr15).unwrap();
         assert!((value - correlation(&expected_x, &expected_r).unwrap()).abs() < 1e-12);
         // Without the bar before the window, the first return is missing.
         let mut short = Series::default();
-        for bar in series.bars.iter().skip(1) {
+        for bar in inputs.iter().skip(1) {
             short.push(bar.clone());
         }
         assert_eq!(short.value(Factor::PxOcSigncorr15), None);
@@ -1640,5 +2074,226 @@ mod tests {
         let series = bars([close_bar(1.0), close_bar(2.0)]);
         assert!((atom(Atom::CloseReturn, &series, 1).unwrap() - 2f64.ln()).abs() < 1e-12);
         assert_eq!(atom(Atom::CloseReturn, &series, 0), None);
+    }
+
+    #[test]
+    fn index_minute_atoms_follow_the_document() {
+        let mut bar = book([10.0, 20.0, 0.0, 30.0, 40.0], [5.0, 0.0, 15.0, 25.0, 5.0]);
+        let one = bars([bar.clone()]);
+        // Mid 100.5; bid mean price (100*10 + 99*20 + 97*30 + 96*40) / 100.
+        let mid = 100.5;
+        let bid = (1000.0 + 1980.0 + 2910.0 + 3840.0) / 100.0;
+        let ask = (101.0 * 5.0 + 103.0 * 15.0 + 104.0 * 25.0 + 105.0 * 5.0) / 50.0;
+        let cost = (1.0 - bid / mid) - (ask / mid - 1.0);
+        assert!((atom(Atom::BookCost, &one, 0).unwrap() - cost).abs() < 1e-12);
+        assert!((atom(Atom::BookLog, &one, 0).unwrap() - 150f64.ln()).abs() < 1e-12);
+        let micro = (101.0 * 10.0 + 100.0 * 5.0) / 15.0 / mid - 1.0;
+        assert!((atom(Atom::Micro, &one, 0).unwrap() - micro).abs() < 1e-12);
+        // The microprice reads only the best levels; the full book need not qualify.
+        let mut deep = bar.clone();
+        deep.bids[3].price = f64::NAN;
+        let deep = bars([deep]);
+        assert_eq!(atom(Atom::BookCost, &deep, 0), None);
+        assert!((atom(Atom::Micro, &deep, 0).unwrap() - micro).abs() < 1e-12);
+        let mut empty = bar.clone();
+        empty.bids[0].qty = 0.0;
+        empty.asks[0].qty = 0.0;
+        assert_eq!(atom(Atom::Micro, &bars([empty]), 0), None);
+        // A side without quantity has no mean price.
+        let mut one_sided = bar.clone();
+        for level in &mut one_sided.asks {
+            level.qty = 0.0;
+        }
+        assert_eq!(atom(Atom::BookCost, &bars([one_sided]), 0), None);
+        // Prices, shadows and flows.
+        bar.open = 10.0;
+        bar.high = 12.0;
+        bar.low = 8.0;
+        bar.close = 11.0;
+        bar.vwap = 10.5;
+        bar.twap = 10.0;
+        bar.buy_vwap = 10.6;
+        bar.sell_vwap = 10.4;
+        bar.small_buy = 3.0;
+        bar.small_sell = 1.0;
+        bar.large_buy = 1.0;
+        bar.large_sell = 3.0;
+        bar.buy_volume = 6.0;
+        bar.sell_volume = 2.0;
+        bar.buy_amount = 5.0;
+        bar.sell_amount = 5.0;
+        let one = bars([bar.clone()]);
+        let value = |kind| atom(kind, &one, 0).unwrap();
+        assert!((value(Atom::ShadowDifference) - (0.25 - 0.5)).abs() < 1e-12);
+        assert!((value(Atom::LowerShadow) - 0.5).abs() < 1e-12);
+        assert!((value(Atom::VwapDeviation) - (11.0 / 10.5 - 1.0)).abs() < 1e-12);
+        // Signed, unlike the absolute VWAP/TWAP gap.
+        let mut below = bar.clone();
+        below.vwap = 9.5;
+        assert!((atom(Atom::VwapTwap, &bars([below]), 0).unwrap() + 0.05).abs() < 1e-12);
+        assert!((value(Atom::BuySellVwap) - (10.6 / 10.4 - 1.0)).abs() < 1e-12);
+        assert_eq!(value(Atom::SmallImbalance), 0.5);
+        assert!((value(Atom::VolumeAmountImbalance) - 0.5).abs() < 1e-12);
+        assert!((value(Atom::MicroVwap) - (micro - (11.0 / 10.5 - 1.0))).abs() < 1e-12);
+        let large = -0.5 - 50.0 / 150.0;
+        let expected = (large / 0.5) / -0.25;
+        assert!((value(Atom::SrC186bc4347) - expected).abs() < 1e-12);
+        // A flat bar has no shadows; a zero small imbalance voids the search formula.
+        let mut flat = bar.clone();
+        flat.high = 10.0;
+        flat.low = 10.0;
+        assert_eq!(atom(Atom::ShadowDifference, &bars([flat]), 0), None);
+        let mut balanced = bar;
+        balanced.small_sell = 3.0;
+        assert_eq!(atom(Atom::SrC186bc4347, &bars([balanced]), 0), None);
+    }
+
+    #[test]
+    fn burst_semivar_and_minute_updown() {
+        // px_gap_burst240 / px_twapret_semivar240 on a gap series.
+        let gaps: Vec<f64> = (0..240)
+            .map(|i| [0.002, -0.001, 0.0, 0.003, -0.004][i % 5])
+            .collect();
+        let mut series = vec![Input {
+            close: 100.0,
+            ..Input::default()
+        }];
+        for gap in &gaps {
+            let previous = series.last().unwrap().close;
+            series.push(Input {
+                open: previous * (1.0 + gap),
+                close: 100.0,
+                ..Input::default()
+            });
+        }
+        let series = bars(series);
+        let observed: Vec<f64> = (1..=240)
+            .map(|i| atom(Atom::GapReturn, &series, i).unwrap())
+            .collect();
+        let rising: f64 = observed.iter().filter(|v| **v > 0.0).sum();
+        let falling: f64 = observed.iter().filter(|v| **v < 0.0).map(|v| -v).sum();
+        let burst = evaluate(Factor::PxGapBurst240, &series).unwrap();
+        assert!((burst - (rising - falling) / (rising + falling)).abs() < 1e-12);
+        let positive: f64 = observed.iter().filter(|v| **v > 0.0).map(|v| v * v).sum();
+        let negative: f64 = observed.iter().filter(|v| **v < 0.0).map(|v| v * v).sum();
+        assert!((semivar_of(&gaps).unwrap() - positive / negative).abs() < 1e-9);
+        assert_eq!(semivar_of(&[0.001; 240]), None);
+        // updown on 240 bars needs 24 rising and 24 falling closes.
+        let updown = |rising: usize| {
+            let mut closes = vec![100.0];
+            for i in 0..240 {
+                let last: f64 = *closes.last().unwrap();
+                closes.push(if i < rising {
+                    last + 1.0
+                } else if i < 2 * rising {
+                    last - 1.0
+                } else {
+                    last
+                });
+            }
+            let series = bars(closes.iter().map(|&close| Input {
+                open: close - 0.5,
+                high: close + 1.0,
+                low: close - 1.0,
+                close,
+                ..Input::default()
+            }));
+            evaluate(Factor::PxShadowUpdown240, &series)
+        };
+        assert!(updown(24).is_some());
+        assert_eq!(updown(23), None);
+    }
+
+    fn semivar_of(values: &[f64]) -> Option<f64> {
+        let mut series = vec![Input {
+            twap: 100.0,
+            ..Input::default()
+        }];
+        for value in values {
+            let previous = series.last().unwrap().twap;
+            series.push(Input {
+                twap: previous * value.exp(),
+                ..Input::default()
+            });
+        }
+        evaluate(Factor::PxTwapretSemivar240, &bars(series))
+    }
+
+    #[test]
+    fn smoothing_needs_half_the_window_and_ranks_take_their_windows() {
+        let mut smoother = Smoother::new(5);
+        assert_eq!(smoother.observe(Some(1.0)), None);
+        assert_eq!(smoother.observe(None), None);
+        assert_eq!(smoother.observe(Some(3.0)), Some(2.0));
+        for _ in 0..3 {
+            smoother.observe(None);
+        }
+        // One valid value left in the last five, below the two required.
+        assert_eq!(smoother.observe(Some(f64::NAN)), None);
+        let mut raw = Smoother::new(1);
+        assert_eq!(raw.observe(Some(4.0)), Some(4.0));
+        assert_eq!(raw.observe(Some(f64::INFINITY)), None);
+        let mut ranks = Ranks::new(Windows::MINUTE);
+        for i in 0..1439 {
+            assert_eq!(ranks.observe(Some(i as f64)), None);
+        }
+        assert_eq!(ranks.observe(Some(0.0)), Some(2.0 / 1440.0));
+        assert_eq!(ranks.observe(None), None);
+        // Minute ranks compare exactly; hourly ranks keep the tolerance.
+        assert_eq!(ranks.observe(Some(1e-12)), Some(3.0 / 1441.0));
+        let mut hourly = Ranks::default();
+        for _ in 0..23 {
+            hourly.observe(Some(1e-12));
+        }
+        assert_eq!(hourly.observe(Some(0.0)), Some(1.0));
+    }
+
+    #[test]
+    fn cached_series_equals_the_direct_atoms() {
+        let inputs: Vec<Input> = (0..300)
+            .map(|i| {
+                let x = i as f64;
+                let mut bar = book(
+                    [10.0 + (x * 0.7).sin() * 5.0, 20.0, 5.0, 30.0, 40.0],
+                    [5.0, 8.0 + (x * 0.3).cos() * 4.0, 15.0, 25.0, 5.0],
+                );
+                bar.open = 100.0 + (x * 0.1).sin();
+                bar.close = 100.0 + (x * 0.13).cos();
+                bar.high = bar.open.max(bar.close) + 0.5;
+                bar.low = bar.open.min(bar.close) - 0.25;
+                bar.vwap = 100.0 + (x * 0.11).sin();
+                bar.twap = 100.0 + (x * 0.17).sin();
+                bar.mid = bar.close + 0.1;
+                bar.small_buy = 3.0 + (x * 0.2).sin();
+                bar.small_sell = 2.0;
+                bar.large_buy = 4.0;
+                bar.large_sell = 3.0 + (x * 0.4).cos();
+                bar.amount = 100.0;
+                bar.net_buy_small = (x * 0.05).sin();
+                bar
+            })
+            .collect();
+        let mut series = Series::default();
+        for bar in &inputs {
+            series.push(bar.clone());
+        }
+        let direct = bars(inputs);
+        for factor in [
+            Factor::PxShadowTrend720,
+            Factor::XSmlB20Acfslow240,
+            Factor::Bk5CostSkew240,
+            Factor::PxTwapretPersist240,
+            Factor::FlSnetAcfslow240,
+            Factor::SrC186bc4347,
+            Factor::PxMidCorr240,
+        ] {
+            assert_eq!(
+                series.value(factor),
+                evaluate(factor, &direct),
+                "{}",
+                factor.name()
+            );
+        }
+        assert!(series.value(Factor::XSmlB20Acfslow240).is_some());
     }
 }

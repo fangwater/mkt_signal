@@ -26,7 +26,7 @@ use std::{
     time::{Duration, SystemTime},
 };
 
-const SCALARS: [&str; 26] = [
+const SCALARS: [&str; 30] = [
     "open",
     "high",
     "low",
@@ -38,6 +38,8 @@ const SCALARS: [&str; 26] = [
     "sell_count",
     "buy_amount",
     "sell_amount",
+    "buy_volume",
+    "sell_volume",
     "large_order",
     "medium_order",
     "small_order",
@@ -51,6 +53,8 @@ const SCALARS: [&str; 26] = [
     "net_buy_small",
     "avg_amount",
     "vwap",
+    "buy_vwap",
+    "sell_vwap",
     "twap",
     "mid_price",
 ];
@@ -127,6 +131,8 @@ fn bar_of(v: &dyn Fn(&str) -> f64) -> Input {
         sell_count: v("sell_count"),
         buy_amount: v("buy_amount"),
         sell_amount: v("sell_amount"),
+        buy_volume: v("buy_volume"),
+        sell_volume: v("sell_volume"),
         large_order: v("large_order"),
         medium_order: v("medium_order"),
         small_order: v("small_order"),
@@ -140,6 +146,8 @@ fn bar_of(v: &dyn Fn(&str) -> f64) -> Input {
         net_buy_small: v("net_buy_small"),
         avg_amount: v("avg_amount"),
         vwap: v("vwap"),
+        buy_vwap: v("buy_vwap"),
+        sell_vwap: v("sell_vwap"),
         twap: v("twap"),
         mid: v("mid_price"),
         bids: side("bid"),
@@ -170,6 +178,11 @@ pub fn validate(symbol: &str, rules: &[Rule]) -> Result<()> {
         ensure!(
             matches!(rule.sign, -1 | 1),
             "day rule {} sign must be -1 or 1",
+            rule.key()
+        );
+        ensure!(
+            rule.smoothing.is_none(),
+            "day rule {} takes no smoothing",
             rule.key()
         );
         ensure!(
@@ -470,6 +483,7 @@ mod tests {
             id: None,
             sign,
             nq: nq.into(),
+            smoothing: None,
         }
     }
 

@@ -29,11 +29,30 @@ pub(super) fn parameters(interval: Interval, nq: bool) -> Parameters {
     params
 }
 
+/// The z-score and quantile windows of new-library rules at a frequency.
+pub(super) fn new_library_windows(interval: Interval) -> Result<newlib::Windows> {
+    match interval {
+        Interval::Hour => Ok(newlib::Windows::HOUR),
+        Interval::Minute => Ok(newlib::Windows::MINUTE),
+        _ => anyhow::bail!("new-library factors run on 1min or 1h bars"),
+    }
+}
+
+/// z-score parameters of new-library rules (their quantile is their own).
+fn new_library_parameters(interval: Interval) -> Result<Parameters> {
+    let windows = new_library_windows(interval)?;
+    let mut params = parameters(interval, false);
+    params.normalize_window = windows.z_window;
+    params.normalize_min_periods = windows.z_min;
+    Ok(params)
+}
+
 impl Bar {
     /// An HFQ bar assembled from stored bar columns (parity checks).
     #[cfg(test)]
     pub(super) fn from_columns(
         start_ms: i64,
+        minutes: usize,
         trading_day: u32,
         trade: [f64; FUTURES_TRADE_FIELD_COUNT],
         book: Book5,
@@ -42,9 +61,9 @@ impl Bar {
     ) -> Self {
         Self {
             start_ms,
-            end_ms: start_ms + 3_600_000,
+            end_ms: start_ms + minutes as i64 * 60_000,
             trading_day,
-            minutes: 60,
+            minutes,
             trade,
             book,
             mid,
@@ -83,6 +102,8 @@ fn new_library_input(bar: &Bar) -> newlib::Input {
         sell_count: v[9],
         buy_amount: v[10],
         sell_amount: v[11],
+        buy_volume: v[12],
+        sell_volume: v[13],
         large_order: v[14],
         medium_order: v[15],
         small_order: v[16],
@@ -93,6 +114,8 @@ fn new_library_input(bar: &Bar) -> newlib::Input {
         small_buy: v[21],
         small_sell: v[22],
         vwap: v[23],
+        buy_vwap: v[24],
+        sell_vwap: v[25],
         net_buy_large: v[29],
         net_buy_small: v[31],
         twap: bar.twap,
@@ -443,6 +466,8 @@ pub struct Engine {
     transforms: Vec<Transform>,
     /// New-library rules rank their own z-scores (with a tie tolerance).
     ranks: Vec<newlib::Ranks>,
+    /// New-library rules smooth their raw factor first (1 passes it through).
+    smoothers: Vec<newlib::Smoother>,
     nq: Nq,
     /// New-library bar history and NQ on the HFQ close. Hourly gates use the
     /// previous bar's close: `close_nq_previous` is that bar's state.
@@ -535,9 +560,24 @@ impl Engine {
             transforms: cfg
                 .rules
                 .iter()
-                .map(|_| Transform::new(&parameters(interval, false), interval))
+                .map(|rule| {
+                    let params = if rule.new_factor().is_some() {
+                        new_library_parameters(interval)?
+                    } else {
+                        parameters(interval, false)
+                    };
+                    Ok(Transform::new(&params, interval))
+                })
+                .collect::<Result<_>>()?,
+            ranks: match new_library_windows(interval) {
+                Ok(windows) => vec![newlib::Ranks::new(windows); cfg.rules.len()],
+                Err(_) => vec![newlib::Ranks::default(); cfg.rules.len()],
+            },
+            smoothers: cfg
+                .rules
+                .iter()
+                .map(|rule| newlib::Smoother::new(rule.smoothing()))
                 .collect(),
-            ranks: vec![newlib::Ranks::default(); cfg.rules.len()],
             nq: Nq::new(&parameters(interval, true)),
             series: newlib::Series::default(),
             close_nq: newlib::CloseNq::default(),
@@ -631,20 +671,23 @@ impl Engine {
         self.hours += 1;
         let mut points = Vec::new();
         let mut all_ready = true;
-        for (((rule, transform), &source), ranks) in self
+        for ((((rule, transform), &source), ranks), smoother) in self
             .cfg
             .rules
             .iter()
             .zip(&mut self.transforms)
             .zip(&self.sources)
             .zip(&mut self.ranks)
+            .zip(&mut self.smoothers)
         {
             if let Source::New(factor) = source {
-                // Direction first: a short factor's raw value is negated
-                // before its z-score and quantile.
+                // Smoothing, then direction: a short factor's value is
+                // negated before its z-score and quantile (the clipped
+                // z-score is odd, so this equals negating the z-score).
                 let raw = self.series.value(factor);
+                let smoothed = smoother.observe(raw);
                 let mut f =
-                    transform.observe_with_forward_fill(raw.map(|v| v * f64::from(rule.sign)));
+                    transform.observe_with_forward_fill(smoothed.map(|v| v * f64::from(rule.sign)));
                 f.raw = raw;
                 f.quantile = ranks.observe(f.value);
                 f.ready = f.value.is_some() && f.quantile.is_some();

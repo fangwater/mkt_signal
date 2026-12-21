@@ -1591,6 +1591,7 @@ fn configured_minute_frequency_preheats_and_persists_its_own_targets() {
         sign: rule.sign,
         nq: rule.nq.clone(),
         id: rule.id.clone(),
+        smoothing: None,
     }];
     spec.enabled = false;
     let audit = cfg.data_directory.join("audit");
@@ -3363,6 +3364,7 @@ fn new_library_parity(hourly: ParityRules, daily: ParityRules) {
         id: None,
         sign,
         nq: nq.into(),
+        smoothing: None,
     };
     let base = config();
     for &(venue, symbol, rules) in hourly {
@@ -3420,7 +3422,7 @@ fn new_library_parity(hourly: ParityRules, daily: ParityRules) {
                     bids: bar.bids.iter().map(level).collect(),
                     asks: bar.asks.iter().map(level).collect(),
                 };
-                let hour = Bar::from_columns(ts * 1000, day, trade, book, bar.mid, bar.twap);
+                let hour = Bar::from_columns(ts * 1000, 60, day, trade, book, bar.mid, bar.twap);
                 engine.observe(&hour, "X", 1., true).unwrap();
                 for state in &engine.latest {
                     let f = |v: Option<f64>| v.map_or(String::new(), |v| format!("{v:.17e}"));
@@ -3665,6 +3667,7 @@ fn new_library_rules_need_the_hourly_v2_frequency() {
         id: None,
         sign: 1,
         nq: "关".into(),
+        smoothing: None,
     }];
     assert!(cfg.rules[0].new_factor().is_none());
     assert_eq!(cfg.factor_names(), ["cn_features_factor_trades_018"]);
@@ -3684,6 +3687,7 @@ fn new_library_hourly_rule_warms_up_and_holds_one_lot_positions() {
             id: None,
             sign: -1,
             nq: "0.50/0.50".into(),
+            smoothing: None,
         })
         .collect();
     let mut engine = Engine::new(&cfg, Ledger::default()).unwrap();
@@ -3794,6 +3798,7 @@ fn a_day_only_product_binds_its_summary_member() {
             id: None,
             sign: -1,
             nq: "关".into(),
+            smoothing: None,
         }],
     });
     assert!(!oil.trading() && oil.trades_day());
@@ -3828,4 +3833,174 @@ fn product_lots_respect_the_exchange_minimum_opening_order() {
     assert!(product.validate().is_err());
     product.lots_per_rule = 5;
     product.validate().unwrap();
+}
+
+/// The index 1-minute list (2026-12-21) builds through the factor API: 26
+/// new-library 1min rules with their smoothing, and warms up on its own.
+#[test]
+fn index_minute_rule_file_builds_through_the_api() {
+    use crate::cta_factor_calc::config::Interval;
+    let request: super::api::FactorsRequest = serde_json::from_str(include_str!(
+        "../../config/cta_cn_futures_rules/IF_IH_IC_IM_1min.json"
+    ))
+    .unwrap();
+    assert!(request.dry_run);
+    let base = config();
+    for symbol in ["IF", "IH", "IC", "IM"] {
+        let mut product = base.new_product(symbol).unwrap();
+        product.history_days = 240;
+        let candidate = super::api::build(&product, &request.frequencies, true).unwrap();
+        assert!(!candidate.enabled && candidate.rules.is_empty() && candidate.day.is_none());
+        let minute = candidate.for_interval(Interval::Minute);
+        assert!(minute.enabled);
+        assert_eq!(minute.rules.len(), 26);
+        assert!(minute.rules.iter().all(|r| r.new_factor().is_some()));
+        assert_eq!(
+            minute
+                .rules
+                .iter()
+                .map(|r| r.smoothing())
+                .collect::<Vec<_>>(),
+            [
+                5, 1, 5, 60, 60, 5, 1, 60, 15, 30, 5, 15, 15, 1, 30, 30, 1, 15, 5, 60, 1, 5, 5, 15,
+                1, 5
+            ]
+        );
+        Engine::new(&minute, Ledger::default()).unwrap();
+    }
+    // Smoothing is a new-library setting only.
+    let mut product = base.new_product("IF").unwrap();
+    product.history_days = 240;
+    let mut frequencies = request.frequencies.clone();
+    let spec = frequencies.get_mut("1min").unwrap().as_mut().unwrap();
+    spec.rules[0].factor = "factor_trades_018".into();
+    assert!(super::api::build(&product, &frequencies, true).is_err());
+}
+
+/// Dumps every 1-minute bar's raw / z / quantile / position of the index
+/// list and the v3 product direction, from the research 1-minute HFQ files,
+/// for the Python reference (/tmp/idx26/ref.py):
+/// `PARITY_OUT=/tmp/idx26/rust PARITY_FROM=20250901 PARITY_TO=20260331 \
+///  cargo test --release --lib index_minute_parity_dump -- --ignored`.
+#[test]
+#[ignore = "reads the research HFQ bar files"]
+fn index_minute_parity_dump() {
+    use super::{day_rules, engine::Bar, newlib};
+    use crate::cta_factor_calc::config::Interval;
+    use std::io::Write;
+    let env = |name: &str| std::env::var(name).unwrap_or_else(|_| panic!("{name}"));
+    let out = std::path::PathBuf::from(env("PARITY_OUT"));
+    let (from, to): (u32, u32) = (
+        env("PARITY_FROM").parse().unwrap(),
+        env("PARITY_TO").parse().unwrap(),
+    );
+    std::fs::create_dir_all(&out).unwrap();
+    let request: super::api::FactorsRequest = serde_json::from_str(include_str!(
+        "../../config/cta_cn_futures_rules/IF_IH_IC_IM_1min.json"
+    ))
+    .unwrap();
+    let combination = crate::cta_perp::config::CombinationConfig {
+        open_long: 0.3,
+        open_short: -0.3,
+        close_long: 0.1,
+        close_short: -0.1,
+    };
+    let root = std::path::Path::new(
+        "/mnt/hdd-raid5-72t/liang_torch/cn_futures_data/baseline_data_1min_hfq/ccfx",
+    );
+    let symbols: Vec<String> = std::env::var("PARITY_SYMBOLS")
+        .unwrap_or_else(|_| "IF,IH,IC,IM".into())
+        .split(',')
+        .map(str::to_owned)
+        .collect();
+    for symbol in &symbols {
+        let mut product = config().new_product(symbol).unwrap();
+        product.history_days = 240;
+        let mut cfg = super::api::build(&product, &request.frequencies, true)
+            .unwrap()
+            .for_interval(Interval::Minute);
+        cfg.set_active(true);
+        let mut engine = Engine::new(&cfg, Ledger::default()).unwrap();
+        let mut csv = std::fs::File::create(out.join(format!("{symbol}.csv"))).unwrap();
+        writeln!(csv, "ts,factor,raw,z,q,position").unwrap();
+        let mut days: Vec<(u32, std::path::PathBuf)> = std::fs::read_dir(root.join(symbol))
+            .unwrap()
+            .filter_map(|e| {
+                let path = e.ok()?.path();
+                let day: u32 = path.file_stem()?.to_str()?.parse().ok()?;
+                (from..=to).contains(&day).then_some((day, path))
+            })
+            .collect();
+        days.sort();
+        let mut direction = 0i8;
+        let started = std::time::Instant::now();
+        for (day, path) in days {
+            let mut rows = day_rules::read_rows(&path).unwrap();
+            rows.sort_by_key(|(ts, _)| *ts);
+            for (ts, bar) in rows {
+                let level = |l: &newlib::Level| BookLevel {
+                    price: l.price.is_finite().then_some(l.price),
+                    volume_lots: l.qty.is_finite().then_some(l.qty),
+                };
+                let mut trade = [0.; crate::factor_pub::cn_features::FUTURES_TRADE_FIELD_COUNT];
+                for (i, v) in [
+                    (0, bar.open),
+                    (1, bar.high),
+                    (2, bar.low),
+                    (3, bar.close),
+                    (4, bar.volume),
+                    (5, bar.amount),
+                    (6, bar.avg_amount),
+                    (7, bar.count),
+                    (8, bar.buy_count),
+                    (9, bar.sell_count),
+                    (10, bar.buy_amount),
+                    (11, bar.sell_amount),
+                    (12, bar.buy_volume),
+                    (13, bar.sell_volume),
+                    (14, bar.large_order),
+                    (15, bar.medium_order),
+                    (16, bar.small_order),
+                    (17, bar.large_buy),
+                    (18, bar.large_sell),
+                    (19, bar.medium_buy),
+                    (20, bar.medium_sell),
+                    (21, bar.small_buy),
+                    (22, bar.small_sell),
+                    (23, bar.vwap),
+                    (24, bar.buy_vwap),
+                    (25, bar.sell_vwap),
+                    (29, bar.net_buy_large),
+                    (31, bar.net_buy_small),
+                ] {
+                    trade[i] = v;
+                }
+                let book = Book5 {
+                    bids: bar.bids.iter().map(level).collect(),
+                    asks: bar.asks.iter().map(level).collect(),
+                };
+                let minute = Bar::from_columns(ts * 1000, 1, day, trade, book, bar.mid, bar.twap);
+                engine.observe(&minute, "X", 1., true).unwrap();
+                let f = |v: Option<f64>| v.map_or(String::new(), |v| format!("{v:.17e}"));
+                for state in &engine.latest {
+                    writeln!(
+                        csv,
+                        "{ts},{},{},{},{},{}",
+                        state.factor,
+                        f(state.raw),
+                        f(state.value),
+                        f(state.quantile),
+                        state.flag
+                    )
+                    .unwrap();
+                }
+                let positions = engine.factor_positions();
+                let mean =
+                    positions.iter().map(|&p| f64::from(p)).sum::<f64>() / positions.len() as f64;
+                direction = combination.next_direction(direction, mean);
+                writeln!(csv, "{ts},__product__,{mean:.17e},,,{direction}").unwrap();
+            }
+        }
+        eprintln!("{symbol}: {:?}", started.elapsed());
+    }
 }
