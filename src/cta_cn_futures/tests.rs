@@ -3897,6 +3897,7 @@ fn index_minute_rule_file_builds_through_the_api() {
 /// for the Python reference (/tmp/idx26/ref.py):
 /// `PARITY_OUT=/tmp/idx26/rust PARITY_FROM=20250901 PARITY_TO=20260331 \
 ///  cargo test --release --lib index_minute_parity_dump -- --ignored`.
+/// `PARITY_SUMMARY=1` writes `<SYM>_changes.csv` and `<SYM>_final.json` only.
 #[test]
 #[ignore = "reads the research HFQ bar files"]
 fn index_minute_parity_dump() {
@@ -3928,7 +3929,10 @@ fn index_minute_parity_dump() {
         .split(',')
         .map(str::to_owned)
         .collect();
-    for symbol in &symbols {
+    // PARITY_SUMMARY=1 writes only the product direction changes and the
+    // final factor positions (the paper backfill input), not every bar.
+    let summary_only = std::env::var("PARITY_SUMMARY").is_ok_and(|v| v == "1");
+    let run = |symbol: &String| {
         let mut product = config().new_product(symbol).unwrap();
         product.history_days = 240;
         let mut cfg = super::api::build(&product, &request.frequencies, true)
@@ -3936,8 +3940,17 @@ fn index_minute_parity_dump() {
             .for_interval(Interval::Minute);
         cfg.set_active(true);
         let mut engine = Engine::new(&cfg, Ledger::default()).unwrap();
-        let mut csv = std::fs::File::create(out.join(format!("{symbol}.csv"))).unwrap();
-        writeln!(csv, "ts,factor,raw,z,q,position").unwrap();
+        let name = if summary_only {
+            format!("{symbol}_changes.csv")
+        } else {
+            format!("{symbol}.csv")
+        };
+        let mut csv = std::io::BufWriter::new(std::fs::File::create(out.join(name)).unwrap());
+        if summary_only {
+            writeln!(csv, "ts,mean,direction").unwrap();
+        } else {
+            writeln!(csv, "ts,factor,raw,z,q,position").unwrap();
+        }
         let mut days: Vec<(u32, std::path::PathBuf)> = std::fs::read_dir(root.join(symbol))
             .unwrap()
             .filter_map(|e| {
@@ -3948,6 +3961,7 @@ fn index_minute_parity_dump() {
             .collect();
         days.sort();
         let mut direction = 0i8;
+        let mut last_ts = 0i64;
         let started = std::time::Instant::now();
         for (day, path) in days {
             let mut rows = day_rules::read_rows(&path).unwrap();
@@ -3997,7 +4011,7 @@ fn index_minute_parity_dump() {
                 let minute = Bar::from_columns(ts * 1000, 1, day, trade, book, bar.mid, bar.twap);
                 engine.observe(&minute, "X", 1., true).unwrap();
                 let f = |v: Option<f64>| v.map_or(String::new(), |v| format!("{v:.17e}"));
-                for state in &engine.latest {
+                for state in engine.latest.iter().filter(|_| !summary_only) {
                     writeln!(
                         csv,
                         "{ts},{},{},{},{},{}",
@@ -4012,10 +4026,35 @@ fn index_minute_parity_dump() {
                 let positions = engine.factor_positions();
                 let mean =
                     positions.iter().map(|&p| f64::from(p)).sum::<f64>() / positions.len() as f64;
-                direction = combination.next_direction(direction, mean);
-                writeln!(csv, "{ts},__product__,{mean:.17e},,,{direction}").unwrap();
+                let next = combination.next_direction(direction, mean);
+                if !summary_only {
+                    writeln!(csv, "{ts},__product__,{mean:.17e},,,{next}").unwrap();
+                } else if next != direction {
+                    writeln!(csv, "{ts},{mean:.17e},{next}").unwrap();
+                }
+                direction = next;
+                last_ts = ts;
             }
         }
+        if summary_only {
+            let flags: BTreeMap<_, _> = engine
+                .latest
+                .iter()
+                .map(|state| (state.factor.clone(), state.flag))
+                .collect();
+            let last = serde_json::json!({"ts": last_ts, "direction": direction, "flags": flags});
+            std::fs::write(
+                out.join(format!("{symbol}_final.json")),
+                serde_json::to_vec_pretty(&last).unwrap(),
+            )
+            .unwrap();
+        }
         eprintln!("{symbol}: {:?}", started.elapsed());
-    }
+    };
+    // Each product replays on its own thread.
+    std::thread::scope(|scope| {
+        for symbol in &symbols {
+            scope.spawn(move || run(symbol));
+        }
+    });
 }
