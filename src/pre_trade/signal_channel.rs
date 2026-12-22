@@ -951,8 +951,9 @@ fn handle_arb_open_signal_view(signal: TradeSignalView<'_>, receive_us: i64) {
                 return;
             }
 
-            if UnimmrOpenLock::is_locked()
-                && !arb_open_is_account_throttle_reducing(
+            // Several gates below ask this; positions cannot change in between.
+            let reduces_both_legs = std::cell::LazyCell::new(|| {
+                arb_open_is_account_throttle_reducing(
                     &symbol,
                     opening_venue,
                     &hedging_symbol,
@@ -960,7 +961,8 @@ fn handle_arb_open_signal_view(signal: TradeSignalView<'_>, receive_us: i64) {
                     side,
                     open_ctx.amount_value(),
                 )
-            {
+            });
+            if UnimmrOpenLock::is_locked() && !*reduces_both_legs {
                 info!(
                     "ArbOpen blocked by UniMMR reduce-only lock: symbol={} side={} open_venue={:?} hedge_venue={:?} qty={:.8}",
                     symbol,
@@ -989,14 +991,7 @@ fn handle_arb_open_signal_view(signal: TradeSignalView<'_>, receive_us: i64) {
             }
 
             if BinanceStdCmMarginGuard::is_enabled() {
-                let margin_guard_reducing = arb_open_is_account_throttle_reducing(
-                    &symbol,
-                    opening_venue,
-                    &hedging_symbol,
-                    hedging_venue,
-                    side,
-                    open_ctx.amount_value(),
-                );
+                let margin_guard_reducing = *reduces_both_legs;
                 if BinanceStdCmMarginGuard::should_block_arb_open(
                     &symbol,
                     side,
@@ -1006,14 +1001,7 @@ fn handle_arb_open_signal_view(signal: TradeSignalView<'_>, receive_us: i64) {
                 }
             }
 
-            let leverage_guard_reducing = arb_open_is_account_throttle_reducing(
-                &symbol,
-                opening_venue,
-                &hedging_symbol,
-                hedging_venue,
-                side,
-                open_ctx.amount_value(),
-            );
+            let leverage_guard_reducing = *reduces_both_legs;
             if account_throttle_hit.is_none() && account_open_block_hit.is_none() {
                 if let Some(hit) = symbol_throttle_hit
                     .as_ref()
@@ -1113,15 +1101,7 @@ fn handle_arb_open_signal_view(signal: TradeSignalView<'_>, receive_us: i64) {
                     if hit.reason == AccountOpenBlockReason::BitgetUnifiedInsufficientMargin {
                         bitget_margin_lock_spot_deleverage
                     } else {
-                        hit.allows_reducing_open()
-                            && arb_open_is_account_throttle_reducing(
-                                &symbol,
-                                opening_venue,
-                                &hedging_symbol,
-                                hedging_venue,
-                                side,
-                                open_ctx.amount_value(),
-                            )
+                        hit.allows_reducing_open() && *reduces_both_legs
                     };
                 if !reducing {
                     debug!(
@@ -1151,14 +1131,7 @@ fn handle_arb_open_signal_view(signal: TradeSignalView<'_>, receive_us: i64) {
             }
 
             if let Some(hit) = account_throttle_hit.as_ref() {
-                let reducing = arb_open_is_account_throttle_reducing(
-                    &symbol,
-                    opening_venue,
-                    &hedging_symbol,
-                    hedging_venue,
-                    side,
-                    open_ctx.amount_value(),
-                );
+                let reducing = *reduces_both_legs;
                 if !reducing {
                     debug!(
                         "ArbOpen: account-wide reduce-only throttle, symbol={} side={} open_venue={:?} hedge_venue={:?} qty={:.8} remain_us={} last_code={} until_us={}, skip strategy construction",
