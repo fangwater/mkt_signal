@@ -1,0 +1,47 @@
+# Eastmoney EMT L2 multicast. Keep the real file, credentials and multicast table
+# outside the repository. All addresses and CPU IDs below are placeholders.
+sdk_library = "/opt/emt/lib/linux/libemt_quote_api_lv2.so"
+log_file = "/tmp/emt_l2/emq.log"
+gateway = "127.0.0.1:1"
+user_env = "EMT_L2_USER"
+password_env = "EMT_L2_PASSWORD"
+business_cpu = 6
+tick_capacity = 1048576
+snap_capacity = 65536
+
+# mode = "efvi" needs a Solarflare NIC; use "normal" on Intel NICs.
+[[channels]]
+quote_type = "szse_tick"
+mode = "normal"
+interface = "eth0"
+multicast = "239.0.0.1:30001"
+rx_cpu = 2
+handle_cpu = 3
+rx_buffer = 8
+queue = 64
+
+[[channels]]
+quote_type = "sse_tick"
+mode = "normal"
+interface = "eth0"
+multicast = "239.0.0.2:30002"
+rx_cpu = 4
+handle_cpu = 5
+rx_buffer = 8
+queue = 64
+
+[[channels]]
+quote_type = "szse_snap"
+mode = "normal"
+interface = "eth0"
+multicast = "239.0.0.3:30003"
+rx_buffer = 8
+queue = 8
+
+[[channels]]
+quote_type = "sse_snap"
+mode = "normal"
+interface = "eth0"
+multicast = "239.0.0.4:30004"
+rx_buffer = 8
+queue = 8

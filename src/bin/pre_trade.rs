@@ -102,6 +102,8 @@ enum ExecVenue {
     Nymex,
     #[value(name = "comex-futures")]
     Comex,
+    #[value(name = "cn-equity")]
+    CnEquity,
 }
 
 const FR_STARTUP_STABILITY_DELAY: Duration = Duration::from_secs(3);
@@ -133,6 +135,7 @@ impl From<ExecVenue> for TradingVenue {
             ExecVenue::Cbot => Self::CbotFutures,
             ExecVenue::Nymex => Self::NymexFutures,
             ExecVenue::Comex => Self::ComexFutures,
+            ExecVenue::CnEquity => Self::CnEquity,
         }
     }
 }
@@ -738,6 +741,24 @@ async fn run_cqg_inputs(venue: TradingVenue, reload_ms: u64) -> Result<()> {
         .await
 }
 
+/// A shares and ETFs at the EMT counter. The process needs no exchange account
+/// channels: `emt_account_monitor` and `emt_engine` serve it.
+async fn run_emt(venue: TradingVenue, reload_ms: u64) -> Result<()> {
+    let redis = RedisSettings {
+        prefix: Some(exec_redis_prefix(
+            infer_dir_prefix_from_cwd().as_deref(),
+            venue,
+        )),
+        ..RedisSettings::default()
+    };
+    let interval = Duration::from_millis(reload_ms.max(100));
+    tokio::task::LocalSet::new()
+        .run_until(mkt_signal::strategy::batch_exec_strategy::run_emt(
+            venue, redis, interval,
+        ))
+        .await
+}
+
 async fn run_pre_trade(startup_stable: Arc<AtomicBool>) -> Result<()> {
     // 解析命令行参数
     let args = Args::parse();
@@ -766,6 +787,7 @@ async fn run_pre_trade(startup_stable: Arc<AtomicBool>) -> Result<()> {
                     | TradingVenue::BinanceCoinFutures
                     | TradingVenue::BybitFutures
                     | TradingVenue::BitgetFutures
+                    | TradingVenue::CnEquity
             )
         {
             return Err(anyhow::anyhow!(
@@ -818,6 +840,9 @@ async fn run_pre_trade(startup_stable: Arc<AtomicBool>) -> Result<()> {
             "CQG Exec venue scope mismatch"
         );
         return run_cqg_inputs(open_venue, args.config_reload_ms).await;
+    }
+    if exec_pre_trade && open_venue == TradingVenue::CnEquity {
+        return run_emt(open_venue, args.config_reload_ms).await;
     }
     let mut pre_trade = PreTrade::new();
     if exec_pre_trade {

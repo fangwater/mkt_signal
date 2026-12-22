@@ -47,6 +47,8 @@ pub enum TradingVenue {
     CbotFutures = 81,
     NymexFutures = 82,
     ComexFutures = 83,
+    /// SSE and SZSE stocks and funds in one account; symbols are `SSE:600000`.
+    CnEquity = 90,
 }
 
 impl TradingVenue {
@@ -73,6 +75,7 @@ impl TradingVenue {
             | TradingVenue::CbotFutures
             | TradingVenue::NymexFutures
             | TradingVenue::ComexFutures => "cqg",
+            TradingVenue::CnEquity => "emt",
         }
     }
 
@@ -104,6 +107,7 @@ impl TradingVenue {
             TradingVenue::CbotFutures => "cbot-futures",
             TradingVenue::NymexFutures => "nymex-futures",
             TradingVenue::ComexFutures => "comex-futures",
+            TradingVenue::CnEquity => "cn-equity",
         }
     }
 
@@ -175,6 +179,7 @@ impl TradingVenue {
             81 => Some(TradingVenue::CbotFutures),
             82 => Some(TradingVenue::NymexFutures),
             83 => Some(TradingVenue::ComexFutures),
+            90 => Some(TradingVenue::CnEquity),
             _ => None,
         }
     }
@@ -207,6 +212,7 @@ impl TradingVenue {
             TradingVenue::CbotFutures => "CbotFutures",
             TradingVenue::NymexFutures => "NymexFutures",
             TradingVenue::ComexFutures => "ComexFutures",
+            TradingVenue::CnEquity => "CnEquity",
         }
     }
 
@@ -238,6 +244,7 @@ impl TradingVenue {
             TradingVenue::CbotFutures => "cbot_futures",
             TradingVenue::NymexFutures => "nymex_futures",
             TradingVenue::ComexFutures => "comex_futures",
+            TradingVenue::CnEquity => "cn_equity",
         }
     }
 
@@ -269,6 +276,7 @@ impl TradingVenue {
             | TradingVenue::CbotFutures
             | TradingVenue::NymexFutures
             | TradingVenue::ComexFutures => "futures",
+            TradingVenue::CnEquity => "equity",
         }
     }
 
@@ -439,7 +447,7 @@ pub fn bitget_coin_futures_symbol(symbol: &str) -> String {
 
 /// 根据 venue 修正符号格式。
 pub fn normalize_symbol_for_venue(symbol: &str, venue: TradingVenue) -> String {
-    if venue.is_cqg() {
+    if venue.is_cqg() || venue == TradingVenue::CnEquity {
         return symbol.to_owned();
     }
     let symbol_upper = normalize_symbol_for_internal(symbol);
@@ -511,7 +519,7 @@ pub fn min_qty_symbol_key(venue: TradingVenue, symbol: &str) -> String {
         }
         TradingVenue::BinanceCoinFutures => binance_coin_futures_symbol(symbol),
         TradingVenue::BitgetCoinFutures => bitget_coin_futures_symbol(symbol),
-        venue if venue.is_cqg() => symbol.to_owned(),
+        venue if venue.is_cqg() || venue == TradingVenue::CnEquity => symbol.to_owned(),
         _ => symbol.to_uppercase(),
     }
 }
@@ -597,7 +605,7 @@ fn split_internal_symbol_assets(symbol_upper: &str) -> (&str, &str) {
     (symbol_upper, "USDT")
 }
 
-/// Pattern for every domestic (China) futures venue, for crypto-only tables
+/// Pattern for every domestic (China) venue, futures and equities, for crypto-only tables
 /// that domestic execution never reaches: `domestic_venues!() => ...`.
 #[macro_export]
 macro_rules! domestic_venues {
@@ -608,6 +616,7 @@ macro_rules! domestic_venues {
             | $crate::TradingVenue::DceFutures
             | $crate::TradingVenue::CzceFutures
             | $crate::TradingVenue::GfexFutures
+            | $crate::TradingVenue::CnEquity
     };
 }
 

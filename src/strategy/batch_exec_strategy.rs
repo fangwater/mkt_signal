@@ -1,6 +1,9 @@
 pub(crate) mod cqg;
+mod emt;
+pub(crate) mod lot_exec;
 mod paced;
 pub use cqg::run as run_cqg_batch;
+pub use emt::run as run_emt;
 pub(crate) use paced::RELEASE_US as PACED_SLOT_US;
 
 use crate::pre_trade::log_throttle::log_order_rate_limit_summary;

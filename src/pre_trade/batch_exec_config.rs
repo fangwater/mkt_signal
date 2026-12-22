@@ -68,7 +68,7 @@ impl BatchExecRedisValue {
         );
         anyhow::ensure!(is_known(key.symbol()), "unknown CQG target contract");
         anyhow::ensure!(
-            contracts.unsigned_abs() <= super::exec_position_ledger::CQG_MAX_CONTRACTS as u64,
+            contracts.unsigned_abs() <= super::exec_position_ledger::MAX_LOTS as u64,
             "CQG target exceeds exact whole-contract range"
         );
         Ok((key.symbol().to_owned(), contracts))
@@ -121,16 +121,16 @@ impl BatchExecRedisValue {
         Ok((payload, targets))
     }
 
-    pub(crate) fn cqg_redis_contracts(value: serde_json::Value) -> Result<i64> {
-        use super::exec_position_ledger::CQG_MAX_CONTRACTS;
+    pub(crate) fn whole_units(value: serde_json::Value) -> Result<i64> {
+        use super::exec_position_ledger::MAX_LOTS;
         let qty = if let Some(row) = value.as_object() {
             let _: BatchExecTarget = serde_json::from_value(value.clone())?;
             row.get("qty").and_then(serde_json::Value::as_i64)
         } else {
             value.as_i64()
         }
-        .filter(|qty| qty.unsigned_abs() <= CQG_MAX_CONTRACTS as u64)
-        .context("CQG qty must be a signed JSON integer within the exact whole-contract range")?;
+        .filter(|qty| qty.unsigned_abs() <= MAX_LOTS as u64)
+        .context("qty must be a signed JSON integer within the exact whole-unit range")?;
         Ok(qty)
     }
 

@@ -34,15 +34,7 @@ thread_local! {
     static CQG_ACCOUNT: RefCell<Option<CqgAccount>> = const { RefCell::new(None) };
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CqgPosition {
-    Unknown,
-    Stale,
-    Verified {
-        net_contracts: i64,
-        observed_us: i64,
-    },
-}
+pub use crate::strategy::batch_exec_strategy::lot_exec::AccountPosition as CqgPosition;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum CqgFunds {

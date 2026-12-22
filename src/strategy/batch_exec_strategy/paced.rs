@@ -182,7 +182,7 @@ impl PacedState {
     }
 
     /// Unfilled allowance before subtracting outstanding orders, including pending cancels.
-    fn maker_budget(
+    pub(super) fn maker_budget(
         &mut self,
         now: i64,
         end: i64,

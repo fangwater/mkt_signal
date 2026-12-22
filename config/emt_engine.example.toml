@@ -1,0 +1,17 @@
+# Eastmoney EMT trading counter. Keep the real file and credentials outside the
+# repository. The address and paths below are placeholders.
+sdk_library = "/opt/emt/lib/linux/libemt_api.so"
+log_dir = "/tmp/emt_engine"
+gateway = "127.0.0.1:1"
+local_ip = "127.0.0.1"
+user_env = "EMT_USER"
+password_env = "EMT_PASSWORD"
+# Counter login slot, 1..=127. One session per account and slot.
+client = 1
+# The simulation counter supports TCP only.
+udp = false
+# Callbacks queued between the SDK and the engine, 1 KiB each.
+event_capacity = 65536
+# Core reserved for the engine, which then busy-polls. Omit it to save CPU at the
+# cost of up to about 50 us per order.
+cpu = 7

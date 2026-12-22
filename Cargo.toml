@@ -4,6 +4,7 @@ members = [
     "crates/async_log",
     "crates/hyperliquid_l4",
     "crates/account_common",
+    "crates/cn_equity",
     "crates/cn_futures",
     "crates/cn_futures_pbs",
     "crates/cn_futures_state",
@@ -380,6 +381,7 @@ cme_roll_metadata = { git = "ssh://git@github.com/fangwater/market_replay.git", 
 account_common = { path = "crates/account_common" }
 account_monitor_common = { path = "crates/account_monitor_common" }
 cqg = { path = "crates/cqg" }
+cn_equity = { path = "crates/cn_equity" }
 cn_futures_target = { path = "crates/cn_futures_target" }
 persist_common = { path = "crates/persist_common" }
 quote_plan = { path = "crates/quote_plan" }

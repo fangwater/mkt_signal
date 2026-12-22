@@ -8,9 +8,8 @@ use serde::Deserialize;
 use std::{collections::BTreeMap, path::Path};
 use trade_signal::common::Quote;
 
-use crate::pre_trade::{
-    exec_position_ledger::CQG_MAX_CONTRACTS, manager_market_rules::CqgMarketRule,
-};
+use super::{Reservations, CQG_MAX_CONTRACTS};
+use crate::pre_trade::manager_market_rules::CqgMarketRule;
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -131,23 +130,6 @@ impl Limits {
             "CQG retry_interval_ms must be in 100..=60000"
         );
         Ok(())
-    }
-}
-
-#[derive(Clone, Copy, Default, Debug)]
-pub(super) struct Reservations {
-    pub buys: i128,
-    pub sells: i128,
-    pub reconciling: bool,
-}
-
-impl Reservations {
-    pub(super) fn add(&mut self, side: Side, qty: u64) {
-        if side.is_buy() {
-            self.buys += i128::from(qty);
-        } else {
-            self.sells += i128::from(qty);
-        }
     }
 }
 

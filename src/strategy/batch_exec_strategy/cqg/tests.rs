@@ -5,6 +5,9 @@ use crate::pre_trade::{
     cqg_account::OrderInput,
     manager_market_rules::{CqgListingStatus, CqgPriceBand},
 };
+use crate::strategy::batch_exec_strategy::lot_exec::{
+    strategy_key, BASELINE_FILL_LIMIT, CLOSED_ORDER_LIMIT, QUERY_ATTEMPTS,
+};
 use cqg::{
     price::{PriceGrid, PriceScale},
     proto::metadata_2::TickSizeByPrice,
@@ -12,12 +15,14 @@ use cqg::{
 use mkt_parsers::msg::basic_account_msg::BasicAccountEventType as Event;
 use order_common::{
     cqg_updates::{encode_fact_payload, trade_fact_id, Identity},
-    TimeInForce, TradeRequestType,
+    ExecutionType, OrderQuantizedValue, OrderStatus, OrderType, TimeInForce, TradeRequestType,
 };
+use persist_common::{FillLiquidity, UNIFORM_ORDER_TYPE_INTERNAL_CROSS};
 use serde_json::json;
 use trade_engine::{cqg_ws::NewOrderParams, trade_request::PreparedTradeRequest};
 use trade_signal::common::Quote;
 
+type LocalOrder = lot_exec::LocalOrder<Cqg>;
 const CME: TradingVenue = TradingVenue::CmeFutures;
 const SYMBOL: &str = "EP-Z26";
 const NEXT: &str = "EP-H27";
@@ -758,7 +763,7 @@ fn cqg_batch_position_recovery_preserves_confirmed_fills_and_redis_contracts() {
         .ledger
         .apply(&[("alpha".to_owned(), -2), (CQG_UNALLOCATED.to_owned(), 1)])
         .unwrap();
-    let snapshot = crate::pre_trade::exec_position_ledger::ExecPositionLedger::from_cqg(
+    let snapshot = crate::pre_trade::exec_position_ledger::ExecPositionLedger::from_lots(
         [(SYMBOL, &state.ledger)].into_iter(),
         NOW,
     );

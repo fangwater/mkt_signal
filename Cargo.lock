@@ -768,6 +768,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "cn_equity"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "cc",
+ "chrono",
+ "crossbeam-channel",
+ "iceoryx2",
+ "libc",
+ "serde",
+ "serde_json",
+ "toml 0.8.23",
+]
+
+[[package]]
 name = "cn_futures"
 version = "0.1.0"
 dependencies = [
@@ -2943,6 +2958,7 @@ dependencies = [
  "chrono-tz 0.8.6",
  "clap",
  "cme_roll_metadata",
+ "cn_equity",
  "cn_futures_core 0.1.0 (git+ssh://git@github.com/fangwater/market_replay.git?rev=3b8b05d2781266482eccf55b3d13b62e80f058e1)",
  "cn_futures_pbs",
  "cn_futures_target",

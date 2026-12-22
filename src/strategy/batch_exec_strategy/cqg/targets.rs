@@ -7,10 +7,7 @@ use anyhow::{ensure, Context, Result};
 use cqg::contract::ContractKey;
 use log::warn;
 use order_common::TradingVenue;
-use runtime_common::{
-    redis_client::{RedisClient, RedisSettings},
-    time_util::get_timestamp_us,
-};
+use runtime_common::redis_client::{RedisClient, RedisSettings};
 
 use crate::pre_trade::{
     batch_exec_config::{
@@ -113,20 +110,7 @@ pub(super) async fn reload_manager(
 }
 
 async fn save_ledger(client: &mut RedisClient) {
-    let snapshot = with_exec(|exec| {
-        (exec.generation != exec.saved).then(|| {
-            (
-                exec.generation,
-                ExecPositionLedger::from_cqg(
-                    exec.contracts
-                        .iter()
-                        .map(|(symbol, state)| (symbol.as_str(), &state.ledger)),
-                    get_timestamp_us(),
-                ),
-            )
-        })
-    })
-    .flatten();
+    let snapshot = with_exec(|exec| exec.unsaved_ledger()).flatten();
     if let Some((generation, ledger)) = snapshot {
         match client.set_json(POSITION_LEDGER_KEY, &ledger).await {
             Ok(()) => {
@@ -251,7 +235,7 @@ pub(super) fn parse_targets(
             }
             ContractKey::new(venue, &symbol)?;
             ensure!(is_known(&symbol), "unknown CQG contract");
-            BatchExecRedisValue::cqg_redis_contracts(value)
+            BatchExecRedisValue::whole_units(value)
         })();
         match row {
             Ok(qty) => {

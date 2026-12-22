@@ -225,7 +225,7 @@ fn capture(
                     .backoff
                     .until
                     .max(state.submit_again_at)
-                    .max(state.no_fill.map_or(0, |(_, at)| at)),
+                    .max(state.no_fill.as_ref().map_or(0, |last| last.retry_at)),
                 state.cancel_backoff.until,
             )
         });

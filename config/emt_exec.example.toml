@@ -1,0 +1,28 @@
+# EMT execution in exec-pre-trade (--venue cn-equity). The process reads
+# config/emt_exec.toml in its working directory. Only what is listed here, and
+# the basket stocks of the ETFs, can be traded.
+
+# How far a taker order may go beyond the best opposite price.
+slippage_ticks = 1
+# Then the rest is canceled: the counter has no limit IOC for shares.
+taker_ttl_ms = 1000
+# Before the same order is repeated on an unchanged quote.
+retry_interval_ms = 1000
+# Snapshots, which confirm a quiet book, arrive every three seconds.
+max_quote_age_ms = 7000
+# Spin instead of sleeping; use it only with --core.
+busy_poll = false
+
+[account]
+stocks = ["SSE:600000", "SZSE:000001"]
+etfs = ["SSE:510050"]
+# Minimum creation units per creation or redemption.
+max_etf_units = 1
+
+# Amounts in 1e-4 yuan.
+[account.limits]
+max_order_value_e4 = 1_000_000_000
+max_open_orders = 100
+max_orders_per_second = 50
+# Cash held back for fees, 1e-4 of the order value.
+fee_e4 = 10

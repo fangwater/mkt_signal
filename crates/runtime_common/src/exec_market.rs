@@ -53,6 +53,7 @@ pub fn parse_venue(value: &str) -> Result<TradingVenue> {
         "cbot-futures" => Ok(TradingVenue::CbotFutures),
         "nymex-futures" => Ok(TradingVenue::NymexFutures),
         "comex-futures" => Ok(TradingVenue::ComexFutures),
+        "cn-equity" => Ok(TradingVenue::CnEquity),
         _ => bail!("unsupported Exec market: {value}"),
     }
 }
