@@ -2,6 +2,7 @@ use anyhow::{anyhow, Context, Result};
 use serde_json::Value;
 use std::fmt::Write as _;
 
+use crate::order_expiry;
 use crate::trade_request::{
     BitgetCancelOrderParamsRef, BitgetNewOrderParamsRef, TradeRequestMsg, TradeRequestType,
 };
@@ -16,6 +17,14 @@ pub fn build_login_payload(creds: &BitgetCredentials) -> Result<String> {
 pub(crate) const MODIFY_ORDER: &str = "modify-order";
 
 pub fn build_order_payload(msg: &TradeRequestMsg, transport_id: i64) -> Result<String> {
+    build_order_payload_with_window(msg, transport_id, order_expiry::bitget_window_ms())
+}
+
+fn build_order_payload_with_window(
+    msg: &TradeRequestMsg,
+    transport_id: i64,
+    expiry_window_ms: Option<u64>,
+) -> Result<String> {
     let req_type = msg.req_type;
     let topic = match req_type {
         TradeRequestType::BitgetModifyUMOrder => MODIFY_ORDER,
@@ -46,6 +55,7 @@ pub fn build_order_payload(msg: &TradeRequestMsg, transport_id: i64) -> Result<S
     out.push_str(",\"topic\":");
     push_json_string(&mut out, topic);
     out.push_str(",\"args\":[{");
+    let mut expiry = None;
 
     match req_type {
         TradeRequestType::BitgetNewMarginOrder
@@ -59,6 +69,16 @@ pub fn build_order_payload(msg: &TradeRequestMsg, transport_id: i64) -> Result<S
                 )
             })?;
             push_bitget_new_order_arg(&mut out, &params, msg.client_order_id, req_type)?;
+            expiry = order_expiry::for_order(
+                expiry_window_ms,
+                msg.create_time,
+                params.order_type,
+                params.reduce_only,
+            );
+            if let Some(expiry) = expiry {
+                write!(out, ",\"receiveWindow\":\"{}\"", expiry.window_ms)
+                    .expect("write bitget receive window");
+            }
         }
         TradeRequestType::BitgetCancelMarginOrder
         | TradeRequestType::BitgetCancelUMOrder
@@ -89,7 +109,13 @@ pub fn build_order_payload(msg: &TradeRequestMsg, transport_id: i64) -> Result<S
         _ => unreachable!("unsupported bitget request type checked above"),
     }
 
-    out.push_str("}]}");
+    out.push_str("}]");
+    if let Some(expiry) = expiry {
+        // Bitget ignores receiveWindow unless requestTime (ms) is present.
+        write!(out, ",\"requestTime\":\"{}\"", expiry.created_us / 1_000)
+            .expect("write bitget request time");
+    }
+    out.push('}');
     Ok(out)
 }
 
@@ -334,7 +360,7 @@ fn parse_i64_value(v: &Value) -> Option<i64> {
 
 #[cfg(test)]
 mod tests {
-    use super::{build_order_payload, BitgetWsOrderResponse};
+    use super::{build_order_payload, build_order_payload_with_window, BitgetWsOrderResponse};
     use crate::trade_request::{
         BitgetCancelOrderParams, BitgetNewOrderParams, TradeRequestMsg, TradeRequestType,
     };
@@ -408,6 +434,43 @@ mod tests {
         assert!(val["args"][0].get("category").is_none());
         assert!(val["args"][0].get("size").is_none());
         assert!(val["args"][0].get("force").is_none());
+    }
+
+    #[test]
+    fn expiry_is_added_only_to_opening_limit_orders() {
+        let payload = |order_type, reduce_only, window| -> Value {
+            let params = BitgetNewOrderParams {
+                symbol: "BTCUSDT".to_string(),
+                side: Side::Buy,
+                order_type,
+                quantity_qv: QuantizedValue::from_parts(1, -3, 10),
+                price_qv: QuantizedValue::from_parts(1, 0, 100000),
+                reduce_only,
+            }
+            .to_bytes()
+            .unwrap();
+            let msg = TradeRequestMsg::create(
+                TradeRequestType::BitgetNewUMOrder,
+                1_750_034_396_082_999,
+                123,
+                &params,
+            )
+            .unwrap();
+            serde_json::from_str(&build_order_payload_with_window(&msg, 999, window).unwrap())
+                .unwrap()
+        };
+
+        let val = payload(OrderType::Limit, false, Some(500));
+        assert_eq!(val["requestTime"], json!("1750034396082"));
+        assert_eq!(val["args"][0]["receiveWindow"], json!("500"));
+        for val in [
+            payload(OrderType::Limit, false, None),
+            payload(OrderType::Limit, true, Some(500)),
+            payload(OrderType::Market, false, Some(500)),
+        ] {
+            assert!(val.get("requestTime").is_none());
+            assert!(val["args"][0].get("receiveWindow").is_none());
+        }
     }
 
     #[test]

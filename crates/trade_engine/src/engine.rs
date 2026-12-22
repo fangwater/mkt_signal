@@ -2214,6 +2214,9 @@ impl TradeEngine {
         } else if exchange == Exchange::Bitget {
             // 前置校验：Bitget 必须是 UTA + one-way 持仓模式；margin 路径还要求 Advanced。
             // Return startup errors rather than allowing an online process to repeatedly reject orders.
+            if let Some(window_ms) = crate::order_expiry::init_bitget_from_env()? {
+                info!("bitget opening limit orders expire after {window_ms}ms");
+            }
             let bitget_precheck_creds = account_common::bitget_auth::BitgetCredentials::from_env()
                 .context(
                     "bitget precheck: BITGET_API_KEY/BITGET_API_SECRET/BITGET_PASSPHRASE not set",
@@ -2450,6 +2453,11 @@ impl TradeEngine {
             Some(endpoints)
         } else if exchange == Exchange::Gate {
             // 前置校验：账户必须升级到统一账户（mode != classic），否则 account=unified+auto_borrow 会被拒
+            if let Some(window_ms) = crate::order_expiry::init_gate_from_env()? {
+                info!(
+                    "gate opening limit orders expire after {window_ms}ms (OMS 3.0 accounts only)"
+                );
+            }
             let gate_precheck_creds = account_common::gate_auth::GateCredentials::from_env()
                 .context("gate precheck: GATE_API_KEY/GATE_API_SECRET not set")?;
             let gate_precheck_http = reqwest::Client::new();

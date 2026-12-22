@@ -36,6 +36,7 @@ pub mod okex_precheck;
 pub mod okex_query;
 pub mod okex_query_rate_limiter;
 pub mod order_event;
+pub mod order_expiry;
 pub mod query_parsers;
 pub mod query_request;
 pub mod query_response_handle;

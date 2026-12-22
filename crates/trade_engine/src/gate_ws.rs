@@ -1,3 +1,4 @@
+use crate::order_expiry::{self, OrderExpiry};
 use crate::query_request::{QueryRequestMsg, QueryRequestType};
 use crate::trade_request::{
     GateCancelOrderParamsRef, GateNewOrderParamsRef, TradeRequestMsg, TradeRequestType,
@@ -87,6 +88,14 @@ pub fn build_login_message_with_kind(
 }
 
 pub fn build_api_payload(msg: &TradeRequestMsg, transport_id: i64) -> Result<String> {
+    build_api_payload_with_window(msg, transport_id, order_expiry::gate_window_ms())
+}
+
+fn build_api_payload_with_window(
+    msg: &TradeRequestMsg,
+    transport_id: i64,
+    expiry_window_ms: Option<u64>,
+) -> Result<String> {
     let channel = match msg.req_type {
         TradeRequestType::GateUnifiedNewOrder => CHANNEL_SPOT_ORDER_PLACE,
         TradeRequestType::GateUnifiedCancelOrder => CHANNEL_SPOT_ORDER_CANCEL,
@@ -105,6 +114,7 @@ pub fn build_api_payload(msg: &TradeRequestMsg, transport_id: i64) -> Result<Str
     out.push_str(",\"payload\":{\"req_id\":\"");
     write!(out, "{}", transport_id).expect("write gate transport id");
     out.push_str("\",\"req_param\":{");
+    let mut expiry: Option<OrderExpiry> = None;
 
     match msg.req_type {
         TradeRequestType::GateUnifiedNewOrder => {
@@ -124,6 +134,12 @@ pub fn build_api_payload(msg: &TradeRequestMsg, transport_id: i64) -> Result<Str
                 ));
             }
             push_gate_unified_new_req_param(&mut out, &params, msg.client_order_id);
+            expiry = order_expiry::for_order(
+                expiry_window_ms,
+                msg.create_time,
+                params.order_type,
+                params.reduce_only,
+            );
         }
         TradeRequestType::GateFuturesNewOrder => {
             let params = GateNewOrderParamsRef::from_bytes(&msg.params).ok_or_else(|| {
@@ -133,6 +149,12 @@ pub fn build_api_payload(msg: &TradeRequestMsg, transport_id: i64) -> Result<Str
                 )
             })?;
             push_gate_futures_new_req_param(&mut out, &params, msg.client_order_id);
+            expiry = order_expiry::for_order(
+                expiry_window_ms,
+                msg.create_time,
+                params.order_type,
+                params.reduce_only,
+            );
         }
         TradeRequestType::GateUnifiedCancelOrder => {
             let params = GateCancelOrderParamsRef::from_bytes(&msg.params).ok_or_else(|| {
@@ -163,7 +185,18 @@ pub fn build_api_payload(msg: &TradeRequestMsg, transport_id: i64) -> Result<Str
         _ => unreachable!("unsupported gate request type checked above"),
     }
 
-    out.push_str("}}}");
+    out.push('}');
+    if let Some(expiry) = expiry {
+        // Only OMS 3.0 accounts honour these; both values are microsecond strings.
+        write!(
+            out,
+            ",\"req_header\":{{\"X-Gate-Client-Send-Us\":\"{}\",\"X-Gate-Timeout-Window-Us\":\"{}\"}}",
+            expiry.created_us,
+            expiry.window_ms * 1_000
+        )
+        .expect("write gate request timeout");
+    }
+    out.push_str("}}");
     Ok(out)
 }
 
@@ -359,7 +392,7 @@ pub fn build_query_payload(msg: &QueryRequestMsg, transport_id: i64) -> Result<S
 
 #[cfg(test)]
 mod tests {
-    use super::build_api_payload;
+    use super::{build_api_payload, build_api_payload_with_window};
     use crate::trade_request::{
         GateCancelOrderParams, GateNewOrderParams, TradeRequestMsg, TradeRequestType,
     };
@@ -430,6 +463,49 @@ mod tests {
         assert_eq!(req_param["amount"], json!("0.010"));
         assert_eq!(req_param["auto_borrow"], json!(true));
         assert_eq!(req_param["time_in_force"], json!("poc"));
+    }
+
+    #[test]
+    fn request_timeout_is_added_only_to_opening_limit_orders() {
+        let payload = |req_type, order_type, reduce_only, window| -> Value {
+            let params = GateNewOrderParams {
+                symbol: "BTC_USDT".to_string(),
+                side: Side::Sell,
+                order_type,
+                quantity_qv: QuantizedValue::from_parts(1, -3, 10),
+                price_qv: QuantizedValue::from_parts(1, 0, 100000),
+                reduce_only,
+                auto_borrow_repay: false,
+            }
+            .to_bytes()
+            .unwrap();
+            let msg =
+                TradeRequestMsg::create(req_type, 1_700_000_000_123_456, 123, &params).unwrap();
+            serde_json::from_str(&build_api_payload_with_window(&msg, 999, window).unwrap())
+                .unwrap()
+        };
+
+        for req_type in [
+            TradeRequestType::GateUnifiedNewOrder,
+            TradeRequestType::GateFuturesNewOrder,
+        ] {
+            let val = payload(req_type, OrderType::Limit, false, Some(500));
+            assert_eq!(
+                val["payload"]["req_header"],
+                json!({
+                    "X-Gate-Client-Send-Us": "1700000000123456",
+                    "X-Gate-Timeout-Window-Us": "500000",
+                })
+            );
+            assert_eq!(val["payload"]["req_param"]["text"], json!("t-123"));
+            for val in [
+                payload(req_type, OrderType::Limit, false, None),
+                payload(req_type, OrderType::Limit, true, Some(500)),
+                payload(req_type, OrderType::Market, false, Some(500)),
+            ] {
+                assert!(val["payload"].get("req_header").is_none());
+            }
+        }
     }
 
     #[test]
