@@ -208,6 +208,11 @@ struct Args {
     #[arg(long)]
     fr_notify: bool,
 
+    /// FR accounts covered before trading is enabled: their alerts stay silent
+    /// while `<flatten_env_root>/<slug>/trade_signal` is not running.
+    #[arg(long, value_delimiter = ',')]
+    fr_quiet_accounts: Vec<String>,
+
     /// Push FR liquidity threshold breaches to the FR DingTalk channel (off by default).
     #[arg(long)]
     fr_liquidity_notify: bool,
@@ -362,6 +367,7 @@ struct AppState {
     fr_liquidity_notify: bool,
     exposure_settings: exposure::Settings,
     fr_notifications: Option<Arc<notifications::Notifications>>,
+    quiet_accounts: notifications::QuietAccounts,
     store: Option<Arc<DelistStore>>,
     book_path: PathBuf,
     web_dir: PathBuf,
@@ -570,11 +576,22 @@ async fn main() -> Result<()> {
         ignored_spot_tails: exposure::load_ignored_spot_tails(&args.exposure_ignored_spot_tails)?,
     };
     exposure_settings.validate()?;
+    let quiet_accounts = notifications::QuietAccounts::new(
+        args.fr_quiet_accounts.clone(),
+        args.flatten_env_root.clone(),
+    );
+    if !quiet_accounts.is_empty() {
+        info!(
+            "FR quiet accounts (silent until trade_signal runs): {:?}",
+            quiet_accounts.slugs()
+        );
+    }
     let fr_notifications = if args.fr_notify {
         Some(
             notifications::Notifications::open(
                 args.book.with_file_name("fr_notifications.json"),
                 notifications::DingTalk::from_env()?,
+                quiet_accounts.clone(),
             )
             .await?,
         )
@@ -604,6 +621,7 @@ async fn main() -> Result<()> {
         ))),
         exposure_settings,
         fr_notifications,
+        quiet_accounts,
         store,
         book_path: args.book.clone(),
         web_dir: args.web_dir.clone(),
@@ -3036,6 +3054,18 @@ async fn run_position_risk_scan(state: &AppState) {
             }
         });
     }
+    // A quiet account's missing snapshot or list is expected before trading
+    // starts; keep it in the log without degrading the shared dump source.
+    let muted = state.quiet_accounts.muted();
+    errors.retain(|error| {
+        let quiet = muted
+            .iter()
+            .any(|slug| error.starts_with(&format!("{slug}: ")));
+        if quiet {
+            info!("FR positioned-delist scan skipped quiet account: {error}");
+        }
+        !quiet
+    });
     if errors.is_empty() {
         mark_ok(state, "redis_delist_dump", "mutation").await;
     } else {
@@ -4422,6 +4452,7 @@ mod tests {
             notifications::DingTalk::test_sender(
                 reqwest::Url::parse("http://127.0.0.1:1/unused").unwrap(),
             ),
+            notifications::QuietAccounts::default(),
         )
         .await
         .unwrap();
@@ -4443,6 +4474,7 @@ mod tests {
             ))),
             exposure_settings: exposure::Settings::default(),
             fr_notifications: Some(fr_notifier.clone()),
+            quiet_accounts: notifications::QuietAccounts::default(),
             llm_locks: Arc::new(Mutex::new(BTreeMap::new())),
             llm_slots: Arc::new(Semaphore::new(2)),
             store: None,

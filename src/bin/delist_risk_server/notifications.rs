@@ -8,7 +8,7 @@ use hmac::{Hmac, Mac};
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::{Mutex, Notify};
@@ -205,6 +205,90 @@ pub struct Observation {
     /// Some(true)=problem; Some(false)=confirmed healthy; None=unknown.
     pub problem: Option<bool>,
     pub detail: String,
+}
+
+/// FR accounts covered by Delist before their trading chain is enabled.
+/// Scans, dumps and flattens still run; only their account observations stay
+/// silent while `<env_root>/<slug>/trade_signal` is not running, so starting
+/// trading re-enables alerts even if the operator forgets to edit this list.
+#[derive(Debug, Clone, Default)]
+pub struct QuietAccounts {
+    slugs: BTreeSet<String>,
+    env_root: PathBuf,
+}
+
+impl QuietAccounts {
+    pub fn new(slugs: impl IntoIterator<Item = String>, env_root: PathBuf) -> Self {
+        Self {
+            slugs: slugs
+                .into_iter()
+                .map(|slug| slug.trim().to_string())
+                .filter(|slug| !slug.is_empty())
+                .collect(),
+            env_root,
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.slugs.is_empty()
+    }
+
+    pub fn slugs(&self) -> &BTreeSet<String> {
+        &self.slugs
+    }
+
+    fn muted_with(&self, trading: impl Fn(&Path) -> bool) -> BTreeSet<String> {
+        self.slugs
+            .iter()
+            .filter(|slug| !trading(&self.env_root.join(slug).join("trade_signal")))
+            .cloned()
+            .collect()
+    }
+
+    pub fn muted(&self) -> BTreeSet<String> {
+        if self.slugs.is_empty() {
+            return BTreeSet::new();
+        }
+        self.muted_with(process_running)
+    }
+
+    fn retain(&self, observations: Vec<Observation>) -> Vec<Observation> {
+        let muted = self.muted();
+        if muted.is_empty() {
+            return observations;
+        }
+        observations
+            .into_iter()
+            .filter(|o| !muted.iter().any(|slug| key_concerns(&o.key, slug)))
+            .collect()
+    }
+}
+
+/// Account observation keys carry the slug as a path segment
+/// (`data/<slug>`, `exposure/<slug>/<asset>`) or as a source suffix
+/// (`source/redis_fr_backup_<slug>`).
+fn key_concerns(key: &str, slug: &str) -> bool {
+    let suffix = format!("_{slug}");
+    key.split('/')
+        .any(|segment| segment == slug || segment.ends_with(&suffix))
+}
+
+/// True when any process visible to this user executes `binary`.
+fn process_running(binary: &Path) -> bool {
+    let Ok(entries) = std::fs::read_dir("/proc") else {
+        // Unknown process state must not hide alerts.
+        return true;
+    };
+    entries.flatten().any(|entry| {
+        entry
+            .file_name()
+            .to_str()
+            .is_some_and(|name| name.bytes().all(|b| b.is_ascii_digit()))
+            && std::fs::read_link(entry.path().join("exe")).is_ok_and(|exe| {
+                let exe = exe.to_string_lossy();
+                Path::new(exe.strip_suffix(" (deleted)").unwrap_or(&exe)) == binary
+            })
+    })
 }
 
 #[derive(Clone, Default, Serialize, Deserialize)]
@@ -502,10 +586,11 @@ pub struct Notifications {
     book: Mutex<Book>,
     sender: DingTalk,
     wake: Notify,
+    quiet: QuietAccounts,
 }
 
 impl Notifications {
-    pub async fn open(path: PathBuf, sender: DingTalk) -> Result<Arc<Self>> {
+    pub async fn open(path: PathBuf, sender: DingTalk, quiet: QuietAccounts) -> Result<Arc<Self>> {
         let book = match tokio::fs::read(&path).await {
             Ok(bytes) => serde_json::from_slice(&bytes)
                 .context("read FR notification state; refusing to discard delivery history")?,
@@ -517,6 +602,7 @@ impl Notifications {
             book: Mutex::new(book),
             sender,
             wake: Notify::new(),
+            quiet,
         }))
     }
 
@@ -552,6 +638,7 @@ impl Notifications {
     }
 
     pub async fn observe(&self, observations: Vec<Observation>) -> Result<()> {
+        let observations = self.quiet.retain(observations);
         let mut book = self.book.lock().await;
         book.observe(observations, now_ms())?;
         self.save(&mut book).await?;
@@ -779,7 +866,7 @@ impl Notifications {
             .iter()
             .rev()
             .find(|e| matches!(e.kind.as_str(), "luna_ok" | "luna_failed"));
-        serde_json::json!({"enabled":true,"queued":book.outbox.len(),"active_issues":book.issues.values().filter(|i| i.notified).count(),"delivered":book.delivered,"last_sent_ms":book.last_sent_ms,"last_error":book.last_error,"last_heartbeat_ms":book.last_heartbeat_ms,"last_luna_ms":luna.map(|e|e.ts_ms),"last_luna_ok":luna.map(|e|e.kind == "luna_ok")})
+        serde_json::json!({"enabled":true,"queued":book.outbox.len(),"active_issues":book.issues.values().filter(|i| i.notified).count(),"delivered":book.delivered,"last_sent_ms":book.last_sent_ms,"last_error":book.last_error,"last_heartbeat_ms":book.last_heartbeat_ms,"last_luna_ms":luna.map(|e|e.ts_ms),"last_luna_ok":luna.map(|e|e.kind == "luna_ok"),"quiet_accounts":self.quiet.slugs(),"muted_accounts":self.quiet.muted()})
     }
 
     pub async fn run(self: Arc<Self>) {
@@ -1197,6 +1284,42 @@ mod tests {
             .collect()
     }
 
+    #[test]
+    fn quiet_account_keys_match_segments_and_source_suffixes_only() {
+        for key in [
+            "data/binance_fr_arb05",
+            "exposure/binance_fr_arb05/BTC",
+            "exposure_limit/binance_fr_arb05/BTC",
+            "unimmr/binance_fr_arb05",
+            "unimmr-list-data/binance_fr_arb05",
+            "source/redis_fr_backup_binance_fr_arb05",
+        ] {
+            assert!(key_concerns(key, "binance_fr_arb05"), "{key}");
+        }
+        for key in [
+            "data/binance_fr_arb050",
+            "exposure/binance_fr_arb01/ARB05",
+            "liquidity/binance/BTCUSDT",
+            "catalog",
+        ] {
+            assert!(!key_concerns(key, "binance_fr_arb05"), "{key}");
+        }
+    }
+
+    #[test]
+    fn quiet_accounts_stay_silent_only_until_trade_signal_runs() {
+        let quiet = QuietAccounts::new(
+            [" binance_fr_arb05 ".to_string(), String::new()],
+            PathBuf::from("/envs"),
+        );
+        assert_eq!(quiet.slugs().len(), 1);
+        let stopped = quiet.muted_with(|_| false);
+        assert!(stopped.contains("binance_fr_arb05"));
+        let running =
+            quiet.muted_with(|path| path == Path::new("/envs/binance_fr_arb05/trade_signal"));
+        assert!(running.is_empty());
+        assert!(QuietAccounts::default().muted().is_empty());
+    }
     #[tokio::test]
     async fn eleven_accounts_send_one_alert_and_one_recovery_message() {
         use axum::{routing::post, Json, Router};
@@ -1222,6 +1345,7 @@ mod tests {
             DingTalk::test_sender(
                 reqwest::Url::parse(&format!("http://{address}/notify")).unwrap(),
             ),
+            QuietAccounts::default(),
         )
         .await
         .unwrap();
@@ -1368,7 +1492,9 @@ mod tests {
                 },
             ],
         };
-        let notifier = Notifications::open(path.clone(), sender()).await.unwrap();
+        let notifier = Notifications::open(path.clone(), sender(), QuietAccounts::default())
+            .await
+            .unwrap();
         notifier
             .parameters("jp", batch.clone(), None)
             .await
@@ -1380,7 +1506,9 @@ mod tests {
             1
         );
         drop(notifier);
-        let notifier = Notifications::open(path, sender()).await.unwrap();
+        let notifier = Notifications::open(path, sender(), QuietAccounts::default())
+            .await
+            .unwrap();
         notifier.parameters("jp", batch, None).await.unwrap();
         let mut book = notifier.book.lock().await;
         assert_eq!(book.outbox.len(), 2);
@@ -1563,7 +1691,9 @@ mod tests {
         let path = dir.join("state.json");
         let sender =
             || DingTalk::test_sender(reqwest::Url::parse("http://127.0.0.1:1/unused").unwrap());
-        let first = Notifications::open(path.clone(), sender()).await.unwrap();
+        let first = Notifications::open(path.clone(), sender(), QuietAccounts::default())
+            .await
+            .unwrap();
         first.observe(obs(Some(true))).await.unwrap();
         {
             let mut b = first.book.lock().await;
@@ -1576,7 +1706,9 @@ mod tests {
             0o600
         );
         drop(first);
-        let next = Notifications::open(path.clone(), sender()).await.unwrap();
+        let next = Notifications::open(path.clone(), sender(), QuietAccounts::default())
+            .await
+            .unwrap();
         next.observe(obs(Some(true))).await.unwrap();
         next.heartbeat("重启后本轮扫描").await.unwrap();
         let status = next.status().await;
@@ -1764,6 +1896,7 @@ mod tests {
         let notifier = Notifications::open(
             dir.join("state.json"),
             DingTalk::test_sender(reqwest::Url::parse("http://127.0.0.1:1/unused").unwrap()),
+            QuietAccounts::default(),
         )
         .await
         .unwrap();
@@ -1838,6 +1971,7 @@ mod tests {
         let notifier = Notifications::open(
             dir.join("state.json"),
             DingTalk::test_sender(reqwest::Url::parse("http://127.0.0.1:1/unused").unwrap()),
+            QuietAccounts::default(),
         )
         .await
         .unwrap();

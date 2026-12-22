@@ -53,13 +53,10 @@ impl Tracker {
         for check in checks {
             let present: BTreeSet<_> = check.issues.iter().map(|i| i.key.as_str()).collect();
             for state in self.states.values_mut().filter(|s| s.scope == check.scope) {
-                state.observed = present.contains(state.issue.key.as_str());
-                if check.complete && !state.observed {
-                    state.resolved = true;
-                }
-                if !check.complete && !state.observed {
-                    // The outage also invalidates a queued recovery not yet delivered.
-                    state.resolved = false;
+                if !present.contains(state.issue.key.as_str()) {
+                    state.observed = false;
+                    // An outage also invalidates a queued recovery not yet delivered.
+                    state.resolved = check.complete;
                 }
             }
             for issue in &check.issues {
@@ -76,7 +73,12 @@ impl Tracker {
                         resolved: false,
                         in_flight: false,
                     });
-                if state.resolved {
+                // An unconfirmed asset excess must start over after missing data.
+                if state.resolved
+                    || (!state.observed
+                        && state.last_sent_ms.is_none()
+                        && issue.asset_exposure_ts_ms.is_some())
+                {
                     state.first_seen_ms = now;
                 }
                 state.issue = issue.clone();
@@ -109,8 +111,13 @@ impl Tracker {
                 if !s.observed {
                     return false;
                 }
+                // Notification ticks alone cannot confirm a single-asset exposure.
+                let (observed_until, delay) = match s.issue.asset_exposure_ts_ms {
+                    Some(ts) => (ts.min(now), m.asset_exposure_delay_secs),
+                    None => (now, m.alert_delay_secs),
+                };
                 let ready = s.issue.severity == "critical"
-                    || now.saturating_sub(s.first_seen_ms) >= m.alert_delay_secs as i64 * 1000;
+                    || observed_until.saturating_sub(s.first_seen_ms) >= delay as i64 * 1000;
                 ready
                     && (s.last_sent_ms.is_none()
                         || s.sent_severity.as_deref() != Some(s.issue.severity.as_str())

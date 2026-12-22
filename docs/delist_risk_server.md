@@ -1,6 +1,6 @@
 # Delist Risk Server
 
-最后更新：2026-12-04（停用 SG：删除 Delist 的 SG Redis／隧道／清仓／备份／参数审计路径）
+最后更新于 2026-12-19，JP 全部 FR 普通单币敞口确认延长至 5 分钟，Gate 另按交易限额过滤。
 
 2026-12-04，SG 主机停用，Delist 删除全部 SG 路径：`RedisSite::Sg` 与 SG 公网链接、
 `--sg-redis`／`DELIST_SG_REDIS_URL` 及启动脚本创建的 SG Redis／Web／Viz SSH 隧道、
@@ -730,7 +730,7 @@ represent the factual net quantity / valuation without plan subtraction.
 all priced rows for diagnostics. Two-leg positions, strategy plan and pending
 quantities remain visible separately.
 
-Current exposure policy (directional maker band, 2026-11-12 revision):
+Current exposure policy (directional maker band, 2026-12-19 revision)
 
 - The normal single-symbol band is the effective per-symbol order amount ×
   the exposure direction's maker capacity × **1.5**. Positive net exposure uses
@@ -743,9 +743,11 @@ Current exposure policy (directional maker band, 2026-11-12 revision):
   strategy exposure cap smaller than the band. Gate's 100U hand and 10 orders
   give a 1500U normal band; O/TRUST maker waits and BGSC/XDC tiny tails stay quiet.
   This classification is not evidence that an order is stuck or filled.
-- Outside the normal band, exposure must persist **180 seconds** before alerting.
-  Crossing the raw trading cap (`max_pos_u_for_symbol × max_symbol_exposure_ratio`)
-  does not restart confirmation or bypass the wait. The separate immediate line is
+- On JP, exposure outside the normal band must persist **300 seconds** before alerting.
+  For Gate FR, a positive raw trading cap (`max_pos_u_for_symbol × max_symbol_exposure_ratio`)
+  must also be met throughout that window. A fresh observation below the cap clears
+  the timed breach, even if the asset remains outside its maker band. Other venues
+  continue timing across raw cap crossings. The separate immediate line is
   the trading cap × `hard_limit_factor` (default **1.5**), bounded below by the
   normal band; reaching it while outside the band alerts on the first fresh poll.
   Escalation and de-escalation retain the continuous excess start time. Falling
@@ -753,8 +755,9 @@ Current exposure policy (directional maker band, 2026-11-12 revision):
   window has elapsed. Missing observations still interrupt pending confirmation.
   A nonpositive exposure ratio disables the cap. An unlimited directional maker
   capacity uses the raw symbol cap as its timed boundary and the factored cap as
-  its immediate line. For Gate02 PLUME: band 1500U, trading cap 2500U, immediate
-  line 3750U. Notifications include elapsed and required persistence seconds.
+  its immediate line. For Gate02 PLUME with a 1500U band and 2500U cap, the
+  timer starts at 2500U and the immediate line remains 3750U. Notifications
+  include elapsed and required persistence seconds.
 - The account limit (`equity × max_total_exposure_ratio`) remains independent:
   the sum of absolute actual net exposures reaching that limit alerts immediately,
   even when individual assets remain inside their maker bands. Immediate means
@@ -804,7 +807,7 @@ scope after these explicit exclusions. Old incompleteness notices for newly
 excluded tails are retired as a policy change, not sent as price-data recoveries.
 
 The wrapper accepts `DELIST_EXPOSURE_INTERVAL_SECS`,
-`DELIST_EXPOSURE_MAX_AGE_SECS`, `DELIST_EXPOSURE_PERSISTENCE_SECS` (default `180`)
+`DELIST_EXPOSURE_MAX_AGE_SECS`, `DELIST_EXPOSURE_PERSISTENCE_SECS` (JP `300`, wrapper default `180`)
 and `DELIST_EXPOSURE_MAKER_BUFFER_FACTOR` (default `1.5`). The independent
 `DELIST_EXPOSURE_HARD_LIMIT_FACTOR` (default `1.5`) scales only single-symbol
 immediate alerts. Nonfinite factors, factors below one and overflowing computed
@@ -832,6 +835,18 @@ user, mode 0600), containing `FR_DINGTALK_WEBHOOK_URL` and optional
 `DELIST_FR_NOTIFY_ENABLED=0`. Credentials are never arguments, API fields or logs.
 `--fr-notify-check` validates configuration only; `--fr-notify-send-check` sends
 one explicit setup test and exits. No extra scheduler or GPT model is introduced.
+
+Quiet accounts: `DELIST_FR_QUIET_ACCOUNTS` (comma-separated slugs, passed as
+`--fr-quiet-accounts`) covers FR accounts before their trading chain is enabled.
+They stay in the catalog, exposure report, dump and flatten scans, but while
+`<flatten_env_root>/<slug>/trade_signal` is not running their account
+observations (`data/`, `exposure/`, `unimmr/`, list and backup sources) are not
+delivered, and their snapshot/list read errors are logged without degrading the
+shared `redis_delist_dump` source. Starting `trade_signal` re-enables alerts
+automatically; remove the slug from the list at go-live. Operation logs
+(list removals, dumps, flattens) are still sent. `/notifications` reports
+`quiet_accounts` and the currently `muted_accounts`. Used for `binance_fr_arb05`
+from 2026-12-17 09:34 until its 09:55 go-live; currently empty.
 
 - Every actual Luna announcement processing attempt queues its outcome, including
   a successful analysis with no delisting action or a failed attempt. Primary /

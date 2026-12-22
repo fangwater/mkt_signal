@@ -46,13 +46,14 @@ struct SourceView {
     checked_ts_ms: i64,
     markets: Vec<String>,
     market_symbols: BTreeMap<String, Vec<String>>,
+    leverage_alert_tolerance: Option<f64>,
     max_asset_exposure_usdt: f64,
     max_total_exposure_usdt: f64,
     snapshot: Option<Value>,
 }
 
 impl SourceView {
-    fn new(s: &Source) -> Self {
+    fn new(s: &Source, m: &Monitor) -> Self {
         Self {
             id: s.id.clone(),
             namespace: s.namespace.clone(),
@@ -63,6 +64,9 @@ impl SourceView {
                 .iter()
                 .map(|m| (m.venue.clone(), m.symbols.clone()))
                 .collect(),
+            leverage_alert_tolerance: s
+                .alert_on_leverage_limit
+                .then_some(m.leverage_alert_tolerance),
             max_asset_exposure_usdt: s.max_asset_exposure_usdt,
             max_total_exposure_usdt: s.max_total_exposure_usdt,
             snapshot: None,
@@ -78,6 +82,7 @@ struct Board {
     market_ts_ms: i64,
     markets: Vec<MarketView>,
     stale_secs: u64,
+    asset_exposure_delay_secs: u64,
     notifications_enabled: bool,
     notification_error: Option<String>,
     sources: Vec<SourceView>,
@@ -261,7 +266,7 @@ async fn collect(
         SourceView {
             snapshot,
             checked_ts_ms: now,
-            ..SourceView::new(s)
+            ..SourceView::new(s, m)
         },
         checks,
     )
@@ -408,11 +413,15 @@ async fn main() -> Result<()> {
     {
         let mut state = runtime.write().await;
         state.started_ms = now_ms();
-        state.board.sources = sources.iter().map(SourceView::new).collect();
+        state.board.sources = sources
+            .iter()
+            .map(|s| SourceView::new(s, &cfg.monitor))
+            .collect();
         state.board.sources.sort_by(|a, b| a.id.cmp(&b.id));
         state.board.poll_secs = cfg.monitor.poll_secs;
         state.board.market_poll_secs = cfg.monitor.market_poll_secs;
         state.board.stale_secs = cfg.monitor.stale_secs;
+        state.board.asset_exposure_delay_secs = cfg.monitor.asset_exposure_delay_secs;
         state.board.notifications_enabled = args.execute;
     }
     if args.once {
@@ -543,7 +552,7 @@ mod tests {
         runtime
             .board
             .sources
-            .push(SourceView::new(&source("slow", "http://127.0.0.1")));
+            .push(SourceView::new(&source("slow", "http://127.0.0.1"), &m));
         runtime.sample(&m, now);
         assert!(runtime.board.issues.is_empty());
         runtime.tracker.update(
@@ -598,7 +607,7 @@ mod tests {
             state.started_ms = now_ms();
             state.board.poll_secs = m.poll_secs;
             state.board.market_poll_secs = m.market_poll_secs;
-            state.board.sources = sources.iter().map(SourceView::new).collect();
+            state.board.sources = sources.iter().map(|s| SourceView::new(s, &m)).collect();
         }
         let http = reqwest::Client::builder()
             .no_proxy()

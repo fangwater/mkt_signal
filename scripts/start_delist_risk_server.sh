@@ -135,6 +135,9 @@ ARGS=(
 if [[ "${DELIST_FR_NOTIFY_ENABLED:-1}" == "1" && -n "${FR_DINGTALK_WEBHOOK_URL:-}" ]]; then
   ARGS+=(--fr-notify)
 fi
+if [[ -n "${DELIST_FR_QUIET_ACCOUNTS:-}" ]]; then
+  ARGS+=(--fr-quiet-accounts "$DELIST_FR_QUIET_ACCOUNTS")
+fi
 if [[ "${DELIST_FR_LIQUIDITY_NOTIFY:-0}" == "1" ]]; then
   ARGS+=(--fr-liquidity-notify)
 fi

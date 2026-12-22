@@ -379,6 +379,15 @@ impl Monitor {
                                     (limits.symbol_limit_usdt > 0.0)
                                         .then_some(limits.symbol_limit_usdt)
                                 })
+                                // Gate can carry a maker residual below its trading cap
+                                // for several minutes. Require both for a timed warning.
+                                .map(|buffer| {
+                                    if account.exchange == "gate" {
+                                        buffer.max(limits.symbol_limit_usdt)
+                                    } else {
+                                        buffer
+                                    }
+                                })
                                 .filter(|limit| value.abs() >= *limit)
                                 .map(|buffer| (BreachKind::MakerBuffer, buffer))
                         };
@@ -873,7 +882,7 @@ mod tests {
 
     fn row(asset: &str, net: f64) -> Value {
         json!({"asset":asset,"open_qty":1000.0+net,"hedge_qty":-1000.0,
-            "open_usdt":1000.0+net,"hedge_usdt":-1000.0,"net_qty":net,"net_usdt":net,"is_total":false,"arb_hedge_net_qty":0.0,"limits":{"symbol_limit_usdt":1000.0,"order_amount_usdt":(100.0/1.5),"maker_buy_orders":1,"maker_sell_orders":1}})
+            "open_usdt":1000.0+net,"hedge_usdt":-1000.0,"net_qty":net,"net_usdt":net,"is_total":false,"arb_hedge_net_qty":0.0,"limits":{"symbol_limit_usdt":150.0,"order_amount_usdt":(100.0/1.5),"maker_buy_orders":1,"maker_sell_orders":1}})
     }
 
     fn snapshot(rows: Vec<Value>, now: i64) -> Value {
@@ -909,7 +918,7 @@ mod tests {
 
     fn building_row(asset: &str, net: f64) -> Value {
         let mut value = row(asset, net);
-        value["limits"] = json!({"symbol_limit_usdt":2000.0,"order_amount_usdt":100.0,
+        value["limits"] = json!({"symbol_limit_usdt":350.0,"order_amount_usdt":100.0,
             "maker_buy_orders":10,"maker_sell_orders":2});
         value
     }
@@ -992,8 +1001,47 @@ mod tests {
     }
 
     #[test]
-    fn plume_transient_raw_cap_crossings_do_not_alert_or_restart_confirmation() {
+    fn gate_requires_sustained_symbol_cap_but_preserves_immediate_alerts() {
         let mut m = Monitor::new(Settings::default());
+        let observe = |m: &mut Monitor, t, net| {
+            let mut value = building_row("PRL", net);
+            value["limits"]["symbol_limit_usdt"] = json!(2500.0);
+            value["limits"]["maker_sell_orders"] = json!(10);
+            let mut sample = parse(&snapshot(vec![value], NOW + t), NOW + t, &m.settings).unwrap();
+            sample.limit_usdt = Some(12000.0);
+            m.apply(
+                &[spec("gate_fr_arb02", RedisSite::Jp)],
+                vec![("gate_fr_arb02".into(), Ok(sample))],
+                NOW + t,
+                true,
+            );
+            account(m, NOW + t)
+        };
+        for t in (0..=200_000).step_by(10_000) {
+            let a = observe(&mut m, t, -2084.44);
+            assert!(a.breaches.is_empty());
+            assert_eq!(a.risk_abs_usdt, Some(2084.44));
+        }
+        assert_eq!(observe(&mut m, 210_000, 2502.0).risk_status, "pending");
+        assert_eq!(observe(&mut m, 220_000, 2495.84).risk_status, "ok");
+        for t in (230_000..=410_000).step_by(10_000) {
+            let a = observe(&mut m, t, 2500.0);
+            let b = &a.breaches["asset:PRL"];
+            assert_eq!(b.limit_usdt, 2500.0);
+            assert_eq!(b.since_ms, NOW + 230_000);
+            assert_eq!(b.confirmed, t == 410_000);
+        }
+        assert_eq!(observe(&mut m, 420_000, 1793.51).risk_status, "ok");
+        let a = observe(&mut m, 430_000, -3750.0);
+        assert_eq!(a.breaches["asset:PRL"].kind, BreachKind::HardLimit);
+        assert!(a.breaches["asset:PRL"].confirmed);
+    }
+
+    #[test]
+    fn other_venues_keep_timing_across_raw_cap_crossings() {
+        let mut m = Monitor::new(Settings::default());
+        let mut venue = spec("binance_fr_arb04", RedisSite::Jp);
+        venue.exchange = "binance".into();
         for t in (0..=180_000).step_by(10_000) {
             let net = if t < 50_000 { -2502.34 } else { -2416.55 };
             let mut value = building_row("PLUME", net);
@@ -1002,8 +1050,8 @@ mod tests {
             let mut sample = parse(&snapshot(vec![value], NOW + t), NOW + t, &m.settings).unwrap();
             sample.limit_usdt = Some(15000.0);
             m.apply(
-                &[spec("gate_fr_arb04", RedisSite::Jp)],
-                vec![("gate_fr_arb04".into(), Ok(sample))],
+                std::slice::from_ref(&venue),
+                vec![("binance_fr_arb04".into(), Ok(sample))],
                 NOW + t,
                 true,
             );
@@ -1017,20 +1065,31 @@ mod tests {
                 super::super::notifications::exposure_observations(&m.report(NOW + t, true));
             let hard = observations
                 .iter()
-                .find(|o| o.key == "exposure_limit/gate_fr_arb04/PLUME")
+                .find(|o| o.key == "exposure_limit/binance_fr_arb04/PLUME")
                 .unwrap();
             assert_eq!(hard.problem, Some(false));
             assert!(hard.detail.contains("3750.00"));
             let timed = observations
                 .iter()
-                .find(|o| o.key == "exposure/gate_fr_arb04/PLUME")
+                .find(|o| o.key == "exposure/binance_fr_arb04/PLUME")
                 .unwrap();
             assert_eq!(timed.problem, (t >= 180_000).then_some(true));
             if t == 180_000 {
                 assert!(timed.detail.contains("连续越界 180 秒"));
             }
         }
-        apply(&mut m, vec![building_row("PLUME", 0.36)], NOW + 190_000);
+        let now = NOW + 190_000;
+        let sample = parse(
+            &snapshot(vec![building_row("PLUME", 0.36)], now),
+            now,
+            &m.settings,
+        );
+        m.apply(
+            &[venue],
+            vec![("binance_fr_arb04".into(), sample)],
+            now,
+            true,
+        );
         assert!(account(&m, NOW + 190_000).breaches.is_empty());
     }
 

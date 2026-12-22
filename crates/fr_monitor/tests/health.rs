@@ -52,6 +52,60 @@ fn healthy_snapshot() {
     );
 }
 #[test]
+fn all_fr_sources_share_tolerance_and_preserve_mutes_and_account_risks() {
+    let cfg: Config = toml::from_str(include_str!("../../../config/fr_monitor.toml")).unwrap();
+    assert_eq!(cfg.monitor.leverage_alert_tolerance, 0.10);
+    for s in &cfg.sources {
+        let id = s.id.as_str();
+        let threshold = match id {
+            "gate_fr_arb01" | "gate_fr_arb03" => 1500.0,
+            "gate_fr_arb02" => 2500.0,
+            _ => 1000.0,
+        };
+        let mut v = snapshot();
+        for entry in v["entries"].as_array_mut().unwrap() {
+            entry["namespace"] = json!(s.namespace);
+        }
+        v["entries"][0]["entry"]["max_leverage"] = json!(1.5);
+        v["entries"][1]["entry"]["rows"][0]["net_usdt"] = json!(-threshold);
+        for leverage in [1.5007, 1.53, 1.60, 1.65] {
+            v["entries"][0]["entry"]["leverage"] = json!(leverage);
+            assert!(check_snapshot(&v, s, &cfg.monitor, NOW)
+                .iter()
+                .all(|c| c.complete && c.issues.is_empty()));
+        }
+        v["entries"][0]["entry"]["leverage"] = json!(1.651);
+        v["entries"][0]["entry"]["account_risks"][0]["margin_ratio"] = json!(1.8);
+        v["entries"][1]["entry"]["rows"][0]["net_usdt"] = json!(-threshold - 1.0);
+        let c = check_snapshot(&v, s, &cfg.monitor, NOW);
+        assert_eq!(
+            c[0].issues.iter().any(|i| i.key == "leverage"),
+            !matches!(
+                id,
+                "gate_fr_arb02" | "bitget_fr_arb01" | "bitget_fr_arb02" | "binance_fr_arb04"
+            )
+        );
+        assert!(c[0].issues.iter().any(|i| i.severity == "critical"));
+        assert_eq!(c[1].issues[0].key, "asset-BTC");
+        assert_eq!(s.max_total_exposure_usdt, 5000.0);
+    }
+}
+
+#[test]
+fn leverage_and_asset_delay_defaults_and_validation() {
+    let mut cfg: Config = toml::from_str(include_str!("../../../config/fr_monitor.toml")).unwrap();
+    assert_eq!(Monitor::default().leverage_alert_tolerance, 0.10);
+    assert_eq!(cfg.monitor.asset_exposure_delay_secs, 300);
+    cfg.monitor.asset_exposure_delay_secs = 86_401;
+    assert!(cfg.validate().is_err());
+    cfg.monitor.asset_exposure_delay_secs = 300;
+    for invalid in [-0.01, f64::NAN, f64::INFINITY, 1.0] {
+        cfg.monitor.leverage_alert_tolerance = invalid;
+        assert!(cfg.validate().is_err());
+    }
+}
+
+#[test]
 fn disabling_leverage_alert_keeps_account_risk_and_exposure_alerts() {
     let mut source = source();
     let mut v = snapshot();
@@ -341,4 +395,53 @@ fn shared_market_notices_only_use_market_channel() {
     assert_eq!(trade.len(), 1);
     assert!(market[0].market());
     assert!(!trade[0].market());
+}
+
+fn exposure_check(now: i64, net: f64) -> Check {
+    let mut v = snapshot();
+    v["entries"][1]["entry"]["ts_ms"] = json!(now);
+    v["entries"][1]["entry"]["rows"][0]["net_usdt"] = json!(net);
+    check_snapshot(&v, &source(), &Monitor::default(), now).remove(1)
+}
+
+#[test]
+fn asset_waits_for_five_minutes_of_observations_but_total_keeps_short_delay() {
+    let mut tracker = Tracker::default();
+    let m = Monitor::default();
+    tracker.update(&[exposure_check(NOW, -6000.0)], NOW);
+    let total = tracker.pending(&m, NOW + 30_000);
+    assert_eq!(total.len(), 1);
+    assert_eq!(total[0].key, "total");
+    tracker.acknowledge(&total, NOW + 30_000);
+    for t in (40..300).step_by(10) {
+        let now = NOW + t * 1000;
+        tracker.update(&[exposure_check(now, -6000.0)], now);
+    }
+    assert!(tracker.pending(&m, NOW + 300_000).is_empty());
+    tracker.update(&[exposure_check(NOW + 300_000, -6000.0)], NOW + 300_000);
+    let asset = tracker.pending(&m, NOW + 300_000);
+    assert_eq!(asset.len(), 1);
+    assert_eq!(asset[0].key, "asset-BTC");
+    tracker.acknowledge(&asset, NOW + 300_000);
+    tracker.update(&[exposure_check(NOW + 310_000, 0.0)], NOW + 310_000);
+    let recoveries = tracker.pending(&m, NOW + 310_000);
+    assert_eq!(recoveries.len(), 2);
+    assert!(recoveries.iter().all(|n| n.recovery));
+}
+
+#[test]
+fn asset_confirmation_restarts_after_outage_and_short_spikes_stay_silent() {
+    let m = Monitor::default();
+    let mut tracker = Tracker::default();
+    let check = exposure_check(NOW, 1100.0);
+    let scope = check.scope.clone();
+    tracker.update(&[check], NOW);
+    tracker.update(&[Check::failed(scope, "unknown")], NOW + 290_000);
+    tracker.update(&[exposure_check(NOW + 300_000, 1100.0)], NOW + 300_000);
+    assert!(tracker.pending(&m, NOW + 300_000).is_empty());
+    tracker.update(&[exposure_check(NOW + 590_000, 1100.0)], NOW + 590_000);
+    assert!(tracker.pending(&m, NOW + 590_000).is_empty());
+    tracker.update(&[exposure_check(NOW + 600_000, 0.0)], NOW + 600_000);
+    assert!(tracker.pending(&m, NOW + 600_000).is_empty());
+    assert!(tracker.active().is_empty());
 }

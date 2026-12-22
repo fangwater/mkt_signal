@@ -12,6 +12,9 @@ pub struct Issue {
     pub key: String,
     pub severity: String,
     pub message: String,
+    /// Only priced single-asset observations can advance their confirmation window.
+    #[serde(skip)]
+    pub asset_exposure_ts_ms: Option<i64>,
 }
 
 impl Issue {
@@ -20,6 +23,7 @@ impl Issue {
             key: key.into(),
             severity: "warning".into(),
             message: message.into(),
+            asset_exposure_ts_ms: None,
         }
     }
 }
@@ -128,10 +132,11 @@ fn risk(v: &Value, s: &Source, m: &Monitor, now: i64) -> Result<Vec<Issue>> {
     }
     let leverage = number(v, "leverage")?;
     let max = number(v, "max_leverage")?;
-    if s.alert_on_leverage_limit && max > 0.0 && leverage > max {
+    let alert_limit = max * (1.0 + m.leverage_alert_tolerance);
+    if s.alert_on_leverage_limit && max > 0.0 && leverage > alert_limit {
         issues.push(Issue::warning(
             "leverage",
-            format!("杠杆 {leverage:.3} > 上限 {max:.3}"),
+            format!("杠杆 {leverage:.5} > 告警线 {alert_limit:.5}（策略上限 {max:.5}）"),
         ));
     }
     let trigger = number(v, "unimmr_trigger_line")?;
@@ -159,7 +164,7 @@ fn risk(v: &Value, s: &Source, m: &Monitor, now: i64) -> Result<Vec<Issue>> {
             || (force > 0.0 && ratio < force)
         {
             let critical = state == "liquidation" || (force > 0.0 && ratio < force);
-            issues.push(Issue { key: format!("account-{i}"),
+            issues.push(Issue { key: format!("account-{i}"), asset_exposure_ts_ms: None,
                 severity: if critical { "critical" } else { "warning" }.into(),
                 message: format!("账户风险 #{i}: {state}, UniMMR={ratio:.4}, 开仓线={trigger:.4}, 强平线={force:.4}") });
         }
@@ -168,6 +173,7 @@ fn risk(v: &Value, s: &Source, m: &Monitor, now: i64) -> Result<Vec<Issue>> {
 }
 
 fn exposure(v: &Value, source: &Source) -> Result<Vec<Issue>> {
+    let ts_ms = v["ts_ms"].as_i64().context("missing exposure timestamp")?;
     let rows = v["rows"].as_array().context("missing exposure rows")?;
     let mut issues = Vec::new();
     let mut total = 0.0;
@@ -184,13 +190,15 @@ fn exposure(v: &Value, source: &Source) -> Result<Vec<Issue>> {
         let net = number(row, "net_usdt")?;
         total += net.abs();
         if net.abs() > source.max_asset_exposure_usdt {
-            issues.push(Issue::warning(
+            let mut issue = Issue::warning(
                 format!("asset-{asset}"),
                 format!(
                     "{asset} 未对冲敞口 {net:.2} USDT，阈值 {:.2}",
                     source.max_asset_exposure_usdt
                 ),
-            ));
+            );
+            issue.asset_exposure_ts_ms = Some(ts_ms);
+            issues.push(issue);
         }
     }
     // Sum absolute per-asset residuals: unrelated positive/negative assets do not hedge one another.
