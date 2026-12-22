@@ -1,6 +1,53 @@
 # 隔离核心分配登记(jp-meta-elvpn / sg)
 
-最后更新于 2026-12-17 08:16 UTC。**部署、迁移、下线任何绑核进程时，请同步更新本表。**
+最后更新于 2026-12-19 14:38 UTC。**部署、迁移、下线任何绑核进程时，请同步更新本表。**
+
+2026-12-19 14:38 UTC，JP 全部 FR 杠杆告警容差统一为 10%，原有静默保留。
+`fr_monitor`（PID 3238136，`0-5,48-95`）和 `delist_risk_server`
+（PID 3242032，CPU 28）单币普通告警均等待 300 秒。Delist 沿用原二进制，
+仅调整 `DELIST_EXPOSURE_PERSISTENCE_SECS`。130 个交易及相关进程 PID 未变。
+各自目录的 `run/fr-alerts-20261219T1435Z/` 保存原配置和日志。
+
+2026-12-19 14:27 UTC，JP Gate FR 杠杆和单币敞口告警调整。通过环境脚本更新
+`fr_monitor`（PID 3109950，仍为 `0-5,48-95`）和 `delist_risk_server`
+（PID 3117630，仍为 CPU 28）。两套服务的启动参数指纹保持一致。交易进程、
+绑核和源 IP 未改动。各自目录的 `run/gate-fr-alerts-20261219T1423Z/` 保存原文件和日志。
+规则见 [FR Monitor](fr_monitor.md) 与 [Delist](delist_risk_server.md)。
+
+2026-12-17 10:06 UTC，按操作员要求关闭 Binance FR 方向模型订阅：共享键
+`fr_strategy_params_binance-margin_binance-futures` 的 `return_model_service` 由
+`binance_futures_direction_model` 改为 `-`，作用于 `binance_fr_arb01`–`arb05`。各信号在下一次 60 秒参数重载
+（10:07）清除订阅，arb05 的订阅上限告警随之停止。此前模型无输出且 `enable_return_score_adjust_hedge=false`，
+交易行为不变。10:12 UTC 同样关闭 Bitget、Gate FR（`return_model_service=-`，Bitget
+`enable_return_score_adjust_hedge` 改为 `false`），`bitget_fr_arb01/02`、`gate_fr_arb01`–`04` 信号 10:13 均已清除订阅，
+此前同样从未收到模型输出。现全部 FR 策略参数均不订阅方向模型。原哈希备份于 `~/binance_fr_arb05/run/model-off-*/`。
+
+2026-12-17 09:55 UTC，按操作员确认启用 JP `binance_fr_arb05`（`ltpinvestment02`）Binance PM FR 实盘。
+正套 41 个币对（12-17 按最新 20 日成交额重选），反套为空，`max_pos_u=50000`，`max_leverage=1.5`，
+其余参数同 arb01。启动前抵押核验通过（PM，42 个资产），风险 `free_trade`、权益约 1,022,835 USDT，
+41 个币对合约限额齐备。信号启动 1 分钟内交易所已有现货买单及永续卖单并成交。Viz PID 872443、
+持久化 874228、交易引擎 876036、预交易 876348、信号 889497（PM2 `fr_ts_bn_arb05`）、账户监控 3890662、
+Config 686959，CPU 均为 `0-5`。方向模型订阅因 iceoryx 订阅者上限失败、回退无模型；其他 Binance FR
+当前也未收到模型输出。Delist 静默已移除，arb05 敞口检查 fresh/ok。回执位于
+`~/binance_fr_arb05/run/live-enable-20261217T095325Z/`。
+
+2026-12-17 09:37 UTC，4191 网关恢复 `binance_fr_arb01` 并新增 `binance_fr_arb05` 的 `/fr/<env>/` 路由
+（Config、www、ws、healthz、snapshot、fr_ws，均经 Delist FR 门禁）。arb01 自 11-09 退役起的 `410`
+占位此前未随 11-27 重新部署移除，导致其配置页不可达。arb05 的 Config `fr_config_server_binance_fr_arb05`
+（PM2，回环 `20035`）已启动，交易链路及 Viz 仍未启动。原 Nginx 配置备份为
+`/etc/nginx/sites-available/crypto_proxy_4191.conf.before-fr-arb01-arb05-*`。
+
+2026-12-17 09:14 UTC，`binance_fr_arb05` 按最新数据重选正套名单：`binance_fr_arb04` 当前 76 个正套币对中，
+Binance 现货 2026-11-27 至 12-16 共 20 个完整 UTC 日均成交额高于 50 万 USDT 且现货、永续均在交易的
+41 个，写入正套建仓及 UniMMR 平仓候选名单。较沿用的 arb01 名单新增 LUMIA、OPN，移除 0G、CVX、
+MANTA、ROSE；Binance 无待执行下架。明细见 `~/binance_fr_arb05/run/symbol-select-20261217/`。
+
+2026-12-17 09:03 UTC，`binance_fr_arb05`（`ltpinvestment02`）将现货钱包全部 1,024,034.6352 USDT
+划入组合保证金（tranId 444207796406），PM 实际权益约 1,022,787 USDT，uniMMR 正常。
+09:05 UTC 复制 `binance_fr_arb01` 当前的 8 个 Redis 配置键（与其 12-11 上线快照一致）：
+正套 43 个币对（全部仍在现货及永续交易，Binance 无待执行下架），反套为空，资金费率阈值相同，
+风控仅 `max_pos_u` 改为 50000，`max_leverage=1.5`。交易链路、Config、Viz 及网关路由仍未启动。
+回执见 `~/binance_fr_arb05/run/fund-transfer-*/` 与 `run/config-seed-20261217T090500Z/`。
 
 2026-12-17 08:10 UTC，JP 冷部署 `binance_fr_arb05`，账户别名 `ltpinvestment02`
 （Binance UID 1266646414），组合保证金、单向 USDⓈ-M。制品复制自 `binance_fr_arb01`
