@@ -1,6 +1,36 @@
 # sh_dev 创元 CTP
 
-最后更新：2026-12-16
+最后更新：2026-12-18
+
+## 2026-12-18 创元按目标订阅行情和执行告警
+
+12 月 18 日 07:55 冷启动后，Manager 已重新连接，行情登录仍在等待经反向隧道取得的
+上期所主力名单。交易日 20261218 共记录 517 次主力 HTTP 请求失败。09:00 开盘后
+郑商所 FG703 也无法执行。北京时间 10:05:54 本机主力隧道服务启动，10:06:02
+执行端接收 revision 8380，10:06:03 FG703 买开 1 手成交。隧道此前中断的根因未确认。
+
+20:01 用环境脚本的 `stop trader`、`start trader` 切换为下文的按目标订阅模式。
+沿用 12 月 16 日的 trader 和 persist_manager，交易配置、策略和账户账本保持原样。
+交易日 20261221 登录后，收到 17 个策略组的 revision 8380，重启前后 10 条持仓、
+16 手及成本逐条相同，未结委托为 0。原配置、候选配置、切换前日志与账户快照位于
+环境私有目录 `data/ops/target-md-20261218T1201Z/`。
+
+本机 `~/cn-execution-watch-01` 由 PM2 独立托管，避免与用户级 systemd 隧道同时停止。
+只读检查用该环境的 `scripts/watch.sh check`，启停用 `scripts/watch.sh start --execute`
+和 `scripts/watch.sh stop --execute`。状态在 `data/watch.json`，日志在 `logs/`。
+程序源文件见 [cn_execution_watch](../scripts/cn_execution_watch/)。本机放置 `watch.sh`、
+`watch.py`，环境根目录的 `python` 指向安装 psycopg 的解释器。私有 `config/watch.toml`
+指定 `host`、`environment`、`source`、`viz_source`、`viz_port`、`manager_port`、
+`dominant_port`、`cta_port` 和文件路径 `manager_env`、`notification_env`、`sender`。
+`sh_dev` 创元目录的 `scripts/observe.py` 通过回环 Viz、日志和 HTTP 检查服务，不加载 SDK。
+
+- 每 15 秒从 Manager 只读查询净目标，从策略状态取得各品种是否开市。交易时段比较
+  执行端接收的修订号和每个开市品种的合约净仓，覆盖换月时目标归零的旧合约。
+- 检查主力 HTTP、Manager HTTP 和交易端订阅。交易时段检查账户新鲜度与交易就绪。
+  存在开市的持仓或非零目标时，用每分钟的 `md_latency` 检测整体行情停更，
+  连续 100 秒没有新窗口后再观察 30 秒。单个合约缺行情导致的执行偏差由逐合约检查覆盖。
+- 其余异常持续 60 秒后走国内期货钉钉通道，同一异常 30 分钟提醒一次，恢复后清除计时。
+  投递失败 60 秒后重试。告警不改变交易状态。
 
 ## 2026-12-16 夜盘关闭原生组合委托
 
@@ -52,30 +82,20 @@ cn-01 当晚 18:40 换装后，V（只有日频规则）按主力展期 `v2701` 
 `/home/ubuntu/ctp_chuangyuan01`。使用上期技术官方 CTP 6.7.11，
 `ctp-trader` 在同一个进程内接入 TraderApi 和 MdApi。
 
-创元实盘以 `--connect --execute` 启动。环境配置中的 `[exec]` 仅允许
-`SHFE:rb2701`，执行端订阅 Manager gRPC。`confirm_settlement = true` 使 Trader
+创元实盘以 `--connect --execute` 启动。执行端订阅 Manager gRPC，
+按各策略的具体合约目标执行。`confirm_settlement = true` 使 Trader
 在登录后查询柜台确认状态，并在当日尚未确认时调用 CTP SDK 的结算确认接口。
 移除 `[exec]` 并关闭结算确认后，环境脚本以 `--read-only` 启动账户查询。
 
 ## 合约范围
 
-`config/md.toml` 使用 `shfe_dominant_url = "http://127.0.0.1:18313/api/v1/dominant"`。
-`ctp-trader` 在每次 MdApi 登录成功后，从登录响应取原生交易日，
-通过已有反向隧道发送 `GET /api/v1/dominant?trading_day=YYYYMMDD`。
-Rust 后台线程解析响应，验证生效日、来源和合约后，将名单交给行情线程订阅。
-只使用上期所 `xsge` 的 `dominant` 字段，能源中心 `xsie` 独立。
-实际订阅名单、生效日和来源见日志 `md_dominant_selected`。
+创元实盘的 `config/md.toml` **同时省略** `shfe_dominant_url` 和 `[[symbols]]`。
+合并运行的 trader 在 MdApi 登录后接受 Manager 目标，按需向柜台查询规则并订阅目标、
+已有归因和待平持仓所需的合约。重连后按常驻目标重新申请。仍检查账户对账、行情订阅
+回执、交易日、盘口、合约规则和交易状态。账户委托、成交和持仓查询覆盖全账户。
 
-服务返回 `scheduled_next` 且未核对交易日历时，仅接受最新数据后的第一个工作日，
-跳过普通周末。节假日跨多个工作日需服务器确认生效日或发布当日数据。
-接口超时、空名单或名单校验失败期间继续观察账户，并在后台限频重试。
-重连用新登录响应重新请求名单，前一次会话的响应不能安装到新会话。
-只读运行中的 Md 故障会停止行情消费并保留账户观察；SDK 对象仍仅在冷退出时
-释放。开启执行时的 Md 错误继续使整个运行时停止。
-
-行情主力订阅可独立用于观察。新版 `trade.toml` 删除旧的六个测试合约，
-执行端使用 Manager 目标中的具体合约，需要执行时自动查柜台规则和补订行情。
-账户委托、成交和持仓查询覆盖全账户。
+主力选择仍由 CTA 完成。仅在独立观察场景按需启用主力名单。再次给创元实盘添加
+`shfe_dominant_url` 会使全账户行情就绪重新依赖主力查询。独立 `ctp-md` 仍需显式订阅。
 
 2026-11-19 已通过完整空仓对账，将 Manager 的 `cn-futures-01-rb` 七个
 小时因子绑定到 `SHFE:rb2701`。信号实例按组发布目标，Manager 按账户汇总并
@@ -83,7 +103,7 @@ Rust 后台线程解析响应，验证生效日、来源和合约后，将名单
 手数的版本。北京时间 10:04 核验 SDK 已确认结算，柜台完成 0 持仓、0 委托对账。
 Manager 的螺纹净目标为 0 手，执行订阅已连接。
 
-## Exec 策略账本与独立持久化（待部署）
+## Exec 策略账本与独立持久化（历史切换）
 
 `exec-strategy-ledger` 分支把策略归因从 Manager 移回 Exec，持久化拆成独立
 `persist_manager` 进程，与 crypto 一致（见[持久化说明](cn_order_persistence.md)
@@ -221,7 +241,7 @@ user linger。组合进程在前置离线时等待 SDK 重连。资金查询超�
 就绪，柜台连接或控制请求响应超时，或行情登录成功但前置尚未返回有效交易日时，进程排空审计后以状态码 75
 结束，systemd 按 drop-in `10-cold-restart.conf` 在 60 秒后冷启动（与易达 paper 相同）。等待行情交易日期间，Viz 显示「等待行情交易日」。其他退出
 保持 `Restart=no`。环境脚本根据 `[exec]` 选择运行模式，实盘配置要求明确的
-合约范围和 Manager gRPC 订阅。
+来源和 Manager gRPC 订阅。
 
 ## 文件与资源
 
@@ -230,7 +250,7 @@ user linger。组合进程在前置离线时等待 SDK 重连。资金查询超�
 - 官方库位于 `sdk/6.7.11/`；主程序为 `bin/ctp-trader` 和独立诊断工具 `bin/ctp-md`。
 - Trader/Md 分别使用 `data/trade-flow` / `data/md-flow`，主库为 `data/persist_manager`。
 - 交易记录保存在 RocksDB `cn_uniform_orders` / `cn_trade_updates`（只有这两张二进制表）；原始回报只在 `logs/trader.log`。停机前仅将 `logs/trader.log` 归档到 `data/stops/`。2026-11-18 核验新版只读对账后，清理旧 `data/events.jsonl` 和 12 份停机副本，释放约 34.5 GB。RocksDB 使用原库。
-- 账户资金和持仓观察使用独立 IPC namespace `ctp_chuangyuan01`，接入现有 `yida_paper01` 的 8811 Viz；CTP／易达独立切换，不合并资金或持仓。
+- 账户资金和持仓观察使用独立 IPC namespace `ctp_chuangyuan01`，接入创元独立的 8812 Viz；CTP／易达独立切换，不合并资金或持仓。
 
 按该主机实际拓扑配置 NUMA 0、业务 CPU 0、Trader SDK CPU 1、
 Md SDK CPU 2、后台 CPU 3。主机暴露四个不同 core ID，没有 SMT 兄弟。
@@ -339,9 +359,8 @@ IPC 心跳不使旧余额变新。结算未确认不会使健康的只读查询�
 本账户已收到具有买卖五档的 MdApi 深度快照；既有 238 个 SHFE 样本中，
 各档存在正价格的合约数依次为 235／229／212／203／187。
 这证明实际接入有五档快照，不代表完整逐笔委托、逐笔成交或全深度 L2。
-主力查询供每次行情登录选约。
 
-## 当前发布状态
+## 2026-11-18 只读发布记录
 
 2026-11-18 已在 `sh_dev` 发布按柜台交易日直连 HTTP 的版本（功能提交
 `2eda27d7`）。`ctp-trader` 以只读模式登录，使用柜台的 `20261118` 请求
