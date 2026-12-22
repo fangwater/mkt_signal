@@ -125,6 +125,111 @@ impl VenueAdapter for OkexPublicTrades {
     }
 }
 
+/// `SPREAD_PBS_OKX_TRANSPORT=json` selects the public JSON feed, which needs no API key.
+pub fn json_transport_from_env() -> Result<bool> {
+    match std::env::var("SPREAD_PBS_OKX_TRANSPORT").as_deref() {
+        Ok("json") => Ok(true),
+        Err(std::env::VarError::NotPresent) | Ok("") | Ok("sbe") => Ok(false),
+        _ => bail!("SPREAD_PBS_OKX_TRANSPORT must be sbe or json"),
+    }
+}
+
+fn build_json_subscribe(symbols: &[String], channel: &str) -> Vec<Value> {
+    symbols
+        .chunks(OKEX_SUBSCRIBE_CHUNK)
+        .map(|chunk| {
+            let args: Vec<Value> = chunk
+                .iter()
+                .map(|id| serde_json::json!({"channel": channel, "instId": id}))
+                .collect();
+            serde_json::json!({"op": "subscribe", "args": args})
+        })
+        .collect()
+}
+
+/// Unauthenticated public JSON feed: `bbo-tbt`, `trades` and `books`.
+///
+/// `books-l2-tbt` requires a logged-in VIP account, so depth uses the 100 ms `books`
+/// channel; both carry the same `seqId`/`prevSeqId` sequence.
+#[derive(Default)]
+pub struct OkexPublicJson {
+    trades: OkexPublicTrades,
+}
+
+impl VenueAdapter for OkexPublicJson {
+    fn name(&self) -> &'static str {
+        "okex-public-json"
+    }
+    fn ws_url(&self) -> String {
+        super::okex_derivatives::OKEX_PUBLIC_WS_URL.to_owned()
+    }
+    fn build_subscribe(&self, symbols: &[String]) -> Vec<Value> {
+        build_json_subscribe(symbols, "bbo-tbt")
+    }
+    fn build_trade_subscribe(&self, symbols: &[String]) -> Vec<Value> {
+        self.trades.build_trade_subscribe(symbols)
+    }
+    fn build_incremental_subscribe(&self, symbols: &[String]) -> Vec<Value> {
+        build_json_subscribe(symbols, "books")
+    }
+    fn trade_dedup_policy(&self) -> super::TradeDedupPolicy {
+        self.trades.trade_dedup_policy()
+    }
+    fn parse_frame(
+        &self,
+        value: &Value,
+        emit: &mut dyn FnMut(BboFrame) -> Result<()>,
+    ) -> Result<()> {
+        if value.get("event").and_then(Value::as_str) == Some("error") {
+            log::error!("OKEx public JSON control event: {}", value);
+            return Ok(());
+        }
+        for bbo in okex_codec::parse_bbo_json(value) {
+            emit(BboFrame {
+                symbol: bbo.symbol,
+                ts_us: bbo.timestamp_us,
+                seq_id: bbo.seq_id,
+                reset_seq: false,
+                bid_price: bbo.bid_price,
+                bid_amount: bbo.bid_amount,
+                ask_price: bbo.ask_price,
+                ask_amount: bbo.ask_amount,
+            })?;
+        }
+        Ok(())
+    }
+    fn parse_trades_raw_borrowed(
+        &self,
+        raw: &[u8],
+        emit: &mut dyn FnMut(RawTradeFrame<'_>),
+    ) -> bool {
+        self.trades.parse_trades_raw_borrowed(raw, emit)
+    }
+    fn parse_trade_frame(&self, value: &Value) -> Result<Vec<TradeFrame>> {
+        self.trades.parse_trade_frame(value)
+    }
+    fn parse_incremental_frame(&self, value: &Value) -> Result<Vec<IncrementalFrame>> {
+        Ok(okex_codec::parse_incremental_json(value)
+            .into_iter()
+            .map(|book| IncrementalFrame::Book {
+                symbol: book.symbol,
+                timestamp: book.timestamp_us,
+                seq_id: book.seq_id,
+                prev_seq_id: book.prev_seq_id,
+                first_update_id: book.first_update_id,
+                final_update_id: book.final_update_id,
+                gap_check: book.gap_check,
+                is_snapshot: book.is_snapshot,
+                bids: book_levels_to_msg(book.bids),
+                asks: book_levels_to_msg(book.asks),
+            })
+            .collect())
+    }
+    fn keepalive(&self) -> Option<KeepaliveSpec> {
+        self.trades.keepalive()
+    }
+}
+
 pub struct OkexAdapter {
     /// instId (e.g. `BTC-USDT-SWAP`) → instIdCode (e.g. 10459)
     sym_to_code: FastHashMap<String, i64>,
@@ -506,6 +611,51 @@ mod tests {
         SBE_TEMPLATE_BOOKS_L2_TBT_EXPONENT, SBE_TEMPLATE_BOOKS_SNAPSHOT, SBE_TEMPLATE_TRADES,
         SBE_TRADES_BLOCK_LENGTH,
     };
+
+    #[test]
+    fn public_json_feed_subscribes_and_decodes_bbo_and_books() {
+        let feed = OkexPublicJson::default();
+        let symbols = vec!["BTC-USDT-SWAP".to_string(), "ETH-USDT-SWAP".to_string()];
+        assert!(matches!(feed.ws_headers(), WsHeaders::Static(h) if h.is_empty()));
+        for (msgs, channel) in [
+            (feed.build_subscribe(&symbols), "bbo-tbt"),
+            (feed.build_trade_subscribe(&symbols), "trades"),
+            (feed.build_incremental_subscribe(&symbols), "books"),
+        ] {
+            assert_eq!(msgs.len(), 1);
+            assert_eq!(
+                msgs[0]["args"][1],
+                serde_json::json!({"channel": channel, "instId": "ETH-USDT-SWAP"})
+            );
+        }
+
+        let bbo = serde_json::json!({
+            "arg": {"channel": "bbo-tbt", "instId": "BTC-USDT-SWAP"},
+            "data": [{"asks": [["100.5", "2", "0", "1"]], "bids": [["100.4", "3", "0", "1"]],
+                      "ts": "1796972595999", "seqId": 42}]
+        });
+        let frames = feed.collect_frame(&bbo).unwrap();
+        assert_eq!(frames.len(), 1);
+        assert_eq!(frames[0].symbol, "BTCUSDT");
+        assert_eq!(frames[0].ts_us, 1_796_972_595_999_000);
+        assert_eq!(frames[0].seq_id, 42);
+        assert_eq!((frames[0].bid_price, frames[0].ask_price), (100.4, 100.5));
+        assert!(feed.parse_incremental_frame(&bbo).unwrap().is_empty());
+        assert!(feed.parse_trade_frame(&bbo).unwrap().is_empty());
+
+        let books = serde_json::json!({
+            "arg": {"channel": "books", "instId": "BTC-USDT-SWAP"}, "action": "update",
+            "data": [{"asks": [["100.5", "0", "0", "0"]], "bids": [],
+                      "ts": "1796972595999", "seqId": 44, "prevSeqId": 42}]
+        });
+        assert!(feed.collect_frame(&books).unwrap().is_empty());
+        let incrementals = feed.parse_incremental_frame(&books).unwrap();
+        assert!(matches!(
+            &incrementals[..],
+            [IncrementalFrame::Book { symbol, seq_id: 44, prev_seq_id: 42, is_snapshot: false, asks, .. }]
+                if symbol == "BTCUSDT" && asks.len() == 1
+        ));
+    }
 
     fn make_adapter() -> OkexAdapter {
         let mut sym_to_code = fast_hash_map();

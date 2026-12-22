@@ -1719,6 +1719,58 @@ impl SpreadPbsApp {
     }
 }
 
+/// Run every connection of one main leg under a single task, so the leg still
+/// starts, restarts and stops as a unit.
+fn spawn_main_connections(
+    label: &str,
+    local_ip: &str,
+    url: &str,
+    subs: Vec<serde_json::Value>,
+    ctx: &LegCtx,
+    handler: FrameHandler,
+    rx: watch::Receiver<bool>,
+) -> tokio::task::JoinHandle<()> {
+    let groups = ctx.adapter.split_connections(subs);
+    let sharded = groups.len() > 1;
+    if sharded {
+        log::info!(
+            "spread_pbs ws[{}] split into {} connections",
+            label,
+            groups.len()
+        );
+    }
+    let connections = groups
+        .into_iter()
+        .enumerate()
+        .map(|(index, subscribe_msgs)| {
+            run_public_ws_with_ack_policy(
+                WsLoopParams {
+                    label: if sharded {
+                        format!("{label}-{index}")
+                    } else {
+                        label.to_string()
+                    },
+                    url: url.to_string(),
+                    local_ip: local_ip.to_string(),
+                    remote_ip: None,
+                    headers: ctx.adapter.ws_headers(),
+                    subscribe_msgs,
+                    keepalive: ctx.adapter.keepalive(),
+                    parse_okex_notices: ctx.parse_okex_notices,
+                    business_idle_timeout: Some(WS_BUSINESS_IDLE_TIMEOUT),
+                    rolling_restart: None,
+                },
+                handler.clone(),
+                rx.clone(),
+                ctx.adapter.subscription_ack_policy(),
+            )
+        })
+        .collect::<Vec<_>>();
+    tokio::task::spawn_local(async move {
+        futures_util::future::join_all(connections).await;
+    })
+}
+
 fn spawn_leg(
     label: impl Into<String>,
     local_ip: String,
@@ -1741,23 +1793,7 @@ fn spawn_leg(
         ctx.state.clone(),
         source,
     );
-    let handle = tokio::task::spawn_local(run_public_ws_with_ack_policy(
-        WsLoopParams {
-            label: label.clone(),
-            url: url.clone(),
-            local_ip: local_ip.clone(),
-            remote_ip: None,
-            headers: ctx.adapter.ws_headers(),
-            subscribe_msgs: subs,
-            keepalive: ctx.adapter.keepalive(),
-            parse_okex_notices: ctx.parse_okex_notices,
-            business_idle_timeout: Some(WS_BUSINESS_IDLE_TIMEOUT),
-            rolling_restart: None,
-        },
-        handler,
-        rx,
-        ctx.adapter.subscription_ack_policy(),
-    ));
+    let handle = spawn_main_connections(&label, &local_ip, &url, subs, ctx, handler, rx);
     WsLeg {
         label,
         local_ip,
@@ -1953,23 +1989,7 @@ fn spawn_replacement_leg_on_main_ws(
         ctx.incremental_max_levels,
         ctx.state.clone(),
     );
-    let handle = tokio::task::spawn_local(run_public_ws_with_ack_policy(
-        WsLoopParams {
-            label: label.clone(),
-            url: url.clone(),
-            local_ip: local_ip.clone(),
-            remote_ip: None,
-            headers: ctx.adapter.ws_headers(),
-            subscribe_msgs: subs,
-            keepalive: ctx.adapter.keepalive(),
-            parse_okex_notices: ctx.parse_okex_notices,
-            business_idle_timeout: Some(WS_BUSINESS_IDLE_TIMEOUT),
-            rolling_restart: None,
-        },
-        handler,
-        rx,
-        ctx.adapter.subscription_ack_policy(),
-    ));
+    let handle = spawn_main_connections(&label, &local_ip, &url, subs, ctx, handler, rx);
     WsLeg {
         label,
         local_ip,
@@ -4000,7 +4020,9 @@ fn warn_incremental_gap_if_needed(
         return;
     }
     if let Some(last_seq) = prev {
-        if prev_seq_id != last_seq {
+        // An older prevSeqId overlaps published levels (two legs may batch updates at
+        // different boundaries); only a newer one means missing updates.
+        if prev_seq_id > last_seq {
             state.incremental_gap_warnings += 1;
             log::warn!(
                 "spread_pbs OKX books gap observed symbol={} local_seq={} prevSeqId={} seqId={}; not resyncing",

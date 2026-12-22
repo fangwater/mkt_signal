@@ -36,7 +36,35 @@ type WsStream = WebSocketStream<MaybeTlsStream<TcpStream>>;
 type WsSink = SplitSink<WsStream, Message>;
 type WsRead = SplitStream<WsStream>;
 
-const RECONNECT_BACKOFF_SECS: u64 = 3;
+/// Reconnect delays by consecutive short-lived attempts. A dropped session that had
+/// been stable retries almost immediately; repeated failures back off to 3 s.
+const RECONNECT_BACKOFF: [Duration; 5] = [
+    Duration::from_millis(100),
+    Duration::from_millis(500),
+    Duration::from_secs(1),
+    Duration::from_secs(2),
+    Duration::from_secs(3),
+];
+/// A session at least this long resets the reconnect backoff.
+const STABLE_SESSION: Duration = Duration::from_secs(30);
+
+fn next_reconnect_delay(
+    failures: &mut usize,
+    session: Option<Duration>,
+    rejected: bool,
+) -> Duration {
+    // The venue or our own decoder refused this session; do not hammer it.
+    if rejected {
+        *failures = RECONNECT_BACKOFF.len();
+        return RECONNECT_BACKOFF[RECONNECT_BACKOFF.len() - 1];
+    }
+    if session.is_some_and(|elapsed| elapsed >= STABLE_SESSION) {
+        *failures = 0;
+    }
+    let delay = RECONNECT_BACKOFF[(*failures).min(RECONNECT_BACKOFF.len() - 1)];
+    *failures = failures.saturating_add(1);
+    delay
+}
 const SUBSCRIPTION_ACK_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// 进程内共享的 rustls `ClientConfig`(aws-lc provider + 系统根证书)。
@@ -250,8 +278,10 @@ pub async fn run_public_ws_observed(
         }
     };
     let mut rolling_deadline = rolling_restart.map(|spec| Instant::now() + spec.first_after);
+    let mut reconnect_failures = 0usize;
 
     loop {
+        let reconnect_delay;
         if *shutdown_rx.borrow() {
             log::info!("spread_pbs ws[{}] shutdown requested, exiting", label);
             return;
@@ -276,6 +306,7 @@ pub async fn run_public_ws_observed(
                     url,
                     remote_ip.as_deref().unwrap_or("dns")
                 );
+                let session_started = Instant::now();
                 let end = run_session(
                     &label,
                     sink,
@@ -308,23 +339,32 @@ pub async fn run_public_ws_observed(
                     log::info!("spread_pbs ws[{}] rolling reconnect", label);
                     continue;
                 }
+                reconnect_delay = next_reconnect_delay(
+                    &mut reconnect_failures,
+                    Some(session_started.elapsed()),
+                    matches!(
+                        end,
+                        SessionEnd::SubscriptionRejected | SessionEnd::HandlerRejected
+                    ),
+                );
                 log::warn!(
-                    "spread_pbs ws[{}] session ended reason={:?}; reconnect in {}s",
+                    "spread_pbs ws[{}] session ended reason={:?}; reconnect in {}ms",
                     label,
                     end,
-                    RECONNECT_BACKOFF_SECS
+                    reconnect_delay.as_millis()
                 );
             }
             Err(e) => {
+                reconnect_delay = next_reconnect_delay(&mut reconnect_failures, None, false);
                 log::error!(
-                    "spread_pbs ws[{}] connect failed: {:#}; retry in {}s",
+                    "spread_pbs ws[{}] connect failed: {:#}; retry in {}ms",
                     label,
                     e,
-                    RECONNECT_BACKOFF_SECS
+                    reconnect_delay.as_millis()
                 );
             }
         }
-        tokio::time::sleep(Duration::from_secs(RECONNECT_BACKOFF_SECS)).await;
+        tokio::time::sleep(reconnect_delay).await;
     }
 }
 
@@ -933,6 +973,24 @@ mod tests {
 #[cfg(test)]
 mod observed_tests {
     use super::*;
+
+    #[test]
+    fn reconnect_is_immediate_after_a_stable_session_and_backs_off_on_failures() {
+        let mut failures = 0;
+        let stable = Some(STABLE_SESSION);
+        let ms = |delay: Duration| delay.as_millis();
+        assert_eq!(ms(next_reconnect_delay(&mut failures, stable, false)), 100);
+        let retries: Vec<_> = (0..5)
+            .map(|_| ms(next_reconnect_delay(&mut failures, None, false)))
+            .collect();
+        assert_eq!(retries, [500, 1_000, 2_000, 3_000, 3_000]);
+        assert_eq!(ms(next_reconnect_delay(&mut failures, stable, false)), 100);
+        // Rapid drops right after connecting also back off.
+        let short = Some(Duration::from_secs(1));
+        assert_eq!(ms(next_reconnect_delay(&mut failures, short, false)), 500);
+        assert_eq!(ms(next_reconnect_delay(&mut failures, stable, true)), 3_000);
+    }
+
     use futures_util::{SinkExt, StreamExt};
     use std::cell::Cell;
     use tokio_tungstenite_v030::tungstenite::handshake::server::{Request, Response};
@@ -968,6 +1026,9 @@ mod observed_tests {
                     ws.send(Message::Binary(b"book update".to_vec().into()))
                         .await
                         .unwrap();
+                } else {
+                    // Signatures use whole seconds and reconnects are near immediate.
+                    tokio::time::sleep(Duration::from_millis(1_100)).await;
                 }
             }
         });

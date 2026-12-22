@@ -28,6 +28,10 @@ use order_common::TradingVenue;
 const BITGET_SBE_WS_URL: &str = "wss://ws.bitget.com/v3/ws/public/sbe";
 const BITGET_V2_WS_URL: &str = "wss://ws.bitget.com/v2/ws/public";
 const BITGET_SUBSCRIBE_CHUNK: usize = 50;
+/// Symbols per SBE subscribe message; a connection carries two messages, so at most
+/// 50 channels, the per-connection limit Bitget recommends for stability. One
+/// connection with every symbol was reset by the venue in volume bursts.
+const BITGET_SBE_MESSAGE_SYMBOLS: usize = 25;
 
 pub struct BitgetAdapter {
     venue: TradingVenue,
@@ -74,6 +78,28 @@ impl VenueAdapter for BitgetAdapter {
 
     fn build_subscribe(&self, symbols: &[String]) -> Vec<Value> {
         self.build_channel_subscribe(symbols, "books1")
+    }
+
+    fn split_connections(&self, subscribe_msgs: Vec<Value>) -> Vec<Vec<Value>> {
+        let topic = |msg: &Value| msg["args"][0]["topic"].clone();
+        let first_topic = subscribe_msgs.first().map(topic);
+        let split = subscribe_msgs
+            .iter()
+            .position(|msg| Some(topic(msg)) != first_topic)
+            .unwrap_or(subscribe_msgs.len());
+        let mut first = subscribe_msgs;
+        let second = first.split_off(split);
+        if second.is_empty() {
+            return first.chunks(2).map(<[Value]>::to_vec).collect();
+        }
+        // Both topics chunk the same symbol list, so equal positions cover the same
+        // symbols; pairing them keeps quiet trade channels next to active quotes.
+        debug_assert_eq!(first.len(), second.len());
+        first
+            .into_iter()
+            .zip(second)
+            .map(|(quotes, trades)| vec![quotes, trades])
+            .collect()
     }
 
     fn build_trade_subscribe(&self, symbols: &[String]) -> Vec<Value> {
@@ -177,12 +203,16 @@ fn build_v2_subscribe(venue: TradingVenue, symbols: &[String], channel: &str) ->
 
 impl BitgetAdapter {
     fn build_channel_subscribe(&self, symbols: &[String], topic: &str) -> Vec<Value> {
-        let chunk_size = BITGET_SUBSCRIBE_CHUNK.max(1);
+        // The venue lists majors first; deal symbols out in turn so they do not all
+        // share one connection, which is what gets reset in volume bursts.
+        let messages = symbols.len().div_ceil(BITGET_SBE_MESSAGE_SYMBOLS);
         let inst_type = self.inst_type();
         let mut out = Vec::new();
-        for chunk in symbols.chunks(chunk_size) {
-            let args: Vec<Value> = chunk
+        for message in 0..messages {
+            let args: Vec<Value> = symbols
                 .iter()
+                .skip(message)
+                .step_by(messages)
                 .map(|sym| {
                     serde_json::json!({
                         "instType": inst_type,
@@ -542,11 +572,39 @@ mod tests {
     }
 
     #[test]
-    fn subscribe_chunks_50() {
+    fn main_leg_splits_symbols_into_bounded_connections() {
         let a = BitgetAdapter::new(TradingVenue::BitgetFutures);
-        let symbols: Vec<String> = (0..120).map(|i| format!("SYM{}USDT", i)).collect();
-        let msgs = a.build_subscribe(&symbols);
+        let symbols: Vec<String> = (0..60).map(|i| format!("SYM{}USDT", i)).collect();
+        let mut msgs = a.build_subscribe(&symbols);
         assert_eq!(msgs.len(), 3);
-        assert_eq!(msgs[0]["args"].as_array().unwrap().len(), 50);
+        assert_eq!(a.split_connections(msgs.clone()).len(), 2);
+        msgs.extend(a.build_trade_subscribe(&symbols));
+
+        let connections = a.split_connections(msgs);
+        assert_eq!(connections.len(), 3);
+        let mut subscribed = Vec::new();
+        for connection in &connections {
+            let args: Vec<_> = connection
+                .iter()
+                .flat_map(|msg| msg["args"].as_array().unwrap())
+                .collect();
+            assert!(args.len() <= 50);
+            let of = |topic: &str| -> Vec<String> {
+                args.iter()
+                    .filter(|arg| arg["topic"] == topic)
+                    .map(|arg| arg["symbol"].as_str().unwrap().to_string())
+                    .collect()
+            };
+            assert_eq!(of("books1"), of("publicTrade"));
+            subscribed.extend(of("books1"));
+        }
+        // The leading (busiest) symbols land on different connections.
+        assert!(
+            subscribed[0] == "SYM0USDT" && connections[1][0]["args"][0]["symbol"] == "SYM1USDT"
+        );
+        subscribed.sort();
+        let mut expected = symbols.clone();
+        expected.sort();
+        assert_eq!(subscribed, expected);
     }
 }

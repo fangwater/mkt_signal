@@ -453,7 +453,15 @@ if [[ "$venue" == "bybit-both" ]]; then
 fi
 
 okex_sbe_env_line=""
-if [[ "$venue" == "okex-margin" || "$venue" == "okex-futures" || "$venue" == "okex-both" ]]; then
+okx_transport="${SPREAD_PBS_OKX_TRANSPORT:-sbe}"
+if [[ "$venue" == okex-* && "$okx_transport" == "json" ]]; then
+  # Public JSON feed: no API key is needed or passed to the process.
+  okex_sbe_env_line=",
+        \"SPREAD_PBS_OKX_TRANSPORT\": \"json\""
+elif [[ "$venue" == okex-* && "$okx_transport" != "sbe" ]]; then
+  echo "[ERROR] invalid SPREAD_PBS_OKX_TRANSPORT=$okx_transport; expected sbe or json" >&2
+  exit 1
+elif [[ "$venue" == "okex-margin" || "$venue" == "okex-futures" || "$venue" == "okex-both" ]]; then
   for v in OKX_API_KEY OKX_API_SECRET OKX_PASSPHRASE; do
     if [[ -z "${!v:-}" ]]; then
       echo "[ERROR] ${v} 未设置；OKEx SBE handshake 需要这三个变量。" >&2

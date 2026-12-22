@@ -230,6 +230,11 @@ pub trait VenueAdapter {
         WsHeaders::default()
     }
     fn build_subscribe(&self, symbols: &[String]) -> Vec<Value>;
+    /// Split one main leg's subscribe messages across several connections. All
+    /// connections of a leg share its source IP, handler and restart schedule.
+    fn split_connections(&self, subscribe_msgs: Vec<Value>) -> Vec<Vec<Value>> {
+        vec![subscribe_msgs]
+    }
     fn build_trade_subscribe(&self, _symbols: &[String]) -> Vec<Value> {
         Vec::new()
     }
@@ -409,7 +414,11 @@ pub async fn create_adapter(
     use order_common::TradingVenue;
     let adapter: Box<dyn VenueAdapter> = match venue {
         TradingVenue::OkexMargin | TradingVenue::OkexFutures => {
-            Box::new(crate::spread_pbs::okex::OkexAdapter::new(venue).await?)
+            if crate::spread_pbs::okex::json_transport_from_env()? {
+                Box::<crate::spread_pbs::okex::OkexPublicJson>::default()
+            } else {
+                Box::new(crate::spread_pbs::okex::OkexAdapter::new(venue).await?)
+            }
         }
         TradingVenue::BinanceMargin
         | TradingVenue::BinanceFutures
