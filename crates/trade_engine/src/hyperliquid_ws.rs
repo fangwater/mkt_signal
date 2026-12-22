@@ -663,6 +663,7 @@ impl HyperliquidTradingClient {
                         asset: asset.asset_id,
                         cloid: hyperliquid_cloid(msg.client_order_id)?,
                     }],
+                    fast: true,
                 };
                 self.wrap_action(transport_id, action, None)
             }
@@ -796,6 +797,11 @@ struct CancelByCloidAction {
     #[serde(rename = "type")]
     action_type: &'static str,
     cancels: Vec<CancelByCloidWire>,
+    /// Hyperliquid prioritizes a cancel in the mempool only when this is set.
+    /// The action hash covers field order, so it must stay last. It may not be
+    /// sent as `false`, and trigger orders (never placed here) reject it.
+    #[serde(rename = "f")]
+    fast: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -1694,6 +1700,7 @@ mod tests {
             cancel_payload["request"]["payload"]["action"]["type"],
             "cancelByCloid"
         );
+        assert_eq!(cancel_payload["request"]["payload"]["action"]["f"], true);
 
         let spot_cancel = HyperliquidCancelOrderParams::request_bytes_from_parts(
             TradeRequestType::HyperliquidCancelMarginOrder,
@@ -1709,6 +1716,10 @@ mod tests {
         assert_eq!(
             spot_cancel_payload["request"]["payload"]["action"]["type"],
             "cancelByCloid"
+        );
+        assert_eq!(
+            spot_cancel_payload["request"]["payload"]["action"]["f"],
+            true
         );
 
         for (index, req_type) in [
@@ -1753,6 +1764,26 @@ mod tests {
             .unwrap_err()
             .to_string()
             .contains("latched off"));
+    }
+
+    #[test]
+    fn fast_cancel_action_keeps_the_signed_field_order() {
+        let action = CancelByCloidAction {
+            action_type: "cancelByCloid",
+            cancels: vec![CancelByCloidWire {
+                asset: 7,
+                cloid: "0x2a".to_string(),
+            }],
+            fast: true,
+        };
+        assert_eq!(
+            serde_json::to_string(&action).unwrap(),
+            r#"{"type":"cancelByCloid","cancels":[{"asset":7,"cloid":"0x2a"}],"f":true}"#
+        );
+        // The signature hashes this msgpack form: a three-entry map ending in `f: true`.
+        let packed = rmp_serde::to_vec_named(&action).unwrap();
+        assert_eq!(packed[0], 0x83);
+        assert!(packed.ends_with(&[0xa1, b'f', 0xc3]));
     }
 
     #[test]
