@@ -120,7 +120,7 @@ def parse_args() -> argparse.Namespace:
         help="Restrict to one symbol; repeatable.",
     )
     parser.add_argument("--limit", type=int, default=1000, help="Binance page size; max 1000.")
-    parser.add_argument("--max-pages", type=int, default=20, help="Safety cap per symbol/all-symbol query.")
+    parser.add_argument("--max-pages", type=int, default=60, help="Request cap per symbol/all-symbol query; exceeding it is an error.")
     parser.add_argument("--recv-window", type=int, default=5000, help="recvWindow in milliseconds.")
     parser.add_argument("--timeout", type=int, default=10, help="HTTP timeout seconds.")
     parser.add_argument(
@@ -326,16 +326,27 @@ def query_income_pages(
     recv_window: int,
     timeout: int,
 ) -> tuple[list[FundingRecord], int, str]:
+    """Fetch every record in the window.
+
+    Binance removed the `page` parameter on 2026-10-16. A full page may be truncated, so it
+    is discarded and its time range split in half, which does not depend on result order.
+    """
     records: list[FundingRecord] = []
     pages = 0
     last_weight = "-"
-    for page in range(1, max_pages + 1):
+    windows = [(start_ms, end_ms)]
+    while windows:
+        if pages >= max_pages:
+            raise SystemExit(
+                f"income query incomplete after {pages} requests; "
+                "narrow the time window or raise --max-pages"
+            )
+        window_start, window_end = windows.pop()
         params: Dict[str, Any] = {
             "incomeType": FUNDING_INCOME_TYPE,
-            "startTime": start_ms,
-            "endTime": end_ms,
+            "startTime": window_start,
+            "endTime": window_end,
             "limit": limit,
-            "page": page,
             "recvWindow": recv_window,
         }
         if symbol:
@@ -362,9 +373,16 @@ def query_income_pages(
             page_records = parse_funding_records(body)
         except (json.JSONDecodeError, ValueError) as exc:
             raise SystemExit(f"failed to parse Binance income response: {exc}; body={body}") from exc
-        records.extend(page_records)
         if len(page_records) < limit:
-            break
+            records.extend(page_records)
+            continue
+        if window_start >= window_end:
+            raise SystemExit(
+                f"income query incomplete: {limit}+ records share timestamp {window_start}"
+            )
+        mid = (window_start + window_end) // 2
+        windows.append((mid + 1, window_end))
+        windows.append((window_start, mid))
     return records, pages, last_weight
 
 
