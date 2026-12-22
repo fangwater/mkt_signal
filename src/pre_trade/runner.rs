@@ -33,6 +33,8 @@ use std::time::{Duration, Instant};
 use trade_engine::query_request::{GenericQueryRequest, HyperliquidQueryParams, QueryRequestType};
 
 const PARAM_REFRESH_INTERVAL: Duration = Duration::from_secs(60);
+/// Bound on one risk-parameter load; the previous values stay in force after it.
+const PARAM_REFRESH_TIMEOUT: Duration = Duration::from_secs(5);
 const SNAPSHOT_QUERY_INTERVAL: Duration = Duration::from_secs(60);
 const EXPOSURE_TABLE_PRINT_INTERVAL: Duration = Duration::from_secs(10);
 const NON_FAST_POLL_IDLE_SLEEP: Duration = Duration::from_millis(1);
@@ -91,33 +93,62 @@ impl ParamRefreshConfig {
         }
     }
 
-    /// Exec (CTA) mode: CTA is insensitive to parameter refresh latency and its
-    /// targets never pass through the open-signal drop, so risk parameters are
-    /// reloaded by a local task on the reactor thread instead of a synchronous
-    /// maintenance round. The loader applies every value after its last await.
-    pub fn spawn_async(self) {
+    /// Exec (CTA) mode: reloads risk parameters only.
+    pub fn spawn_params_only(self) {
+        let start = tokio::time::Instant::now() + PARAM_REFRESH_INTERVAL;
+        self.spawn(start, false);
+    }
+
+    /// Reloads risk parameters, then runs the FR concentration and UniMMR
+    /// maintenance that depends on them.
+    fn spawn_full(self) {
+        self.spawn(tokio::time::Instant::now(), true);
+    }
+
+    /// Local task on the reactor thread: IO yields to the main loop and every
+    /// value is applied after the last await, so no cross-thread state exists.
+    /// A failed or timed-out step keeps the previous values.
+    fn spawn(self, start: tokio::time::Instant, full: bool) {
         tokio::task::spawn_local(async move {
-            let mut interval = tokio::time::interval_at(
-                tokio::time::Instant::now() + PARAM_REFRESH_INTERVAL,
-                PARAM_REFRESH_INTERVAL,
-            );
+            let mut interval = tokio::time::interval_at(start, PARAM_REFRESH_INTERVAL);
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             loop {
                 interval.tick().await;
-                match PreTradeParamsLoader::instance()
-                    .load_from_redis(
-                        &self.redis,
-                        self.env_name.as_deref(),
-                        self.open_venue,
-                        self.hedge_venue,
-                    )
-                    .await
-                {
-                    Ok(()) => debug!("exec risk parameters asynchronous refresh succeeded"),
-                    Err(err) => warn!("exec risk parameters asynchronous refresh failed: {err:#}"),
+                match self.load_params().await {
+                    Ok(()) => debug!("pre_trade risk parameters refresh succeeded"),
+                    Err(err) => warn!("pre_trade risk parameters refresh failed: {err:#}"),
+                }
+                if full {
+                    run_fr_maintenance().await;
                 }
             }
         });
+    }
+
+    async fn load_params(&self) -> Result<()> {
+        let loader = PreTradeParamsLoader::instance();
+        let load = loader.load_from_redis(
+            &self.redis,
+            self.env_name.as_deref(),
+            self.open_venue,
+            self.hedge_venue,
+        );
+        tokio::time::timeout(PARAM_REFRESH_TIMEOUT, load)
+            .await
+            .context("Redis timed out")?
+    }
+}
+
+async fn run_fr_maintenance() {
+    if let Err(err) = FrPositionConcentrationGuard::refresh().await {
+        warn!("FR position concentration refresh failed: {err:#}");
+    }
+    let cancelled = UnimmrOpenLock::cancel_recovered_fr_closes();
+    if cancelled > 0 {
+        info!("UniMMR recover close cancel submitted: strategies={cancelled}");
+    }
+    if let Err(err) = UnimmrOpenLock::notify().await {
+        warn!("UniMMR risk notification failed: {err:#}");
     }
 }
 
@@ -659,7 +690,6 @@ impl PreTrade {
         } else {
             std::time::Instant::now() + account_open_block_poll_interval
         };
-        let mut next_param_refresh = Instant::now();
         let fast_poll = enable_ipc_fast_poll();
         let fast_poll_budgets = FastPollDispatchBudgets::from_env();
         if let Some(refresh_cfg) = intra_bwd_refresh.as_ref() {
@@ -677,6 +707,10 @@ impl PreTrade {
                 refresh_cfg.hedge_venue,
             );
         }
+        let param_refresh_enabled = param_refresh.is_some();
+        if let Some(param_refresh) = param_refresh {
+            param_refresh.spawn_full();
+        }
         if let Some(auto_repay) = auto_repay.take() {
             auto_repay.start();
         }
@@ -692,9 +726,9 @@ impl PreTrade {
         );
         info!("pre_trade MM open order rate cleanup started (interval=10s window=60s)");
         info!(
-            "pre_trade param refresh configured (enable_ipc_fast_poll={} synchronous_main_loop_refresh={} taker_model_refresh={} interval_s={})",
+            "pre_trade param refresh configured (enable_ipc_fast_poll={} param_refresh={} taker_model_refresh={} interval_s={})",
             fast_poll,
-            param_refresh.is_some(),
+            param_refresh_enabled,
             taker_decision_model_refresh.is_some(),
             PARAM_REFRESH_INTERVAL.as_secs()
         );
@@ -739,74 +773,7 @@ impl PreTrade {
 
         loop {
             let loop_start_us = get_timestamp_us();
-            let param_refresh_due = param_refresh
-                .as_ref()
-                .is_some_and(|_| Instant::now() >= next_param_refresh);
             let open_drop_reason = pending_maintenance_open_drop_reason.take();
-            if param_refresh_due {
-                let maintenance_start_us = get_timestamp_us();
-                let pre_refresh_drop_reason = select_slower_open_drop_reason(
-                    open_drop_reason,
-                    Some(OpenSignalDropReason {
-                        source: "synchronous_param_refresh",
-                        elapsed_us: 0,
-                        threshold_us: 0,
-                    }),
-                );
-                MonitorChannel::drain_pending_state_updates_with_refresh();
-                SignalChannel::drain_pending_with_open_drop(pre_refresh_drop_reason);
-
-                let refresh_cfg = param_refresh
-                    .as_ref()
-                    .expect("param refresh config exists when refresh is due");
-                let loader = PreTradeParamsLoader::instance();
-                match loader.load_from_redis_blocking(
-                    &refresh_cfg.redis,
-                    refresh_cfg.env_name.as_deref(),
-                    refresh_cfg.open_venue,
-                    refresh_cfg.hedge_venue,
-                ) {
-                    Ok(()) => debug!("pre_trade risk parameters synchronous refresh succeeded"),
-                    Err(err) => {
-                        warn!("pre_trade risk parameters synchronous refresh failed: {err:#}")
-                    }
-                }
-                if let Err(err) = FrPositionConcentrationGuard::refresh_blocking() {
-                    warn!("FR position concentration synchronous refresh failed: {err:#}");
-                }
-                let unimmr_cancelled = UnimmrOpenLock::cancel_recovered_fr_closes();
-                if unimmr_cancelled > 0 {
-                    info!(
-                        "UniMMR recover close cancel submitted: strategies={}",
-                        unimmr_cancelled
-                    );
-                }
-                if let Err(err) = UnimmrOpenLock::flush_notification_blocking() {
-                    warn!("UniMMR risk notification failed: {err:#}");
-                }
-
-                let maintenance_finished = Instant::now();
-                while maintenance_finished >= next_param_refresh {
-                    next_param_refresh += PARAM_REFRESH_INTERVAL;
-                }
-                let maintenance_elapsed_us =
-                    get_timestamp_us().saturating_sub(maintenance_start_us);
-                let refresh_drop_reason = select_slower_open_drop_reason(
-                    pre_refresh_drop_reason,
-                    Some(OpenSignalDropReason {
-                        source: "synchronous_param_refresh",
-                        elapsed_us: maintenance_elapsed_us,
-                        threshold_us: 0,
-                    }),
-                );
-                debug!(
-                    "pre_trade synchronous maintenance round finished: elapsed_us={} open_signals=drop close_signals=preserve",
-                    maintenance_elapsed_us
-                );
-                pending_maintenance_open_drop_reason = refresh_drop_reason;
-                last_loop_end_us = get_timestamp_us();
-                continue;
-            }
             let mut next_loop_open_drop_reason = None;
 
             let mut has_work = false;
@@ -1513,5 +1480,25 @@ mod tests {
         assert_eq!(inspected, 1);
         assert!(!manager.borrow().contains(303));
         assert!(manager.borrow().is_empty());
+    }
+
+    #[tokio::test]
+    async fn stalled_redis_times_out_without_changing_parameters() {
+        // Connections sit in the backlog and never get a reply.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let config = super::ParamRefreshConfig::new(
+            runtime_common::redis_client::RedisSettings {
+                port: listener.local_addr().unwrap().port(),
+                ..Default::default()
+            },
+            None,
+            order_common::TradingVenue::BinanceMargin,
+            order_common::TradingVenue::BinanceFutures,
+        );
+        let loader = super::PreTradeParamsLoader::instance();
+        let leverage = loader.max_leverage();
+        let error = config.load_params().await.unwrap_err();
+        assert!(format!("{error:#}").contains("timed out"), "{error:#}");
+        assert_eq!(loader.max_leverage(), leverage);
     }
 }

@@ -8,6 +8,7 @@ use serde::de::DeserializeOwned;
 use serde::Deserialize;
 use serde::Serialize;
 use std::collections::HashMap;
+use std::time::Duration;
 
 /// 通用的 Redis 连接配置
 #[derive(Debug, Clone, Deserialize, PartialEq)]
@@ -305,13 +306,24 @@ impl fmt::Debug for BlockingRedisClient {
     }
 }
 
+/// Bound on connecting and on each command of a blocking client. Without it a
+/// stalled Redis would block the calling thread forever.
+const BLOCKING_IO_TIMEOUT: Duration = Duration::from_secs(2);
+
 impl BlockingRedisClient {
     pub fn connect(settings: RedisSettings) -> Result<Self> {
         let url = settings.connection_url();
         let client = redis::Client::open(url.clone())?;
         let connection = client
-            .get_connection()
-            .with_context(|| format!("连接 Redis 失败: {}", url))?;
+            .get_connection_with_timeout(BLOCKING_IO_TIMEOUT)
+            .with_context(|| {
+                format!(
+                    "连接 Redis 失败: host={} port={} db={}",
+                    settings.host, settings.port, settings.db
+                )
+            })?;
+        connection.set_read_timeout(Some(BLOCKING_IO_TIMEOUT))?;
+        connection.set_write_timeout(Some(BLOCKING_IO_TIMEOUT))?;
 
         debug!(
             "Redis blocking connected host={} port={} db={} prefix={:?}",

@@ -2,7 +2,7 @@ use anyhow::{bail, Context, Result};
 use log::{debug, info, warn};
 use mkt_parsers::symbol_match::normalize_symbol_for_whitelist;
 use order_common::TradingVenue;
-use runtime_common::redis_client::{BlockingRedisClient, RedisSettings};
+use runtime_common::redis_client::{BlockingRedisClient, RedisClient, RedisSettings};
 use serde_json::Value;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -20,6 +20,8 @@ use crate::pre_trade::symbol_util::is_exposure_exempt_asset;
 use crate::pre_trade::unimmr_open_lock::UnimmrOpenLock;
 
 const POSITION_EPSILON_USDT: f64 = 1e-6;
+/// Bound on one Redis read or write step of a refresh.
+const REDIS_IO_TIMEOUT: Duration = Duration::from_secs(5);
 const UNCHANGED_NOTIFICATION_INTERVAL: Duration = Duration::from_secs(5 * 60);
 
 #[derive(Debug, Clone)]
@@ -213,7 +215,7 @@ impl FrPositionConcentrationGuard {
         let dump_ratio = params.fr_position_concentration_dump_ratio();
         let max_leverage = params.max_leverage();
         info!(
-            "FR position concentration guard enabled: alert_lock={:.2}% alert_recover_below={:.2}% dump={:.2}% dump_stop_below={:.2}% denominator=max_leverage_x_total_equity max_leverage={:.4} thresholds=dynamic schedule=synchronous_config_refresh dump_key={} pos_dump_key={} unimmr_key={} notification={:?}",
+            "FR position concentration guard enabled: alert_lock={:.2}% alert_recover_below={:.2}% dump={:.2}% dump_stop_below={:.2}% denominator=max_leverage_x_total_equity max_leverage={:.4} thresholds=dynamic schedule=async_config_refresh dump_key={} pos_dump_key={} unimmr_key={} notification={:?}",
             alert_ratio * 100.0,
             alert_ratio * 100.0,
             dump_ratio * 100.0,
@@ -244,24 +246,13 @@ impl FrPositionConcentrationGuard {
         Ok(())
     }
 
-    pub fn refresh_blocking() -> Result<()> {
-        let Some((
-            config,
-            mut alerting_symbols,
-            mut continuous_symbols,
-            mut notification_throttle,
-            spot_valuation,
-        )) = GUARD_STATE.with(|state| {
-            state.borrow().as_ref().map(|state| {
-                (
-                    state.config.clone(),
-                    state.alerting_symbols.clone(),
-                    state.continuous_symbols.clone(),
-                    state.notification_throttle.clone(),
-                    state.spot_valuation.clone(),
-                )
-            })
-        })
+    /// Runs one refresh on the reactor thread, yielding during IO. State is
+    /// never borrowed across an await, so trading logic can run in between.
+    /// Alert locks take effect once evaluated; the close-symbol lists are
+    /// published after the dump list write settles.
+    pub async fn refresh() -> Result<()> {
+        let Some(config) =
+            GUARD_STATE.with(|state| state.borrow().as_ref().map(|state| state.config.clone()))
         else {
             return Ok(());
         };
@@ -274,45 +265,29 @@ impl FrPositionConcentrationGuard {
             return Ok(());
         }
 
-        let mut client = BlockingRedisClient::connect(config.redis.clone())
-            .context("connect Redis for FR position concentration refresh")?;
-        let dump_values = load_symbol_list(&mut client, &config.dump_key)?;
-        let pos_dump_values = load_symbol_list(&mut client, &config.pos_dump_key)?;
-        let unimmr_values = load_symbol_list(&mut client, &config.unimmr_key)?;
-        let dump_symbols = normalized_set(dump_values.iter().map(String::as_str));
-        let mut pos_dump_symbols = normalized_set(pos_dump_values.iter().map(String::as_str));
-        let unimmr_symbols = normalized_set(unimmr_values.iter().map(String::as_str));
-        let params = PreTradeParamsLoader::instance();
-        let alert_ratio = params.fr_position_concentration_alert_ratio();
-        let dump_ratio = params.fr_position_concentration_dump_ratio();
-        let max_leverage = params.max_leverage();
-        let spot_prices = spot_valuation.borrow().fresh_prices(Instant::now());
-        let result = evaluate_and_sync(
-            &mut client,
-            &config,
-            &dump_symbols,
-            &mut pos_dump_symbols,
-            &mut alerting_symbols,
-            &mut continuous_symbols,
-            &mut notification_throttle,
-            alert_ratio,
-            dump_ratio,
-            max_leverage,
-            &spot_prices,
-        );
-        UnimmrOpenLock::replace_fr_close_symbol_lists(
-            &dump_symbols,
-            &pos_dump_symbols,
-            &unimmr_symbols,
-        );
+        let lists = tokio::time::timeout(REDIS_IO_TIMEOUT, GuardLists::fetch(&config))
+            .await
+            .context("read FR close symbol lists timed out")??;
+        // Evaluate against every position update already queued.
+        MonitorChannel::drain_pending_state_updates_with_refresh();
+        let sync = GUARD_STATE.with(|state| {
+            state
+                .borrow_mut()
+                .as_mut()
+                .and_then(|state| evaluate_lists(state, &lists))
+        });
+        let Some(sync) = sync else {
+            lists.publish();
+            return Ok(());
+        };
+        let outcome = sync.execute().await;
+        outcome.lists.publish();
         GUARD_STATE.with(|state| {
             if let Some(state) = state.borrow_mut().as_mut() {
-                state.alerting_symbols = alerting_symbols;
-                state.continuous_symbols = continuous_symbols;
-                state.notification_throttle = notification_throttle;
+                state.notification_throttle = outcome.notification_throttle;
             }
         });
-        result
+        outcome.sync_result
     }
 
     pub fn should_block_arb_open(opening_symbol: &str, reducing: bool) -> bool {
@@ -343,23 +318,58 @@ impl FrPositionConcentrationGuard {
     }
 }
 
-fn evaluate_and_sync(
-    client: &mut BlockingRedisClient,
-    config: &GuardConfig,
-    dump_symbols: &BTreeSet<String>,
-    pos_dump_symbols: &mut BTreeSet<String>,
-    alerting_symbols: &mut BTreeSet<String>,
-    continuous_symbols: &mut BTreeSet<String>,
-    notification_throttle: &mut NotificationThrottle,
-    alert_ratio: f64,
-    dump_ratio: f64,
-    max_leverage: f64,
-    spot_prices: &HashMap<String, f64>,
-) -> Result<()> {
-    let original_pos_dump_symbols = pos_dump_symbols.clone();
+#[derive(Debug, Clone)]
+struct GuardLists {
+    dump_symbols: BTreeSet<String>,
+    pos_dump_symbols: BTreeSet<String>,
+    unimmr_symbols: BTreeSet<String>,
+}
+
+impl GuardLists {
+    async fn fetch(config: &GuardConfig) -> Result<Self> {
+        let mut client = RedisClient::connect(config.redis.clone())
+            .await
+            .context("connect Redis for FR position concentration refresh")?;
+        let mut lists = Vec::with_capacity(3);
+        for key in [&config.dump_key, &config.pos_dump_key, &config.unimmr_key] {
+            let values = parse_symbol_list(client.get_string(key).await?, key)?;
+            lists.push(normalized_set(values.iter().map(String::as_str)));
+        }
+        let mut lists = lists.into_iter();
+        let mut next = || lists.next().unwrap_or_default();
+        Ok(Self {
+            dump_symbols: next(),
+            pos_dump_symbols: next(),
+            unimmr_symbols: next(),
+        })
+    }
+
+    fn publish(&self) {
+        UnimmrOpenLock::replace_fr_close_symbol_lists(
+            &self.dump_symbols,
+            &self.pos_dump_symbols,
+            &self.unimmr_symbols,
+        );
+    }
+}
+
+/// Result of [`ConcentrationSync::execute`].
+struct ConcentrationOutcome {
+    lists: GuardLists,
+    notification_throttle: NotificationThrottle,
+    sync_result: Result<()>,
+}
+
+fn evaluate_lists(state: &mut GuardState, lists: &GuardLists) -> Option<ConcentrationSync> {
+    let params = PreTradeParamsLoader::instance();
+    let alert_ratio = params.fr_position_concentration_alert_ratio();
+    let dump_ratio = params.fr_position_concentration_dump_ratio();
+    let max_leverage = params.max_leverage();
+    let spot_prices = state.spot_valuation.borrow().fresh_prices(Instant::now());
+    let mut pos_dump_symbols = lists.pos_dump_symbols.clone();
 
     let (positions_by_asset, missing_mark_assets) =
-        MonitorChannel::instance().concentration_position_usdt_snapshot(spot_prices);
+        MonitorChannel::instance().concentration_position_usdt_snapshot(&spot_prices);
     if !missing_mark_assets.is_empty() {
         let sample = missing_mark_assets
             .iter()
@@ -382,7 +392,7 @@ fn evaluate_and_sync(
             "FR position concentration skipped: invalid denominator total_equity_usdt={:.6} max_leverage={:.6} action=preserve_pos_dump_and_alert_state",
             total_equity_usdt, max_leverage
         );
-        return Ok(());
+        return None;
     };
     let priced_assets = positions_by_asset.len();
     let events = evaluate_positions(
@@ -391,89 +401,145 @@ fn evaluate_and_sync(
         position_capacity_usdt,
         alert_ratio,
         dump_ratio,
-        dump_symbols,
-        pos_dump_symbols,
-        alerting_symbols,
-        continuous_symbols,
+        &lists.dump_symbols,
+        &mut pos_dump_symbols,
+        &mut state.alerting_symbols,
+        &mut state.continuous_symbols,
     );
 
-    let changed = *pos_dump_symbols != original_pos_dump_symbols;
-    let sync_result = if changed {
-        let values = pos_dump_symbols.iter().cloned().collect::<Vec<_>>();
-        client
-            .set_json(&config.pos_dump_key, &values)
-            .with_context(|| format!("write pos dump key={}", config.pos_dump_key))
-    } else {
-        Ok(())
-    };
-    let sync_label = if sync_result.is_ok() { "ok" } else { "failed" };
-    if sync_result.is_err() {
-        *pos_dump_symbols = original_pos_dump_symbols;
-    }
+    Some(ConcentrationSync {
+        config: state.config.clone(),
+        lists: lists.clone(),
+        pos_dump_symbols,
+        alerting_symbols: state.alerting_symbols.clone(),
+        continuous_symbols: state.continuous_symbols.clone(),
+        notification_throttle: state.notification_throttle.clone(),
+        events,
+        alert_ratio,
+        dump_ratio,
+        max_leverage,
+        total_equity_usdt,
+        priced_assets,
+        unknown_assets: missing_mark_assets.len(),
+    })
+}
 
-    for event in &events {
-        if event.recovered {
-            info!(
-                "FR position concentration recovered: symbol={} symbol_position_usdt={:.2} total_equity_usdt={:.2} max_leverage={:.4} position_capacity_usdt={:.2} ratio={:.4}% recover_below={:.2}% action={} sync={}",
-                event.symbol,
-                event.position_usdt,
-                total_equity_usdt,
-                max_leverage,
-                event.position_capacity_usdt,
-                event.ratio * 100.0,
-                alert_ratio * 100.0,
-                event.action.label(event.in_dump),
-                sync_label
-            );
-        } else {
-            info!(
-                "FR position concentration warning: symbol={} symbol_position_usdt={:.2} total_equity_usdt={:.2} max_leverage={:.4} position_capacity_usdt={:.2} ratio={:.4}% alert={:.2}% alert_recover_below={:.2}% dump={:.2}% dump_stop_below={:.2}% action={} sync={}",
-                event.symbol,
-                event.position_usdt,
-                total_equity_usdt,
-                max_leverage,
-                event.position_capacity_usdt,
-                event.ratio * 100.0,
-                alert_ratio * 100.0,
-                alert_ratio * 100.0,
-                dump_ratio * 100.0,
-                dump_ratio * 100.0,
-                event.action.label(event.in_dump),
-                sync_label
-            );
-        }
-    }
+/// Outcome of one evaluation, waiting for its Redis write and notification.
+struct ConcentrationSync {
+    config: GuardConfig,
+    /// Lists as read from Redis; kept if the write fails.
+    lists: GuardLists,
+    /// Position dump list this evaluation wants stored.
+    pos_dump_symbols: BTreeSet<String>,
+    alerting_symbols: BTreeSet<String>,
+    continuous_symbols: BTreeSet<String>,
+    notification_throttle: NotificationThrottle,
+    events: Vec<ConcentrationEvent>,
+    alert_ratio: f64,
+    dump_ratio: f64,
+    max_leverage: f64,
+    total_equity_usdt: f64,
+    priced_assets: usize,
+    unknown_assets: usize,
+}
 
-    if let Some(notification) =
-        build_aggregate_notification(config, &events, alert_ratio, dump_ratio, sync_label)
-    {
-        let semantic_state = build_notification_semantic_state(
+impl ConcentrationSync {
+    async fn execute(self) -> ConcentrationOutcome {
+        let Self {
+            config,
+            mut lists,
+            pos_dump_symbols,
             alerting_symbols,
             continuous_symbols,
-            &events,
-            sync_label,
-        );
-        let now = Instant::now();
-        if !notification_throttle.should_emit(&semantic_state, now) {
-            debug!(
-                "FR position concentration aggregate notification throttled: unchanged_state=true interval_secs={}",
-                UNCHANGED_NOTIFICATION_INTERVAL.as_secs()
-            );
-        } else if let Err(err) = config.notification.send(&notification) {
-            warn!(
-                "FR position concentration aggregate notification failed: event_count={} error={err:#}",
-                events.len()
-            );
+            mut notification_throttle,
+            events,
+            alert_ratio,
+            dump_ratio,
+            max_leverage,
+            total_equity_usdt,
+            priced_assets,
+            unknown_assets,
+        } = self;
+        let sync_result = if pos_dump_symbols == lists.pos_dump_symbols {
+            Ok(())
         } else {
-            notification_throttle.record_sent(semantic_state, now);
+            write_pos_dump(&config, &pos_dump_symbols)
+                .await
+                .with_context(|| format!("write pos dump key={}", config.pos_dump_key))
+        };
+        let sync_label = if sync_result.is_ok() { "ok" } else { "failed" };
+        if sync_result.is_ok() {
+            lists.pos_dump_symbols = pos_dump_symbols;
+        }
+
+        for event in &events {
+            if event.recovered {
+                info!(
+                    "FR position concentration recovered: symbol={} symbol_position_usdt={:.2} total_equity_usdt={:.2} max_leverage={:.4} position_capacity_usdt={:.2} ratio={:.4}% recover_below={:.2}% action={} sync={}",
+                    event.symbol,
+                    event.position_usdt,
+                    total_equity_usdt,
+                    max_leverage,
+                    event.position_capacity_usdt,
+                    event.ratio * 100.0,
+                    alert_ratio * 100.0,
+                    event.action.label(event.in_dump),
+                    sync_label
+                );
+            } else {
+                info!(
+                    "FR position concentration warning: symbol={} symbol_position_usdt={:.2} total_equity_usdt={:.2} max_leverage={:.4} position_capacity_usdt={:.2} ratio={:.4}% alert={:.2}% alert_recover_below={:.2}% dump={:.2}% dump_stop_below={:.2}% action={} sync={}",
+                    event.symbol,
+                    event.position_usdt,
+                    total_equity_usdt,
+                    max_leverage,
+                    event.position_capacity_usdt,
+                    event.ratio * 100.0,
+                    alert_ratio * 100.0,
+                    alert_ratio * 100.0,
+                    dump_ratio * 100.0,
+                    dump_ratio * 100.0,
+                    event.action.label(event.in_dump),
+                    sync_label
+                );
+            }
+        }
+
+        if let Some(notification) =
+            build_aggregate_notification(&config, &events, alert_ratio, dump_ratio, sync_label)
+        {
+            let semantic_state = build_notification_semantic_state(
+                &alerting_symbols,
+                &continuous_symbols,
+                &events,
+                sync_label,
+            );
+            let now = Instant::now();
+            if !notification_throttle.should_emit(&semantic_state, now) {
+                debug!(
+                    "FR position concentration aggregate notification throttled: unchanged_state=true interval_secs={}",
+                    UNCHANGED_NOTIFICATION_INTERVAL.as_secs()
+                );
+            } else if let Err(err) = config.notification.send(&notification).await {
+                warn!(
+                    "FR position concentration aggregate notification failed: event_count={} error={err:#}",
+                    events.len()
+                );
+            } else {
+                notification_throttle.record_sent(semantic_state, now);
+            }
+        }
+
+        info!(
+            "FR position concentration refreshed: priced_assets={} unknown_assets={} events={} pos_dump_count={} sync={}",
+            priced_assets, unknown_assets, events.len(), lists.pos_dump_symbols.len(), sync_label
+        );
+        ConcentrationOutcome {
+            lists,
+            notification_throttle,
+            sync_result,
         }
     }
-
-    info!(
-        "FR position concentration refreshed: priced_assets={} unknown_assets={} events={} pos_dump_count={} sync={}",
-        priced_assets, missing_mark_assets.len(), events.len(), pos_dump_symbols.len(), sync_label
-    );
-    sync_result
 }
 
 fn evaluate_positions(
@@ -723,8 +789,22 @@ fn calculate_position_capacity_usdt(total_equity_usdt: f64, max_leverage: f64) -
     (capacity.is_finite() && capacity > POSITION_EPSILON_USDT).then_some(capacity)
 }
 
+async fn write_pos_dump(config: &GuardConfig, symbols: &BTreeSet<String>) -> Result<()> {
+    let write = async {
+        let mut client = RedisClient::connect(config.redis.clone()).await?;
+        client.set_json(&config.pos_dump_key, symbols).await
+    };
+    tokio::time::timeout(REDIS_IO_TIMEOUT, write)
+        .await
+        .context("timed out")?
+}
+
 fn load_symbol_list(client: &mut BlockingRedisClient, key: &str) -> Result<Vec<String>> {
-    let Some(raw) = client.get_string(key)? else {
+    parse_symbol_list(client.get_string(key)?, key)
+}
+
+fn parse_symbol_list(raw: Option<String>, key: &str) -> Result<Vec<String>> {
+    let Some(raw) = raw else {
         return Ok(Vec::new());
     };
     let value: Value =

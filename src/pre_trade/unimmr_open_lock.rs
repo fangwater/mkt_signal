@@ -217,41 +217,70 @@ impl UnimmrOpenLock {
         cancelled
     }
 
-    /// Runs inside the synchronous 60-second maintenance round after queued
-    /// open signals have been dropped. Active risk repeats every round;
-    /// recovery is sent once and retried if local delivery fails.
-    pub fn flush_notification_blocking() -> Result<()> {
-        let Some((client, request, recovered_scopes)) = STATE.with(|state| {
-            let state = state.borrow();
+    /// Sends this round's risk or recovery notification, if there is one.
+    pub async fn notify() -> Result<()> {
+        let Some(notification) = Self::take_notification() else {
+            return Ok(());
+        };
+        let result = notification.send().await;
+        if result.is_err() {
+            Self::restore_unsent_recovery(&notification);
+        }
+        result
+    }
+
+    /// Builds this round's notification. Active risk repeats every round.
+    /// Recovery is sent once: it counts as sent here, and
+    /// [`Self::restore_unsent_recovery`] re-arms it if delivery fails.
+    fn take_notification() -> Option<UnimmrNotification> {
+        STATE.with(|state| {
+            let mut state = state.borrow_mut();
             if !state.enabled {
                 return None;
             }
             let client = state.notification.clone()?;
             let params = PreTradeParamsLoader::instance();
-            build_notification(
+            let (request, recovered_scopes) = build_notification(
                 &state,
                 params.unimmr_trigger_line(),
                 params.unimmr_recover_line(),
-            )
-            .map(|(request, recovered_scopes)| (client, request, recovered_scopes))
-        }) else {
-            return Ok(());
-        };
-
-        client.send(&request)?;
-        if !recovered_scopes.is_empty() {
-            STATE.with(|state| {
-                let mut state = state.borrow_mut();
-                for scope in recovered_scopes {
-                    if let Some(scope_state) = state.scopes.get_mut(&scope) {
-                        if !scope_state.locked {
-                            scope_state.recovery_pending = false;
-                        }
-                    }
+            )?;
+            for scope in &recovered_scopes {
+                if let Some(scope_state) = state.scopes.get_mut(scope) {
+                    scope_state.recovery_pending = false;
                 }
-            });
-        }
-        Ok(())
+            }
+            Some(UnimmrNotification {
+                client,
+                request,
+                recovered_scopes,
+            })
+        })
+    }
+
+    fn restore_unsent_recovery(notification: &UnimmrNotification) {
+        STATE.with(|state| {
+            let mut state = state.borrow_mut();
+            for scope in &notification.recovered_scopes {
+                if let Some(scope_state) = state.scopes.get_mut(scope) {
+                    // A scope that locked again reports active risk instead.
+                    scope_state.recovery_pending |= !scope_state.locked;
+                }
+            }
+        });
+    }
+}
+
+/// A built notification; owns its data so no lock state is borrowed while sending.
+struct UnimmrNotification {
+    client: LocalNotificationClient,
+    request: NotificationRequest,
+    recovered_scopes: Vec<BasicAccountScope>,
+}
+
+impl UnimmrNotification {
+    async fn send(&self) -> Result<()> {
+        self.client.send(&self.request).await
     }
 }
 
@@ -551,5 +580,25 @@ mod tests {
             .unwrap();
         active.locked = false;
         assert!(build_notification(&state, 2.0, 2.2).is_none());
+    }
+
+    #[test]
+    fn recovery_notification_is_rearmed_only_after_a_failed_send() {
+        initialize_test(Some("test-intra".to_string()), ArbMode::IntraArb, None).unwrap();
+        let scope = BasicAccountScope::BybitUnified;
+        UnimmrOpenLock::apply_account_risk(scope, &risk_msg(1.9));
+        UnimmrOpenLock::apply_account_risk(scope, &risk_msg(2.3));
+
+        let unsent = UnimmrOpenLock::take_notification().unwrap();
+        assert_eq!(unsent.recovered_scopes, vec![scope]);
+        assert!(UnimmrOpenLock::take_notification().is_none());
+        UnimmrOpenLock::restore_unsent_recovery(&unsent);
+        assert!(UnimmrOpenLock::take_notification().is_some());
+
+        // Locked again while the send was pending: report risk, not recovery.
+        UnimmrOpenLock::apply_account_risk(scope, &risk_msg(1.9));
+        UnimmrOpenLock::restore_unsent_recovery(&unsent);
+        let active = UnimmrOpenLock::take_notification().unwrap();
+        assert!(active.recovered_scopes.is_empty());
     }
 }

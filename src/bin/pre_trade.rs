@@ -213,10 +213,25 @@ fn fr_startup_context_from_cwd() -> Option<FrStartupContext> {
     })
 }
 
-fn send_fr_notification(notification: &NotificationRequest, description: &str) {
-    match LocalNotificationClient::from_env().and_then(|client| client.send(notification)) {
+async fn send_fr_notification(notification: &NotificationRequest, description: &str) {
+    let result = match LocalNotificationClient::from_env() {
+        Ok(client) => client.send(notification).await,
+        Err(err) => Err(err),
+    };
+    match result {
         Ok(()) => info!("FR pre_trade {description} notification accepted"),
         Err(err) => warn!("FR pre_trade {description} notification failed: {err:#}"),
+    }
+}
+
+/// For the exit path, after the trading runtime is gone.
+fn send_fr_exit_notification(notification: &NotificationRequest, description: &str) {
+    match tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(runtime) => runtime.block_on(send_fr_notification(notification, description)),
+        Err(err) => warn!("FR pre_trade {description} notification runtime failed: {err}"),
     }
 }
 
@@ -686,7 +701,7 @@ fn main() -> Result<()> {
                     &format!("{err:#}"),
                     startup_stable.load(Ordering::Acquire),
                 );
-                send_fr_notification(&notification, "failure");
+                send_fr_exit_notification(&notification, "failure");
             }
             Err(err)
         }
@@ -699,7 +714,7 @@ fn main() -> Result<()> {
                     &reason,
                     startup_stable.load(Ordering::Acquire),
                 );
-                send_fr_notification(&notification, "panic");
+                send_fr_exit_notification(&notification, "panic");
             }
             std::panic::resume_unwind(payload)
         }
@@ -1605,16 +1620,16 @@ async fn run_pre_trade(startup_stable: Arc<AtomicBool>) -> Result<()> {
                 tokio::task::spawn_local(async move {
                     tokio::time::sleep(FR_STARTUP_STABILITY_DELAY).await;
                     startup_stable.store(true, Ordering::Release);
-                    send_fr_notification(&notification, "startup");
+                    send_fr_notification(&notification, "startup").await;
                 });
             }
 
             // 8. 运行主循环
             let mut pre_trade = pre_trade.with_snapshot_query(snapshot_query);
-            // HFT keeps the fixed synchronous refresh window (open signals may be
-            // dropped); exec CTA refreshes asynchronously and never drops targets.
+            // Both refresh from a local task on the reactor thread; exec has no FR
+            // concentration or UniMMR maintenance.
             if exec_pre_trade {
-                param_refresh.spawn_async();
+                param_refresh.spawn_params_only();
             } else {
                 pre_trade = pre_trade.with_param_refresh(param_refresh);
             }

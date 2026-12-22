@@ -3396,9 +3396,7 @@ async fn run_flatten_monitor(state: &AppState) -> Result<()> {
             dedup_key: Some(format!("delist_flatten:{}:{}", item.id, now_ms / 60_000)),
         };
         let client = client.clone();
-        tokio::task::spawn_blocking(move || client.send(&request))
-            .await
-            .context("join flatten monitor notification")?
+        client.send(&request).await
     }))
     .buffer_unordered(8)
     .collect::<Vec<_>>()
@@ -3588,9 +3586,7 @@ async fn send_unimmr_list_notification(
             "delist_risk_server:unimmr_close_list:{account_slug}"
         )),
     };
-    tokio::task::spawn_blocking(move || client.send(&request))
-        .await
-        .context("join notification task")?
+    client.send(&request).await
 }
 
 async fn dump_position_candidate(

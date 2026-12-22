@@ -8,7 +8,7 @@ use std::sync::OnceLock;
 
 use order_common::TradingVenue;
 use runtime_common::fast_hash::{fast_hash_map, fast_hash_map_with_capacity, FastHashMap};
-use runtime_common::redis_client::{BlockingRedisClient, RedisClient, RedisSettings};
+use runtime_common::redis_client::{RedisClient, RedisSettings};
 use runtime_common::symbol_util::normalize_symbol_for_internal;
 
 /// Redis Key 配置
@@ -530,106 +530,6 @@ impl PreTradeParamsLoader {
         let mut trailing_stops = fast_hash_map();
         if let Some(key) = intra_trailing_stop_key(env_name, open_venue, hedge_venue) {
             if let Some(raw) = client.get_string(&key).await? {
-                trailing_stops = parse_intra_trailing_stop(&raw, &key)?;
-            }
-        }
-        self.apply_loaded_params(
-            hash_map,
-            max_pos_u_overrides,
-            arb_order_amount_u,
-            open_orders_per_round,
-            amount_u_overrides,
-            allows_missing_arb_close_limits(redis, env_name, open_venue, hedge_venue),
-        );
-        PARAMS_DATA.with(|data| data.borrow_mut().intra_trailing_stop_overrides = trailing_stops);
-        Ok(())
-    }
-
-    pub fn load_from_redis_blocking(
-        &self,
-        redis: &RedisSettings,
-        env_name: Option<&str>,
-        open_venue: TradingVenue,
-        hedge_venue: TradingVenue,
-    ) -> Result<()> {
-        let risk_key = risk_params_full_key(redis);
-        let raw_settings = raw_redis_settings_for_full_key(redis);
-        let _ = REDIS_WRITEBACK.set(RedisWritebackContext {
-            settings: raw_settings.clone(),
-            risk_params_full_key: risk_key.clone(),
-        });
-        let mut client = BlockingRedisClient::connect(raw_settings)?;
-        let hash_map = client.hgetall_map(&risk_key)?;
-        if hash_map.is_empty() {
-            anyhow::bail!(
-                "risk params hash not found or empty: key='{}' (prefix={:?})",
-                risk_key,
-                redis.prefix.as_deref()
-            );
-        }
-
-        debug!(
-            "risk params loaded from redis key='{}' (prefix={:?})",
-            risk_key,
-            redis.prefix.as_deref()
-        );
-
-        let mut max_pos_u_overrides: MaxPosUOverrides = fast_hash_map();
-        if let Some(override_key) = mm_max_pos_u_override_key(env_name, open_venue) {
-            if let Some(raw) = client.get_string(&override_key)? {
-                let parsed = parse_max_pos_u_overrides(&raw, open_venue, &override_key);
-                debug!(
-                    "max_pos_u overrides loaded key='{}' symbols={}",
-                    override_key,
-                    max_pos_u_override_count(&parsed)
-                );
-                merge_max_pos_u_overrides(&mut max_pos_u_overrides, parsed);
-            }
-        }
-        for venue in [open_venue, hedge_venue] {
-            if let Some(override_key) = exec_max_pos_u_override_key(env_name, venue) {
-                if let Some(raw) = client.get_string(&override_key)? {
-                    let parsed = parse_max_pos_u_overrides(&raw, venue, &override_key);
-                    debug!(
-                        "exec max_pos_u overrides loaded key='{}' symbols={}",
-                        override_key,
-                        max_pos_u_override_count(&parsed)
-                    );
-                    merge_max_pos_u_overrides(&mut max_pos_u_overrides, parsed);
-                }
-            }
-        }
-        if let Some(override_key) = arb_max_pos_u_override_key(env_name, open_venue, hedge_venue) {
-            if let Some(raw) = client.get_string(&override_key)? {
-                let parsed = parse_max_pos_u_overrides(&raw, open_venue, &override_key);
-                debug!(
-                    "arb max_pos_u overrides loaded key='{}' symbols={}",
-                    override_key,
-                    max_pos_u_override_count(&parsed)
-                );
-                merge_max_pos_u_overrides(&mut max_pos_u_overrides, parsed);
-            }
-        }
-
-        let strategy_key = arb_strategy_params_key(open_venue, hedge_venue);
-        let strategy_params = client.hgetall_map(&strategy_key)?;
-        let arb_order_amount_u = parse_arb_order_amount_u(&strategy_params, &strategy_key);
-        let open_orders_per_round = parse_open_orders_per_round(&strategy_params, &strategy_key);
-        let mut amount_u_overrides = fast_hash_map();
-        if let Some(override_key) = arb_amount_u_override_key(env_name, open_venue, hedge_venue) {
-            if let Some(raw) = client.get_string(&override_key)? {
-                amount_u_overrides = parse_amount_u_overrides(&raw, &override_key);
-                debug!(
-                    "arb amount_u overrides loaded key='{}' symbols={}",
-                    override_key,
-                    amount_u_overrides.len()
-                );
-            }
-        }
-
-        let mut trailing_stops = fast_hash_map();
-        if let Some(key) = intra_trailing_stop_key(env_name, open_venue, hedge_venue) {
-            if let Some(raw) = client.get_string(&key)? {
                 trailing_stops = parse_intra_trailing_stop(&raw, &key)?;
             }
         }

@@ -2,9 +2,10 @@ use anyhow::{bail, Context, Result};
 use serde::Serialize;
 use std::collections::BTreeMap;
 use std::fmt;
-use std::io::{BufRead, BufReader, Write};
-use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
+use std::net::{SocketAddr, ToSocketAddrs};
 use std::time::Duration;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::net::TcpStream;
 use url::Url;
 
 const DEFAULT_TIMEOUT_MS: u64 = 250;
@@ -126,39 +127,40 @@ impl LocalNotificationClient {
         })
     }
 
-    pub fn send(&self, notification: &NotificationRequest) -> Result<()> {
-        let body = serde_json::to_vec(notification).context("serialize notification request")?;
-        let mut stream = self.connect()?;
-        stream
-            .set_read_timeout(Some(self.timeout))
-            .context("set notification read timeout")?;
-        stream
-            .set_write_timeout(Some(self.timeout))
-            .context("set notification write timeout")?;
+    /// The timeout bounds connecting and the whole exchange together.
+    pub async fn send(&self, notification: &NotificationRequest) -> Result<()> {
+        tokio::time::timeout(self.timeout, self.exchange(notification))
+            .await
+            .context("notification request timed out")?
+    }
 
-        write!(
-            stream,
+    async fn exchange(&self, notification: &NotificationRequest) -> Result<()> {
+        let body = serde_json::to_vec(notification).context("serialize notification request")?;
+        let mut request = format!(
             "POST {} HTTP/1.1\r\nHost: {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n",
             self.endpoint.path_and_query,
             self.endpoint.host_header,
             body.len()
-        )
-        .context("write notification request headers")?;
+        );
         if let Some(token) = self.api_token.as_deref() {
-            write!(stream, "Authorization: Bearer {token}\r\n")
-                .context("write notification authorization header")?;
+            request.push_str(&format!("Authorization: Bearer {token}\r\n"));
         }
+        request.push_str("\r\n");
+        let mut request = request.into_bytes();
+        request.extend_from_slice(&body);
+
+        let mut stream = TcpStream::connect(self.endpoint.addresses.as_slice())
+            .await
+            .context("connect to local notification server")?;
         stream
-            .write_all(b"\r\n")
-            .context("finish notification request headers")?;
-        stream
-            .write_all(&body)
-            .context("write notification request body")?;
-        stream.flush().context("flush notification request")?;
+            .write_all(&request)
+            .await
+            .context("write notification request")?;
 
         let mut status_line = String::new();
         BufReader::new(stream)
             .read_line(&mut status_line)
+            .await
             .context("read notification response status")?;
         let status = status_line
             .split_ascii_whitespace()
@@ -170,29 +172,17 @@ impl LocalNotificationClient {
         }
         Ok(())
     }
-
-    fn connect(&self) -> Result<TcpStream> {
-        let mut last_error = None;
-        for address in &self.endpoint.addresses {
-            match TcpStream::connect_timeout(address, self.timeout) {
-                Ok(stream) => return Ok(stream),
-                Err(err) => last_error = Some(err),
-            }
-        }
-        let error = last_error.context("notification endpoint has no resolved address")?;
-        Err(error).context("connect to local notification server")
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::Read;
+    use std::io::{Read, Write};
     use std::net::TcpListener;
     use std::thread;
 
-    #[test]
-    fn sends_structured_request_and_requires_accepted_status() {
+    #[tokio::test]
+    async fn sends_structured_request_and_requires_accepted_status() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
         let server = thread::spawn(move || {
@@ -235,6 +225,7 @@ mod tests {
                 fields: BTreeMap::new(),
                 dedup_key: None,
             })
+            .await
             .unwrap();
         server.join().unwrap();
     }
