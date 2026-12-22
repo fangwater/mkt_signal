@@ -92,6 +92,8 @@ const HYPERLIQUID_FACT_REQUEST_RETRY: Duration = Duration::from_secs(1);
 const HYPERLIQUID_FACT_PERSIST_RETRY: Duration = Duration::from_secs(1);
 const HYPERLIQUID_FACT_ACK_DRAIN_LIMIT: usize = 64;
 const HYPERLIQUID_FACT_COMMIT_STEP_LIMIT: usize = 256;
+/// Live facts held behind a pending commit before falling back to a replay.
+const HYPERLIQUID_FACT_COMMIT_QUEUE_CAPACITY: usize = 4_096;
 const HYPERLIQUID_FACT_REPLAY_BUFFER_MESSAGE_CAPACITY: usize = 32_768;
 const HYPERLIQUID_FACT_REPLAY_BUFFER_BYTE_CAPACITY: usize = 64 * 1024 * 1024;
 const HYPERLIQUID_FACT_REQUEST_HISTORY_SIZE: usize = 64;
@@ -1017,6 +1019,8 @@ struct HyperliquidFactReplayProtocol {
 #[derive(Debug)]
 enum HyperliquidFactDisposition {
     Apply,
+    /// Next fact in sequence while an earlier one is still being committed.
+    Append,
     Drop,
     Recover(&'static str),
     FailClosed(&'static str),
@@ -1184,9 +1188,26 @@ impl HyperliquidFactReplayProtocol {
                 };
                 HyperliquidFactDisposition::Drop
             }
+            HyperliquidFactReplayState::Committing { cursor, caught_up } => {
+                if identity.monitor_id != cursor.monitor_id {
+                    return HyperliquidFactDisposition::Recover(
+                        "producer epoch changed while persistence ACK was pending",
+                    );
+                }
+                if identity.fact_seq <= cursor.last_fact_seq {
+                    return HyperliquidFactDisposition::Drop;
+                }
+                // A partial replay has a known hole after its last fact.
+                if !*caught_up || cursor.last_fact_seq.checked_add(1) != Some(identity.fact_seq) {
+                    return HyperliquidFactDisposition::Recover(
+                        "factual sequence gap while persistence ACK was pending",
+                    );
+                }
+                cursor.last_fact_seq = identity.fact_seq;
+                HyperliquidFactDisposition::Append
+            }
             HyperliquidFactReplayState::Idle
             | HyperliquidFactReplayState::Awaiting { .. }
-            | HyperliquidFactReplayState::Committing { .. }
             | HyperliquidFactReplayState::Gap => HyperliquidFactDisposition::Drop,
         }
     }
@@ -1748,6 +1769,45 @@ impl BasicAccountListener {
         self.drive_hyperliquid_fact_commit();
     }
 
+    /// Keeps a live fact in order behind the batch awaiting its persistence ACK.
+    /// Only a gap, a new producer epoch or a full queue needs a replay.
+    fn queue_hyperliquid_fact_behind_commit(
+        &mut self,
+        identity: HyperliquidFactIdentity,
+        payload: &[u8],
+    ) {
+        let (Some(pending), Some(consumer)) = (
+            self.hyperliquid_fact_commit.as_mut(),
+            self.hyperliquid_fact_replay.as_mut(),
+        ) else {
+            return;
+        };
+        let disposition = if pending.events.len() >= HYPERLIQUID_FACT_COMMIT_QUEUE_CAPACITY {
+            HyperliquidFactDisposition::Recover("factual commit queue is full")
+        } else {
+            consumer.protocol.observe_fact(identity, payload)
+        };
+        match disposition {
+            HyperliquidFactDisposition::Append => {
+                pending.events.push_back(Bytes::copy_from_slice(payload));
+            }
+            HyperliquidFactDisposition::Drop => {}
+            HyperliquidFactDisposition::Recover(reason) => {
+                if pending.require_recovery() {
+                    warn!(
+                        "defer sequenced Hyperliquid fact; replay from committed cursor will recover monitor_id={} fact_seq={} reason={reason}",
+                        identity.monitor_id, identity.fact_seq
+                    );
+                }
+            }
+            HyperliquidFactDisposition::Apply => self
+                .fail_hyperliquid_fact_commit("protocol accepted a new batch while one is pending"),
+            HyperliquidFactDisposition::FailClosed(reason) => {
+                self.fail_hyperliquid_fact_commit(reason)
+            }
+        }
+    }
+
     fn fail_hyperliquid_fact_commit(&mut self, reason: &str) {
         error!("Hyperliquid durable fact transaction failed closed: {reason}");
         self.hyperliquid_fact_commit = None;
@@ -2276,16 +2336,8 @@ impl BasicAccountListener {
                         self.fail_hyperliquid_fact_commit(
                             "fact account identity changed while persistence ACK was pending",
                         );
-                    } else if self
-                        .hyperliquid_fact_commit
-                        .as_mut()
-                        .expect("checked pending Hyperliquid fact commit")
-                        .require_recovery()
-                    {
-                        warn!(
-                            "defer sequenced Hyperliquid fact while persistence ACK is pending; replay from committed cursor will recover monitor_id={} fact_seq={}",
-                            identity.monitor_id, identity.fact_seq
-                        );
+                    } else {
+                        self.queue_hyperliquid_fact_behind_commit(identity, exact_payload);
                     }
                     return MONITOR_FAST_POLL_LOW_WEIGHT;
                 }
@@ -2297,6 +2349,12 @@ impl BasicAccountListener {
                         "factual replay consumer is missing",
                     ));
                 match disposition {
+                    HyperliquidFactDisposition::Append => {
+                        self.fail_hyperliquid_fact_commit(
+                            "protocol is committing without a pending fact batch",
+                        );
+                        return MONITOR_FAST_POLL_LOW_WEIGHT;
+                    }
                     HyperliquidFactDisposition::Apply => {
                         self.begin_hyperliquid_fact_commit(
                             vec![Bytes::copy_from_slice(exact_payload)],
@@ -9790,6 +9848,53 @@ pub(crate) mod tests {
             ),
             HyperliquidFactDisposition::Recover("live factual sequence gap")
         ));
+    }
+
+    #[test]
+    fn hyperliquid_live_facts_queue_in_order_behind_a_pending_commit() {
+        let account_hash = [12; HYPERLIQUID_ACCOUNT_IDENTITY_HASH_LEN];
+        let mut protocol = HyperliquidFactReplayProtocol::new_with_cursor(
+            account_hash,
+            71,
+            HyperliquidFactCursor {
+                monitor_id: 81,
+                last_fact_seq: 4,
+            },
+        );
+        protocol.state = HyperliquidFactReplayState::Ready;
+        let observe = |protocol: &mut HyperliquidFactReplayProtocol, monitor_id, fact_seq| {
+            protocol.observe_fact(
+                HyperliquidFactIdentity {
+                    account_hash,
+                    monitor_id,
+                    fact_seq,
+                },
+                b"live",
+            )
+        };
+
+        use HyperliquidFactDisposition::{Append, Apply, Drop, Recover};
+        assert!(matches!(observe(&mut protocol, 81, 5), Apply));
+        assert!(matches!(observe(&mut protocol, 81, 6), Append));
+        assert!(matches!(observe(&mut protocol, 81, 6), Drop));
+        assert!(matches!(observe(&mut protocol, 81, 8), Recover(_)));
+        assert!(matches!(observe(&mut protocol, 82, 7), Recover(_)));
+        assert!(!protocol.is_ready());
+        assert_eq!(protocol.last_fact_seq, 4);
+
+        // A gap must not move the cursor past the facts actually queued.
+        assert!(protocol.complete_commit());
+        assert!(protocol.is_ready());
+        assert_eq!(protocol.last_fact_seq, 6);
+
+        protocol.state = HyperliquidFactReplayState::Committing {
+            cursor: HyperliquidFactCursor {
+                monitor_id: 81,
+                last_fact_seq: 9,
+            },
+            caught_up: false,
+        };
+        assert!(matches!(observe(&mut protocol, 81, 10), Recover(_)));
     }
 
     #[test]

@@ -188,7 +188,9 @@ GTC; standard order validation still applies.
 `pre_trade` waits for an exact-value ACK from `persist_manager` before applying
 the fact and advancing its fsynced cursor. The ACK binds account, monitor epoch,
 sequence, stable key, and payload digest. A missing persistor keeps readiness
-closed; sending an IPC message alone is not considered durable.
+closed; sending an IPC message alone is not considered durable. Facts arriving
+in sequence during that wait queue behind it; only a gap, a new monitor epoch,
+or a full queue triggers a replay. The queued batch shares one cursor write.
 
 `persist_manager` stores these facts in RocksDB `hyperliquid_account_facts`.
 With persistence sync enabled, the fact and replication outbox are written in
@@ -227,6 +229,12 @@ Signed WS `post` supports new orders, cancel-by-cloid, and `orderStatus` queries
 Limit orders use `Alo` (post-only); market orders use price-protected `Ioc`.
 Timeouts and ambiguous transport outcomes require query reconciliation, not
 blind resubmission. Query transport IDs remain separate from business IDs.
+
+Cancels are always signed as fast cancels (`f: true`), because Hyperliquid
+prioritizes a cancel in the mempool only when that flag is set. The priority
+applies to Standard accounts; Unified Account and Portfolio Margin users do not
+receive it. Fast cancels are rejected for trigger orders, which this client does
+not place.
 
 ## Shared CEX Execution Behavior
 
