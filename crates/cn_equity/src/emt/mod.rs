@@ -17,11 +17,11 @@ pub mod sequence;
 pub mod trade;
 
 #[cfg(feature = "emt-sdk")]
+mod account_stream;
+#[cfg(feature = "emt-sdk")]
 pub mod engine;
 #[cfg(feature = "emt-sdk")]
 pub mod feed;
-#[cfg(feature = "emt-sdk")]
-pub mod monitor;
 #[cfg(feature = "emt-sdk")]
 pub mod native;
 #[cfg(feature = "emt-sdk")]

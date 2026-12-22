@@ -742,7 +742,7 @@ async fn run_cqg_inputs(venue: TradingVenue, reload_ms: u64) -> Result<()> {
 }
 
 /// A shares and ETFs at the EMT counter. The process needs no exchange account
-/// channels: `emt_account_monitor` and `emt_engine` serve it.
+/// channels: `emt_engine` serves it.
 async fn run_emt(venue: TradingVenue, reload_ms: u64) -> Result<()> {
     let redis = RedisSettings {
         prefix: Some(exec_redis_prefix(

@@ -8,7 +8,7 @@
 use super::account::{Account, Key, Limits, News, Rules};
 use super::etf::{Basket, Component, Etf, Replace};
 use super::ipc::*;
-use super::msg::{Kind, Next, Reply, Request, REPLY_LEN, REQUEST_LEN};
+use super::msg::{Kind, Next, Reply, Request, MAX_CLIENT_QUERY, REPLY_LEN, REQUEST_LEN};
 use super::normalize::Market;
 use super::reconcile::Reconciler;
 use super::sdk::*;
@@ -18,7 +18,7 @@ use serde::Deserialize;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-/// The monitor reports every second.
+/// The stream reports every second.
 const STREAM_TIMEOUT: Duration = Duration::from_secs(3);
 const QUERY_TIMEOUT: Duration = Duration::from_secs(10);
 const QUERY_RETRY: Duration = Duration::from_secs(1);
@@ -373,7 +373,7 @@ impl Desk {
         }
         let next_id = &mut self.next_id;
         let mut id = || {
-            *next_id = *next_id % i64::from(i32::MAX) + 1;
+            *next_id = *next_id % MAX_CLIENT_QUERY + 1;
             *next_id
         };
         let query = if self.loader.queue.is_empty() {

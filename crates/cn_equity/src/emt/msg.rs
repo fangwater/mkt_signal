@@ -19,6 +19,8 @@ pub const REPLY_LEN: usize = 1_024;
 pub const OUTCOME_UNKNOWN: i32 = -9901;
 /// `error_id` of a request that `emt_engine` did not pass to the SDK.
 pub const NOT_SENT: i32 = -9902;
+/// Request IDs of queries are 1 to this; `emt_engine` numbers its own above.
+pub const MAX_CLIENT_QUERY: i64 = 1 << 30;
 
 macro_rules! kinds {
     ($($(#[$meta:meta])* $name:ident = $code:literal),* $(,)?) => {
@@ -49,7 +51,7 @@ kinds! {
     /// `i32` reason.
     OnDisconnected = 5755,
     OnError = 5756,
-    /// `emt_account_monitor`'s own: `u32` 1 while it is connected, else 0. Sent
+    /// `emt_engine`'s own: `u32` 1 while it is connected, else 0. Sent
     /// every second and on every change.
     AccountStream = 5757,
     /// `EMTQueryETFBaseReq`; replies with `EMTQueryETFBaseRsp`.

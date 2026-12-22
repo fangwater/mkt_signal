@@ -2,7 +2,7 @@
 //!
 //! Holdings are yesterday's position plus today's trades, so the order in
 //! which queries and callbacks arrive does not matter. Feed every message of
-//! `emt_account_monitor` and `emt_engine` to `on_reply`, and send only what `reserve` returns.
+//! `emt_engine` to `on_reply`, and send only what `reserve` returns.
 
 use super::etf::{CreationPlan, Etf};
 use super::msg::{Kind, Reply, OUTCOME_UNKNOWN};
@@ -322,7 +322,7 @@ impl Account {
     pub fn total(&self, key: Key) -> i64 {
         self.holdings.get(&key).map_or(0, Holding::total)
     }
-    /// Takes any message of either process; repeated ones are harmless.
+    /// Takes any message of `emt_engine`; repeated ones are harmless.
     pub fn on_reply(&mut self, reply: &Reply) -> Result<()> {
         match reply.kind {
             // Cash returns with the next `QueryFund`.

@@ -1,7 +1,7 @@
 //! Decides when `pre_trade` knows the whole account and may send orders.
 //!
 //! Each round queries funds, positions, orders and trades. What was known from
-//! earlier rounds and `emt_account_monitor` has to agree with the counter's
+//! earlier rounds and the account stream has to agree with the counter's
 //! order and trade lists twice in a row. The lists cover every client of the
 //! account, as do the callbacks. The rows themselves go to `Account` as well.
 

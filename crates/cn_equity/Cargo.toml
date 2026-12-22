@@ -29,7 +29,3 @@ path = "src/bin/emt_l2.rs"
 [[bin]]
 name = "emt_engine"
 path = "src/bin/emt_engine.rs"
-
-[[bin]]
-name = "emt_account_monitor"
-path = "src/bin/emt_account_monitor.rs"

@@ -1,19 +1,19 @@
-//! The `emt_engine` process: SDK calls and their results on iceoryx2.
-//!
-//! Orders, trades and positions reach `pre_trade` through
-//! `emt_account_monitor`; this login's own callbacks of them are ignored.
+//! The `emt_engine` process: SDK calls, their results and the account's events
+//! on iceoryx2, all from one login.
 
+use super::account_stream::AccountStream;
 use super::engine_config::EngineConfig;
 use super::ipc::{Services, ORDER_REQS, ORDER_RESPS, QUERY_REQS, QUERY_RESPS};
-use super::msg::{Kind, Reply, Request};
+use super::msg::{Kind, Reply, Request, MAX_CLIENT_QUERY};
 use super::process;
 use super::trade_native::{TradeApi, TradeConfig};
 use anyhow::{ensure, Context, Result};
 use std::ffi::CString;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 /// Loads the SDK, logs in and binds the calling thread.
-pub(super) fn login(config: &EngineConfig, allow_orders: bool) -> Result<TradeApi> {
+fn login(config: &EngineConfig, allow_orders: bool) -> Result<TradeApi> {
     let secret = |name: &str| -> Result<CString> {
         let value = std::env::var(name).with_context(|| format!("{name} is not set"))?;
         CString::new(value).with_context(|| format!("{name} contains a NUL byte"))
@@ -56,6 +56,8 @@ pub fn run(
         .replies(QUERY_RESPS)?
         .publisher_builder()
         .create()?;
+    let pause = Duration::from_secs(config.query_seconds);
+    let mut account = AccountStream::new(&services, pause)?;
     let api = login(config, execute)?;
     // Only now, so that nothing sent before the login is executed.
     let orders = services
@@ -80,6 +82,9 @@ pub fn run(
             };
             idle = false;
             let reply = match Request::parse(sample.payload()) {
+                Ok(request) if request.kind.is_query() && request.request_id > MAX_CLIENT_QUERY => {
+                    Some(request.refuse("query ID above the client range")?)
+                }
                 Ok(request) => api.call(&request)?,
                 Err(error) => {
                     log(&format!("request dropped: {error:#}"));
@@ -94,15 +99,24 @@ pub fn run(
             idle = false;
             let reply = Reply::parse(&event)?;
             match reply.kind {
+                Kind::OnOrderEvent | Kind::OnTradeEvent | Kind::OnCancelOrderError => {
+                    account.publish(event)?
+                }
+                kind if kind.is_query() && reply.request_id > MAX_CLIENT_QUERY => {
+                    account.on_query(event, &reply, &mut log)?
+                }
                 kind if kind.is_query() => {
                     query_replies.send_copy(event)?;
                 }
-                Kind::OnConnected | Kind::OnDisconnected | Kind::OnError => {
-                    log(&format!("{:?} {}", reply.kind, { reply.error.error_id }))
+                Kind::OnConnected | Kind::OnDisconnected => {
+                    log(&format!("{:?}", reply.kind));
+                    account.set_connected(reply.kind == Kind::OnConnected)?;
                 }
+                Kind::OnError => log(&format!("OnError {}", { reply.error.error_id })),
                 _ => {}
             }
         }
+        account.poll(&api, &mut log)?;
         if idle {
             process::idle(config.cpu.is_some());
         }

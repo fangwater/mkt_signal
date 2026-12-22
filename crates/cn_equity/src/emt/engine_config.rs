@@ -17,10 +17,14 @@ pub struct EngineConfig {
     pub event_capacity: usize,
     /// Core for the engine thread, which then spins. Omit to sleep when idle.
     pub cpu: Option<usize>,
+    /// Pause between two rounds of fund and position queries.
+    pub query_seconds: u64,
 }
 impl EngineConfig {
     pub fn load(path: &Path) -> Result<Self> {
-        let config: Self = read(path)?;
+        let text = std::fs::read_to_string(path)
+            .with_context(|| format!("read configuration {}", path.display()))?;
+        let config: Self = toml::from_str(&text).context("parse configuration")?;
         config.validate()?;
         Ok(config)
     }
@@ -43,32 +47,9 @@ impl EngineConfig {
             "EMT client slot must be 1..=127"
         );
         ensure!(self.event_capacity > 0, "event_capacity must be positive");
+        ensure!(self.query_seconds > 0, "query_seconds must be positive");
         Ok(())
     }
-}
-/// `emt_account_monitor`: its own login, so another `client` than `emt_engine`.
-#[derive(Clone, Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct MonitorConfig {
-    /// Pause between two queries of funds and positions.
-    pub query_seconds: u64,
-    pub session: EngineConfig,
-}
-impl MonitorConfig {
-    pub fn load(path: &Path) -> Result<Self> {
-        let config: Self = read(path)?;
-        config.validate()?;
-        Ok(config)
-    }
-    pub fn validate(&self) -> Result<()> {
-        ensure!(self.query_seconds > 0, "query_seconds must be positive");
-        self.session.validate()
-    }
-}
-fn read<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T> {
-    let text = std::fs::read_to_string(path)
-        .with_context(|| format!("read configuration {}", path.display()))?;
-    toml::from_str(&text).context("parse configuration")
 }
 
 #[cfg(test)]
@@ -76,15 +57,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn examples_are_valid() {
+    fn example_is_valid() {
         let text = include_str!("../../../../config/emt_engine.example.toml");
         let mut config: EngineConfig = toml::from_str(text).unwrap();
         config.validate().unwrap();
         config.client = 0;
         assert!(config.validate().is_err());
-
-        let text = include_str!("../../../../config/emt_account_monitor.example.toml");
-        let monitor: MonitorConfig = toml::from_str(text).unwrap();
-        monitor.validate().unwrap();
     }
 }

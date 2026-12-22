@@ -13,7 +13,7 @@ pub const ORDER_RESPS: &str = "order_resps/emt";
 pub const QUERY_REQS: &str = "query_reqs/emt";
 /// One message per row.
 pub const QUERY_RESPS: &str = "query_resps/emt";
-/// Orders, trades, funds and positions, from `emt_account_monitor`.
+/// Orders, trades, funds and positions, also those of other clients.
 pub const ACCOUNT_PUBS: &str = "account_pubs/emt_pm";
 
 pub type Service<const N: usize> = PortFactory<ipc::Service, [u8; N], ()>;

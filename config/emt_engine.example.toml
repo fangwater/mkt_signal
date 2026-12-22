@@ -15,3 +15,5 @@ event_capacity = 65536
 # Core reserved for the engine, which then busy-polls. Omit it to save CPU at the
 # cost of up to about 50 us per order.
 cpu = 7
+# Pause between two queries of funds and positions.
+query_seconds = 5

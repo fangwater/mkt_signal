@@ -3,8 +3,9 @@ use cn_equity::emt::{engine_config::EngineConfig, process};
 
 const HELP: &str = "emt_engine --config PATH [--connect | --execute]
 Validates the configuration only, unless --connect or --execute is given.
---connect logs in to the EMT counter and serves queries on iceoryx2 under
-IPC_NAMESPACE. Orders and cancels are refused.
+--connect logs in to the EMT counter, publishes the account's orders, trades,
+funds and positions on iceoryx2 under IPC_NAMESPACE, and serves queries. Orders
+and cancels are refused.
 --execute does the same and passes on orders and cancels. It checks nothing;
 that is the task of pre_trade.";
 

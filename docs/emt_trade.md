@@ -2,7 +2,7 @@
 
 最后更新：2026-12-22
 
-状态：**L2 桥接、交易桥接、账户监控，以及 `exec-pre-trade` 上的股票、ETF 买卖和申赎执行已实现，仅用假 SDK 离线测试；未登录柜台，未加载官方库。** 信号进程、历史持久化扩展和自动补数尚未实现。接口事实来自官方 C++ SDK 包内的头文件、手册和 FAQ；标注“待核实”的条目须在联调时逐项确认。
+状态：**L2 桥接、交易桥接、账户流，以及 `exec-pre-trade` 上的股票、ETF 买卖和申赎执行已实现，仅用假 SDK 离线测试；未登录柜台，未加载官方库。** 信号进程、历史持久化扩展和自动补数尚未实现。接口事实来自官方 C++ SDK 包内的头文件、手册和 FAQ；标注“待核实”的条目须在联调时逐项确认。
 
 ## 0. 结论与范围
 
@@ -64,7 +64,7 @@
 ```text
 dat_pbs（emt-l2）──逐笔、快照──▶ signal ──目标（Redis）──▶ exec-pre-trade ──请求──▶ emt_engine ──SDK──▶ 柜台
         └──────────逐笔、快照────────────────────────────▶      ▲  ◀──应答──            ▲
-                                                               └──委托、成交、资金、持仓── emt_account_monitor ──SDK──▶ 柜台
+                                                               └──委托、成交、资金、持仓───┘
 ```
 
 | 进程 | 职责 | 状态 |
@@ -72,8 +72,7 @@ dat_pbs（emt-l2）──逐笔、快照──▶ signal ──目标（Redis）
 | dat_pbs（`emt-l2`） | 加载 L2 SDK，去重和检查缺口，原样发布逐笔委托、逐笔成交和快照 | 代码完成 |
 | signal | 单线程，用 `LocalBooks` 本地建簿，产生目标 | 只有 `LocalBooks`，没有进程 |
 | `exec-pre-trade --venue cn-equity` | 与加密货币、CQG 相同的程序：目标、分仓账本、拆单、T+1、风控、申赎 | 代码完成 |
-| `emt_engine` | 报撤单和查询的柜台连接，只转发 | 代码完成 |
-| `emt_account_monitor` | 只读登录，发布委托、成交、撤单错误，并定时查询资金和持仓 | 代码完成 |
+| `emt_engine` | 唯一的柜台登录：转发报撤单和查询，发布委托、成交、撤单错误，并定时查询资金和持仓 | 代码完成 |
 
 逐笔委托和逐笔成交在同一个服务 `dat_pbs/emt/tick` 中，按 `record` 和 `tick_type` 区分。两者在交易所共用一套通道序号，分成两个服务会丢失先后顺序，无法正确建簿。
 
@@ -193,7 +192,7 @@ SDK 回调（只拷贝）→ 沪、深逐笔及快照各一条有界队列 → �
 ### 启动、重连与恢复
 
 1. `emt_engine` 默认只校验配置；`--connect` 只读登录和查询；`--execute` 才转发报撤单。
-2. 两个登录都使用 `RESTART`，重放当日回报；`Desk` 再分页查询资金、持仓、委托和成交。
+2. 登录使用 `RESTART`，重放当日回报；`Desk` 再分页查询资金、持仓、委托和成交。
 3. 连续两轮查询一致且期间没有新回报，才放开交易。
 4. SDK 会自动重连。收到 `OnDisconnected` 立即阻断新报单；`OnConnected` 后重新对账，不直接恢复。
 5. 登录后检查 `IsServerRestart`。
@@ -257,9 +256,10 @@ SDK 回调（只拷贝）→ 沪、深逐笔及快照各一条有界队列 → �
 | 5753 | `OnCancelOrderError` | — | `EMTOrderCancelInfo` |
 | 5754 至 5756 | `OnConnected`、`OnDisconnected`、`OnError` | — | 断线原因为 `i32`，其余为空 |
 
-- 5751 至 5757 由 `emt_account_monitor` 发送，`request_id` 是连续编号，跳号表示丢失。5757 `AccountStream` 是它自己的消息，体为 `u32`：1 表示已连接，0 表示断开，每秒一次。3 秒没有消息视为中断。
+- 没有单独的账户监控进程：SDK 把账户的全部回报推给每个登录，而 UDP 不允许同一账户多点登录。
+- 5751 至 5753 和 5757 发布到 `account_pubs/emt_pm`；5754 至 5756 只写日志。该服务的 `request_id` 是连续编号，跳号表示丢失。5757 `AccountStream` 是它自己的消息，体为 `u32`：1 表示已连接，0 表示断开，每秒一次。3 秒没有消息视为中断。
 - 委托、成交和持仓只提供分页查询：SDK 注明不分页的接口超过 1000 条会报错甚至崩溃。每页最多 200 条。`PageInfo` 是回调的三个分页参数；`last=1` 且 `sequence` 等于 `req_count` 时，以 `query_reference` 继续查下一页。
-- 查询每行一条消息，`last=1` 表示结束。查询的 `request_id` 直接作为 SDK 的请求号，须为正的 `i32`；多个客户端共用时自行避免重复。
+- 查询每行一条消息，`last=1` 表示结束。查询的 `request_id` 直接作为 SDK 的请求号，取 1 至 2^30；更大的编号留给 `emt_engine` 自己的定时查询，客户端使用会被拒绝。多个客户端共用时自行避免重复。
 - 先看 `error_id`。出错时柜台可能仍带一个全零的结构体。
 - `-9901`：**结果未知，订单可能已经发出**，查清之前不得重发。`-9902`：`emt_engine` 没有调用 SDK，订单未发出。其他值为柜台错误码。
 - SDK 升级后若结构体布局变化，启动时的布局检查会失败，不会按旧格式转发。
@@ -270,7 +270,7 @@ iceoryx2 服务，名称前加 `IPC_NAMESPACE`：
 | --- | --- | --- |
 | `order_reqs/emt`、`query_reqs/emt` | 入 | `[u8; 256]` |
 | `order_resps/emt`、`query_resps/emt` | 出 | `[u8; 1024]` |
-| `account_pubs/emt_pm` | 出，来自 `emt_account_monitor` | `[u8; 1024]`，5751 至 5757，以及 9603、9604 的查询结果 |
+| `account_pubs/emt_pm` | 出 | `[u8; 1024]`，5751 至 5753、5757，以及 9603、9604 的查询结果 |
 
 **`emt_engine` 不做业务检查。** 申购前的缺口检查由 `Desk::convert` 完成；绕过它直接发送时，柜台可能对允许现金替代的股票自动用现金补足。风控、T+1 和重复订单号检查也不在这里。
 
@@ -346,7 +346,7 @@ iceoryx2 服务，名称前加 `IPC_NAMESPACE`：
 | `src/emt/trade.rs`、`etf.rs` | 订单和成交类型、申赎逻辑 |
 | `src/emt/sdk.rs`、`msg.rs` | SDK 结构体的逐字节定义、消息头 |
 | `src/emt/reconcile.rs` | 启动和恢复后的对账 |
-| `src/emt/monitor.rs`、`src/bin/emt_account_monitor.rs` | 账户监控进程 |
+| `src/emt/account_stream.rs` | `emt_engine` 中的账户流和定时查询 |
 | `src/emt/engine.rs`、`engine_config.rs`、`src/bin/emt_engine.rs` | 交易进程：iceoryx2 收发与配置 |
 | `src/bin/emt_l2.rs` | 行情进程；默认只校验配置 |
 | 主库 `src/strategy/batch_exec_strategy/emt.rs`、`emt/` | 执行：目标、下单规则、申赎 |
@@ -359,7 +359,6 @@ emt-l2 --config PATH --connect --duration-seconds 60  # 登录、发布行情并
 emt_engine --config PATH                              # 只校验配置
 IPC_NAMESPACE=NAME emt_engine --config PATH --connect # 登录并提供查询，不下单
 IPC_NAMESPACE=NAME emt_engine --config PATH --execute # 允许报撤单
-IPC_NAMESPACE=NAME emt_account_monitor --config PATH --connect
 IPC_NAMESPACE=NAME exec-pre-trade --venue cn-equity   # 读取工作目录的 config/emt_exec.toml
 ```
 
@@ -377,7 +376,7 @@ IPC_NAMESPACE=NAME exec-pre-trade --venue cn-equity   # 读取工作目录的 co
 | 1（已完成） | `crates/cn_equity`、L2 桥接、归一化事件 | 结构体尺寸和偏移静态断言；假库测试 |
 | 2（代码已完成，不含补数） | 逐笔发布、本地建簿 | 合成逐笔单测；官方回放数据与快照对比 |
 | 3（代码已完成） | 账本、T+1、风控 | 离线单测，含部成、撤单、重复和乱序成交、申赎 |
-| 4（代码已完成，待仿真验证） | 交易桥接、账户监控、对账、目标接入、买卖与申赎执行 | 假库测试；仿真环境 TCP 只读，再报撤单 |
+| 4（代码已完成，待仿真验证） | 交易桥接、账户流、对账、目标接入、买卖与申赎执行 | 假库测试；仿真环境 TCP 只读，再报撤单 |
 | 5 | A 股持久化扩展 | 历史记录可区分申赎 |
 | 6 | 生产 L2 与延迟测量 | 指定主机上全天无未恢复缺口 |
 | 7 | 实盘最小数量 | 用户逐步授权 |

@@ -1,15 +1,16 @@
-//! Runs emt_engine, emt_account_monitor and the desk of pre_trade together, on
-//! real shared memory and with the fake SDK library.
+//! Runs emt_engine and the desk of pre_trade together, on real shared memory and with the fake SDK library.
 #![cfg(feature = "emt-sdk")]
 
 mod common;
 
 use cn_equity::emt::account::{Limits, News};
 use cn_equity::emt::desk::{Desk, DeskConfig, Link};
-use cn_equity::emt::engine_config::{EngineConfig, MonitorConfig};
+use cn_equity::emt::engine;
+use cn_equity::emt::engine_config::EngineConfig;
+use cn_equity::emt::ipc::{Services, QUERY_REQS, QUERY_RESPS};
+use cn_equity::emt::msg::{Kind, Reply, Request, MAX_CLIENT_QUERY, NOT_SENT};
 use cn_equity::emt::normalize::Market;
 use cn_equity::emt::trade::{Order, OrderSide};
-use cn_equity::emt::{engine, monitor};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
@@ -27,26 +28,19 @@ fn orders_go_out_and_their_states_come_back() {
     std::env::set_var("EMT_ENGINE_TEST_USER", "user");
     std::env::set_var("EMT_ENGINE_TEST_PASSWORD", "");
     let namespace = format!("emt_processes_test_{}", std::process::id());
-    let session = |client| EngineConfig {
+    let engine_config = EngineConfig {
         sdk_library: common::build_fake("fake_emt_trader"),
-        // Both logins see the same account.
         log_dir: "/tmp/shared".into(),
         gateway: "127.0.0.1:1".parse().unwrap(),
         local_ip: "127.0.0.2".parse().unwrap(),
         user_env: "EMT_ENGINE_TEST_USER".into(),
         password_env: "EMT_ENGINE_TEST_PASSWORD".into(),
-        client,
+        client: 1,
         udp: false,
         event_capacity: 256,
         cpu: None,
+        query_seconds: 1,
     };
-    let (engine_config, monitor_config) = (
-        session(1),
-        MonitorConfig {
-            query_seconds: 1,
-            session: session(2),
-        },
-    );
     let config = DeskConfig {
         stocks: vec!["SSE:600000".into()],
         etfs: vec!["SSE:510050".into()],
@@ -59,6 +53,11 @@ fn orders_go_out_and_their_states_come_back() {
         },
     };
     let link = Link::open("test", &namespace).unwrap();
+    let services = Services::new("test_client", &namespace).unwrap();
+    let queries = services.requests(QUERY_REQS).unwrap();
+    let queries = queries.publisher_builder().create().unwrap();
+    let answers = services.replies(QUERY_RESPS).unwrap();
+    let answers = answers.subscriber_builder().create().unwrap();
     let mut desk = Desk::new(&config, Instant::now()).unwrap();
     let stop = AtomicBool::new(false);
     std::thread::scope(|scope| {
@@ -69,7 +68,6 @@ fn orders_go_out_and_their_states_come_back() {
         assert!(desk.take_log()[0].contains("not running"));
         let print = |line: &str| println!("{line}");
         scope.spawn(move || engine::run(&engine_config, namespace, true, stop, print).unwrap());
-        scope.spawn(move || monitor::run(&monitor_config, namespace, stop, print).unwrap());
 
         let wait = |desk: &mut Desk, done: &mut dyn FnMut(&mut Desk) -> bool| {
             let deadline = Instant::now() + Duration::from_secs(20);
@@ -132,6 +130,28 @@ fn orders_go_out_and_their_states_come_back() {
         // Not configured on its own, but in the basket. Costs more than there is.
         let buy = order(4, OrderSide::Buy, Market::Szse, b"000001", 100_100, 200);
         assert!(error(place(&mut desk, buy)).contains("not enough cash"));
+        // The engine keeps the numbers of its own queries for itself.
+        let query = Request {
+            kind: Kind::QueryFund,
+            create_time_us: 0,
+            request_id: MAX_CLIENT_QUERY + 1,
+            body: &[],
+        };
+        queries.send_copy(query.to_payload().unwrap()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let code = loop {
+            assert!(Instant::now() < deadline, "the query was not refused");
+            let Some(sample) = answers.receive().unwrap() else {
+                std::thread::sleep(Duration::from_millis(1));
+                continue;
+            };
+            let reply = Reply::parse(sample.payload()).unwrap();
+            if reply.request_id == query.request_id {
+                break reply.error.error_id;
+            }
+            assert!(reply.request_id <= MAX_CLIENT_QUERY);
+        };
+        assert_eq!(code, NOT_SENT);
         // The canceled 300 are free again.
         place(&mut desk, sell(5, 500)).unwrap();
         assert_eq!(state(&mut desk, 5).0, 4);
