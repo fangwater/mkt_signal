@@ -8,6 +8,7 @@ use tokio_util::sync::CancellationToken;
 use mkt_signal::fr_signal_dashboard::{run, FrDashboardConfig};
 use order_common::TradingVenue;
 use runtime_common::exchange::Exchange;
+use runtime_common::strategy_env::parse_namespace_and_key_suffix;
 
 const PROCESS_NAME: &str = "fr_signal_dashboard";
 
@@ -37,25 +38,6 @@ fn infer_namespace_and_key_suffix_from_cwd() -> Option<(String, String)> {
     let cwd: PathBuf = std::env::current_dir().ok()?;
     let name = cwd.file_name()?.to_string_lossy().to_ascii_lowercase();
     parse_namespace_and_key_suffix(&name)
-}
-
-fn parse_namespace_and_key_suffix(name: &str) -> Option<(String, String)> {
-    fn split_last_segment(input: &str) -> Option<(&str, &str)> {
-        let idx = input.rfind(['-', '_'])?;
-        let (head, tail_with_sep) = input.split_at(idx);
-        let tail = tail_with_sep.get(1..)?;
-        if head.is_empty() || tail.is_empty() {
-            return None;
-        }
-        Some((head, tail))
-    }
-
-    let (base, _env_tag) = split_last_segment(name)?;
-    let (prefix, ns) = split_last_segment(base)?;
-    if prefix.is_empty() || ns.is_empty() {
-        return None;
-    }
-    Some((ns.to_string(), prefix.to_string()))
 }
 
 fn normalize_exchange_str(raw: &str) -> &str {

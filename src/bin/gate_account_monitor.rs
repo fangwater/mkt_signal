@@ -20,7 +20,6 @@ use account_monitor_common::gate_user_stream::{GateUserDataConnection, Subscribe
 use account_monitor_common::pm_forwarder::PmForwarder;
 use anyhow::Result;
 use bytes::Bytes;
-use clap::Parser;
 use log::{debug, error, info, warn};
 use mkt_parsers::account_event::gate_account_event_parser::GateAccountEventParser;
 use mkt_parsers::account_event::AccountEventSink;
@@ -30,7 +29,6 @@ use mkt_parsers::msg::basic_account_msg::{
     BasicPositionMsg, BasicTradeLiteMsg, BasicUmUnrealizedMsg, GateBasicOrderMsg,
 };
 use reqwest::Client;
-use runtime_common::affinity::maybe_pin_current_thread;
 use runtime_common::mkt_cfg::load_local_ips_preferring_trade_engine;
 use runtime_common::ws_connection::{MktConnection, MktConnectionHandler};
 use std::cell::RefCell;
@@ -38,50 +36,14 @@ use std::collections::hash_map::DefaultHasher;
 use std::collections::{HashSet, VecDeque};
 use std::hash::{Hash, Hasher};
 use std::time::Duration;
-use tokio::signal;
 use tokio::sync::watch;
 use trade_engine::gate_query::gate_rest_get_with_headers;
 use trade_engine::query_parsers::gate_positions_snapshot::{
     parse_gate_positions_snapshot_with_meta, GatePositionsSnapshotParse,
 };
 
-fn credential_edges(value: &str) -> (String, String, usize) {
-    let trimmed = value.trim();
-    if trimmed.is_empty() {
-        return (String::new(), String::new(), 0);
-    }
-    let chars: Vec<char> = trimmed.chars().collect();
-    let len = chars.len();
-    let prefix_len = len.min(4);
-    let suffix_len = len.min(4);
-    let first: String = chars.iter().take(prefix_len).collect();
-    let last: String = chars.iter().skip(len.saturating_sub(suffix_len)).collect();
-    (first, last, len)
-}
-
-fn log_credential_preview(label: &str, value: &str) {
-    let (first4, last4, len) = credential_edges(value);
-    if len == 0 {
-        info!("{} not set or empty", label);
-    } else {
-        info!(
-            "{} preview len={} first4='{}' last4='{}'",
-            label, len, first4, last4
-        );
-    }
-}
-
 fn should_log_gate_ws_text(msg: &str) -> bool {
     !msg.contains(r#""channel":"unified.asset_detail""#)
-}
-
-#[derive(Parser, Debug)]
-#[command(name = "gate_account_monitor")]
-#[command(about = "Gate account monitor")]
-struct Args {
-    /// Bind the main runtime thread to a CPU core. Falls back to ACCOUNT_MONITOR_CORE.
-    #[arg(long)]
-    core: Option<usize>,
 }
 
 struct DirectAccountForwarder {
@@ -149,19 +111,8 @@ fn log_forwarder_stats() {
     });
 }
 
-#[tokio::main(flavor = "current_thread")]
-async fn main() -> Result<()> {
-    env_logger::init();
-    let args = Args::parse();
-    maybe_pin_current_thread(args.core, "ACCOUNT_MONITOR_CORE")?;
-
-    // 从环境变量加载 Gate.io 凭证
+pub async fn run(mut shutdown_rx: watch::Receiver<bool>, futures_only: bool) -> Result<()> {
     let credentials = GateCredentials::from_env()?;
-    log_credential_preview("GATE_API_KEY", &credentials.api_key);
-    log_credential_preview("GATE_API_SECRET", &credentials.secret_key);
-
-    let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
-    setup_signals(shutdown_tx.clone());
 
     // WebSocket URLs
     let unified_ws_url = GatePrivateWsUrls::UNIFIED.to_string();
@@ -238,24 +189,28 @@ async fn main() -> Result<()> {
     );
 
     // 启动现货主备双路连接 (spot.orders_v2)
-    let mut spot_primary = spawn_gate_stream_path(
-        "spot-primary",
-        &spot_ws_url,
-        primary_ip.clone(),
-        credentials.clone(),
-        spot_channels.clone(),
-        shutdown_rx.clone(),
-        session_max,
-    );
-    let mut spot_secondary = spawn_gate_stream_path(
-        "spot-secondary",
-        &spot_ws_url,
-        secondary_ip.clone(),
-        credentials.clone(),
-        spot_channels.clone(),
-        shutdown_rx.clone(),
-        session_max,
-    );
+    let mut spot_primary = (!futures_only).then(|| {
+        spawn_gate_stream_path(
+            "spot-primary",
+            &spot_ws_url,
+            primary_ip.clone(),
+            credentials.clone(),
+            spot_channels.clone(),
+            shutdown_rx.clone(),
+            session_max,
+        )
+    });
+    let mut spot_secondary = (!futures_only).then(|| {
+        spawn_gate_stream_path(
+            "spot-secondary",
+            &spot_ws_url,
+            secondary_ip.clone(),
+            credentials.clone(),
+            spot_channels.clone(),
+            shutdown_rx.clone(),
+            session_max,
+        )
+    });
 
     // 启动合约主备双路连接 (futures.orders)
     let mut futures_primary = spawn_gate_stream_path(
@@ -345,13 +300,13 @@ async fn main() -> Result<()> {
                 }
             }
             // 现货连接重启
-            res = &mut spot_primary => {
+            res = async { spot_primary.as_mut().unwrap().await }, if spot_primary.is_some() => {
                 match res {
                     Ok(()) => warn!("spot-primary task exited; restarting"),
                     Err(e) => warn!("spot-primary task join error: {}; restarting", e),
                 }
                 if !*shutdown_rx.borrow() {
-                    spot_primary = spawn_gate_stream_path(
+                    spot_primary = (!futures_only).then(|| spawn_gate_stream_path(
                         "spot-primary",
                         &spot_ws_url,
                         primary_ip.clone(),
@@ -359,16 +314,16 @@ async fn main() -> Result<()> {
                         spot_channels.clone(),
                         shutdown_rx.clone(),
                         session_max,
-                    );
+                    ));
                 }
             }
-            res = &mut spot_secondary => {
+            res = async { spot_secondary.as_mut().unwrap().await }, if spot_secondary.is_some() => {
                 match res {
                     Ok(()) => warn!("spot-secondary task exited; restarting"),
                     Err(e) => warn!("spot-secondary task join error: {}; restarting", e),
                 }
                 if !*shutdown_rx.borrow() {
-                    spot_secondary = spawn_gate_stream_path(
+                    spot_secondary = (!futures_only).then(|| spawn_gate_stream_path(
                         "spot-secondary",
                         &spot_ws_url,
                         secondary_ip.clone(),
@@ -376,7 +331,7 @@ async fn main() -> Result<()> {
                         spot_channels.clone(),
                         shutdown_rx.clone(),
                         session_max,
-                    );
+                    ));
                 }
             }
             // 合约连接重启
@@ -419,15 +374,6 @@ async fn main() -> Result<()> {
 
     info!("Gate account monitor shutdown complete");
     Ok(())
-}
-
-fn setup_signals(shutdown_tx: watch::Sender<bool>) {
-    tokio::spawn(async move {
-        if signal::ctrl_c().await.is_ok() {
-            info!("Received Ctrl-C, shutting down...");
-            let _ = shutdown_tx.send(true);
-        }
-    });
 }
 
 fn spawn_gate_borrow_interest_poll(

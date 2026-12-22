@@ -16,7 +16,6 @@ use account_monitor_common::bitget_user_stream::BitgetUserDataConnection;
 use account_monitor_common::pm_forwarder::PmForwarder;
 use anyhow::Result;
 use bytes::Bytes;
-use clap::Parser;
 use log::{debug, error, info, warn};
 use mkt_parsers::account_event::bitget_account_event_parser::BitgetAccountEventParser;
 use mkt_parsers::account_event::{AccountEventSink, Parser as AccountEventParser};
@@ -26,7 +25,6 @@ use mkt_parsers::msg::basic_account_msg::{
     BasicTradeLiteMsg, BasicUmUnrealizedMsg,
 };
 use mkt_parsers::msg::bitget_account_msg::BitgetBasicOrderMsg;
-use runtime_common::affinity::maybe_pin_current_thread;
 use runtime_common::mkt_cfg::load_local_ips_preferring_trade_engine;
 use runtime_common::ws_connection::{MktConnection, MktConnectionHandler};
 use std::cell::RefCell;
@@ -35,45 +33,9 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::hash::{Hash, Hasher};
 use std::net::IpAddr;
 use std::time::Duration;
-use tokio::signal;
 use tokio::sync::watch;
 use trade_engine::query_parsers::bitget_account_balance_snapshot::parse_bitget_account_balance_snapshot;
 use trade_engine::query_parsers::bitget_positions_snapshot::parse_bitget_positions_snapshot;
-
-fn credential_edges(value: &str) -> (String, String, usize) {
-    let trimmed = value.trim();
-    if trimmed.is_empty() {
-        return (String::new(), String::new(), 0);
-    }
-    let chars: Vec<char> = trimmed.chars().collect();
-    let len = chars.len();
-    let prefix_len = len.min(4);
-    let suffix_len = len.min(4);
-    let first: String = chars.iter().take(prefix_len).collect();
-    let last: String = chars.iter().skip(len.saturating_sub(suffix_len)).collect();
-    (first, last, len)
-}
-
-fn log_credential_preview(label: &str, value: &str) {
-    let (first4, last4, len) = credential_edges(value);
-    if len == 0 {
-        info!("{} not set or empty", label);
-    } else {
-        info!(
-            "{} preview len={} first4='{}' last4='{}'",
-            label, len, first4, last4
-        );
-    }
-}
-
-#[derive(Parser, Debug)]
-#[command(name = "bitget_account_monitor")]
-#[command(about = "Bitget account monitor")]
-struct Args {
-    /// Bind the main runtime thread to a CPU core. Falls back to ACCOUNT_MONITOR_CORE.
-    #[arg(long)]
-    core: Option<usize>,
-}
 
 struct DirectAccountForwarder {
     forwarder: PmForwarder,
@@ -124,11 +86,14 @@ fn emit_direct_account_event(msg: Bytes, dedup_key: Option<u64>) -> bool {
     })
 }
 
-fn init_direct_forwarder(exchange: &str) -> Result<()> {
+fn init_direct_forwarder(
+    exchange: &str,
+    exec_venue: Option<order_common::TradingVenue>,
+) -> Result<()> {
     let state = DirectAccountForwarder {
         forwarder: PmForwarder::new(exchange)?,
         deduper: AccountEventDeduper::new(8192),
-        exec_venue: runtime_common::exec_market::configured_venue()?,
+        exec_venue,
     };
     DIRECT_FORWARDER.with(|cell| {
         *cell.borrow_mut() = Some(state);
@@ -169,25 +134,19 @@ fn coin_futures_enabled(configured_venues: &[String]) -> bool {
         .any(|value| value == "bitget-coin-futures")
 }
 
-#[tokio::main(flavor = "current_thread")]
-async fn main() -> Result<()> {
-    env_logger::init();
-    let args = Args::parse();
-    maybe_pin_current_thread(args.core, "ACCOUNT_MONITOR_CORE")?;
-
+pub async fn run(
+    mut shutdown_rx: watch::Receiver<bool>,
+    exec_venue: Option<order_common::TradingVenue>,
+) -> Result<()> {
     let credentials = BitgetCredentials::from_env()?;
-    log_credential_preview("BITGET_API_KEY", &credentials.api_key);
-    log_credential_preview("BITGET_API_SECRET", &credentials.secret_key);
-    log_credential_preview("BITGET_API_PASSPHRASE", &credentials.passphrase);
-    let configured_venues = configured_venue_values();
+    let configured_venues = exec_venue
+        .map(|v| vec![v.data_pub_slug().to_owned()])
+        .unwrap_or_else(configured_venue_values);
     let poll_coin_futures = coin_futures_enabled(&configured_venues);
     info!(
         "Bitget position scopes: usdt_futures=true coin_futures={} configured_venues={:?}",
         poll_coin_futures, configured_venues
     );
-
-    let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
-    setup_signals(shutdown_tx.clone());
 
     let ws_url = BitgetPrivateWsUrls::PRIVATE.to_string();
 
@@ -206,7 +165,7 @@ async fn main() -> Result<()> {
     ];
     subscribe_messages.extend(build_orders_subscribe_message());
 
-    init_direct_forwarder("bitget")?;
+    init_direct_forwarder("bitget", exec_venue)?;
     let mut stats = tokio::time::interval(Duration::from_secs(30));
     let mut balance_poll =
         spawn_bitget_balance_poll(credentials.clone(), primary_ip.clone(), shutdown_rx.clone());
@@ -309,15 +268,6 @@ async fn main() -> Result<()> {
 
     info!("Bitget account monitor shutdown complete");
     Ok(())
-}
-
-fn setup_signals(shutdown_tx: watch::Sender<bool>) {
-    tokio::spawn(async move {
-        if signal::ctrl_c().await.is_ok() {
-            info!("Received Ctrl-C, shutting down...");
-            let _ = shutdown_tx.send(true);
-        }
-    });
 }
 
 fn build_bitget_rest_client(local_ip: Option<&str>, timeout: Duration) -> Result<reqwest::Client> {

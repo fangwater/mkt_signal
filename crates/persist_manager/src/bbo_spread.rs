@@ -12,6 +12,7 @@ use iceoryx2::service::ipc;
 use log::{debug, info, warn};
 use parking_lot::RwLock;
 use runtime_common::ipc_service_name::binance_futures_market_data_capacity;
+use runtime_common::strategy_env::parse_namespace_and_key_suffix;
 
 use crate::runtime_common::{
     spread_f64, spread_symbol, spread_timestamp, RedisClient, RedisSettings,
@@ -612,25 +613,6 @@ fn infer_env_dir_from_cwd() -> Option<String> {
     Some(leaf.to_ascii_lowercase())
 }
 
-fn parse_namespace_and_key_suffix(name: &str) -> Option<(String, String)> {
-    fn split_last_segment(input: &str) -> Option<(&str, &str)> {
-        let idx = input.rfind(['-', '_'])?;
-        let (head, tail_with_sep) = input.split_at(idx);
-        let tail = tail_with_sep.get(1..)?;
-        if head.is_empty() || tail.is_empty() {
-            return None;
-        }
-        Some((head, tail))
-    }
-
-    let (base, _env_tag) = split_last_segment(name)?;
-    let (prefix, ns) = split_last_segment(base)?;
-    if prefix.is_empty() || ns.is_empty() {
-        return None;
-    }
-    Some((ns.to_string(), prefix.to_string()))
-}
-
 fn infer_venues(namespace: &str, key_suffix: &str) -> Option<(TradingVenue, TradingVenue)> {
     match namespace {
         "fr" => infer_fr_venues_from_key_suffix(key_suffix),
@@ -641,7 +623,10 @@ fn infer_venues(namespace: &str, key_suffix: &str) -> Option<(TradingVenue, Trad
 }
 
 fn bbo_enrichment_supported(namespace: &str) -> bool {
-    !matches!(namespace, "fr" | "exec")
+    !matches!(
+        namespace,
+        "fr" | "exec" | runtime_common::strategy_env::FAIR_CROSS
+    )
 }
 
 fn infer_fr_venues_from_key_suffix(key_suffix: &str) -> Option<(TradingVenue, TradingVenue)> {
@@ -839,6 +824,7 @@ mod tests {
         assert!(!bbo_enrichment_supported(&exec_namespace));
         assert!(bbo_enrichment_supported("intra"));
         assert!(bbo_enrichment_supported("cross"));
+        assert!(!bbo_enrichment_supported("fair_cross"));
     }
 
     #[test]

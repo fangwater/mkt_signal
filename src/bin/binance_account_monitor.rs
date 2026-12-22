@@ -9,7 +9,6 @@ use account_monitor_common::listen_key::BinanceListenKeyService;
 use account_monitor_common::pm_forwarder::PmForwarder;
 use anyhow::{Context, Result};
 use bytes::Bytes;
-use clap::Parser;
 use futures_util::{SinkExt, StreamExt};
 use hmac::{Hmac, Mac};
 use log::{debug, error, info, warn};
@@ -26,7 +25,6 @@ use mkt_parsers::msg::basic_account_msg::{
 use order_common::Side;
 use order_common::{ExecutionType, OrderStatus};
 use reqwest::Client;
-use runtime_common::affinity::maybe_pin_current_thread;
 use runtime_common::mkt_cfg::{
     binance_um_ip_whitelist_mode_enabled,
     load_trade_engine_local_ip_config_preferring_trade_engine,
@@ -42,7 +40,6 @@ use std::collections::{HashSet, VecDeque};
 use std::hash::{Hash, Hasher};
 use std::net::{IpAddr, UdpSocket};
 use std::time::Duration;
-use tokio::signal;
 use tokio::sync::{mpsc, watch};
 use tokio::time::MissedTickBehavior;
 use tokio_tungstenite::tungstenite::Message;
@@ -62,15 +59,6 @@ use uuid::Uuid;
 type HmacSha256 = Hmac<Sha256>;
 
 const DEFAULT_BINANCE_PM_SNAPSHOT_POLL_INTERVAL_SECS: u64 = 30;
-
-#[derive(Parser, Debug)]
-#[command(name = "binance_account_monitor")]
-#[command(about = "Binance account monitor")]
-struct Args {
-    /// Bind the main runtime thread to a CPU core. Falls back to ACCOUNT_MONITOR_CORE.
-    #[arg(long)]
-    core: Option<usize>,
-}
 
 struct DirectAccountForwarder {
     forwarder: PmForwarder,
@@ -121,11 +109,14 @@ fn emit_direct_account_event(msg: Bytes, dedup_key: Option<u64>) -> bool {
     })
 }
 
-fn init_direct_forwarder(exchange: &str) -> Result<()> {
+fn init_direct_forwarder(
+    exchange: &str,
+    exec_venue: Option<order_common::TradingVenue>,
+) -> Result<()> {
     let state = DirectAccountForwarder {
         forwarder: PmForwarder::new(exchange)?,
         deduper: AccountEventDeduper::new(8192),
-        exec_venue: runtime_common::exec_market::configured_venue()?,
+        exec_venue,
     };
     DIRECT_FORWARDER.with(|cell| {
         *cell.borrow_mut() = Some(state);
@@ -1213,15 +1204,10 @@ fn spawn_binance_std_um_wallet_poller(
     });
 }
 
-#[tokio::main(flavor = "current_thread")]
-async fn main() -> Result<()> {
-    if std::env::var("RUST_LOG").is_err() {
-        std::env::set_var("RUST_LOG", "debug");
-    }
-    env_logger::init();
-    let args = Args::parse();
-    maybe_pin_current_thread(args.core, "ACCOUNT_MONITOR_CORE")?;
-
+pub async fn run(
+    mut shutdown_rx: watch::Receiver<bool>,
+    exec_venue: Option<order_common::TradingVenue>,
+) -> Result<()> {
     let binance_account_mode = init_binance_account_mode("binance_account_monitor");
     info!("BINANCE_ACCOUNT_MODE={}", binance_account_mode.as_str());
     let api_key_raw = std::env::var("BINANCE_API_KEY").map_err(|_| {
@@ -1240,9 +1226,6 @@ async fn main() -> Result<()> {
         }
     };
 
-    let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
-    setup_signals(shutdown_tx.clone());
-
     // Resolve endpoints from config
     const BINANCE_PM_WS: &str = "wss://fstream.binance.com/pm";
     const BINANCE_PM_REST: &str = "https://papi.binance.com";
@@ -1254,11 +1237,12 @@ async fn main() -> Result<()> {
     const BINANCE_STD_SPOT_WS_API: &str = "wss://ws-api.binance.com:443/ws-api/v3";
     const BINANCE_STD_SPOT_REST: &str = "https://api.binance.com";
     let binance_is_standard = binance_account_mode == BinanceAccountMode::Standard;
-    let exec_venue = runtime_common::exec_market::configured_venue()?;
     let configured_venues = exec_venue
         .map(|venue| vec![venue.data_pub_slug().to_string()])
         .unwrap_or_else(configured_venue_values);
-    let binance_coin_futures_enabled = coin_futures_enabled(&configured_venues);
+    let binance_coin_futures_enabled = exec_venue
+        .map(|v| v == order_common::TradingVenue::BinanceCoinFutures)
+        .unwrap_or_else(|| coin_futures_enabled(&configured_venues));
     let binance_um_enabled = configured_venues.is_empty()
         || configured_venues
             .iter()
@@ -1465,7 +1449,7 @@ async fn main() -> Result<()> {
         }
     }
 
-    init_direct_forwarder("binance")?;
+    init_direct_forwarder("binance", exec_venue)?;
 
     if binance_is_standard {
         let fapi_snapshot_ip = binance_um_whitelist_ip.as_deref().unwrap_or(&primary_ip);
@@ -1593,21 +1577,17 @@ async fn main() -> Result<()> {
 
     // std 现货第三路：FIX OE EVERYTHING。UM / unified 不走这条。
     // listener 用 spawn_local，必须在 LocalSet 里驱动。
-    tokio::task::LocalSet::new()
-        .run_until(async move {
-            if binance_is_standard && binance_spot_enabled && account_monitor_fix_er_enabled() {
-                spawn_std_spot_fix_er_path(non_um_primary_ip.parse().ok(), shutdown_rx.clone());
+    if binance_is_standard && binance_spot_enabled && account_monitor_fix_er_enabled() {
+        spawn_std_spot_fix_er_path(non_um_primary_ip.parse().ok(), shutdown_rx.clone());
+    }
+    loop {
+        tokio::select! {
+            _ = stats.tick() => {
+                log_forwarder_stats();
             }
-            loop {
-                tokio::select! {
-                    _ = stats.tick() => {
-                        log_forwarder_stats();
-                    }
-                    _ = shutdown_rx.changed() => { break; }
-                }
-            }
-        })
-        .await;
+            _ = shutdown_rx.changed() => { break; }
+        }
+    }
 
     Ok(())
 }
@@ -1947,14 +1927,6 @@ mod tests {
         assert!(!account_monitor_fix_er_enabled());
         std::env::remove_var("BINANCE_ACCOUNT_MONITOR_FIX_ER");
     }
-}
-
-fn setup_signals(shutdown_tx: watch::Sender<bool>) {
-    tokio::spawn(async move {
-        if signal::ctrl_c().await.is_ok() {
-            let _ = shutdown_tx.send(true);
-        }
-    });
 }
 
 #[derive(Clone)]

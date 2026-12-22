@@ -294,6 +294,13 @@ const TOKEN_GROUPS: &[(char, [&str; 4])] = &[
 ];
 
 fn validate_supported_env_name(env_name: &str) -> Result<()> {
+    if runtime_common::strategy_env::is_fair_cross(env_name) {
+        anyhow::ensure!(
+            runtime_common::strategy_env::valid_fair_cross_instance(env_name),
+            "invalid fair_cross instance"
+        );
+        return Ok(());
+    }
     for (sep, tokens) in TOKEN_GROUPS {
         for token in tokens {
             if let Some((exchange, suffix)) = env_name.split_once(*token) {
@@ -431,6 +438,9 @@ mod tests {
 
     #[test]
     fn validate_supported_env_name_accepts_cross_values() {
+        assert!(validate_supported_env_name("fair_cross_test01").is_ok());
+        assert!(validate_supported_env_name("bitget-gate-binance_fair_cross_arb01").is_ok());
+        assert!(validate_supported_env_name("bitget-gate_fair_cross_test01").is_err());
         assert!(validate_supported_env_name("binance-okex_cross_trade01").is_ok());
         assert!(validate_supported_env_name("okex-binance_cross_test").is_ok());
     }

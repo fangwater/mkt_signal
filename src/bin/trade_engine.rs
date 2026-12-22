@@ -340,6 +340,7 @@ async fn main() -> Result<()> {
     let log_guard = async_log::init_default("debug")?;
 
     let args = Args::parse();
+    runtime_common::strategy_env::ensure_standalone_env()?;
     maybe_pin_current_thread(args.core, "TRADE_ENGINE_CORE")?;
     let exchange_name = args.exchange.as_str();
     let exchange = Exchange::from_str(exchange_name)

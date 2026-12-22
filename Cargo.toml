@@ -96,7 +96,7 @@ path = "src/bin/spread_pbs_compare.rs"
 
 [[bin]]
 name = "binance_account_monitor"
-path = "src/bin/binance_account_monitor.rs"
+path = "src/bin/account_monitor/binance.rs"
 
 [[bin]]
 name = "okex_account_monitor"
@@ -112,11 +112,11 @@ path = "src/bin/cqg_md.rs"
 
 [[bin]]
 name = "gate_account_monitor"
-path = "src/bin/gate_account_monitor.rs"
+path = "src/bin/account_monitor/gate.rs"
 
 [[bin]]
 name = "bitget_account_monitor"
-path = "src/bin/bitget_account_monitor.rs"
+path = "src/bin/account_monitor/bitget.rs"
 
 [[bin]]
 name = "bybit_account_monitor"
@@ -128,7 +128,7 @@ path = "src/bin/hyperliquid_account_monitor.rs"
 
 [[bin]]
 name = "rapidx_account_monitor"
-path = "src/bin/rapidx_account_monitor.rs"
+path = "src/bin/account_monitor/rapidx.rs"
 
 [[bin]]
 name = "rapidx_open_orders"
@@ -153,6 +153,10 @@ path = "src/bin/rapidx_query_smoke.rs"
 [[bin]]
 name = "rapidx_transfer"
 path = "src/bin/rapidx_transfer.rs"
+
+[[bin]]
+name = "fair_cross"
+path = "src/bin/fair_cross.rs"
 
 [[bin]]
 name = "trade_engine"

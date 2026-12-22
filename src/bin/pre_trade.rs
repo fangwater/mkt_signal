@@ -741,6 +741,7 @@ async fn run_cqg_inputs(venue: TradingVenue, reload_ms: u64) -> Result<()> {
 async fn run_pre_trade(startup_stable: Arc<AtomicBool>) -> Result<()> {
     // 解析命令行参数
     let args = Args::parse();
+    runtime_common::strategy_env::ensure_standalone_env()?;
     let env_name = infer_dir_prefix_from_cwd().unwrap_or_default();
     ensure_execution_env_supported(&env_name)?;
     let exec_pre_trade = env!("CARGO_BIN_NAME") == "exec-pre-trade";

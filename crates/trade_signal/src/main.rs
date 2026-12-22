@@ -15,6 +15,7 @@ use order_common::TradingVenue;
 use runtime_common::affinity::maybe_pin_current_thread;
 use runtime_common::exchange::Exchange;
 use runtime_common::redis_client::RedisSettings;
+use runtime_common::strategy_env::parse_namespace_and_key_suffix;
 use runtime_common::symbol_util::normalize_symbol_for_venue;
 use runtime_common::time_util::get_timestamp_us;
 
@@ -74,35 +75,6 @@ fn infer_env_dir_from_cwd() -> Option<String> {
         return None;
     }
     Some(leaf.to_ascii_lowercase())
-}
-
-fn parse_namespace_and_key_suffix(name: &str) -> Option<(String, String)> {
-    fn split_last_segment(input: &str) -> Option<(&str, &str)> {
-        let idx = input.rfind(['-', '_'])?;
-        let (head, tail_with_sep) = input.split_at(idx);
-        let tail = tail_with_sep.get(1..)?;
-        if head.is_empty() || tail.is_empty() {
-            return None;
-        }
-        Some((head, tail))
-    }
-
-    let (base, _env_tag) = split_last_segment(name)?;
-    let (prefix, ns) = match split_last_segment(base) {
-        Some(parts) => parts,
-        None if _env_tag == "exec"
-            || _env_tag
-                .strip_prefix("exec")
-                .is_some_and(|n| !n.is_empty() && n.as_bytes().iter().all(u8::is_ascii_digit)) =>
-        {
-            (base, "exec")
-        }
-        None => return None,
-    };
-    if prefix.is_empty() || ns.is_empty() {
-        return None;
-    }
-    Some((ns.to_string(), prefix.to_string()))
 }
 
 fn normalize_exchange_str(raw: &str) -> &str {
@@ -604,6 +576,7 @@ async fn main() -> Result<()> {
 
     // 解析命令行参数
     let args = Args::parse();
+    runtime_common::strategy_env::ensure_standalone_env()?;
     maybe_pin_current_thread(args.core, "TRADE_SIGNAL_CORE")?;
     let no_emit_signals = args.no_emit_signals || env_flag("TRADE_SIGNAL_NO_EMIT");
     configure_signal_publish_dry_run(no_emit_signals);

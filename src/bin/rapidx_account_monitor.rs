@@ -1,6 +1,5 @@
 use account_monitor_common::pm_forwarder::PmForwarder;
 use anyhow::{bail, Context, Result};
-use clap::Parser;
 use futures_util::{SinkExt, StreamExt};
 use mkt_parsers::msg::basic_account_msg::{
     BasicAccountEventMsg, BasicAccountEventType, BasicAccountRiskMsg, BasicAccountScope,
@@ -27,23 +26,6 @@ use trade_engine::ltp_rest::{LtpBorrowingNotPermitted, LtpRestClient};
 use trade_engine::ltp_snapshot::{AccountSnapshotState, RecoveryReadiness};
 use trade_engine::ltp_statement::STATEMENT_REQUEST_INTERVAL;
 use trade_engine::ltp_ws::{LtpCredentials, LtpWsResponse, DEFAULT_WS_URL};
-
-#[derive(Parser)]
-struct Args {
-    #[arg(long, value_parser = ["binance", "okex"])]
-    exchange: String,
-    #[arg(long)]
-    local_ip: Option<String>,
-    #[arg(long, default_value = "data/rapidx_delivery")]
-    delivery_dir: PathBuf,
-    /// Import legacy facts without exchange access; rerun after stopping the old monitor to finalize its tail.
-    #[arg(long)]
-    import_legacy: Option<PathBuf>,
-    #[arg(long, requires = "import_legacy")]
-    dry_run: bool,
-    #[arg(long)]
-    core: Option<usize>,
-}
 
 struct Forwarder {
     ipc: PmForwarder,
@@ -440,12 +422,14 @@ async fn refresh_executions(
     }
 }
 
-#[tokio::main(flavor = "current_thread")]
-async fn main() -> Result<()> {
-    let args = Args::parse();
-    env_logger::init();
-    runtime_common::affinity::maybe_pin_current_thread(args.core, "ACCOUNT_MONITOR_CORE")?;
-    let exchange = Exchange::from_str(&args.exchange).context("unsupported exchange")?;
+pub async fn run(
+    exchange: Exchange,
+    local_ip: Option<String>,
+    delivery_dir: PathBuf,
+    import_legacy: Option<PathBuf>,
+    dry_run: bool,
+    mut stop: tokio::sync::watch::Receiver<bool>,
+) -> Result<()> {
     if ExecBackend::for_exchange(exchange)? != ExecBackend::Ltp {
         bail!("rapidx_account_monitor requires the RapidX execution backend for its exchange");
     }
@@ -453,7 +437,7 @@ async fn main() -> Result<()> {
     if loan_disabled {
         log::info!("RapidX Exec loan disabled; using account and asset snapshots for debt checks");
     }
-    let local_ip = match args.local_ip {
+    let local_ip = match local_ip {
         Some(ip) => ip,
         None if runtime_common::mkt_cfg::find_trade_engine_local_cfg_path()?.is_some() => {
             runtime_common::mkt_cfg::load_primary_local_ip_from_trade_engine_sync()?.0
@@ -467,7 +451,7 @@ async fn main() -> Result<()> {
     ))?;
     let credentials = LtpCredentials::from_env()?;
     let slug = account_stream_slug(exchange)?;
-    let dir = args.delivery_dir.join(&slug);
+    let dir = delivery_dir.join(&slug);
     let wire_exchange = if exchange == Exchange::Binance {
         "BINANCE"
     } else {
@@ -475,9 +459,9 @@ async fn main() -> Result<()> {
     };
     let mut positions = PositionSnapshotState::default();
     let mut assets = AccountSnapshotState::default();
-    if args.dry_run {
+    if dry_run {
         trade_engine::ltp_legacy::validate(
-            args.import_legacy
+            import_legacy
                 .as_deref()
                 .context("missing legacy import directory")?,
             rest.portfolio_id(),
@@ -490,7 +474,7 @@ async fn main() -> Result<()> {
         rest.portfolio_id(),
         wire_exchange,
     )?)?;
-    if let Some(legacy) = args.import_legacy {
+    if let Some(legacy) = import_legacy {
         trade_engine::ltp_legacy::import(&legacy, &mut delivery).await?;
         delivery.drain(Duration::from_secs(120)).await?;
         log::info!("RapidX legacy import acknowledged; original archives retained");
@@ -541,7 +525,7 @@ async fn main() -> Result<()> {
                 result = &mut connect => break Some(result),
                 _ = persist_tick.tick() => forwarder.delivery.poll().await?,
                 _ = financial_tick.tick() => forwarder.publish_financial()?,
-                _ = tokio::signal::ctrl_c() => break None,
+                _ = stop.changed() => break None,
             }
         };
         let Some(connection) = connection else {
@@ -570,7 +554,7 @@ async fn main() -> Result<()> {
                 let mut waiting_pong = false;
                 loop {
                     tokio::select! {
-                        _ = tokio::signal::ctrl_c() => { return Ok(()); }
+                        _ = stop.changed() => { return Ok(()); }
                         message = ws.next(), if forwarder.delivery.store.has_capacity() => {
                             match message.context("RapidX account disconnected")?? {
                                 Message::Text(text) => {
@@ -618,7 +602,7 @@ async fn main() -> Result<()> {
         tokio::pin!(backoff);
         loop {
             tokio::select! {
-                _ = tokio::signal::ctrl_c() => { shutdown = true; break; },
+                _ = stop.changed() => { shutdown = true; break; },
                 _ = &mut backoff => break,
                 _ = persist_tick.tick() => forwarder.delivery.poll().await?,
                 _ = financial_tick.tick() => forwarder.publish_financial()?,

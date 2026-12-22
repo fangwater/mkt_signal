@@ -1,0 +1,11 @@
+{"event":"book","bitget":{"bid":99.97,"ask":99.99,"fair":100.0},"gate":{"bid":99.98,"ask":100.0,"fair":100.0},"binance":{"bid":100.0,"ask":100.02,"fair":100.01}}
+{"event":"report","id":1,"filled":0,"state":"live","exchange_id":1001,"price":99.97}
+{"event":"book","bitget":{"bid":99.97,"ask":99.99,"fair":100.0},"gate":{"bid":99.98,"ask":100.0,"fair":100.01},"binance":{"bid":100.0,"ask":100.02,"fair":100.01}}
+{"event":"report","id":2,"filled":0,"state":"live","exchange_id":1002,"price":99.98}
+{"event":"report","id":2,"filled":5,"state":"done"}
+{"event":"report","id":3,"filled":0,"state":"live","exchange_id":1003,"price":100.02}
+{"event":"book","bitget":{"bid":99.97,"ask":99.99,"fair":100.0},"gate":{"bid":100.02,"ask":100.05,"fair":100.01},"binance":{"bid":100.0,"ask":100.02,"fair":100.03}}
+{"event":"report","id":3,"filled":2,"state":"done"}
+{"event":"report","id":4,"filled":3,"state":"done"}
+{"event":"report","id":1,"filled":5,"state":"done"}
+{"event":"report","id":5,"filled":5,"state":"done"}
