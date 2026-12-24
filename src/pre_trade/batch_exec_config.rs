@@ -2758,6 +2758,17 @@ impl BatchExecConfigReloader {
                     continue;
                 }
 
+                // Evaluate before the new duration replaces the installed one.
+                let paced_restart = {
+                    let mut mgr = strategy_mgr.borrow_mut();
+                    mgr.find_batch_exec_strategy_id_for_normalized_symbol(
+                        &strategy_name,
+                        &symbol,
+                        self.venue,
+                    )
+                    .and_then(|id| mgr.batch_mut(id))
+                    .is_some_and(|exec| exec.paced_clock_restarts(&effective_config))
+                };
                 let strategy_id = strategy_mgr
                     .borrow_mut()
                     .ensure_batch_exec_strategy_for_normalized_symbol(
@@ -2779,6 +2790,7 @@ impl BatchExecConfigReloader {
                             && target == BatchExecTarget::ZERO
                             && exec.current_target() == Some(target);
                         if (target_changed && !same_implicit_zero)
+                            || paced_restart
                             || (previously_deferred.contains(&strategy_name)
                                 && exec.current_target() != Some(target))
                         {
