@@ -15,7 +15,7 @@
 16 手及成本逐条相同，未结委托为 0。原配置、候选配置、切换前日志与账户快照位于
 环境私有目录 `data/ops/target-md-20261218T1201Z/`。
 
-本机 `~/cn-execution-watch-01` 由 PM2 独立托管，避免与用户级 systemd 隧道同时停止。
+10.61.10.32 的 `/mnt/data/fanghaizhou/cn-execution-watch-01`（2026-12-24 从 172.16.30.38 迁入）由 PM2 独立托管，避免与用户级 systemd 隧道同时停止。
 只读检查用该环境的 `scripts/watch.sh check`，启停用 `scripts/watch.sh start --execute`
 和 `scripts/watch.sh stop --execute`。状态在 `data/watch.json`，日志在 `logs/`。
 程序源文件见 [cn_execution_watch](../scripts/cn_execution_watch/)。本机放置 `watch.sh`、

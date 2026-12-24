@@ -17,8 +17,9 @@
 
 前置条件
   - worker（PM2 进程 cn-futures-time-series-01）正在运行。
-  - 写入凭据默认读取 ~/cn-futures-time-series-01/data/config-access-token（查询类命令不需要 token）。
-  - 接口地址已写死为 http://127.0.0.1:19401（只监听本机），所以要在部署 worker 的机器上运行。
+  - 写入凭据默认读取 <部署根目录>/<实例>/data/config-access-token（查询类命令不需要 token）；
+    部署根目录是 10.61.10.32 的 /mnt/data/fanghaizhou，可用环境变量 CN_CTA_ROOT 指定。
+  - 接口地址已写死为 http://127.0.0.1:19401（只监听本机），所以要在部署 worker 的机器（10.61.10.32）上运行。
   - 可用 --url / --token-file 或环境变量 CN_CTA_URL / CN_CTA_TOKEN_FILE 指向其他实例。
 
 基本规则（执行前请先了解）
@@ -85,7 +86,13 @@ import urllib.request
 from pathlib import Path
 
 DEFAULT_URL = "http://127.0.0.1:19401"
-DEFAULT_TOKEN = Path.home() / "cn-futures-time-series-01" / "data" / "config-access-token"
+# The workers run on 10.61.10.32 under /mnt/data/fanghaizhou, not in the user's home.
+PRODUCTION_ROOT = Path("/mnt/data/fanghaizhou")
+DEPLOY_ROOT = Path(
+    os.environ.get("CN_CTA_ROOT")
+    or (PRODUCTION_ROOT if (PRODUCTION_ROOT / "cn-futures-time-series-01").is_dir() else Path.home())
+)
+DEFAULT_TOKEN = DEPLOY_ROOT / "cn-futures-time-series-01" / "data" / "config-access-token"
 # Named like the public panel paths /cta-cn-futures/<kind>/<NN>/.
 INSTANCES = {
     "time-series/01": {"url": DEFAULT_URL, "dir": "cn-futures-time-series-01", "linear": False},
@@ -110,7 +117,7 @@ cn-futures-time-series-01 操作手册
 ==========================
 
 下文 ctl 指本脚本：交付目录里的 `./ctl`（或 `python3 cta_cn_futures_ctl.py`）。
-实例：部署目录 ~/cn-futures-time-series-01，PM2 进程 cn-futures-time-series-01，接口 http://127.0.0.1:19401。
+实例：10.61.10.32 的 /mnt/data/fanghaizhou/cn-futures-time-series-01，PM2 进程 cn-futures-time-series-01，接口 http://127.0.0.1:19401。
 
 
 一、基本规则
@@ -961,7 +968,7 @@ def main() -> int:
     args = parser.parse_args()
     instance = INSTANCES[args.instance]
     explicit = args.token_file or os.environ.get("CN_CTA_TOKEN_FILE")
-    token_file = Path(explicit) if explicit else Path.home() / instance["dir"] / "data" / "config-access-token"
+    token_file = Path(explicit) if explicit else DEPLOY_ROOT / instance["dir"] / "data" / "config-access-token"
     client = Client(
         args.url or instance["url"], token_file, "" if explicit else EMBEDDED_TOKENS.get(args.instance, "")
     )

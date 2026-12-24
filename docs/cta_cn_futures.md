@@ -1,10 +1,12 @@
 # 国内期货 CTA 目标手数进程
 
-最后更新：2026-12-17
+最后更新：2026-12-24
+
+> **2026-12-24 起全部实例在 10.61.10.32（用户 `u171`）的 `/mnt/data/fanghaizhou/<实例>` 运行**，行情 gRPC、Manager 和云端隧道也在那台机器上。接口、路径对照和运维见 market_replay 仓库的 `docs/cn_production_host.md`。172.16.30.38 上的同名目录只作留底，不得再启动，否则会重复发布目标。下文按日期记录的旧路径保持原样。
 
 国内 CTA 按类型和编号隔离，每个实例一个目录和同名 PM2 进程：
 
-| 实例（PM2 / 目录 `~/<实例>`） | 程序 | 端口 | 面板 | Manager 账户 / 策略组 |
+| 实例（PM2 / 目录 `/mnt/data/fanghaizhou/<实例>`） | 程序 | 端口 | 面板 | Manager 账户 / 策略组 |
 | --- | --- | --- | --- | --- |
 | `cn-futures-time-series-01` | `cta-cn-futures` | 19401 | `/cta-cn-futures/time-series/01/` | 创元实盘 `sh_dev_chuangyuan01_ctp` / `cn-futures-time-series-01-<品种>`，成员 `<组>-summary` |
 | `cn-futures-time-series-02` | `cta-cn-futures` | 19403 | `/cta-cn-futures/time-series/02/` | `cn-futures-paper02` / `cn-futures-time-series-02`（IF）与 `…-<品种>` |
@@ -495,7 +497,8 @@ GET `/api/config` 无需授权；POST `/api/preview`、`/api/config` 需要实�
 仅通过环境本地脚本：
 
 ```bash
-cd /home/fanghaizhou/cn-futures-time-series-01
+# 在 10.61.10.32 上，用户 u171
+cd /mnt/data/fanghaizhou/cn-futures-time-series-01
 ./scripts/cta_cn_futures_process.sh status
 ./scripts/cta_cn_futures_process.sh preflight --execute
 ./scripts/cta_cn_futures_process.sh restart --execute
