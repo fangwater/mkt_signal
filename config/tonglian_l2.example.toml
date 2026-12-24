@@ -1,0 +1,9 @@
+# Tonglian SSE/SZSE L2 from the company feeder, rebuilt into ten-level books.
+# See docs/tonglian_l2.md.
+endpoint = "10.61.20.11:19380"
+service = "dat_pbs/tonglian/depth"
+
+# "600000.SH", "000001.SZ"; empty builds a book for every security.
+securities = []
+
+# cpu = 6

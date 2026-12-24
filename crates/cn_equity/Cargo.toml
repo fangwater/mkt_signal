@@ -29,3 +29,7 @@ path = "src/bin/emt_l2.rs"
 [[bin]]
 name = "emt_engine"
 path = "src/bin/emt_engine.rs"
+
+[[bin]]
+name = "tonglian-l2"
+path = "src/bin/tonglian_l2.rs"

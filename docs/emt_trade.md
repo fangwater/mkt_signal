@@ -381,7 +381,7 @@ IPC_NAMESPACE=NAME exec-pre-trade --venue cn-equity   # 读取工作目录的 co
 | 6 | 生产 L2 与延迟测量 | 指定主机上全天无未恢复缺口 |
 | 7 | 实盘最小数量 | 用户逐步授权 |
 
-沪深逐笔可与公司内网二级 feeder 的股票 L2 路（见 [国内期货统一行情](cn_futures_pbs.md)）做事后对比。其字段和覆盖范围待核实。
+沪深逐笔可与公司内网二级 feeder 的股票 L2 路做事后对比，字段和建簿规则见 [通联沪深 L2](tonglian_l2.md)。
 
 ## 11. 需要向券商确认
 
