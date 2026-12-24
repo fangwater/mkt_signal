@@ -1,6 +1,12 @@
 # 隔离核心分配登记(jp-meta-elvpn / sg)
 
-最后更新于 2026-12-19 14:38 UTC。**部署、迁移、下线任何绑核进程时，请同步更新本表。**
+最后更新于 2026-12-24 08:09 UTC。**部署、迁移、下线任何绑核进程时，请同步更新本表。**
+
+2026-12-24 08:09 UTC，JP 新增 Paced TWAP 的合约 CDF 发布，代码 `ff397ecf`，目录 `~/paced_cdf/<venue>`，
+经目录内 `scripts/paced_cdf_pbs.sh start-klines|start` 启动。`paced_cdf_binance_futures_klines`（PID 877153，CPU 44，
+成交 8 组分片）和 `paced_cdf_okex_futures_klines`（PID 877430，CPU 45，公开 JSON 成交）仅订阅成交并发布
+15 秒线，源 IP 为 `172.31.46.90/.91`。两个 `paced_cdf_pbs`（PID 877405、877457）共用 CPU 39。
+原有 `spread_pbs` 与全部 Exec 进程未重启。现有 Exec 二进制（2026-12-06）不支持 `paced_twap`，升级后才会订阅 CDF。
 
 2026-12-19 14:38 UTC，JP 全部 FR 杠杆告警容差统一为 10%，原有静默保留。
 `fr_monitor`（PID 3238136，`0-5,48-95`）和 `delist_risk_server`
@@ -2586,9 +2592,12 @@ CPU 布局:`0-5` housekeeping(OS、SSH、PM2、系统服务),`6-47` 隔离
 | 35 | crypto_nav_manager | PID 39425，含 MM83777 统计。原 binance-intra-arb02 已下线。 |
 | 36 | Manager 冷信号清理 | 定时任务 |
 | 37 | 未分配 | Bybit depth_pub 已迁到 CPU 13 |
-| 38–39 | 未分配 | |
+| 38 | 未分配 | |
+| 39 | paced_cdf_pbs binance-futures / okex-futures | PID 877405 / 877457；合计约 1% CPU |
 | 40–41 | persist_manager RX01 / RX03 | PID 1200516 / 1202831 |
-| 42–45 | 未分配 | |
+| 42–43 | tf_mkt_bn / tf_mkt_cross | 2026-12-24 现场所见，spin 模式各占满一核 |
+| 44 | spread_pbs binance-futures --kline-only | PID 877153；CDF 用成交与 15 秒线 |
+| 45 | spread_pbs okex-futures --kline-only | PID 877430；CDF 用成交与 15 秒线 |
 | 46 | NIC IRQ: ens41 全部 Tx-Rx 队列(16) | 默认路由/主网卡;禁止再绑用户进程 |
 | 47 | NIC IRQ: ens42 全部 Tx-Rx 队列(16) | 第二块网卡;禁止再绑用户进程。原 pred_rnn_infer 已下线 |
 

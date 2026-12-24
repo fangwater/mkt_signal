@@ -1195,6 +1195,8 @@ curl --interface <private-ip> https://checkip.amazonaws.com
 | `172.31.46.93` | `18.181.48.65` | 已使用 / 非交易 | CTA Manager 1 分钟 K 线 REST 缓存；少量 `ipc_bridge` socket |
 
 `ens42` 没有策略 `local_ips` 引用；行情和 IPC 连接已使用这块网卡。
+2026-12-24 08:09 UTC 新增 `~/paced_cdf/{binance-futures,okex-futures}` 成交采集（CPU44、45），
+primary 绑定 `172.31.46.90`、secondary 绑定 `172.31.46.91`。
 2026-10-09 03:04 UTC 新增 `~/spread_pbs/gate-bitget-futures-bbo`（CPU16）：
 Gate 和 Bitget USDT 合约各两条 BBO 连接，primary 绑定 `172.31.46.90`、
 secondary 绑定 `172.31.46.91`。现场 `ss` 核验共四条 TLS 连接均使用这两个源 IP，
