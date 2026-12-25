@@ -11,8 +11,33 @@
 | `cn-futures-time-series-01` | `cta-cn-futures` | 19401 | `/cta-cn-futures/time-series/01/` | 创元实盘 `sh_dev_chuangyuan01_ctp` / `cn-futures-time-series-01-<品种>`，成员 `<组>-summary` |
 | `cn-futures-time-series-02` | `cta-cn-futures` | 19403 | `/cta-cn-futures/time-series/02/` | `cn-futures-paper02` / `cn-futures-time-series-02`（IF）与 `…-<品种>` |
 | `cn-futures-cross-sectional-01` | `cta-cn-linear` | 19402 | `/cta-cn-futures/cross-sectional/01/` | `cn-futures-paper01` / `cn-futures-cross-sectional-01`，成员 `<组>-<品种>` |
+| `cn-futures-index-option-01` | `cta-cn-index-option` | 19404（仅本机 `/state`） | 无 | 创元实盘 `sh_dev_chuangyuan01_ctp` / `cn-futures-index-option-01`，成员 `<组>-im` |
 
 控制脚本 `scripts/cta_cn_futures_ctl.py -i time-series/01|time-series/02|cross-sectional/01`。
+
+## 股指 1 分钟：IC、IM期货、IM期权（2026-12-24）
+
+用户给定的“股指1分钟 0.7相关过滤最终版”，上创元实盘。三个袖子各自取因子仓位的等权均值，
+目标 = round(均值 × 满仓手数)，恰好一半时向远离 0 的方向取整，不再过第二次开平阈值。满仓每袖子 1 手，IF、IH 不交易。
+
+| 袖子 | 因子数 | 进程 / 成员 | 规则 |
+| --- | --- | --- | --- |
+| IC | 13 | 时序 01 / `cn-futures-time-series-01-ic-summary` | [IC_corr07_1min.json](../config/cta_cn_futures_rules/IC_corr07_1min.json) |
+| IM 期货 | 7 | 时序 01 / `cn-futures-time-series-01-im-summary` | [IM_corr07_1min.json](../config/cta_cn_futures_rules/IM_corr07_1min.json) |
+| IM 期权 | 2 | `cn-futures-index-option-01` / `cn-futures-index-option-01-im` | [cn_futures_index_option_01.json](../config/cta_cn_index_option/cn_futures_index_option_01.json) |
+
+- **合成方式 `mean`**：`aggregate.algorithm` 新增的取值，其他品种不变。1 手时均值绝对值到 0.5 才有仓位：
+  2026-09-01 至 12-23，IC 约 5% 的分钟持仓，IM 期货约 22%，IM 期权（12-23 止 75 个交易日）约 67%。
+- **`lv0_pskew_turn360` 的原子数学上恒为 0**（卖一、买一到中间价等距），符号只是浮点舍入。按规格保留，
+  只有复权价格逐位一致时才能复现。
+- **期权引导**：用上一交易日收盘后锁定的月份（现为 IM2701），价格取该月期货；下单仍用 IM 主力合约。
+- **期权行情**：Redis `mdl.13.78.*` 为主，同一数据的落盘文件 `mdl_13_78_0.csv` 每 3 秒续读补齐；期货分钟由五档行情合成，
+  缺失时用 gRPC 补。一分钟的合约到齐即决策，最迟分钟结束后 20 秒。15:00 那根约 27 分钟后才到，只影响下一交易日。
+- **期权仓位无账本**：每次决策从归档状态重放当天全部分钟，迟到数据和重启自动得到同一结果。
+  归档最后一日不是上一交易日时不交易并报错。`data/position.json` 只记录已发布的目标和待清零的旧合约。
+- **核对**：与用户脚本 `index_corr07_calc.py` 加规格流程逐根比较，IC、IM 期货 1.8 万根、期权引导 17,779 根，
+  原值误差在浮点精度内，仓位差异 0。重放命令：
+  `cta-cn-index-option --config <配置> --replay out.csv [--through YYYYMMDD] [--vendor-file mdl_13_78_0.csv]`。
 
 ## 实例命名与板块参数（2026-12-17）
 

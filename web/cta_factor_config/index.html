@@ -86,7 +86,7 @@
     <div class="section-header"><h2>品种合成 <span id="product-position" class="badge"></span></h2><div class="actions"><button id="save-product" type="button">保存品种合成</button></div></div>
     <p id="product-hint" class="hint">v3：品种只持有一个仓位。各频段因子仍按自己的频段计算；每根 1min bar 收盘（以及任一频段决策、手动操作）时，对所有在交易频段的因子仓位等权平均，按下列阈值决定方向，持有“品种手数”（在上方板块表格中查看和修改）。</p>
     <div class="kv-table">
-      <label for="product-algorithm" class="kv-key">合成方式</label><div class="kv-input"><select id="product-algorithm"><option value="v3">v3 · 全部频段合成一个仓位</option><option value="per_frequency">按频段 · 每个频段各自持仓</option><option value="linear">线性 · round(k × 因子仓位之和)</option></select></div><div id="product-algorithm-desc" class="kv-desc">v3 推送成员 &lt;组&gt;-summary，按频段推送 &lt;组&gt;-&lt;频段&gt;；切换后旧成员按 0 平仓。</div>
+      <label for="product-algorithm" class="kv-key">合成方式</label><div class="kv-input"><select id="product-algorithm"><option value="v3">v3 · 全部频段合成一个仓位</option><option value="mean">均值 · round(均值 × 手数)，不过阈值</option><option value="per_frequency">按频段 · 每个频段各自持仓</option><option value="linear">线性 · round(k × 因子仓位之和)</option></select></div><div id="product-algorithm-desc" class="kv-desc">v3 推送成员 &lt;组&gt;-summary，按频段推送 &lt;组&gt;-&lt;频段&gt;；切换后旧成员按 0 平仓。</div>
       <label for="product-open-long" class="kv-key">合成开多阈值</label><div class="kv-input"><input id="product-open-long" type="number" min="-1" max="1" step="any"></div><div class="kv-desc">全部因子仓位均值高于此值时开多。</div>
       <label for="product-open-short" class="kv-key">合成开空阈值</label><div class="kv-input"><input id="product-open-short" type="number" min="-1" max="1" step="any"></div><div class="kv-desc">均值低于此值时开空。</div>
       <label for="product-close-long" class="kv-key">合成平多阈值</label><div class="kv-input"><input id="product-close-long" type="number" min="-1" max="1" step="any"></div><div class="kv-desc">持多且均值低于此值时平多，先平再开。</div>
@@ -375,9 +375,9 @@ function showNative(doc){
   const aggregate=catalog.aggregate||{},combo=catalog.product_combination||aggregate.combination||{open_long:.5,open_short:-.5,close_long:-.2,close_short:.2},v3=(aggregate.algorithm||'v3')==='v3';
   nativeComboSource=aggregate.combination?'own':catalog.sector_settings?.combination?'sector':'default';nativeEffectiveCombo=combo;
   $('product-open-long').parentElement.nextElementSibling.textContent='全部因子仓位均值高于此值时开多。当前阈值'+(nativeComboSource==='own'?'为品种自设':nativeComboSource==='sector'?'来自「'+catalog.sector+'」板块参数，修改后变为品种自设':'为全局默认')+'。';
-  $('product-position').textContent=catalog.position_text??((v3?'v3':'按频段')+' · '+(aggregate.lots??catalog.product_lots)+' 手');
+  $('product-position').textContent=catalog.position_text??((v3?'v3':aggregate.algorithm==='mean'?'均值取整':'按频段')+' · '+(aggregate.lots??catalog.product_lots)+' 手');
   // Instances with their own aggregation explain it themselves and have no combination thresholds.
-  const linear=aggregate.algorithm==='linear';
+  const linear=['linear','mean'].includes(aggregate.algorithm);
   for(const id of ['product-open-long','product-open-short','product-close-long','product-close-short']){const cell=$(id).parentElement;for(const el of [cell.previousElementSibling,cell,cell.nextElementSibling])el.hidden=linear;}
 
   $('product-algorithm').value=aggregate.algorithm||'v3';

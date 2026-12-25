@@ -299,6 +299,10 @@ name = "cta-cn-futures"
 path = "src/bin/cta_cn_futures.rs"
 
 [[bin]]
+name = "cta-cn-index-option"
+path = "src/bin/cta_cn_index_option.rs"
+
+[[bin]]
 name = "cta-cn-linear"
 path = "src/bin/cta_cn_linear.rs"
 

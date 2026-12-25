@@ -10,6 +10,7 @@ mod history;
 mod live;
 mod momentum;
 mod newlib;
+pub mod option_sleeve;
 pub(crate) mod order_limits;
 mod panel;
 mod publication;

@@ -41,7 +41,7 @@
   factors 品种 频段 --rules 文件   替换该频段的因子规则并立即重算        是
   factors 品种 频段 --disable|--enable|--remove   关闭 / 启用 / 删除频段   是
                                 （v3 下关闭或删除的频段因子不再参与平均，品种仓位随之重新评估）
-  aggregate 品种 [--lots N|auto] [--algorithm v3|per_frequency] [阈值...]   是
+  aggregate 品种 [--lots N|auto] [--algorithm v3|mean|per_frequency] [阈值...]   是
   recompute [品种...] [--freq 频段]   立即重算最后一根已收盘 bar         是
   add 品种 [频段 --rules 文件]     新增本实例没有的品种（下线状态）      否（上线后才交易）
   config get [文件]              导出整份配置                       否
@@ -926,7 +926,7 @@ def main() -> int:
         "  ctl aggregate RB --open-long 0.6 --open-short -0.6\n  ctl aggregate RB --algorithm per_frequency",
     )
     p.add_argument("symbol", metavar="品种")
-    p.add_argument("--algorithm", choices=("v3", "per_frequency"), help="v3（默认，品种一个仓位）或 per_frequency（每个频段各自持仓）")
+    p.add_argument("--algorithm", choices=("v3", "mean", "per_frequency"), help="v3（默认，品种一个仓位，均值过开平阈值）、mean（目标 = 均值×手数四舍五入，不过阈值）或 per_frequency（每个频段各自持仓）")
     p.add_argument("--lots", help="品种手数（正整数），或 auto")
     for key, text in (
         ("open_long", "均值高于此值开多（默认 0.5）"),

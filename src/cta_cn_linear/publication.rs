@@ -66,6 +66,9 @@ impl Settings {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Decision {
     pub signal_day: u32,
+    /// The trading day the targets are for; absent means the weekday after
+    /// `signal_day` (a decision taken after the close).
+    pub trading_day: Option<u32>,
     pub decided_ms: i64,
     pub targets: BTreeMap<String, i64>,
 }
@@ -81,6 +84,7 @@ impl Decision {
             .context("decision targets must map contracts to lots")?;
         Ok(Self {
             signal_day,
+            trading_day: None,
             decided_ms,
             targets,
         })
@@ -311,7 +315,10 @@ impl Client {
             "batch_id": batch_id,
             "expected_revision": watermark.revision,
             "decision_us": now_us,
-            "trading_day": next_trading_day(decision.signal_day),
+            "trading_day": decision.trading_day.map_or_else(
+                || next_trading_day(decision.signal_day),
+                |day| Some(day.to_string()),
+            ),
             "signal_times": members.iter().map(|m| (m.clone(), decided_us)).collect::<BTreeMap<_, _>>(),
             "strategies": strategies,
         });
@@ -590,6 +597,7 @@ mod tests {
         let targets = BTreeMap::from([("DCE:j2701".to_owned(), 10)]);
         let a = Decision {
             signal_day: 20261215,
+            trading_day: None,
             decided_ms: 1,
             targets: targets.clone(),
         };

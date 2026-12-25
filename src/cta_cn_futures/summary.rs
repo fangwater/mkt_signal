@@ -7,9 +7,12 @@
 //! Re-evaluating with unchanged factor positions changes nothing (the
 //! thresholds are idempotent), so the ledger, and the published target, move
 //! only when the direction or the contract does.
+//!
+//! With the `mean` algorithm the mean is held directly, as `round(mean * lots)`
+//! lots; the ledger then keeps the held size in `lots_per_rule`.
 use super::{
     atomic,
-    config::Config,
+    config::{AggregateAlgorithm, Config},
     engine::{Engine, Ledger},
     extras::Extras,
     publication::{StrategyPosition, Targets},
@@ -21,6 +24,7 @@ use std::{collections::BTreeMap, path::PathBuf};
 
 pub struct Summary {
     enabled: bool,
+    algorithm: AggregateAlgorithm,
     group: String,
     exchange: String,
     lots: i32,
@@ -63,6 +67,7 @@ impl Summary {
         };
         let mut summary = Self {
             enabled: false,
+            algorithm: AggregateAlgorithm::default(),
             group: cfg.strategy_group()?,
             exchange: cfg.exchange.clone(),
             lots: 1,
@@ -80,6 +85,7 @@ impl Summary {
     }
     pub fn configure(&mut self, cfg: &Config) {
         self.enabled = cfg.summarizes();
+        self.algorithm = cfg.aggregate.algorithm;
         self.lots = cfg.product_lots();
         self.combination = cfg.product_combination();
     }
@@ -107,8 +113,16 @@ impl Summary {
     /// Evaluates the product direction; returns whether the position moved.
     pub fn decide(&mut self, mean: Option<f64>, contract: &str, now_ms: i64) -> bool {
         let current = self.direction();
-        let direction = mean.map_or(0, |mean| self.combination.next_direction(current, mean));
         let mut next = self.ledger.clone();
+        let direction = if self.algorithm == AggregateAlgorithm::Mean {
+            // Halves round away from zero.
+            let lots = (mean.unwrap_or(0.) * f64::from(self.lots)).round() as i32;
+            next.lots_per_rule = lots.abs().max(1);
+            lots.signum() as i8
+        } else {
+            next.lots_per_rule = 1;
+            mean.map_or(0, |mean| self.combination.next_direction(current, mean))
+        };
         if !contract.is_empty() && next.contract != contract {
             if !next.contract.is_empty() && !next.retired_contracts.contains(&next.contract) {
                 next.retired_contracts.push(next.contract.clone());
@@ -137,7 +151,11 @@ impl Summary {
         Some(before)
     }
     pub fn target_lots(&self) -> i64 {
-        i64::from(self.direction()) * i64::from(self.lots)
+        let lots = match self.algorithm {
+            AggregateAlgorithm::Mean => self.ledger.lots_per_rule,
+            _ => self.lots,
+        };
+        i64::from(self.direction()) * i64::from(lots)
     }
     pub fn positions(&self) -> BTreeMap<String, StrategyPosition> {
         if self.ledger.contract.is_empty() && self.ledger.retired_contracts.is_empty() {
@@ -172,7 +190,7 @@ impl Summary {
         Ok(())
     }
     pub fn view(&self) -> Value {
-        json!({"algorithm": if self.enabled { "v3" } else { "per_frequency" },
+        json!({"algorithm": self.algorithm,
             "member": self.member(), "lots": self.lots, "direction": self.direction(),
             "target_lots": self.target_lots(), "contract": self.ledger.contract,
             "decision_ms": self.ledger.last_decision_ms,

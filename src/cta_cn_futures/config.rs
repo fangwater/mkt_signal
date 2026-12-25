@@ -87,6 +87,9 @@ pub enum AggregateAlgorithm {
     #[default]
     V3,
     PerFrequency,
+    /// The same mean as `v3` held directly: `round(mean * lots)` lots (halves
+    /// away from zero), without the combination thresholds.
+    Mean,
 }
 
 #[derive(Clone)]
@@ -260,7 +263,7 @@ impl Config {
         }
     }
     pub fn summarizes(&self) -> bool {
-        self.aggregate.algorithm == AggregateAlgorithm::V3
+        self.aggregate.algorithm != AggregateAlgorithm::PerFrequency
     }
     /// The sector defaults this product inherits from the primary.
     pub fn sector(&self) -> Option<&super::sectors::Sector> {
