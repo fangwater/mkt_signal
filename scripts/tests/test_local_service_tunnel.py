@@ -1,5 +1,6 @@
 """Configuration and channel isolation checks; no SSH connections are started."""
 import importlib.util
+import json
 from pathlib import Path
 import tempfile
 import unittest
@@ -58,6 +59,31 @@ class ServiceTunnel(unittest.TestCase):
                 self.write(rows)
                 with self.assertRaises(RuntimeError):
                     tunnel.config()
+
+    def test_pm2_state_is_scoped_to_this_environment_and_starts_without_a_restart_limit(self):
+        def row(cwd, status):
+            return [{"name": tunnel.app("grpc"),
+                     "pm2_env": {"pm_cwd": str(cwd), "status": status, "restart_time": 2}}]
+        calls = []
+
+        def fake(rows):
+            def run(*args):
+                calls.append(args)
+                return json.dumps(rows)
+            return patch.object(tunnel, "pm2", run)
+
+        with fake(row(self.base, "online")):
+            self.assertEqual(tunnel.properties("grpc")["restarts"], 2)
+            tunnel.start("grpc")
+        self.assertNotIn("start", [c[0] for c in calls])
+        with fake(row("/somewhere/else", "online")), self.assertRaises(RuntimeError):
+            tunnel.stop("grpc")
+        self.assertNotIn("delete", [c[0] for c in calls])
+        with fake([]):
+            tunnel.start("grpc")
+        self.assertEqual(calls[-1][0], "start")
+        self.assertIn("--max-restarts", calls[-1])
+        self.assertEqual(calls[-1][-3:], ("run", "--service", "grpc"))
 
 
 if __name__ == "__main__":

@@ -1,6 +1,6 @@
 # sh_dev 常驻多服务穿透
 
-最后更新：2026-11-25
+最后更新：2026-12-23
 
 本机主动建立到腾讯云 `sh_dev` 的反向 SSH TCP 连接，云上的服务通过
 `127.0.0.1` 访问本机或公司局域网内的已授权服务。按用户确认的范围，
@@ -40,22 +40,24 @@ curl 'http://127.0.0.1:8780/api/cn_dominant_contracts?product=RB'
 ## 常驻与连接隔离
 
 本机运行环境为 `/home/fanghaizhou/sh_dev_service_tunnel`，权限 0700。
-每个服务独立运行一个 SSH 进程与 systemd user 单元：
+每个服务独立运行一个 SSH 进程，由 PM2 托管，应用名为 `sh_dev_service_tunnel-<服务名>`。
 
-```text
-sh_dev_service_tunnel@history-grpc.service
-sh_dev_service_tunnel@market-redis.service
-sh_dev_service_tunnel@dominant.service
-sh_dev_service_tunnel@mcp.service
-sh_dev_service_tunnel@cta-config.service
-sh_dev_service_tunnel@cta-config-02.service
-```
+2026-12-23 从 systemd user 单元迁到 PM2。当天北京时间 19:36–19:42，本机其他用户的批任务
+耗尽内存并触发 OOM。systemd 用户服务的 `oom_score_adj` 为 200，只占几 MB 的隧道得分 800，
+高于百 GB 任务的约 748，因此 7 条隧道先被杀，执行监控报出主力查询和策略状态异常。
+从登录会话启动的 PM2 及其子进程为 0（得分约 666），内核会先选大任务。
+`status` 会显示每条隧道的 `oom_score_adj`，应为 0。
 
-六个实例均已启用开机启动，用户已开启 linger，退出终端后继续运行。
+迁移只能避免隧道先被 OOM 选中。整机因内存回收停顿超过 45 秒时，云端 sshd 的
+`ClientAliveInterval 15`×3 仍会断开连接，恢复后约 5 秒重连（当天 19:54 出现一次）。
+
+主机重启后 PM2 由 `pm2-resurrect.service` 恢复，所有进程会继承 200。此时应从 SSH 登录会话
+执行 `pm2 kill`、`pm2 resurrect`，避开交易时段。
+
 每个服务使用独立 TCP 连接，历史批量传输与实时行情的 TCP 流控彼此隔离；
 它们仍共享主机和线路带宽，不承诺带宽预留。单服务故障或重启不重启其他服务。
 
-SSH 每 15 秒发送保活，连续 3 次无响应后退出；systemd 5 秒后重新启动，
+SSH 每 15 秒发送保活，连续 3 次无响应后退出；PM2 5 秒后重新启动，
 每次连接超时 10 秒，不限制重试次数。`ExitOnForwardFailure=yes` 保证远端
 监听建立失败时退出重试。此处的自动恢复是重新建立连接，不重放已中断的
 RPC 或行情消息。本机、SSH 链路以及目标业务服务需要在线。
@@ -98,11 +100,11 @@ cd /home/fanghaizhou/sh_dev_service_tunnel
 2. 在云端专用账户的 SSH `PermitListen` 和 authorized_keys 的
    `permitlisten` 同时加入 `127.0.0.1:<云端端口>`；变更前保留原文件，
    用 `sshd -t` 校验并核对原管理用户策略后重载 SSH。
-3. 在本机环境运行 `./scripts/local_service_tunnel.sh install`，为配置中的
-   实例启用自启，再运行 `start --service <服务名>`。
+3. 在本机环境运行 `./scripts/local_service_tunnel.sh start --service <服务名>`，
+   脚本会登记 PM2 应用并保存列表。
 4. 检查云端监听仅为回环地址，并验证真实业务请求与断线恢复。
 
-删除服务时先通过环境脚本停止对应实例，再移除其自启、配置和云端许可。
+删除服务时先通过环境脚本停止对应实例（同时从 PM2 移除），再移除配置和云端许可。
 单纯删配置不会自动停止已运行的 SSH 连接。
 
 专用无 shell 账户为 `mkt-dev-tunnel`。云端 SSH 限制位于
@@ -204,5 +206,5 @@ PUB/SUB 不补发，缓冲或本地日志不能找回采集前、上游或断线
 
 2026-12-16 新增 `cta-config-03`（19403，linear-02 面板）：云端 `/etc/ssh/mkt-dev-tunnel.conf` 与
 专用账户 authorized_keys 同时加入 `127.0.0.1:19403`（备份后缀 `bak-20261216T052413Z`，`sshd -t` 通过后 reload），
-本机 `config/tunnel.toml` 加映射并 install/start；Nginx 扩展 `map`、路径正则与 `instances.json`
+本机 `config/tunnel.toml` 加映射并 start；Nginx 扩展 `map`、路径正则与 `instances.json`
 （原文件备份 `cta-cn-futures.bak_20261216T052443Z.disabled`）。
