@@ -3947,6 +3947,36 @@ fn index_corr07_rule_files_hold_the_rounded_mean() {
     }
 }
 
+/// The bond list of 2026-12-25: three factors of T under twelve smoothings,
+/// each rule with its own ledger key.
+#[test]
+fn bond_rule_file_builds_twelve_distinct_rules() {
+    use crate::cta_factor_calc::config::Interval;
+    let request: super::api::FactorsRequest = serde_json::from_str(include_str!(
+        "../../config/cta_cn_futures_rules/T_dec12_1min.json"
+    ))
+    .unwrap();
+    let mut product = config().new_product("T").unwrap();
+    assert_eq!(product.exchange, "CFFEX");
+    product.history_days = 240;
+    product.aggregate = request.aggregate.clone().unwrap();
+    let cfg = super::api::build(&product, &request.frequencies, true).unwrap();
+    cfg.validate().unwrap();
+    let minute = cfg.for_interval(Interval::Minute);
+    let keys: std::collections::BTreeSet<_> = minute.rules.iter().map(|r| r.key()).collect();
+    assert_eq!((minute.rules.len(), keys.len()), (12, 12));
+    assert!(minute.rules.iter().all(
+        |r| r.new_factor().is_some() && r.key() == format!("{}_ma{}", r.factor, r.smoothing())
+    ));
+    Engine::new(&minute, Ledger::default()).unwrap();
+    // One lot is held from a mean of a half: six factors more on one side.
+    let mut summary = super::summary::Summary::new(&cfg).unwrap();
+    assert!(summary.decide(Some(0.5), "T2703", 1));
+    assert_eq!(summary.target_lots(), 1);
+    assert!(summary.decide(Some(5.0 / 12.0), "T2703", 2));
+    assert_eq!(summary.target_lots(), 0);
+}
+
 /// Dumps every 1-minute bar's raw / z / quantile / position of the index
 /// list and the v3 product direction, from the research 1-minute HFQ files,
 /// for the Python reference (/tmp/idx26/ref.py):

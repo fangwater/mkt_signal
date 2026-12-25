@@ -199,11 +199,17 @@ enum Atom {
     /// (close - open) / (high - low).
     Body,
     CountImbalance,
+    // Bond 1-minute list of 2026-12-25.
+    /// imb(medium buy, medium sell) (`fl_med`).
+    MediumImbalance,
+    /// Signed length, up to and including the bar, of the run of equal
+    /// `MediumImbalance` signs; 0 on a zero imbalance.
+    MediumRun,
 }
 
 impl Atom {
     /// Every atom, in declaration order (the per-bar cache index).
-    const ALL: [Atom; 56] = [
+    const ALL: [Atom; 58] = [
         Self::CloseReturn,
         Self::ShadowFlow,
         Self::OpenClose,
@@ -260,6 +266,8 @@ impl Atom {
         Self::RangeMidDeviation,
         Self::Body,
         Self::CountImbalance,
+        Self::MediumImbalance,
+        Self::MediumRun,
     ];
 }
 
@@ -314,6 +322,9 @@ enum Op {
     SignMean(usize),
     /// Covariance of the close log return with the atom over the atom's variance.
     Impact(usize),
+    /// Mean length of the positive runs minus that of the negative runs, over
+    /// the bars of a signed run length atom; a side without a bar counts 0.
+    Run(usize),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -403,10 +414,14 @@ pub enum Factor {
     PxMidSigncorr240,
     CPxBodyFlCntW240,
     Lv4PskewSignmean360,
+    // Bond 1-minute list of 2026-12-25.
+    PxClocTrend720,
+    FlMedSkew1440,
+    FlMedRun1440,
 }
 
 impl Factor {
-    pub const ALL: [Factor; 80] = [
+    pub const ALL: [Factor; 83] = [
         Self::SrCb388dfcc7,
         Self::PxOcSigncorr15,
         Self::Bk20NtlMean15,
@@ -487,6 +502,9 @@ impl Factor {
         Self::PxMidSigncorr240,
         Self::CPxBodyFlCntW240,
         Self::Lv4PskewSignmean360,
+        Self::PxClocTrend720,
+        Self::FlMedSkew1440,
+        Self::FlMedRun1440,
     ];
 
     pub fn name(self) -> &'static str {
@@ -571,6 +589,9 @@ impl Factor {
             Self::PxMidSigncorr240 => "px_mid_signcorr240",
             Self::CPxBodyFlCntW240 => "c_px_body_fl_cnt_w240",
             Self::Lv4PskewSignmean360 => "lv4_pskew_signmean360",
+            Self::PxClocTrend720 => "px_cloc_trend720",
+            Self::FlMedSkew1440 => "fl_med_skew1440",
+            Self::FlMedRun1440 => "fl_med_run1440",
         }
     }
 
@@ -600,6 +621,7 @@ impl Factor {
             | Op::Std(w)
             | Op::Burst(w)
             | Op::SignMean(w)
+            | Op::Run(w)
             | Op::Semivar(w) => w + lagged,
             Op::Acf(w) | Op::Turn(w) | Op::Persist(w) | Op::Lead(w) => w + 1 + lagged,
             Op::AcfLag(w, lag) => w + lag + lagged,
@@ -711,6 +733,9 @@ impl Factor {
             Self::PxMidSigncorr240 => (MidDeviation, Op::SignCorr(240)),
             Self::CPxBodyFlCntW240 => (Body, Op::CorrWith(CountImbalance, 240)),
             Self::Lv4PskewSignmean360 => (FifthLevelSkew, Op::SignMean(360)),
+            Self::PxClocTrend720 => (CloseLocation, Op::Trend(720)),
+            Self::FlMedSkew1440 => (MediumImbalance, Op::Skew(1440)),
+            Self::FlMedRun1440 => (MediumRun, Op::Run(1440)),
         }
     }
 }
@@ -930,6 +955,10 @@ fn atom(kind: Atom, bars: &VecDeque<Input>, i: usize) -> Option<f64> {
                 .flatten()
         }
         Atom::CountImbalance => imbalance(bar.buy_count, bar.sell_count),
+        Atom::MediumImbalance => imbalance(bar.medium_buy, bar.medium_sell),
+        Atom::MediumRun => (0..=i)
+            .map(|j| atom(Atom::MediumImbalance, bars, j))
+            .fold(None, next_run),
         Atom::SlopeDifference => {
             if !book_qualified(bar) {
                 return None;
@@ -1122,6 +1151,14 @@ fn atom(kind: Atom, bars: &VecDeque<Input>, i: usize) -> Option<f64> {
             safe_div(safe_div(large, small)?, shadow)
         }
     }
+}
+
+/// The signed run length after a bar of `value`, from that of the bar before
+/// it: a zero or missing value ends the run.
+fn next_run(previous: Option<f64>, value: Option<f64>) -> Option<f64> {
+    let side = sign(value?);
+    let previous = previous.filter(|run| sign(*run) == side).unwrap_or(0.0);
+    Some(previous + side)
 }
 
 /// Per-bar atom values of a bar history, oldest first.
@@ -1331,6 +1368,19 @@ fn evaluate(factor: Factor, bars: &impl Atoms) -> Option<f64> {
             let values = window(kind, bars, w, 0)?;
             Some(values.into_iter().map(sign).sum::<f64>() / w as f64)
         }
+        Op::Run(w) => {
+            let runs = window(kind, bars, w, 0)?;
+            let side = |sign: f64| {
+                let lengths = runs.iter().map(|run| run * sign).filter(|run| *run > 0.0);
+                let (count, sum) = lengths.fold((0usize, 0.0), |(n, s), run| (n + 1, s + run));
+                (count > 0).then(|| sum / count as f64)
+            };
+            let (buy, sell) = (side(1.0), side(-1.0));
+            if buy.is_none() && sell.is_none() {
+                return None;
+            }
+            finite(buy.unwrap_or(0.0) - sell.unwrap_or(0.0))
+        }
         Op::Impact(w) => impact(
             &window(Atom::CloseReturn, bars, w, 0)?,
             &window(kind, bars, w, 0)?,
@@ -1369,8 +1419,14 @@ impl Series {
     pub fn push(&mut self, bar: Input) {
         let pair: VecDeque<Input> = self.last.take().into_iter().chain([bar]).collect();
         let i = pair.len() - 1;
-        self.atoms
-            .push_back(Atom::ALL.map(|kind| atom(kind, &pair, i)));
+        let mut atoms = Atom::ALL.map(|kind| atom(kind, &pair, i));
+        // A run reaches back past the pair, and past the kept bars.
+        let previous = self
+            .atoms
+            .back()
+            .and_then(|before| before[Atom::MediumRun as usize]);
+        atoms[Atom::MediumRun as usize] = next_run(previous, atoms[Atom::MediumImbalance as usize]);
+        self.atoms.push_back(atoms);
         if self.atoms.len() > KEPT_BARS {
             self.atoms.pop_front();
         }
@@ -1711,6 +1767,56 @@ mod tests {
         assert_eq!(Factor::PxHlPos1440.bars(), 1440);
         assert_eq!(Factor::CPxBodyFlCntW240.bars(), 240);
         assert_eq!(Factor::Lv4PskewSignmean360.bars(), 360);
+    }
+
+    #[test]
+    fn medium_runs_keep_their_length_across_the_window_edge() {
+        let flow = |sign: i32| Input {
+            medium_buy: f64::from(2 + sign),
+            medium_sell: 2.0,
+            ..Input::default()
+        };
+        let runs = |signs: &[i32]| {
+            let mut series = Series::default();
+            let direct = bars(signs.iter().map(|s| flow(*s)));
+            for bar in &direct {
+                series.push(bar.clone());
+            }
+            let cached: Vec<_> = (0..signs.len())
+                .map(|i| Atoms::value(&series, Atom::MediumRun, i))
+                .collect();
+            for (i, value) in cached.iter().enumerate() {
+                assert_eq!(*value, atom(Atom::MediumRun, &direct, i));
+            }
+            cached.into_iter().flatten().collect::<Vec<_>>()
+        };
+        assert_eq!(
+            runs(&[1, 1, -1, -1, -1, 0, -1, 1]),
+            [1.0, 2.0, -1.0, -2.0, -3.0, 0.0, -1.0, 1.0]
+        );
+        // 2000 buys, longer than the kept bars, then 40 sells: the window holds
+        // buy lengths 601..=2000 and sell lengths 1..=40.
+        let mut series = Series::default();
+        for i in 0..2040 {
+            series.push(flow(if i < 2000 { 1 } else { -1 }));
+        }
+        let expected = (601.0 + 2000.0) / 2.0 - 41.0 / 2.0;
+        let value = Series::value(&series, Factor::FlMedRun1440).unwrap();
+        assert!((value - expected).abs() < 1e-9);
+        // Only zero imbalances: neither side has a length.
+        let mut zero = Series::default();
+        for _ in 0..1440 {
+            zero.push(flow(0));
+        }
+        assert_eq!(Series::value(&zero, Factor::FlMedRun1440), None);
+        // One buy: the empty sell side counts 0.
+        zero.push(flow(1));
+        assert_eq!(Series::value(&zero, Factor::FlMedRun1440), Some(1.0));
+        // A missing bar voids the window and ends the run.
+        zero.push(Input::default());
+        assert_eq!(Series::value(&zero, Factor::FlMedRun1440), None);
+        assert_eq!(next_run(Some(3.0), None), None);
+        assert_eq!(next_run(None, Some(0.5)), Some(1.0));
     }
 
     #[test]
