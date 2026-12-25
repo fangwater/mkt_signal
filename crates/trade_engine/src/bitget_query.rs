@@ -47,19 +47,14 @@ pub async fn bitget_rest_get(
     );
     let url = format!("{}{}", BITGET_REST_BASE, path_with_query);
 
-    let resp = client
+    let request = client
         .get(&url)
         .header("ACCESS-KEY", &credentials.api_key)
         .header("ACCESS-SIGN", sign)
         .header("ACCESS-TIMESTAMP", timestamp_ms.to_string())
         .header("ACCESS-PASSPHRASE", &credentials.passphrase)
-        .header("locale", "zh-CN")
-        .send()
-        .await?;
-
-    let status = resp.status().as_u16();
-    let body = resp.text().await.unwrap_or_default();
-    Ok((status, body))
+        .header("locale", "zh-CN");
+    runtime_common::rest::fetch_text(request).await
 }
 
 /// Signed UTA POST; body bytes are included verbatim in the signature.
@@ -76,15 +71,13 @@ pub async fn bitget_rest_post(
         &format!("{path}{body}"),
         &credentials.secret_key,
     );
-    let response = client
+    let request = client
         .post(format!("{BITGET_REST_BASE}{path}"))
         .header("ACCESS-KEY", &credentials.api_key)
         .header("ACCESS-SIGN", sign)
         .header("ACCESS-TIMESTAMP", timestamp_ms.to_string())
         .header("ACCESS-PASSPHRASE", &credentials.passphrase)
         .header(reqwest::header::CONTENT_TYPE, "application/json")
-        .body(body.to_owned())
-        .send()
-        .await?;
-    Ok((response.status().as_u16(), response.text().await?))
+        .body(body.to_owned());
+    Ok(runtime_common::rest::fetch_complete(request).await?)
 }

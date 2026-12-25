@@ -169,12 +169,13 @@ readiness. Starting Exec is a separate live action and does not start
   monitor invalidation remains zero and therefore fail-closed.
 - Live balances, positions and financial state stay in memory and the account
   IPC stream. There is no raw private-message journal or financial snapshot file.
-  Only unacknowledged facts and small recovery metadata use the monitor outbox.
+  Like every other account monitor, it writes nothing to disk.
 - Settlement recovery accepts the observed `TRANSFER` statement type as ledger
   evidence; it is not converted into a fill.
 - Bounded REST snapshots refresh Assets, Positions and Accounts in rotation.
-  Complete asset/position snapshots clear previously observed missing identities;
-  compact recovery metadata restores both kinds of identity across restarts.
+  Complete asset/position snapshots clear previously observed missing identities.
+  After a restart, symbols found in recovered trades are checked too, so something
+  closed while the monitor was down is published as zero.
   Older snapshots cannot rewind newer updates. Omission clearing uses the
   request-start boundary, not response-arrival time.
   Disconnect/snapshot failure publishes an invalid account risk value.
@@ -182,7 +183,7 @@ readiness. Starting Exec is a separate live action and does not start
   private WS receive loop. Full account snapshots have a 20-second deadline;
   private heartbeats are not blocked by REST pagination.
 - Reported account risk stays gated until fresh Assets, Positions, Accounts,
-  LoanInfo, LoanCapacity, Statements and recent execution recovery have completed. Abnormal
+  LoanInfo and LoanCapacity have completed. Fact recovery does not hold it. Abnormal
   or unknown account/loan status cannot reopen the gate. This is a monitor-side
   recovery gate, not an atomic consumer-acknowledged account snapshot contract.
 
@@ -199,44 +200,32 @@ financial event. Loan status and portfolio borrowing capacity still use the
 read-only bound `rapidxLoan/loan/info` and `rapidxLoan/loan/maxLoan` endpoints;
 they do not grant strategy borrowing permissions.
 
-Live Trades and recent REST execution observations feed the same durable owner.
-Execution and statement recovery run independently of account REST refreshes and
-WS reception, in bounded one-hour windows with a one-minute overlap. A new outbox
-anchors execution recovery at its creation time, rather than pretending to own
-older account history. New statement collection begins at the current time;
-existing collection resumes its durable checkpoint. Execution REST recovery runs
-on reconnect and every 30 seconds, covering monitor downtime and bounded-outbox
-backpressure. The venue's existing 90-day history limit still applies; an expired
-or incomplete recovery window fails closed without advancing its checkpoint.
+Live Trades and REST execution and statement history feed one in-memory queue.
+Recovery runs independently of account REST refreshes and WS reception, in
+one-hour windows with a one-minute overlap. Every start collects the last
+`RAPIDX_FACT_LOOKBACK_HOURS` (default 24), then refreshes the tail every 30
+seconds. A monitor that was down for longer needs a larger value for its next
+start. The venue's retention still applies.
 
 Every page is checked for scope, time, duplicate IDs and stable pagination. Each
 window has a 100-page bound; execution pages are spaced by 2.1 seconds and
-statement pages by 1.5 seconds. Facts are saved
-before their progress checkpoint; neither incomplete pagination nor a malformed
-record can skip an unprocessed interval. WS signed fees and REST split fees and
+statement pages by 1.5 seconds. The in-memory window start moves only after the
+whole window was accepted, so neither incomplete pagination nor a malformed
+record can skip an interval. WS signed fees and REST split fees and
 rebates remain separate observations of the same fill.
 
-## Durable Delivery And Fact Ownership
+## Fact Delivery And Ownership
 
-`data/rapidx_delivery/<source>/delivery.wal` is a bounded, ACK-pruned outbox,
-not an account-history archive. Files are mode 0600 and an exclusive lock prevents
-concurrent monitor/import writers. It stores at most 4096 pending facts, known
-asset/position identities, recovery checkpoints and explicit legacy-import cursors.
-It stores no account balances, margin snapshots or raw pushes. Known identities
-are synchronized only when first seen, before publication. On restart they carry
-zero timestamps and no recovered amounts; fresh complete snapshots clear omitted
-identities and supply current values.
+The monitor keeps unacknowledged facts in memory (`ltp_facts.rs`), at most 4096
+executions and 4096 statements, and resends them every second until
+`persist_manager` acknowledges the exact content. The account stream never waits
+for this queue: when it is full, a live trade is left to the REST refresh.
 
-Outbox filesystem work runs on a blocking worker. Accepted facts are synchronized
-before IPC delivery. The sender has independent 128-record retry windows and
-exact-content ACKs, with a one-second retry delay. Only the matching durable ACK
-retires a fact. ACK cleanup need not synchronously flush: losing cleanup on crash
-only causes idempotent replay. Compaction after 128 retired records or 8 MiB of
-new log entries removes acknowledged history. A full queue applies backpressure;
-it never evicts facts. Write failures stop processing and require restart.
-Only an unterminated terminal WAL append is recoverable; complete corrupt records
-fail recovery. Graceful shutdown tries to drain for five seconds, leaving any
-remaining facts durable for restart.
+A crash loses only the queue. The next start reads the same facts from REST, which
+includes the maker/taker role and signed fees, and `persist_manager` discards the
+ones it already has by their stable keys. The monitor therefore needs no journal,
+lock file or checkpoint of its own. An old `data/rapidx_delivery/<source>/delivery.wal`
+is no longer read and can be archived.
 
 The sole durable fact owner is the source's Exec `persist_manager`:
 
@@ -258,40 +247,12 @@ remote replication; enabling sync later does not backfill earlier acknowledged
 facts. WS/REST deduplication, strategy attribution and `uniform_orders` quantities
 are unchanged. Manager only reads these CFs; it never writes the Exec database.
 
-## Replacing The Legacy Monitor
+## Legacy Journals
 
-Build the monitor and persistence owner locally on synchronized `arbmm`:
-
-```bash
-cargo build --release --bin rapidx_account_monitor
-cargo build --release -p persist_manager --features runtime --bin persist_manager
-```
-
-Publish checksum-verified artifacts atomically. Before stopping a live process,
-preserve its logs; use only its environment-local stop/start scripts. Upgrade
-`persist_manager` first, without restarting trading, then source the intended
-host-only env in a private shell and run the new monitor binary in import mode:
-
-```bash
-./rapidx_account_monitor --exchange binance --import-legacy data/rapidx_account/<source> --dry-run
-./rapidx_account_monitor --exchange binance --import-legacy data/rapidx_account/<source>
-```
-
-Import mode makes no exchange requests or account-state publications. The first
-pass may run beside the old monitor: it pins each file's observed length, validates
-scoped facts, sends them through the owning persistence IPC, and checkpoints its
-byte offset only after saving corresponding pending facts. It retains at most a
-small batch in memory. After a successful first pass and full ACK drain, stop
-only the old account monitor, rerun import to consume its final appended tail,
-and start the new monitor using its existing environment-local wrapper. Retain
-all old journals and snapshots as historical evidence; do not delete or overwrite
-them. If import fails, keep the old monitor and Manager generation running and
-resolve the explicit conflict before cutover. Deploy the updated Manager only
-after required role evidence has been imported and verified.
-
-The read-only execution/statement exporters remain available; select one fee
-observation source or reconcile both before summing. Exporting does not alter
-source facts, and a failed partial stdout export is not a complete report.
+`--import-legacy`, `--dry-run` and `--delivery-dir` were removed together with the
+outbox. The import was completed on 2026-11-14 (receipt below). The read-only
+execution/statement exporters remain available; select one fee observation source
+or reconcile both before summing.
 
 ### jp-meta deployment receipt
 
@@ -384,17 +345,14 @@ monitor does not append these journals. These are read-only inputs, not live act
 The account monitor recovers `FUNDING_FEE`, `DEDUCT_INTEREST`,
 `LIQUIDATION_FEE` and `LIQ_COMPENSATION` through the documented REST statement
 endpoint. There is no invented statement WS subscription. Recovery uses
-one-hour windows, a separate durable `statement_history_end_ms` checkpoint and
-a 60-second overlap. A new collector begins at the current time; imported
-collectors resume their durable checkpoint within the endpoint's 90-day
-retention. Tail refresh runs every 30 seconds. Requests
+one-hour windows with a 60-second overlap, starting from the same lookback as
+executions, within the endpoint's 90-day retention. Tail refresh runs every 30 seconds. Requests
 within pagination and catch-up windows are spaced by 1.5 seconds; multiple
 deployments sharing credentials still need coordinated rate budgets.
 
-Statement recovery is required for account readiness. The live financial IPC
-frame includes its checkpoint and `statement_persistence_pending`. Records
-enter the synchronized bounded outbox before checkpoint advancement, then retry
-through the durable ACK mechanism. Restart replays pending facts; stable
+Statement recovery does not hold account readiness. The live financial IPC
+frame includes `statement_history_end_ms` and `statement_persistence_pending`.
+Records are resent until acknowledged. Restart reads them from REST again; stable
 portfolio/venue/statement identities deduplicate unchanged records and reject
 conflicts. Pagination inconsistencies and cross-portfolio rows fail closed.
 
@@ -512,8 +470,7 @@ reject RapidX sources rather than touching native accounts.
   totals against account snapshots and a normalized strategy PNL view remain
   incomplete. In
   particular, REST's reported cumulative rebate is not apportioned to fills.
-  Legacy archive retention needs an operational policy; the current monitor
-  outbox compacts acknowledged entries. Late venue corrections beyond the
+  Legacy archive retention needs an operational policy. Late venue corrections beyond the
   one-minute overlap require a wider
   recovery, and endpoint retention/completeness still needs authenticated testing.
 - Financial/loan inspection is implemented, but accrued interest, collateral

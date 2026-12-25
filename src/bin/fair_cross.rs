@@ -171,9 +171,6 @@ impl Config {
                 TradingVenue::BinanceFutures if rapidx => Box::pin(rapidx_account_monitor::run(
                     Exchange::Binance,
                     Some(primary.to_string()),
-                    "data/rapidx_delivery".into(),
-                    None,
-                    false,
                     rx,
                 )),
                 TradingVenue::BinanceFutures => {

@@ -1,4 +1,4 @@
-use crate::ltp_ws::{parse_ltp_user_data, LtpUserData};
+use crate::ltp_ws::{ltp_user_data, LtpUserData};
 use anyhow::{anyhow, Result};
 use bytes::Bytes;
 use mkt_parsers::msg::basic_account_msg::{
@@ -89,7 +89,11 @@ pub fn parse_order_push(
     portfolio_id: &str,
     exchange: &str,
 ) -> Result<Option<Bytes>> {
-    let Some(LtpUserData::Order(order)) = parse_ltp_user_data(payload)? else {
+    order_event(&serde_json::from_str(payload)?, portfolio_id, exchange)
+}
+
+pub fn order_event(value: &Value, portfolio_id: &str, exchange: &str) -> Result<Option<Bytes>> {
+    let Some(LtpUserData::Order(order)) = ltp_user_data(value)? else {
         return Ok(None);
     };
     if order.portfolio_id != portfolio_id || !order.exchange_type.eq_ignore_ascii_case(exchange) {
@@ -278,12 +282,15 @@ fn decimal_text(value: &str) -> Result<f64> {
 }
 
 pub fn parse_account_push(payload: &str, portfolio_id: &str, exchange: &str) -> Result<Vec<Bytes>> {
+    account_events(&serde_json::from_str(payload)?, portfolio_id, exchange)
+}
+
+pub fn account_events(value: &Value, portfolio_id: &str, exchange: &str) -> Result<Vec<Bytes>> {
     if portfolio_id.trim().is_empty() || exchange.trim().is_empty() {
         return Err(anyhow!(
             "LTP account parser requires portfolio and exchange identity"
         ));
     }
-    let value: Value = serde_json::from_str(payload)?;
     let Some(channel) = value.get("channel").and_then(Value::as_str) else {
         return Ok(vec![]);
     };

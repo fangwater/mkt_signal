@@ -3,7 +3,6 @@ mod monitor;
 use anyhow::Context;
 use clap::Parser;
 use runtime_common::exchange::Exchange;
-use std::path::PathBuf;
 
 #[derive(Parser)]
 struct Args {
@@ -11,13 +10,6 @@ struct Args {
     exchange: String,
     #[arg(long)]
     local_ip: Option<String>,
-    #[arg(long, default_value = "data/rapidx_delivery")]
-    delivery_dir: PathBuf,
-    /// Import legacy facts without exchange access; rerun after stopping the old monitor to finalize its tail.
-    #[arg(long)]
-    import_legacy: Option<PathBuf>,
-    #[arg(long, requires = "import_legacy")]
-    dry_run: bool,
     #[arg(long)]
     core: Option<usize>,
 }
@@ -34,13 +26,5 @@ async fn main() -> anyhow::Result<()> {
         let _ = tokio::signal::ctrl_c().await;
         let _ = tx.send(true);
     });
-    monitor::run(
-        exchange,
-        args.local_ip,
-        args.delivery_dir,
-        args.import_legacy,
-        args.dry_run,
-        stop,
-    )
-    .await
+    monitor::run(exchange, args.local_ip, stop).await
 }

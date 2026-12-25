@@ -1,6 +1,9 @@
 # jp-meta-elvpn IP 绑定
 
-最后更新于 2026-12-17 08:16 UTC。**分配、改写 `trade_engine.toml local_ips`、新开或下线任何用独立 source IP 的环境时，请同步更新本文件。**
+最后更新于 2026-12-24 10:20 UTC。**分配、改写 `trade_engine.toml local_ips`、新开或下线任何用独立 source IP 的环境时，请同步更新本文件。**
+
+2026-12-24，新部署 `~/cross_tradfi`（`cross_account_monitor`、`cross_trade_engine`，Gate + Bitget，只读模式）。
+`local_ips = ["172.31.46.92", "172.31.46.93"]`，账户流、交易连接和账户 REST 都从这两个地址出口。
 
 2026-12-17 08:10 UTC，JP 冷部署 `binance_fr_arb05`（`ltpinvestment02`），
 `trade_engine.toml local_ips` 两槽 `172.31.35.231`，与其他 Binance FR 共用。绑定该地址的
@@ -1195,6 +1198,10 @@ curl --interface <private-ip> https://checkip.amazonaws.com
 | `172.31.46.93` | `18.181.48.65` | 已使用 / 非交易 | CTA Manager 1 分钟 K 线 REST 缓存；少量 `ipc_bridge` socket |
 
 `ens42` 没有策略 `local_ips` 引用；行情和 IPC 连接已使用这块网卡。
+2026-12-24 新增 `~/tf_mkt`：`tf_mkt_bn`（CPU42）、`tf_mkt_cross`（CPU43），
+主源 IP `172.31.46.92`，备源 IP `172.31.46.93`。同日下架下面的 `gate-bitget-futures-bbo`。
+2026-12-25 同目录新增 `mkt_us_sip`（CPU 0–5）：到 Alpaca 的一条连接，源 IP `172.31.46.92`；ZMQ PUB 监听 `127.0.0.1:6321`。
+
 2026-10-09 03:04 UTC 新增 `~/spread_pbs/gate-bitget-futures-bbo`（CPU16）：
 Gate 和 Bitget USDT 合约各两条 BBO 连接，primary 绑定 `172.31.46.90`、
 secondary 绑定 `172.31.46.91`。现场 `ss` 核验共四条 TLS 连接均使用这两个源 IP，

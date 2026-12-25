@@ -68,10 +68,7 @@ pub async fn okex_rest_get(
     headers.insert(reqwest::header::CONTENT_TYPE, "application/json".parse()?);
 
     let url = format!("{}{}", OKEX_REST_BASE, path_with_query);
-    let resp = client.get(&url).headers(headers).send().await?;
-    let status = resp.status().as_u16();
-    let body = resp.text().await.unwrap_or_default();
-    Ok((status, body))
+    runtime_common::rest::fetch_text(client.get(&url).headers(headers)).await
 }
 
 /// 拉取 OKX 借贷利息，返回基础事件列表（不写出）

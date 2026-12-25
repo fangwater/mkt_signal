@@ -49,8 +49,5 @@ pub async fn okex_rest_get_with_base(
     headers.insert(reqwest::header::CONTENT_TYPE, "application/json".parse()?);
 
     let url = format!("{}{}", base_url.trim_end_matches('/'), path_with_query);
-    let resp = client.get(&url).headers(headers).send().await?;
-    let status = resp.status().as_u16();
-    let body = resp.text().await.unwrap_or_default();
-    Ok((status, body))
+    runtime_common::rest::fetch_text(client.get(&url).headers(headers)).await
 }

@@ -1313,8 +1313,9 @@ fn drain_order_control_ingress(
     internal_terminates: &InternalOpenTerminateMap,
 ) -> bool {
     let mut did_work = false;
-    let now_us = get_timestamp_us();
-    prune_internal_open_terminates(internal_terminates, now_us);
+    if !internal_terminates.borrow().is_empty() {
+        prune_internal_open_terminates(internal_terminates, get_timestamp_us());
+    }
     for _ in 0..ORDER_CONTROL_DRAIN_BUDGET {
         let Some(msg) = ingress.try_recv() else {
             break;
@@ -1578,7 +1579,29 @@ async fn join_or_abort(name: &str, mut handle: tokio::task::JoinHandle<()>) {
     }
 }
 
+/// What one engine instance may do. Several can share a process, so the venue is
+/// passed in instead of read from the process-wide Exec settings.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Role {
+    Standalone,
+    /// Queries only; every trading request is rejected.
+    Observer(order_common::TradingVenue),
+    /// One futures venue among others on a pinned, always polling thread.
+    Cross(order_common::TradingVenue),
+}
+
+impl Role {
+    fn venue(self) -> Option<order_common::TradingVenue> {
+        match self {
+            Role::Standalone => None,
+            Role::Observer(venue) | Role::Cross(venue) => Some(venue),
+        }
+    }
+}
+
 pub struct TradeEngine {
+    /// Tests only: the exchange WebSocket to use, without account checks.
+    mock_ws: Option<String>,
     local_ips: Vec<IpAddr>,
     accounts: Vec<ApiKey>,
     binance_um_whitelist_ip: Option<IpAddr>,
@@ -1597,7 +1620,18 @@ impl TradeEngine {
             accounts,
             binance_um_whitelist_ip,
             ws_route,
+            mock_ws: None,
         }
+    }
+
+    #[doc(hidden)]
+    pub fn with_mock_ws(mut self, url: String) -> Self {
+        self.mock_ws = Some(url);
+        self
+    }
+
+    fn ws_url(&self, url: &str) -> String {
+        self.mock_ws.clone().unwrap_or_else(|| url.to_string())
     }
 
     pub async fn run(self, exchange: Exchange) -> Result<()> {
@@ -1610,7 +1644,7 @@ impl TradeEngine {
         exchange: Exchange,
         shutdown: CancellationToken,
     ) -> Result<()> {
-        self.run_inner(exchange, shutdown, None).await
+        self.run_inner(exchange, shutdown, Role::Standalone).await
     }
 
     /// The caller supplies a futures venue per runtime. Never switch the
@@ -1632,21 +1666,43 @@ impl TradeEngine {
         );
         let exchange =
             Exchange::from_str(venue.trade_engine_exchange()).context("unknown exchange")?;
-        self.run_inner(exchange, shutdown, Some(venue)).await
+        self.run_inner(exchange, shutdown, Role::Observer(venue))
+            .await
+    }
+
+    /// Trades one futures venue next to other engines on the same thread.
+    /// Returns an error when any of its workers dies, so the caller can restart it.
+    pub async fn run_cross(
+        self,
+        venue: order_common::TradingVenue,
+        shutdown: CancellationToken,
+    ) -> Result<()> {
+        use order_common::TradingVenue::*;
+        anyhow::ensure!(
+            matches!(
+                venue,
+                BinanceFutures | BitgetFutures | GateFutures | BybitFutures
+            ),
+            "unsupported cross trading market {}",
+            venue.data_pub_slug()
+        );
+        let exchange =
+            Exchange::from_str(venue.trade_engine_exchange()).context("unknown exchange")?;
+        self.run_inner(exchange, shutdown, Role::Cross(venue)).await
     }
 
     async fn run_inner(
         self,
         exchange: Exchange,
         shutdown: CancellationToken,
-        observer: Option<order_common::TradingVenue>,
+        role: Role,
     ) -> Result<()> {
         let configured = runtime_common::exec_market::configured_venue()?;
         anyhow::ensure!(
-            configured.is_none() || observer.is_none(),
-            "observer conflicts with Exec"
+            configured.is_none() || role == Role::Standalone,
+            "EXEC_VENUE conflicts with a caller-supplied market"
         );
-        let exec_venue = observer.or(configured);
+        let exec_venue = role.venue().or(configured);
         if let Some(venue) = exec_venue {
             anyhow::ensure!(
                 venue.trade_engine_exchange() == exchange.as_str(),
@@ -1680,7 +1736,7 @@ impl TradeEngine {
         }
         // Resolve once at startup; the request hot path needs no allocation.
         let exec_markets = exec_venue.map(|venue| {
-            if observer.is_some() {
+            if role != Role::Standalone {
                 return [Some(venue), None];
             }
             let markets = runtime_common::exec_market::runtime_venues(venue, exec_backend);
@@ -1702,7 +1758,7 @@ impl TradeEngine {
         }
 
         let canonical_exchange = exchange.as_str();
-        let read_only = observer.is_some()
+        let read_only = matches!(role, Role::Observer(_))
             || match std::env::var("TRADE_ENGINE_READ_ONLY") {
                 Ok(value) => parse_bool_env(&value)
                     .ok_or_else(|| anyhow!("TRADE_ENGINE_READ_ONLY must be a boolean"))?,
@@ -1712,12 +1768,18 @@ impl TradeEngine {
         if read_only {
             info!("trade_engine read-only mode: all trade requests are rejected; queries remain enabled");
         }
-        let fast_poll = enable_ipc_fast_poll();
+        let cross = matches!(role, Role::Cross(_));
+        let fast_poll = cross || enable_ipc_fast_poll();
         if exchange == Exchange::Cqg {
             let venue = exec_venue.context("CQG trade_engine requires EXEC_VENUE")?;
             return crate::cqg_ws::run(venue, read_only, fast_poll, shutdown).await;
         }
-        let router_idle_spin_iters = router_idle_spin_iters(fast_poll);
+        // Spinning in one router would only delay the other exchanges' sockets.
+        let router_idle_spin_iters = if cross {
+            0
+        } else {
+            router_idle_spin_iters(fast_poll)
+        };
         let internal_open_terminate_enabled = fast_poll;
 
         // 构建带命名空间的服务名
@@ -1845,7 +1907,7 @@ impl TradeEngine {
         let health_registry = WsHealthRegistry::default();
 
         // 初始化 REST dispatcher（用于 Binance）
-        let (binance_um_in_play, binance_spot_in_play) = if observer.is_some() {
+        let (binance_um_in_play, binance_spot_in_play) = if role != Role::Standalone {
             (true, false)
         } else {
             configured_binance_ws_markets()
@@ -1865,11 +1927,13 @@ impl TradeEngine {
             None
         };
         if let (Some(dispatcher), Some(venue)) = (rest_dispatcher.as_ref(), exec_venue) {
-            if matches!(
-                venue,
-                order_common::TradingVenue::BinanceFutures
-                    | order_common::TradingVenue::BinanceCoinFutures
-            ) {
+            if self.mock_ws.is_none()
+                && matches!(
+                    venue,
+                    order_common::TradingVenue::BinanceFutures
+                        | order_common::TradingVenue::BinanceCoinFutures
+                )
+            {
                 crate::exec_position_mode::ensure_binance_one_way(
                     dispatcher,
                     venue,
@@ -2221,14 +2285,16 @@ impl TradeEngine {
                 .context(
                     "bitget precheck: BITGET_API_KEY/BITGET_API_SECRET/BITGET_PASSPHRASE not set",
                 )?;
-            let uta_exec = runtime_common::exec_market::configured_venue()?
-                == Some(order_common::TradingVenue::BitgetFutures);
-            if uta_exec {
+            let uta_exec = !matches!(role, Role::Observer(_))
+                && exec_venue == Some(order_common::TradingVenue::BitgetFutures);
+            if self.mock_ws.is_some() {
+                // No account behind a mock server.
+            } else if uta_exec {
                 crate::native_uta_exec::validate_startup(order_common::TradingVenue::BitgetFutures)
                     .await?;
             } else {
                 crate::bitget_precheck::ensure_unified_account(
-                    &reqwest::Client::new(),
+                    &runtime_common::rest::client(),
                     &bitget_precheck_creds,
                 )
                 .await
@@ -2255,7 +2321,7 @@ impl TradeEngine {
                     exchange,
                     false,
                     ip,
-                    WsConstants::BITGET_TRADE_WS_URL.to_string(),
+                    self.ws_url(WsConstants::BITGET_TRADE_WS_URL),
                     connect_timeout_ms,
                     ping_interval_ms,
                     max_inflight,
@@ -2299,9 +2365,9 @@ impl TradeEngine {
                     .map(|ip| ip.to_string())
                     .unwrap_or_else(|| "system default".to_string())
             );
-            if runtime_common::exec_market::configured_venue()?
-                == Some(order_common::TradingVenue::BybitFutures)
-            {
+            if self.mock_ws.is_some() {
+                // No account behind a mock server.
+            } else if exec_venue == Some(order_common::TradingVenue::BybitFutures) {
                 crate::native_uta_exec::validate_startup(order_common::TradingVenue::BybitFutures)
                     .await?;
             } else {
@@ -2332,7 +2398,7 @@ impl TradeEngine {
                     exchange,
                     false,
                     ip,
-                    WsConstants::BYBIT_TRADE_WS_URL.to_string(),
+                    self.ws_url(WsConstants::BYBIT_TRADE_WS_URL),
                     connect_timeout_ms,
                     ping_interval_ms,
                     max_inflight,
@@ -2368,7 +2434,7 @@ impl TradeEngine {
             // 否则 tdMode=cross 的现货/合约单会被拒
             let okex_precheck_creds = account_common::okex_auth::OkexCredentials::from_env()
                 .context("okex precheck: OKX_API_KEY/OKX_API_SECRET/OKX_PASSPHRASE not set")?;
-            let okex_precheck_http = reqwest::Client::new();
+            let okex_precheck_http = runtime_common::rest::client();
             crate::okex_precheck::ensure_unified_margin_mode(
                 &okex_precheck_http,
                 &okex_precheck_creds,
@@ -2460,9 +2526,14 @@ impl TradeEngine {
             }
             let gate_precheck_creds = account_common::gate_auth::GateCredentials::from_env()
                 .context("gate precheck: GATE_API_KEY/GATE_API_SECRET not set")?;
-            let gate_precheck_http = reqwest::Client::new();
-            crate::gate_precheck::ensure_unified_account(&gate_precheck_http, &gate_precheck_creds)
+            let gate_precheck_http = runtime_common::rest::client();
+            if self.mock_ws.is_none() {
+                crate::gate_precheck::ensure_unified_account(
+                    &gate_precheck_http,
+                    &gate_precheck_creds,
+                )
                 .await?;
+            }
 
             let mut local_ips = self.local_ips.clone();
             if local_ips.is_empty() {
@@ -2478,7 +2549,7 @@ impl TradeEngine {
             let mut futures_endpoints = Vec::with_capacity(local_ips.len());
 
             for (idx, ip) in local_ips.into_iter().enumerate() {
-                if observer.is_none() {
+                if role == Role::Standalone {
                     let spot_cmd_queue = WsCommandQueue::new();
                     let spot_state = StdRc::new(RefCell::new(Default::default()));
                     let spot_client = TradeWsClient::new(
@@ -2528,7 +2599,7 @@ impl TradeEngine {
                     exchange,
                     false,
                     ip,
-                    WsConstants::GATE_FUTURES_WS_URL.to_string(),
+                    self.ws_url(WsConstants::GATE_FUTURES_WS_URL),
                     connect_timeout_ms,
                     ping_interval_ms,
                     max_inflight,
@@ -2619,7 +2690,11 @@ impl TradeEngine {
             // UM and Spot share the same four-connection basic WS layout.
             // Only the URL and UM whitelist selection differ.
             let basic_um_local_ips = binance_basic_ws_local_ips(&um_local_ips)?;
-            let basic_spot_local_ips = binance_basic_ws_local_ips(&spot_local_ips)?;
+            let basic_spot_local_ips = if cross {
+                Vec::new() // futures only
+            } else {
+                binance_basic_ws_local_ips(&spot_local_ips)?
+            };
             let planned_um_connection_count = basic_um_local_ips.len();
             let planned_spot_connection_count = basic_spot_local_ips.len();
             info!(
@@ -2675,7 +2750,7 @@ impl TradeEngine {
                         exchange,
                         false,
                         ip,
-                        binance_um_ws_url.to_string(),
+                        self.ws_url(binance_um_ws_url),
                         connect_timeout_ms,
                         um_ping_interval_ms,
                         max_inflight,
@@ -3386,7 +3461,7 @@ impl TradeEngine {
             let bitget_http = if native_uta {
                 crate::native_uta_exec::account_client()?
             } else {
-                reqwest::Client::new()
+                runtime_common::rest::client()
             };
             let query_router = tokio::task::spawn_local(async move {
                 let ltp_rest = if use_ltp_backend_for_query_router {
@@ -3397,11 +3472,11 @@ impl TradeEngine {
                 } else {
                     None
                 };
-                let okex_http = reqwest::Client::new();
+                let okex_http = runtime_common::rest::client();
                 let okex_creds = account_common::okex_auth::OkexCredentials::from_env().ok();
                 let bybit_creds = account_common::bybit_auth::BybitCredentials::from_env().ok();
                 let bitget_creds = account_common::bitget_auth::BitgetCredentials::from_env().ok();
-                let gate_http = reqwest::Client::new();
+                let gate_http = runtime_common::rest::client();
                 let gate_creds = account_common::gate_auth::GateCredentials::from_env().ok();
                 let mut binance_query_rr = 0usize;
                 let mut gate_query_rr = 0usize;
@@ -3479,7 +3554,12 @@ impl TradeEngine {
                             });
                             continue;
                         };
-                        for outcome in ltp_rest.query_snapshot(&msg, exchange_copy).await {
+                        let rest = ltp_rest.clone();
+                        let outcomes = runtime_common::hot_core::offload(async move {
+                            rest.query_snapshot(&msg, exchange_copy).await
+                        })
+                        .await;
+                        for outcome in outcomes {
                             let _ = query_resp_sink.send(outcome);
                         }
                         continue;
@@ -4896,7 +4976,28 @@ impl TradeEngine {
             worker_handles.push(("query_router", query_router));
         }
 
-        shutdown.cancelled().await;
+        let mut failed = None;
+        if cross {
+            // Alone, a dead worker is caught by the process manager's checks. Here
+            // the other exchanges keep the process alive, so report it.
+            let mut check = tokio::time::interval(Duration::from_secs(1));
+            check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            while failed.is_none() {
+                tokio::select! {
+                    biased;
+                    _ = shutdown.cancelled() => break,
+                    _ = check.tick() => {
+                        failed = worker_handles
+                            .iter()
+                            .find(|(_, handle)| handle.is_finished())
+                            .map(|(name, _)| *name);
+                    }
+                }
+            }
+            shutdown.cancel();
+        } else {
+            shutdown.cancelled().await;
+        }
 
         info!("trade_engine shutdown requested; stopping workers");
 
@@ -4918,7 +5019,10 @@ impl TradeEngine {
         }
 
         info!("trade_engine shutdown complete");
-        Ok(())
+        match failed {
+            Some(name) => Err(anyhow!("trade_engine worker {name} stopped unexpectedly")),
+            None => Ok(()),
+        }
     }
 }
 

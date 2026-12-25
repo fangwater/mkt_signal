@@ -184,7 +184,7 @@ impl Dispatcher {
         // Build clients per IP
         let mut ip_clients = Vec::new();
         for ip in local_ips {
-            let builder = reqwest::Client::builder()
+            let builder = runtime_common::rest::client_builder()
                 .local_address(*ip)
                 .tcp_keepalive(Some(Duration::from_secs(30)))
                 .timeout(Duration::from_millis(RestConstants::TIMEOUT_MS));
@@ -480,23 +480,26 @@ impl Dispatcher {
             other => return Err(anyhow!("unsupported method: {}", other)),
         };
 
-        let resp = request_builder
-            .header("X-MBX-APIKEY", api_key_trimmed)
-            .send()
-            .await;
+        let request = request_builder.header("X-MBX-APIKEY", api_key_trimmed);
+        let resp = runtime_common::hot_core::offload(async move {
+            let response = request.send().await?;
+            let status = response.status();
+            let headers = response.headers().clone();
+            Ok::<_, reqwest::Error>((status, headers, response.text().await))
+        })
+        .await;
 
         match resp {
-            Ok(r) => {
+            Ok((status, headers, text)) => {
                 let (ip_used_1m, acc_used_1m) = self.update_limits_from_headers(
                     ip_idx,
                     acc_idx,
-                    r.headers(),
+                    &headers,
                     evt.weight(),
                     evt.counts_toward_order_limit,
                 );
 
-                let status = r.status();
-                let text = match r.text().await {
+                let text = match text {
                     Ok(text) => text,
                     Err(error) => {
                         let error = error.without_url();

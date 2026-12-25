@@ -19,7 +19,7 @@ pub fn account_client() -> Result<Client> {
         !ip.is_unspecified() && !ip.is_loopback(),
         "UTA Exec requires an explicit trading local_ips[0]"
     );
-    Ok(Client::builder()
+    Ok(runtime_common::rest::client_builder()
         .local_address(ip)
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())

@@ -2,34 +2,27 @@ use account_monitor_common::pm_forwarder::PmForwarder;
 use anyhow::{bail, Context, Result};
 use futures_util::{SinkExt, StreamExt};
 use mkt_parsers::msg::basic_account_msg::{
-    BasicAccountEventMsg, BasicAccountEventType, BasicAccountRiskMsg, BasicAccountScope,
-};
-use persist_common::{
-    rapidx_execution::{ExecutionEvidence, ExecutionRecord},
-    rapidx_role::ExecutionRoleRecord,
-    rapidx_statement::StatementRecord,
+    split_basic_account_event, BasicAccountEventMsg, BasicAccountEventType, BasicAccountRiskMsg,
+    BasicAccountScope, BasicBalanceMsg, BasicPositionMsg,
 };
 use runtime_common::exchange::Exchange;
 use runtime_common::execution_backend::{
     account_stream_slug, rapidx_exec_loan_disabled, ExecBackend,
 };
-use runtime_common::ws_connection::WsConnector;
+use runtime_common::{hot_core, ws_connection::WsConnector};
 use serde_json::{json, Value};
-use std::path::PathBuf;
 use std::time::Duration;
 use tokio_tungstenite::tungstenite::Message;
-use trade_engine::ltp_account::{parse_account_push, parse_order_push, PositionSnapshotState};
-use trade_engine::ltp_delivery::Delivery;
+use trade_engine::ltp_account::{account_events, order_event, PositionSnapshotState};
+use trade_engine::ltp_facts::FactFeed;
 use trade_engine::ltp_finance::PortfolioFinancialSnapshot;
-use trade_engine::ltp_outbox::{DeliveryStore, Fact, Identity};
 use trade_engine::ltp_rest::{LtpBorrowingNotPermitted, LtpRestClient};
 use trade_engine::ltp_snapshot::{AccountSnapshotState, RecoveryReadiness};
-use trade_engine::ltp_statement::STATEMENT_REQUEST_INTERVAL;
 use trade_engine::ltp_ws::{LtpCredentials, LtpWsResponse, DEFAULT_WS_URL};
 
 struct Forwarder {
     ipc: PmForwarder,
-    delivery: Delivery,
+    facts: FactFeed,
     portfolio: String,
     exchange: &'static str,
     scope: BasicAccountScope,
@@ -69,7 +62,7 @@ impl Forwarder {
         source: &str,
         snapshot_started_ms: Option<i64>,
     ) -> Result<()> {
-        let Some(value) = decode_private_push(payload)? else {
+        let Some(mut value) = decode_private_push(payload)? else {
             return Ok(());
         };
         let Some(channel) = value.get("channel").and_then(Value::as_str) else {
@@ -83,44 +76,22 @@ impl Forwarder {
             return Ok(());
         }
         if channel == "Trades" {
-            let record = ExecutionRecord {
-                portfolio: self.portfolio.clone(),
-                exchange: self.exchange.into(),
-                execution: ExecutionEvidence::parse(
-                    &value["data"],
-                    &self.portfolio,
-                    self.exchange,
-                    false,
-                )?,
-            };
-            let mut facts = vec![Fact::Execution(record.clone())];
-            if let Some(role) = ExecutionRoleRecord::from_row(record, &value["data"])? {
-                facts.push(Fact::Role(role));
-            }
-            self.delivery.save(facts, vec![], None).await?;
+            self.facts.trade(value["data"].take());
             return Ok(());
         }
         let observed_ms = chrono::Utc::now().timestamp_millis();
-        self.financial.apply_account_push(
-            payload,
+        self.financial.apply_account(
+            &value,
             source == "rest_snapshot" && channel == "Assets",
             snapshot_started_ms.unwrap_or(observed_ms),
         )?;
         let mut events = if channel == "Orders" {
-            parse_order_push(payload, &self.portfolio, self.exchange)?
+            order_event(&value, &self.portfolio, self.exchange)?
                 .into_iter()
                 .collect()
         } else {
-            parse_account_push(payload, &self.portfolio, self.exchange)?
+            account_events(&value, &self.portfolio, self.exchange)?
         };
-        let identities = events
-            .iter()
-            .map(|e| Identity::from_event(e))
-            .collect::<Result<Vec<_>>>()?
-            .into_iter()
-            .flatten()
-            .collect();
-        self.delivery.save(vec![], identities, None).await?;
         self.positions.reconcile(
             &mut events,
             source == "rest_snapshot" && channel == "Positions",
@@ -142,7 +113,7 @@ impl Forwarder {
         }
         for event in events.drain(..) {
             if let Some((BasicAccountEventType::AccountRisk, _, data)) =
-                mkt_parsers::msg::basic_account_msg::split_basic_account_event(&event)
+                split_basic_account_event(&event)
             {
                 let risk = BasicAccountRiskMsg::from_bytes(data)?;
                 if risk.timestamp < self.last_risk_timestamp {
@@ -150,7 +121,7 @@ impl Forwarder {
                 }
                 self.last_risk_timestamp = risk.timestamp;
             }
-            if mkt_parsers::msg::basic_account_msg::split_basic_account_event(&event)
+            if split_basic_account_event(&event)
                 .is_some_and(|(kind, _, _)| kind == BasicAccountEventType::AccountRisk)
                 && (!self.recovery_ready()
                     || (!self.loan_disabled
@@ -185,7 +156,7 @@ impl Forwarder {
     }
 
     fn publish_financial(&mut self) -> Result<()> {
-        let pending = &self.delivery.store.state().pending;
+        let stored = self.facts.status();
         // A verified account snapshot is also useful while trading risk is held
         // at its fail-closed value. Keep its observation time across heartbeats.
         let equity = self
@@ -202,10 +173,10 @@ impl Forwarder {
             "borrowing_not_permitted":self.borrowing_not_permitted,
             "loan_disabled":self.loan_disabled,
             "frozen_margin":self.financial.frozen_margin,
-            "execution_persistence_pending":pending.values().filter(|f| matches!(f, Fact::Execution(_) | Fact::Role(_))).count(),
-            "statement_persistence_pending":pending.values().filter(|f| matches!(f, Fact::Statement(_))).count(),
-            "statement_history_end_ms":self.delivery.store.state().statement_history_end_ms,
-            "execution_history_end_ms":self.delivery.store.state().execution_history_end_ms,
+            "execution_persistence_pending":stored.executions_pending,
+            "statement_persistence_pending":stored.statements_pending,
+            "statement_history_end_ms":stored.statement_history_end_ms,
+            "execution_history_end_ms":stored.execution_history_end_ms,
         }))?;
         let event = BasicAccountEventMsg::create(
             BasicAccountEventType::RapidXFinancial,
@@ -262,58 +233,67 @@ impl Forwarder {
                     self.publish_invalid_risk()?;
                 }
             }
-            Refresh::Executions(end, rows) => {
-                for chunk in rows.chunks(64) {
-                    let mut facts = vec![];
-                    for row in chunk {
-                        let record = ExecutionRecord {
-                            portfolio: self.portfolio.clone(),
-                            exchange: self.exchange.into(),
-                            execution: ExecutionEvidence::parse(
-                                row,
-                                &self.portfolio,
-                                self.exchange,
-                                true,
-                            )?,
-                        };
-                        facts.push(Fact::Execution(record.clone()));
-                        if let Some(role) = ExecutionRoleRecord::from_row(record, row)? {
-                            facts.push(Fact::Role(role));
-                        }
-                    }
-                    self.delivery.save(facts, vec![], None).await?;
-                }
-                self.delivery.store.execution_checkpoint(end).await?;
-                if chrono::Utc::now().timestamp_millis() - end < 60_000 {
-                    self.readiness.mark_complete("Executions");
-                }
-            }
-            Refresh::Statements(end, rows) => {
-                for chunk in rows.chunks(128) {
-                    self.delivery
-                        .save(
-                            chunk.iter().cloned().map(Fact::Statement).collect(),
-                            vec![],
-                            None,
-                        )
-                        .await?;
-                }
-                self.delivery.save(vec![], vec![], Some(end)).await?;
-                if chrono::Utc::now().timestamp_millis() - end < 60_000 {
-                    self.readiness.mark_complete("Statements");
-                }
-            }
         }
         self.publish_financial()
     }
+
+    /// A position closed while the monitor was down is missing from the next
+    /// complete snapshot. Its trade names it, so that snapshot can clear it.
+    fn expect_symbol(&mut self, symbol: &str) -> Result<()> {
+        for event in possible_leftovers(symbol, self.scope) {
+            self.assets.observe(&event)?;
+            if is_position(&event) {
+                self.positions.reconcile(&mut vec![event], false, 0)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+fn is_position(event: &[u8]) -> bool {
+    split_basic_account_event(event)
+        .is_some_and(|(kind, _, _)| kind == BasicAccountEventType::PositionUpdate)
+}
+
+/// Zero-time entries for everything a `VENUE_BUSINESS_BASE_QUOTE` trade can leave.
+fn possible_leftovers(symbol: &str, scope: BasicAccountScope) -> Vec<bytes::Bytes> {
+    let parts: Vec<_> = symbol.split('_').collect();
+    let [venue, business, base, quote] = parts[..] else {
+        return vec![];
+    };
+    if business != "PERP" {
+        return [base, quote]
+            .map(|coin| {
+                BasicAccountEventMsg::create(
+                    BasicAccountEventType::BalanceUpdate,
+                    scope,
+                    BasicBalanceMsg::create(0, coin.into(), 0.0).to_bytes(),
+                )
+                .to_bytes()
+            })
+            .into();
+    }
+    let inst = if venue == "OKX" {
+        format!("{base}-{quote}-SWAP")
+    } else {
+        format!("{base}{quote}")
+    };
+    ['N', 'L', 'S']
+        .map(|side| {
+            BasicAccountEventMsg::create(
+                BasicAccountEventType::PositionUpdate,
+                scope,
+                BasicPositionMsg::create(0, inst.clone(), side, 0.0).to_bytes(),
+            )
+            .to_bytes()
+        })
+        .into()
 }
 
 enum Refresh {
     Account(String, i64),
     Financial(&'static str, Value),
     BorrowingNotPermitted,
-    Statements(i64, Vec<StatementRecord>),
-    Executions(i64, Vec<Value>),
 }
 
 impl Refresh {
@@ -366,68 +346,9 @@ async fn refresh_accounts(
     }
 }
 
-async fn refresh_statements(
-    rest: LtpRestClient,
-    exchange: &'static str,
-    start_ms: i64,
-    tx: tokio::sync::mpsc::Sender<Result<Refresh>>,
-) {
-    let mut begin = start_ms;
-    loop {
-        let now = chrono::Utc::now().timestamp_millis();
-        let end = (begin + 3_600_000).min(now);
-        let result = rest
-            .fetch_statement_history(exchange, begin, end)
-            .await
-            .map(|rows| Refresh::Statements(end, rows));
-        let failed = result.is_err();
-        if tx.send(result).await.is_err() || failed {
-            return;
-        }
-        begin = (end - 60_000).max(start_ms);
-        tokio::time::sleep(if end == now {
-            Duration::from_secs(30)
-        } else {
-            STATEMENT_REQUEST_INTERVAL
-        })
-        .await;
-    }
-}
-
-async fn refresh_executions(
-    rest: LtpRestClient,
-    exchange: &'static str,
-    start_ms: i64,
-    tx: tokio::sync::mpsc::Sender<Result<Refresh>>,
-) {
-    let mut begin = start_ms;
-    loop {
-        let now = chrono::Utc::now().timestamp_millis();
-        let end = (begin + 3_600_000).min(now);
-        let result = rest
-            .fetch_transaction_history(exchange, begin, end)
-            .await
-            .map(|rows| Refresh::Executions(end, rows));
-        let failed = result.is_err();
-        if tx.send(result).await.is_err() || failed {
-            return;
-        }
-        begin = (end - 60_000).max(start_ms);
-        tokio::time::sleep(if end == now {
-            Duration::from_secs(30)
-        } else {
-            STATEMENT_REQUEST_INTERVAL
-        })
-        .await;
-    }
-}
-
 pub async fn run(
     exchange: Exchange,
     local_ip: Option<String>,
-    delivery_dir: PathBuf,
-    import_legacy: Option<PathBuf>,
-    dry_run: bool,
     mut stop: tokio::sync::watch::Receiver<bool>,
 ) -> Result<()> {
     if ExecBackend::for_exchange(exchange)? != ExecBackend::Ltp {
@@ -451,44 +372,14 @@ pub async fn run(
     ))?;
     let credentials = LtpCredentials::from_env()?;
     let slug = account_stream_slug(exchange)?;
-    let dir = delivery_dir.join(&slug);
     let wire_exchange = if exchange == Exchange::Binance {
         "BINANCE"
     } else {
         "OKX"
     };
-    let mut positions = PositionSnapshotState::default();
-    let mut assets = AccountSnapshotState::default();
-    if dry_run {
-        trade_engine::ltp_legacy::validate(
-            import_legacy
-                .as_deref()
-                .context("missing legacy import directory")?,
-            rest.portfolio_id(),
-            wire_exchange,
-        )?;
-        return Ok(());
-    }
-    let mut delivery = Delivery::new(DeliveryStore::open(
-        &dir,
-        rest.portfolio_id(),
-        wire_exchange,
-    )?)?;
-    if let Some(legacy) = import_legacy {
-        trade_engine::ltp_legacy::import(&legacy, &mut delivery).await?;
-        delivery.drain(Duration::from_secs(120)).await?;
-        log::info!("RapidX legacy import acknowledged; original archives retained");
-        return Ok(());
-    }
-    // Recover only identities. Fresh complete REST snapshots supply all values.
-    for identity in &delivery.store.state().identities {
-        let event = identity.event()?;
-        assets.observe(&event)?;
-        positions.reconcile(&mut vec![event], false, 0)?;
-    }
     let mut forwarder = Forwarder {
         ipc: PmForwarder::new_non_overflowing(&slug)?,
-        delivery,
+        facts: FactFeed::start(rest.clone(), wire_exchange).await?,
         portfolio: rest.portfolio_id().to_string(),
         exchange: wire_exchange,
         scope: if exchange == Exchange::Binance {
@@ -496,8 +387,8 @@ pub async fn run(
         } else {
             BasicAccountScope::OkexUnified
         },
-        positions,
-        assets,
+        positions: PositionSnapshotState::default(),
+        assets: AccountSnapshotState::default(),
         readiness: RecoveryReadiness::default(),
         loan_disabled,
         financial: PortfolioFinancialSnapshot::new(
@@ -508,8 +399,6 @@ pub async fn run(
         last_risk_timestamp: 0,
     };
     let url = std::env::var("LTP_WS_URL").unwrap_or_else(|_| DEFAULT_WS_URL.to_string());
-    let mut persist_tick = tokio::time::interval(Duration::from_millis(25));
-    persist_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut financial_tick = tokio::time::interval(Duration::from_secs(5));
     financial_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut shutdown = false;
@@ -523,7 +412,7 @@ pub async fn run(
         let connection = loop {
             tokio::select! {
                 result = &mut connect => break Some(result),
-                _ = persist_tick.tick() => forwarder.delivery.poll().await?,
+                Some(symbol) = forwarder.facts.traded_symbol() => forwarder.expect_symbol(&symbol)?,
                 _ = financial_tick.tick() => forwarder.publish_financial()?,
                 _ = stop.changed() => break None,
             }
@@ -542,20 +431,14 @@ pub async fn run(
                 if !response.is_login() || !response.is_success() { bail!("RapidX account login rejected"); }
                 log::info!("RapidX account websocket login successful exchange={wire_exchange}");
                 let (tx, mut rx) = tokio::sync::mpsc::channel(8);
-                workers.push(tokio::spawn(refresh_accounts(rest.clone(), wire_exchange, loan_disabled, tx.clone())));
-                let statement_begin = forwarder.delivery.store.state().statement_history_end_ms
-                    .map(|end| end - 60_000)
-                    .unwrap_or_else(|| chrono::Utc::now().timestamp_millis());
-                workers.push(tokio::spawn(refresh_statements(rest.clone(), wire_exchange, statement_begin, tx.clone())));
-                let execution_begin = forwarder.delivery.store.state().execution_history_end_ms.saturating_sub(60_000);
-                workers.push(tokio::spawn(refresh_executions(rest.clone(), wire_exchange, execution_begin, tx)));
+                workers.push(hot_core::spawn(refresh_accounts(rest.clone(), wire_exchange, loan_disabled, tx)));
                 let mut heartbeat = tokio::time::interval(Duration::from_secs(10));
                 heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
                 let mut waiting_pong = false;
                 loop {
                     tokio::select! {
                         _ = stop.changed() => { return Ok(()); }
-                        message = ws.next(), if forwarder.delivery.store.has_capacity() => {
+                        message = ws.next() => {
                             match message.context("RapidX account disconnected")?? {
                                 Message::Text(text) => {
                                     if trade_engine::ltp_ws::is_text_pong(&text) { waiting_pong = false; }
@@ -572,8 +455,8 @@ pub async fn run(
                             }
                         }
                         update = rx.recv() => forwarder.apply_refresh(update.context("RapidX recovery worker stopped")??).await?,
-                        _ = persist_tick.tick() => forwarder.delivery.poll().await?,
-                _ = financial_tick.tick() => forwarder.publish_financial()?,
+                        Some(symbol) = forwarder.facts.traded_symbol() => forwarder.expect_symbol(&symbol)?,
+                        _ = financial_tick.tick() => forwarder.publish_financial()?,
                         _ = heartbeat.tick() => {
                             if waiting_pong { bail!("RapidX account heartbeat expired"); }
                             ws.send(Message::Text("ping".into())).await?;
@@ -604,7 +487,7 @@ pub async fn run(
             tokio::select! {
                 _ = stop.changed() => { shutdown = true; break; },
                 _ = &mut backoff => break,
-                _ = persist_tick.tick() => forwarder.delivery.poll().await?,
+                Some(symbol) = forwarder.facts.traded_symbol() => forwarder.expect_symbol(&symbol)?,
                 _ = financial_tick.tick() => forwarder.publish_financial()?,
             }
         }
@@ -612,9 +495,7 @@ pub async fn run(
             break;
         }
     }
-    if let Err(error) = forwarder.delivery.drain(Duration::from_secs(5)).await {
-        log::warn!("RapidX shutdown retains pending facts: {error:#}");
-    }
+    forwarder.facts.close().await;
     Ok(())
 }
 
@@ -644,5 +525,28 @@ mod tests {
     #[test]
     fn nonempty_invalid_private_frames_still_fail() {
         assert!(decode_private_push("not-json").is_err());
+    }
+
+    #[test]
+    fn a_position_closed_while_down_is_cleared_by_the_first_snapshot() {
+        let mut positions = PositionSnapshotState::default();
+        for event in possible_leftovers("BINANCE_PERP_XAU_USDT", BasicAccountScope::BinanceUnified)
+        {
+            positions.reconcile(&mut vec![event], false, 0).unwrap();
+        }
+        let mut cleared = vec![];
+        positions.reconcile(&mut cleared, true, 200).unwrap();
+        let sides: Vec<_> = cleared
+            .iter()
+            .filter(|event| is_position(event))
+            .map(|event| {
+                let (_, _, data) = split_basic_account_event(event).unwrap();
+                let position = BasicPositionMsg::from_bytes(data).unwrap();
+                assert_eq!(position.inst_id, "XAUUSDT");
+                assert_eq!((position.timestamp, position.position_amount), (200, 0.0));
+                position.position_side
+            })
+            .collect();
+        assert_eq!(sides.len(), 3);
     }
 }

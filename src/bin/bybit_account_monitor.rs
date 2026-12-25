@@ -16,7 +16,6 @@ use account_monitor_common::bybit_user_stream::BybitUserDataConnection;
 use account_monitor_common::pm_forwarder::PmForwarder;
 use anyhow::Result;
 use bytes::Bytes;
-use clap::Parser;
 use log::{debug, error, info, warn};
 use mkt_parsers::account_event::bybit_account_event_parser::BybitAccountEventParser;
 use mkt_parsers::account_event::{AccountEventSink, Parser as AccountEventParser};
@@ -26,7 +25,6 @@ use mkt_parsers::msg::basic_account_msg::{
     BasicTradeLiteMsg, BasicUmUnrealizedMsg,
 };
 use mkt_parsers::msg::bybit_account_msg::BybitBasicOrderMsg;
-use runtime_common::affinity::maybe_pin_current_thread;
 use runtime_common::mkt_cfg::load_local_ips_preferring_trade_engine;
 use runtime_common::ws_connection::{MktConnection, MktConnectionHandler};
 use std::cell::RefCell;
@@ -34,7 +32,6 @@ use std::collections::hash_map::DefaultHasher;
 use std::collections::{HashSet, VecDeque};
 use std::hash::{Hash, Hasher};
 use std::time::Duration;
-use tokio::signal;
 use tokio::sync::watch;
 use trade_engine::bybit_query::{bybit_rest_get, bybit_rest_get_position_list_pages};
 use trade_engine::query_parsers::bybit_account_balance_snapshot::parse_bybit_account_balance_snapshot;
@@ -57,22 +54,13 @@ fn credential_edges(value: &str) -> (String, String, usize) {
 fn log_credential_preview(label: &str, value: &str) {
     let (first4, last4, len) = credential_edges(value);
     if len == 0 {
-        info!("{} not set or empty", label);
+        debug!("{} not set or empty", label);
     } else {
-        info!(
+        debug!(
             "{} preview len={} first4='{}' last4='{}'",
             label, len, first4, last4
         );
     }
-}
-
-#[derive(Parser, Debug)]
-#[command(name = "bybit_account_monitor")]
-#[command(about = "Bybit account monitor")]
-struct Args {
-    /// Bind the main runtime thread to a CPU core. Falls back to ACCOUNT_MONITOR_CORE.
-    #[arg(long)]
-    core: Option<usize>,
 }
 
 struct DirectAccountForwarder {
@@ -124,11 +112,16 @@ fn emit_direct_account_event(msg: Bytes, dedup_key: Option<u64>) -> bool {
     })
 }
 
-fn init_direct_forwarder(exchange: &str) -> Result<()> {
+fn init_direct_forwarder(
+    exchange: &str,
+    exec_venue: Option<order_common::TradingVenue>,
+) -> Result<()> {
+    // The stream allows one publisher, so a restarted monitor closes its old one first.
+    DIRECT_FORWARDER.with(|cell| cell.borrow_mut().take());
     let state = DirectAccountForwarder {
         forwarder: PmForwarder::new(exchange)?,
         deduper: AccountEventDeduper::new(8192),
-        exec_venue: runtime_common::exec_market::configured_venue()?,
+        exec_venue,
     };
     DIRECT_FORWARDER.with(|cell| {
         *cell.borrow_mut() = Some(state);
@@ -148,18 +141,13 @@ fn log_forwarder_stats() {
     });
 }
 
-#[tokio::main(flavor = "current_thread")]
-async fn main() -> Result<()> {
-    env_logger::init();
-    let args = Args::parse();
-    maybe_pin_current_thread(args.core, "ACCOUNT_MONITOR_CORE")?;
-
+pub async fn run(
+    mut shutdown_rx: watch::Receiver<bool>,
+    exec_venue: Option<order_common::TradingVenue>,
+) -> Result<()> {
     let credentials = BybitCredentials::from_env()?;
     log_credential_preview("BYBIT_API_KEY", &credentials.api_key);
     log_credential_preview("BYBIT_API_SECRET", &credentials.secret_key);
-
-    let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
-    setup_signals(shutdown_tx.clone());
 
     let ws_url = BybitPrivateWsUrls::PRIVATE.to_string();
 
@@ -178,12 +166,20 @@ async fn main() -> Result<()> {
         build_execution_subscribe_message(),
     ];
 
-    init_direct_forwarder("bybit")?;
+    init_direct_forwarder("bybit", exec_venue)?;
     let mut stats = tokio::time::interval(Duration::from_secs(30));
-    let mut balance_poll =
-        spawn_bybit_balance_poll(credentials.clone(), primary_ip.clone(), shutdown_rx.clone());
-    let mut position_poll =
-        spawn_bybit_position_poll(credentials.clone(), primary_ip.clone(), shutdown_rx.clone());
+    let mut balance_poll = spawn_bybit_balance_poll(
+        credentials.clone(),
+        primary_ip.clone(),
+        exec_venue,
+        shutdown_rx.clone(),
+    );
+    let mut position_poll = spawn_bybit_position_poll(
+        credentials.clone(),
+        primary_ip.clone(),
+        exec_venue,
+        shutdown_rx.clone(),
+    );
 
     let mut primary = spawn_bybit_stream_path(
         "primary",
@@ -220,7 +216,7 @@ async fn main() -> Result<()> {
                     balance_poll = spawn_bybit_balance_poll(
                         credentials.clone(),
                         primary_ip.clone(),
-                        shutdown_rx.clone(),
+                        exec_venue, shutdown_rx.clone(),
                     );
                 }
             }
@@ -233,7 +229,7 @@ async fn main() -> Result<()> {
                     position_poll = spawn_bybit_position_poll(
                         credentials.clone(),
                         primary_ip.clone(),
-                        shutdown_rx.clone(),
+                        exec_venue, shutdown_rx.clone(),
                     );
                 }
             }
@@ -278,22 +274,15 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
-fn setup_signals(shutdown_tx: watch::Sender<bool>) {
-    tokio::spawn(async move {
-        if signal::ctrl_c().await.is_ok() {
-            info!("Received Ctrl-C, shutting down...");
-            let _ = shutdown_tx.send(true);
-        }
-    });
-}
-
-fn build_bybit_rest_client(local_ip: Option<&str>, timeout: Duration) -> Result<reqwest::Client> {
-    if runtime_common::exec_market::configured_venue()?
-        == Some(order_common::TradingVenue::BybitFutures)
-    {
+fn build_bybit_rest_client(
+    exec_venue: Option<order_common::TradingVenue>,
+    local_ip: Option<&str>,
+    timeout: Duration,
+) -> Result<reqwest::Client> {
+    if exec_venue == Some(order_common::TradingVenue::BybitFutures) {
         return trade_engine::native_uta_exec::account_client();
     }
-    let builder = reqwest::Client::builder().timeout(timeout);
+    let builder = runtime_common::rest::client_builder().timeout(timeout);
     let builder = match local_ip.map(str::trim).filter(|ip| !ip.is_empty()) {
         Some(ip) if ip != "0.0.0.0" => {
             let parsed: std::net::IpAddr = ip
@@ -327,16 +316,18 @@ fn send_wrapped_payload(payload: Bytes, context: &str) {
 fn spawn_bybit_balance_poll(
     credentials: BybitCredentials,
     local_ip: String,
+    exec_venue: Option<order_common::TradingVenue>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
-        let client = match build_bybit_rest_client(Some(&local_ip), Duration::from_secs(10)) {
-            Ok(c) => c,
-            Err(e) => {
-                warn!("build Bybit REST client failed: {:?}", e);
-                return;
-            }
-        };
+        let client =
+            match build_bybit_rest_client(exec_venue, Some(&local_ip), Duration::from_secs(10)) {
+                Ok(c) => c,
+                Err(e) => {
+                    warn!("build Bybit REST client failed: {:?}", e);
+                    return;
+                }
+            };
         let mut ticker = tokio::time::interval(Duration::from_secs(30));
         let mut previous_borrow_symbols: HashSet<String> = HashSet::new();
         loop {
@@ -401,16 +392,18 @@ fn spawn_bybit_balance_poll(
 fn spawn_bybit_position_poll(
     credentials: BybitCredentials,
     local_ip: String,
+    exec_venue: Option<order_common::TradingVenue>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
-        let client = match build_bybit_rest_client(Some(&local_ip), Duration::from_secs(10)) {
-            Ok(c) => c,
-            Err(e) => {
-                warn!("build Bybit REST client failed: {:?}", e);
-                return;
-            }
-        };
+        let client =
+            match build_bybit_rest_client(exec_venue, Some(&local_ip), Duration::from_secs(10)) {
+                Ok(c) => c,
+                Err(e) => {
+                    warn!("build Bybit REST client failed: {:?}", e);
+                    return;
+                }
+            };
         let mut ticker = tokio::time::interval(Duration::from_secs(30));
         let mut previous_positions: HashSet<(String, char)> = HashSet::new();
         loop {
@@ -557,6 +550,9 @@ fn spawn_bybit_stream_path(
 }
 
 fn log_parsed_event(msg: &Bytes) {
+    if !log::log_enabled!(target: "account_event", log::Level::Info) {
+        return;
+    }
     let Some((event_type, account_scope, payload)) = split_basic_account_event(msg.as_ref()) else {
         return;
     };
@@ -573,7 +569,7 @@ fn log_parsed_event(msg: &Bytes) {
                 } else {
                     "Bybit OrderUpdate"
                 };
-                info!(
+                info!(target: "account_event",
                     "{}: scope={} venue={} ts={} symbol={} oid={} oid_str={} cloid={} cloid_str={} side={} type={} exec={} status={} maker={} px={} qty={} filled={} fill_px={}",
                     label,
                     account_scope.as_str(),
@@ -596,7 +592,7 @@ fn log_parsed_event(msg: &Bytes) {
         }
         BasicAccountEventType::PositionUpdate => {
             if let Ok(m) = BasicPositionMsg::from_bytes(payload) {
-                info!(
+                info!(target: "account_event",
                     "Bybit PositionUpdate: scope={} ts={} inst={} side={} pos={}",
                     account_scope.as_str(),
                     m.timestamp,
@@ -608,7 +604,7 @@ fn log_parsed_event(msg: &Bytes) {
         }
         BasicAccountEventType::UnrealizedPnlUpdate => {
             if let Ok(m) = BasicUmUnrealizedMsg::from_bytes(payload) {
-                info!(
+                info!(target: "account_event",
                     "Bybit UnrealizedPnl: scope={} ts={} inst={} side={} pnl={}",
                     account_scope.as_str(),
                     m.timestamp,
@@ -620,7 +616,7 @@ fn log_parsed_event(msg: &Bytes) {
         }
         BasicAccountEventType::BorrowInterest => {
             if let Ok(m) = BasicBorrowInterestMsg::from_bytes(payload) {
-                info!(
+                info!(target: "account_event",
                     "Bybit BorrowInterest: scope={} ts={} symbol={} borrowed={} interest={}",
                     account_scope.as_str(),
                     m.timestamp,
@@ -632,7 +628,7 @@ fn log_parsed_event(msg: &Bytes) {
         }
         BasicAccountEventType::TradeUpdateLite => {
             if let Ok(m) = BasicTradeLiteMsg::from_bytes(payload) {
-                info!(
+                info!(target: "account_event",
                     "Bybit TradeUpdateLite: scope={} venue={} ts={} trade_ts={} symbol={} cloid={} trade_id={} side={} maker={} last_px={} last_qty={}",
                     account_scope.as_str(),
                     m.venue,
@@ -650,7 +646,7 @@ fn log_parsed_event(msg: &Bytes) {
         }
         BasicAccountEventType::AccountRisk => {
             if let Ok(m) = BasicAccountRiskMsg::from_bytes(payload) {
-                info!(
+                info!(target: "account_event",
                     "Bybit AccountRisk: scope={} ts={} adj_eq_usd={:.2} actual_eq_usd={:.2} maint_margin_usd={:.2} initial_margin_usd={:.2} margin_ratio={:.6}",
                     account_scope.as_str(),
                     m.timestamp,

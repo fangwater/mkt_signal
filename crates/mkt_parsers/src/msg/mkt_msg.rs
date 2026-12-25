@@ -16,6 +16,7 @@ pub enum MktMsgType {
     FundingRate = 1014,
     AskBidSpread = 1015, // 买卖价差（最优买卖价）
     OpenInterest = 1016,
+    UsStockSip = 1020, // mkt_us_sip::msg::UsStockSipMsg
     FactorValue = 2001,
     PairMmResample = 3001,
     TradeFlowFeature = 3002,

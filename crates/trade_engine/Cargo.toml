@@ -48,6 +48,7 @@ native-tls = "0.2"
 openssl = "0.10"
 
 [dev-dependencies]
+async_log = { path = "../async_log" }
 prost = "0.14"
 tokio-rustls = "0.26"
 tokio-tungstenite-v030 = { package = "tokio-tungstenite", version = "0.30", features = ["rustls-tls-native-roots"] }

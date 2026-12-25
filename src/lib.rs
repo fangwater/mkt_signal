@@ -20,12 +20,14 @@ pub mod factor_pub;
 pub mod fr_signal_dashboard;
 pub mod market_maker;
 pub mod mkt_pub;
+pub mod mkt_us_sip;
 pub mod paced_cdf;
 pub mod parser;
 pub mod pre_trade;
 pub mod rolling_metrics;
 pub mod spread_pbs;
 pub mod strategy;
+pub mod tf_mkt;
 pub mod viz;
 
 // Re-export frequently used modules for backward compatibility

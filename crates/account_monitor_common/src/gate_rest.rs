@@ -53,19 +53,14 @@ async fn gate_rest_get(
         url.push_str(query);
     }
 
-    let resp = client
+    let request = client
         .get(&url)
         .header("Accept", "application/json")
         .header("Content-Type", "application/json")
         .header("KEY", &credentials.api_key)
         .header("Timestamp", ts.to_string())
-        .header("SIGN", sign)
-        .send()
-        .await?;
-
-    let status = resp.status().as_u16();
-    let body = resp.text().await.unwrap_or_default();
-    Ok((status, body))
+        .header("SIGN", sign);
+    runtime_common::rest::fetch_text(request).await
 }
 
 fn parse_f64_value(v: Option<&Value>) -> Option<f64> {

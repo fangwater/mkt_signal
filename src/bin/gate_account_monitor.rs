@@ -28,7 +28,6 @@ use mkt_parsers::msg::basic_account_msg::{
     BasicAccountRiskMsg, BasicAccountScope, BasicBalanceMsg, BasicBorrowInterestMsg,
     BasicPositionMsg, BasicTradeLiteMsg, BasicUmUnrealizedMsg, GateBasicOrderMsg,
 };
-use reqwest::Client;
 use runtime_common::mkt_cfg::load_local_ips_preferring_trade_engine;
 use runtime_common::ws_connection::{MktConnection, MktConnectionHandler};
 use std::cell::RefCell;
@@ -89,6 +88,8 @@ fn emit_direct_account_event(msg: Bytes, dedup_key: Option<u64>) -> bool {
 }
 
 fn init_direct_forwarder(exchange: &str) -> Result<()> {
+    // The stream allows one publisher, so a restarted monitor closes its old one first.
+    DIRECT_FORWARDER.with(|cell| cell.borrow_mut().take());
     let state = DirectAccountForwarder {
         forwarder: PmForwarder::new(exchange)?,
         deduper: AccountEventDeduper::new(8192),
@@ -381,7 +382,7 @@ fn spawn_gate_borrow_interest_poll(
     mut shutdown_rx: watch::Receiver<bool>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
-        let client = Client::new();
+        let client = runtime_common::rest::client();
         let mut ticker = tokio::time::interval(Duration::from_secs(30));
         let mut previous_symbols: HashSet<String> = HashSet::new();
 
@@ -445,7 +446,7 @@ fn spawn_gate_positions_poll(
     mut shutdown_rx: watch::Receiver<bool>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
-        let client = Client::new();
+        let client = runtime_common::rest::client();
         let mut ticker = tokio::time::interval(Duration::from_secs(30));
         let mut previous_positions: HashSet<(String, char)> = HashSet::new();
 
@@ -621,6 +622,9 @@ fn spawn_gate_stream_path(
 
 /// 打印解析后的账户事件
 fn log_parsed_event(msg: &Bytes) {
+    if !log::log_enabled!(target: "account_event", log::Level::Info) {
+        return;
+    }
     let Some((event_type, account_scope, payload)) = split_basic_account_event(msg.as_ref()) else {
         return;
     };
@@ -633,7 +637,7 @@ fn log_parsed_event(msg: &Bytes) {
         BasicAccountEventType::BalanceUpdate => {}
         BasicAccountEventType::BorrowInterest => {
             if let Ok(m) = BasicBorrowInterestMsg::from_bytes(payload) {
-                info!(
+                info!(target: "account_event",
                     "Gate BorrowInterest: scope={} ts={} symbol={} borrowed={} interest={}",
                     account_scope.as_str(),
                     m.timestamp,
@@ -662,7 +666,7 @@ fn log_parsed_event(msg: &Bytes) {
                 } else {
                     "Gate OrderUpdate"
                 };
-                info!(
+                info!(target: "account_event",
                     "{}: scope={} venue={} ts={} symbol={} oid={} cloid={} side={} type={} exec={} status={} maker={} px={} qty={} filled={} fill_px={}",
                     label,
                     account_scope.as_str(),
@@ -686,7 +690,7 @@ fn log_parsed_event(msg: &Bytes) {
         }
         BasicAccountEventType::AccountRisk => {
             if let Ok(m) = BasicAccountRiskMsg::from_bytes(payload) {
-                info!(
+                info!(target: "account_event",
                     "Gate AccountRisk: scope={} ts={} adj_eq_usd={:.2} actual_eq_usd={:.2} maint_margin_usd={:.2} initial_margin_usd={:.2} margin_ratio={:.6} available_margin_usd={:.2}",
                     account_scope.as_str(),
                     m.timestamp,
@@ -700,7 +704,7 @@ fn log_parsed_event(msg: &Bytes) {
             }
         }
         _ => {
-            info!(
+            info!(target: "account_event",
                 "Gate basic msg: scope={} type={:?}",
                 account_scope.as_str(),
                 event_type

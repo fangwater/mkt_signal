@@ -2565,7 +2565,7 @@ CPU 布局:`0-5` housekeeping(OS、SSH、PM2、系统服务),`6-47` 隔离
 | 13 | depth_pub_general / Bybit depth_pub | Binance、OKX、Bitget、Gate 各两路 depth25 由 `dp_general` 发布，Bybit 两路由 `dp_bb_both` 发布 |
 | 14 | spread_pbs binance-futures market | 原 depth_pub binance-both 腾出；trade/incremental/derivatives |
 | 15 | persist_manager ×N | 原FR等及okex_exec_trade01/binance_exec_spread01持久化；新账户MM PID421889，旧MM alpha停止 |
-| 16 | spread_pbs gate-bitget-futures-bbo | 独立 Gate / Bitget USDT 合约 BBO；`spp_gate_bitget_futures_bbo`；IPC `futures_bbo` |
+| 16 | 未分配 | 2026-12-24 下架 `spp_gate_bitget_futures_bbo`；部署目录保留。美股行情 `mkt_us_sip`（2026-12-25 部署）没有延迟要求，不绑核，运行在 CPU 0–5，见 `docs/tf_mkt.md` |
 | 17 | cta-prep-binance-futures | PID 2423209，694 项共享计算。Prep01 四频段与 Prep02 三券池共 13 张表启用发布。Prep03 的 1min、5min、15min、1h 均发布至 RX02。 |
 | 18 | cta-factor-spread | PID1140614，Spread01 和 Spread02 各四个频段发布开启，双侧各 1 份，小时项分别 109/109 和 130/130 就绪 |
 | 19 | 空闲 | RX03 旧因子/信号/页面已停止，Exec07 已清仓解绑并移除 Manager 入口 |
@@ -2585,13 +2585,18 @@ CPU 布局:`0-5` housekeeping(OS、SSH、PM2、系统服务),`6-47` 隔离
 | 34 | spread_pbs bybit-both bookticker | 现货/永续 BBO |
 | 35 | crypto_nav_manager | PID 39425，含 MM83777 统计。原 binance-intra-arb02 已下线。 |
 | 36 | Manager 冷信号清理 | 定时任务 |
-| 37 | 未分配 | Bybit depth_pub 已迁到 CPU 13 |
-| 38–39 | 未分配 | |
+| 37 | cross_trade_engine | 2026-12-24 部署，Gate + Bitget，**只读模式**；持续轮询，占用恒为 100%；见 `docs/cross_tradfi.md` |
+| 38 | cross_account_monitor | 2026-12-24 部署，Gate + Bitget；持续轮询，占用恒为 100% |
+| 39 | paced_cdf_pbs ×2 | binance-futures PID 877405、okex-futures PID 877457，2026-12-24 08:09 UTC 启动 |
 | 40–41 | persist_manager RX01 / RX03 | PID 1200516 / 1202831 |
-| 42–45 | 未分配 | |
+| 42 | tf_mkt_bn | TradFi 行情：Binance 合约 + 现货，含基础因子；持续轮询，占用恒为 100%；见 `docs/tf_mkt.md` |
+| 43 | tf_mkt_cross | TradFi 行情：Bitget / Gate / Bybit 合约；持续轮询，占用恒为 100% |
+| 44 | 预留：TradFi 跨所 signal | 尚未部署 |
+| 45 | 预留：TradFi 跨所 pre-trade | 尚未部署 |
 | 46 | NIC IRQ: ens41 全部 Tx-Rx 队列(16) | 默认路由/主网卡;禁止再绑用户进程 |
 | 47 | NIC IRQ: ens42 全部 Tx-Rx 队列(16) | 第二块网卡;禁止再绑用户进程。原 pred_rnn_infer 已下线 |
 
+（该进程已于 2026-12-24 下架，以下为历史记录。）
 2026-10-09 03:04 UTC 新增 `~/spread_pbs/gate-bitget-futures-bbo`，代码 `78150e7a`，
 本地 release 构建上传、SHA-256 校验后原子安装，使用环境内 start 脚本启动。
 单进程绑定 CPU16，Gate / Bitget 各两条 SBE BBO 连接，源 IP 分别为

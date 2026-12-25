@@ -87,10 +87,22 @@ impl PortfolioFinancialSnapshot {
         complete_assets: bool,
         observed_ms: i64,
     ) -> Result<()> {
+        self.apply_account(
+            &serde_json::from_str(payload)?,
+            complete_assets,
+            observed_ms,
+        )
+    }
+
+    pub fn apply_account(
+        &mut self,
+        root: &Value,
+        complete_assets: bool,
+        observed_ms: i64,
+    ) -> Result<()> {
         if observed_ms < 0 {
             return Err(anyhow!("negative observed timestamp"));
         }
-        let root: Value = serde_json::from_str(payload)?;
         let channel = root.get("channel").and_then(Value::as_str).unwrap_or("");
         if !matches!(channel, "Assets" | "Accounts" | "MarginCall") {
             return Ok(());

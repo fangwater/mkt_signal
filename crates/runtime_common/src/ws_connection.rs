@@ -3,7 +3,6 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use futures_util::SinkExt;
 use log::{debug, error, warn};
-use native_tls::TlsConnector as NativeTlsConnector;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use tokio::sync::{broadcast, watch, Mutex};
@@ -11,7 +10,6 @@ use tokio::{
     net::{lookup_host, TcpSocket, TcpStream},
     time::{self, Duration, Instant},
 };
-use tokio_native_tls::TlsConnector as TokioTlsConnector;
 
 use crate::socket_tuning::{
     ipc_fast_poll_enabled, tune_tcp_stream, TcpSocketTuning, DEFAULT_WS_BUSY_POLL_US,
@@ -196,10 +194,7 @@ impl WsConnector {
             let host = ws_url
                 .host_str()
                 .ok_or_else(|| anyhow::anyhow!("URL has no host"))?;
-            let native = NativeTlsConnector::builder()
-                .build()
-                .with_context(|| "Failed to build native-tls connector")?;
-            let connector = TokioTlsConnector::from(native);
+            let connector = crate::tls::shared_connector()?;
             let tls_stream = connector
                 .connect(host, stream)
                 .await
@@ -288,10 +283,7 @@ impl WsConnector {
         apply_headers(request.headers_mut(), headers)?;
 
         let (mut ws_stream, _resp) = if scheme.eq_ignore_ascii_case("wss") {
-            let native = NativeTlsConnector::builder()
-                .build()
-                .with_context(|| "Failed to build native-tls connector")?;
-            let connector = TokioTlsConnector::from(native);
+            let connector = crate::tls::shared_connector()?;
             let tls_stream = connector
                 .connect(host, stream)
                 .await
@@ -515,10 +507,7 @@ impl WsConnector {
             let host = ws_url
                 .host_str()
                 .ok_or_else(|| anyhow::anyhow!("URL has no host"))?;
-            let native = NativeTlsConnector::builder()
-                .build()
-                .with_context(|| "Failed to build native-tls connector")?;
-            let connector = TokioTlsConnector::from(native);
+            let connector = crate::tls::shared_connector()?;
             let tls_stream = connector
                 .connect(host, stream)
                 .await

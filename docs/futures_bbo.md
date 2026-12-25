@@ -1,5 +1,7 @@
 # Gate / Bitget 独立合约 BBO
 
+> 2026-12-24 已在 jp-meta 下架（不再需要），以下为历史说明。TradFi 行情见 `docs/tf_mkt.md`。
+
 `spread_pbs --venue gate-bitget-futures-bbo --core <core>` 在一个绑核、单线程进程内接收 Gate 和 Bitget 的 USDT 合约 BBO。两家分别保留双路 WebSocket、序号去重和错峰重连，复用 SBE 借用解析及 IPC 发布逻辑。
 
 该入口强制只订阅 Gate `futures.book_ticker` 和 Bitget `books1`。即使 `mkt_cfg.yaml` 或 `SPREAD_PBS_ENABLE_*` 打开其他行情，也不创建成交、深度、ticker 发布器或额外连接。币种列表从两家的合约接口取得，不与现货/杠杆币种取交集；启动和重连刷新使用相同范围。当前范围是两家 USDT 合约，不含币本位合约。

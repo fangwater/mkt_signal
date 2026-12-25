@@ -1,0 +1,62 @@
+# cross_tradfi：多交易所单核 monitor 与 engine
+
+| 进程 | 核 | 作用 |
+|---|---|---|
+| `cross_account_monitor` | 38 | 所有交易所的账户私有流 → `account_pubs/*` |
+| `cross_trade_engine` | 37 | `order_reqs/*`、`query_reqs/*` → 各交易所下单连接 → `order_resps/*`、`query_resps/*` |
+
+用 `CROSS_EXCHANGES`（即 `--exchanges`）选择启用哪几家：`binance`（原生或 RapidX）、`bitget`、`gate`、`bybit`。全部只做 USDT 合约。
+IPC 的服务名和消息格式与单交易所版本相同，pre-trade 和 persist_manager 不用改。
+
+## 线程模型
+
+- 热线程只有一个，由 `--core` 绑定，跑所有交易所的 WebSocket 和 IPC，持续轮询，从不休眠。
+- 日志、REST（含 TLS 和读取响应体）、DNS、RapidX 补数在其他线程，留在进程启动时的 CPU（`taskset -c 0-5`）。
+- 单家出错、退出或 panic 时只重启那一家，间隔 5 秒起、最长 60 秒，稳定运行 5 分钟后重新从 5 秒开始。其他家不停。
+- SIGTERM / Ctrl-C 正常退出。**引擎退出不会撤掉挂单。**
+- 实现：`crates/runtime_common/src/hot_core.rs`、`src/bin/cross/`。
+
+## 配置
+
+- 工作目录必须有 `trade_engine.toml`，`local_ips` 至少两个。
+- 必须设置独立的 `IPC_NAMESPACE`；`OPEN_VENUE`、`HEDGE_VENUE`、`EXEC_VENUE`、`EXEC_START_VENUE`、`VENUE` 必须为空。
+- 启用的任何一家缺少 key时，进程直接拒绝启动。
+- `TRADE_ENGINE_READ_ONLY=1` 时引擎只应答查询，拒绝所有订单。脚本默认就是 1，改成 0 才能交易。
+
+```bash
+cargo build --release --bin cross_account_monitor --bin cross_trade_engine
+# 部署目录：两个程序、trade_engine.toml、env.sh（模板 scripts/cross_tradfi/env.sh.example）、
+# key 文件（权限 600）、scripts/{run,start,stop}.sh
+scripts/start.sh [cross_account_monitor|cross_trade_engine]
+scripts/stop.sh  [cross_account_monitor|cross_trade_engine]
+```
+
+## 日志
+
+每 30 秒：
+
+- `hot thread passes=… p50 p99 p99.9 max`：热线程转一圈的时间，即新消息最多要等多久。`max` 变大说明有工作卡住了热线程。
+- `<交易所> orders=… engine … total …`：`engine` 是引擎收到 IPC 到写进 socket；`total` 从订单创建算起。只有引擎有。
+
+monitor 默认不打印逐条账户事件，需要时设 `RUST_LOG=info,account_event=info`。
+
+## 验证情况
+
+`cargo test --release -p trade_engine --test cross_engine --test cross_engine_rapidx -- --nocapture`：四家同核对本机模拟服务器，每家 200 单；Binance 原生和走 RapidX 各跑一遍。
+
+- `engine` p50 约 12–16µs，p99 约 20–29µs（开发机，未隔离的核，不含 TLS）。
+- 重启一家时，另一家最慢的一单约 0.2–4ms。
+- 绑在热核上的线程只有一个。
+
+断网环境中，两个程序的启动、单家重试、绑核和 SIGTERM 退出已验证。
+
+2026-12-24 起部署在 jp-meta 的 `~/cross_tradfi`，只读模式，启用 Gate + Bitget，key 来自 `bitget-gate-cross-arb01`：
+
+- 两家的交易连接和账户流都登录、订阅成功，账户风险、余额事件正常转发。
+- 热线程一圈：engine p50 1.8µs、p99.9 2.6µs、最大约 30µs；monitor p50 1.0µs、p99.9 1.3µs、最大约 0.2ms（不含启动后的第一个 30 秒，启动时约 125ms）。
+- **未验证**：真实下单、成交推送、RapidX（等新 portfolio 的 key）。
+
+## 已知限制
+
+- 启动或重启某一家时，建立 IPC 等工作仍在热线程上，会让其他家停顿几毫秒。
+- 引擎重启期间发来的订单没有接收方，会丢失，由 pre-trade 按超时处理，与单交易所引擎相同。

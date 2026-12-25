@@ -25,15 +25,9 @@ impl RecoveryReadiness {
     }
 
     pub fn is_ready(&self, loan_required: bool) -> bool {
-        [
-            "Assets",
-            "Positions",
-            "Accounts",
-            "Statements",
-            "Executions",
-        ]
-        .iter()
-        .all(|channel| self.is_complete(channel))
+        ["Assets", "Positions", "Accounts"]
+            .iter()
+            .all(|channel| self.is_complete(channel))
             && (!loan_required
                 || (self.is_complete("LoanInfo") && self.is_complete("LoanCapacity")))
     }
@@ -203,13 +197,9 @@ mod tests {
             "LoanInfo",
             "LoanCapacity",
         ] {
-            readiness.mark_complete(channel);
             assert!(!readiness.is_ready(true));
+            readiness.mark_complete(channel);
         }
-        readiness.mark_complete("Statements");
-        assert!(!readiness.is_ready(true));
-        assert!(!readiness.is_ready(false));
-        readiness.mark_complete("Executions");
         assert!(readiness.is_ready(true));
         readiness.mark_incomplete("LoanInfo");
         assert!(!readiness.is_ready(true));

@@ -90,6 +90,8 @@ fn init_direct_forwarder(
     exchange: &str,
     exec_venue: Option<order_common::TradingVenue>,
 ) -> Result<()> {
+    // The stream allows one publisher, so a restarted monitor closes its old one first.
+    DIRECT_FORWARDER.with(|cell| cell.borrow_mut().take());
     let state = DirectAccountForwarder {
         forwarder: PmForwarder::new(exchange)?,
         deduper: AccountEventDeduper::new(8192),
@@ -167,11 +169,16 @@ pub async fn run(
 
     init_direct_forwarder("bitget", exec_venue)?;
     let mut stats = tokio::time::interval(Duration::from_secs(30));
-    let mut balance_poll =
-        spawn_bitget_balance_poll(credentials.clone(), primary_ip.clone(), shutdown_rx.clone());
+    let mut balance_poll = spawn_bitget_balance_poll(
+        credentials.clone(),
+        primary_ip.clone(),
+        exec_venue,
+        shutdown_rx.clone(),
+    );
     let mut position_poll = spawn_bitget_position_poll(
         credentials.clone(),
         primary_ip.clone(),
+        exec_venue,
         shutdown_rx.clone(),
         poll_coin_futures,
     );
@@ -211,7 +218,7 @@ pub async fn run(
                     balance_poll = spawn_bitget_balance_poll(
                         credentials.clone(),
                         primary_ip.clone(),
-                        shutdown_rx.clone(),
+                        exec_venue, shutdown_rx.clone(),
                     );
                 }
             }
@@ -224,7 +231,7 @@ pub async fn run(
                     position_poll = spawn_bitget_position_poll(
                         credentials.clone(),
                         primary_ip.clone(),
-                        shutdown_rx.clone(),
+                        exec_venue, shutdown_rx.clone(),
                         poll_coin_futures,
                     );
                 }
@@ -270,13 +277,15 @@ pub async fn run(
     Ok(())
 }
 
-fn build_bitget_rest_client(local_ip: Option<&str>, timeout: Duration) -> Result<reqwest::Client> {
-    if runtime_common::exec_market::configured_venue()?
-        == Some(order_common::TradingVenue::BitgetFutures)
-    {
+fn build_bitget_rest_client(
+    exec_venue: Option<order_common::TradingVenue>,
+    local_ip: Option<&str>,
+    timeout: Duration,
+) -> Result<reqwest::Client> {
+    if exec_venue == Some(order_common::TradingVenue::BitgetFutures) {
         return trade_engine::native_uta_exec::account_client();
     }
-    let builder = reqwest::Client::builder().timeout(timeout);
+    let builder = runtime_common::rest::client_builder().timeout(timeout);
     let builder = match local_ip.map(str::trim).filter(|ip| !ip.is_empty()) {
         Some(ip) if ip != "0.0.0.0" => {
             let parsed: IpAddr = ip
@@ -338,21 +347,18 @@ async fn bitget_rest_get_account_assets(
     let sign = sign_bitget_rest_request(credentials, timestamp_ms, "GET", path);
     let url = format!("https://api.bitget.com{}", path);
 
-    let resp = client
+    let request = client
         .get(url)
         .header("ACCESS-KEY", &credentials.api_key)
         .header("ACCESS-SIGN", sign)
         .header("ACCESS-TIMESTAMP", timestamp_ms.to_string())
         .header("ACCESS-PASSPHRASE", &credentials.passphrase)
-        .header("locale", "zh-CN")
-        .send()
-        .await?;
-    let status = resp.status();
-    let body = resp.text().await?;
-    if !status.is_success() {
+        .header("locale", "zh-CN");
+    let (status, body) = runtime_common::rest::fetch_complete(request).await?;
+    if !(200..300).contains(&status) {
         anyhow::bail!(
             "bitget account assets GET failed: status={} body={}",
-            status.as_u16(),
+            status,
             body
         );
     }
@@ -375,21 +381,18 @@ async fn bitget_rest_get_positions(
     let sign = sign_bitget_rest_request(credentials, timestamp_ms, "GET", &request_path);
     let url = format!("https://api.bitget.com{}", request_path);
 
-    let resp = client
+    let request = client
         .get(url)
         .header("ACCESS-KEY", &credentials.api_key)
         .header("ACCESS-SIGN", sign)
         .header("ACCESS-TIMESTAMP", timestamp_ms.to_string())
         .header("ACCESS-PASSPHRASE", &credentials.passphrase)
-        .header("locale", "zh-CN")
-        .send()
-        .await?;
-    let status = resp.status();
-    let body = resp.text().await?;
-    if !status.is_success() {
+        .header("locale", "zh-CN");
+    let (status, body) = runtime_common::rest::fetch_complete(request).await?;
+    if !(200..300).contains(&status) {
         anyhow::bail!(
             "bitget current-position GET failed: status={} body={}",
-            status.as_u16(),
+            status,
             body
         );
     }
@@ -399,16 +402,18 @@ async fn bitget_rest_get_positions(
 fn spawn_bitget_balance_poll(
     credentials: BitgetCredentials,
     local_ip: String,
+    exec_venue: Option<order_common::TradingVenue>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
-        let client = match build_bitget_rest_client(Some(&local_ip), Duration::from_secs(10)) {
-            Ok(c) => c,
-            Err(e) => {
-                warn!("build Bitget REST client failed: {:?}", e);
-                return;
-            }
-        };
+        let client =
+            match build_bitget_rest_client(exec_venue, Some(&local_ip), Duration::from_secs(10)) {
+                Ok(c) => c,
+                Err(e) => {
+                    warn!("build Bitget REST client failed: {:?}", e);
+                    return;
+                }
+            };
         let mut ticker = tokio::time::interval(Duration::from_secs(30));
         let mut previous_borrow_symbols: HashSet<String> = HashSet::new();
         loop {
@@ -471,17 +476,19 @@ fn spawn_bitget_balance_poll(
 fn spawn_bitget_position_poll(
     credentials: BitgetCredentials,
     local_ip: String,
+    exec_venue: Option<order_common::TradingVenue>,
     mut shutdown_rx: watch::Receiver<bool>,
     include_coin_futures: bool,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
-        let client = match build_bitget_rest_client(Some(&local_ip), Duration::from_secs(10)) {
-            Ok(c) => c,
-            Err(e) => {
-                warn!("build Bitget REST client failed: {:?}", e);
-                return;
-            }
-        };
+        let client =
+            match build_bitget_rest_client(exec_venue, Some(&local_ip), Duration::from_secs(10)) {
+                Ok(c) => c,
+                Err(e) => {
+                    warn!("build Bitget REST client failed: {:?}", e);
+                    return;
+                }
+            };
         let mut ticker = tokio::time::interval(Duration::from_secs(30));
         let mut categories = vec![("USDT-FUTURES", BasicAccountScope::BitgetUnified)];
         if include_coin_futures {
@@ -630,6 +637,9 @@ fn spawn_bitget_stream_path(
 }
 
 fn log_parsed_event(msg: &Bytes) {
+    if !log::log_enabled!(target: "account_event", log::Level::Info) {
+        return;
+    }
     let Some((event_type, account_scope, payload)) = split_basic_account_event(msg.as_ref()) else {
         return;
     };
@@ -641,7 +651,7 @@ fn log_parsed_event(msg: &Bytes) {
     match event_type {
         BasicAccountEventType::OrderUpdate => {
             if let Ok(m) = BitgetBasicOrderMsg::from_bytes(payload) {
-                info!(
+                info!(target: "account_event",
                     "Bitget OrderUpdate: scope={} venue={} ts={} symbol={} oid={} cloid={} side={} type={} exec={} status={} maker={} px={} qty={} filled={} fill_px={}",
                     account_scope.as_str(),
                     m.venue, m.event_time, m.symbol, m.order_id, m.client_order_id,
@@ -652,7 +662,7 @@ fn log_parsed_event(msg: &Bytes) {
         }
         BasicAccountEventType::BalanceUpdate => {
             if let Ok(m) = BasicBalanceMsg::from_bytes(payload) {
-                info!(
+                info!(target: "account_event",
                     "Bitget BalanceUpdate: scope={} ts={} symbol={} wallet={}",
                     account_scope.as_str(),
                     m.timestamp,
@@ -663,7 +673,7 @@ fn log_parsed_event(msg: &Bytes) {
         }
         BasicAccountEventType::PositionUpdate => {
             if let Ok(m) = BasicPositionMsg::from_bytes(payload) {
-                info!(
+                info!(target: "account_event",
                     "Bitget PositionUpdate: scope={} ts={} inst={} side={} pos={}",
                     account_scope.as_str(),
                     m.timestamp,
@@ -675,7 +685,7 @@ fn log_parsed_event(msg: &Bytes) {
         }
         BasicAccountEventType::UnrealizedPnlUpdate => {
             if let Ok(m) = BasicUmUnrealizedMsg::from_bytes(payload) {
-                info!(
+                info!(target: "account_event",
                     "Bitget UnrealizedPnl: scope={} ts={} inst={} side={} pnl={}",
                     account_scope.as_str(),
                     m.timestamp,
@@ -687,7 +697,7 @@ fn log_parsed_event(msg: &Bytes) {
         }
         BasicAccountEventType::BorrowInterest => {
             if let Ok(m) = BasicBorrowInterestMsg::from_bytes(payload) {
-                info!(
+                info!(target: "account_event",
                     "Bitget BorrowInterest: scope={} ts={} symbol={} borrowed={} interest={}",
                     account_scope.as_str(),
                     m.timestamp,
@@ -699,7 +709,7 @@ fn log_parsed_event(msg: &Bytes) {
         }
         BasicAccountEventType::AccountRisk => {
             if let Ok(m) = BasicAccountRiskMsg::from_bytes(payload) {
-                info!(
+                info!(target: "account_event",
                     "Bitget AccountRisk: scope={} ts={} adj_eq_usd={:.2} actual_eq_usd={:.2} maint_margin_usd={:.2} initial_margin_usd={:.2} margin_ratio={:.6}",
                     account_scope.as_str(),
                     m.timestamp,
@@ -713,7 +723,7 @@ fn log_parsed_event(msg: &Bytes) {
         }
         BasicAccountEventType::TradeUpdateLite => {
             if let Ok(m) = BasicTradeLiteMsg::from_bytes(payload) {
-                info!(
+                info!(target: "account_event",
                     "Bitget TradeUpdateLite: scope={} venue={} ts={} symbol={} cloid={} trade_id={} side={} maker={} last_px={} last_qty={}",
                     account_scope.as_str(),
                     m.venue,

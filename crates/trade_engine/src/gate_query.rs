@@ -67,11 +67,7 @@ pub async fn gate_rest_get_with_headers(
         req = req.header(*name, *value);
     }
 
-    let resp = req.send().await?;
-
-    let status = resp.status().as_u16();
-    let body = resp.text().await.unwrap_or_default();
-    Ok((status, body))
+    runtime_common::rest::fetch_text(req).await
 }
 
 pub async fn gate_rest_post(
@@ -85,18 +81,13 @@ pub async fn gate_rest_post(
 
     let url = format!("{}{}", GATE_REST_BASE, path);
 
-    let resp = client
+    let request = client
         .post(&url)
         .header("Accept", "application/json")
         .header("Content-Type", "application/json")
         .header("KEY", &credentials.api_key)
         .header("Timestamp", ts.to_string())
         .header("SIGN", sign)
-        .body(body.to_string())
-        .send()
-        .await?;
-
-    let status = resp.status().as_u16();
-    let resp_body = resp.text().await.unwrap_or_default();
-    Ok((status, resp_body))
+        .body(body.to_string());
+    runtime_common::rest::fetch_text(request).await
 }

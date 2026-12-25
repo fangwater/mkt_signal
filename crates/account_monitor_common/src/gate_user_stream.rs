@@ -383,7 +383,8 @@ impl MktConnectionHandler for GateUserDataConnection {
                                 error!("Gate: Failed to send subscribe message: {:?}", e);
                                 break;
                             }
-                            info!("Gate: Subscribe message sent: {}", sub_msg);
+                            // The message itself carries the key and a signature.
+                            info!("Gate: Subscribe message sent: {}", sub_msg["channel"]);
                         }
                     }
 

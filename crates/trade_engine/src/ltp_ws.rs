@@ -2,8 +2,8 @@ use crate::okex::{
     OkexCancelOrderRequest, OkexModifyOrderParams, OkexNewOrderParams, OkexNewOrderRequest,
 };
 use crate::trade_request::{
-    BinanceCancelOrderParams, BinanceModifyOrderParams, BinanceNewOrderParams, TradeRequestHeader,
-    TradeRequestMsg, TradeRequestType,
+    BinanceCancelOrderParams, BinanceModifyOrderParams, BinanceNewOrderParamsRef,
+    TradeRequestHeader, TradeRequestMsg, TradeRequestType,
 };
 use anyhow::{anyhow, Context, Result};
 use hmac::{Hmac, Mac};
@@ -12,7 +12,11 @@ use order_common::{OrderStatus, OrderType};
 use runtime_common::exchange::Exchange;
 use serde_json::{json, Value};
 use sha2::Sha256;
-use symbol_utils::symbol_util::{extract_assets_from_symbol, normalize_symbol_for_internal};
+use signal_common::tick_math::QuantizedValue;
+use std::fmt::Write;
+use symbol_utils::symbol_util::{
+    extract_assets_from_internal_symbol, normalize_symbol_for_internal,
+};
 
 type HmacSha256 = Hmac<Sha256>;
 
@@ -87,7 +91,10 @@ pub struct LtpWsResponse {
 
 impl LtpWsResponse {
     pub fn from_json_str(payload: &str) -> Option<Self> {
-        let val: Value = serde_json::from_str(payload).ok()?;
+        serde_json::from_str(payload).ok().map(Self::from_value)
+    }
+
+    pub fn from_value(mut val: Value) -> Self {
         let channel = val
             .get("channel")
             .and_then(|v| v.as_str())
@@ -112,8 +119,8 @@ impl LtpWsResponse {
             .and_then(|v| v.as_str())
             .unwrap_or_default()
             .to_string();
-        let data = val.get("data").cloned().unwrap_or(Value::Null);
-        Some(Self {
+        let data = val.get_mut("data").map(Value::take).unwrap_or_default();
+        Self {
             id,
             event,
             code,
@@ -122,7 +129,7 @@ impl LtpWsResponse {
             data,
             channel,
             inst_id,
-        })
+        }
     }
 
     pub fn is_login(&self) -> bool {
@@ -308,19 +315,29 @@ pub struct LtpTradePush {
 pub fn parse_ltp_user_data(payload: &str) -> Result<Option<LtpUserData>> {
     let value: Value =
         serde_json::from_str(payload).with_context(|| "decode LTP user-data push")?;
+    ltp_user_data(&value)
+}
+
+pub fn ltp_user_data(value: &Value) -> Result<Option<LtpUserData>> {
     let Some(channel) = value.get("channel").and_then(Value::as_str) else {
         return Ok(None);
     };
     if !matches!(channel, "Orders" | "Trades") {
         return Ok(None);
     }
-    let data = value
-        .get("data")
-        .and_then(Value::as_object)
-        .ok_or_else(|| anyhow!("LTP {channel} push missing object data"))?;
-
+    let data = value.get("data").unwrap_or(&Value::Null);
     match channel {
-        "Orders" => Ok(Some(LtpUserData::Order(LtpOrderPush {
+        "Orders" => Ok(Some(LtpUserData::Order(LtpOrderPush::from_data(data)?))),
+        _ => Ok(Some(LtpUserData::Trade(LtpTradePush::from_data(data)?))),
+    }
+}
+
+impl LtpOrderPush {
+    pub fn from_data(data: &Value) -> Result<Self> {
+        let data = data
+            .as_object()
+            .ok_or_else(|| anyhow!("LTP Orders push missing object data"))?;
+        Ok(Self {
             action: data
                 .get("action")
                 .and_then(Value::as_str)
@@ -351,8 +368,16 @@ pub fn parse_ltp_user_data(payload: &str) -> Result<Option<LtpUserData>> {
             order_state: required_protocol_string(data, "orderState")?,
             update_at_ms: required_millis_timestamp(data, "updateAt")?,
             create_at_ms: required_millis_timestamp(data, "createAt")?,
-        }))),
-        "Trades" => Ok(Some(LtpUserData::Trade(LtpTradePush {
+        })
+    }
+}
+
+impl LtpTradePush {
+    pub fn from_data(data: &Value) -> Result<Self> {
+        let data = data
+            .as_object()
+            .ok_or_else(|| anyhow!("LTP Trades push missing object data"))?;
+        Ok(Self {
             transaction_id: required_protocol_string(data, "transactionId")?,
             portfolio_id: required_protocol_string(data, "portfolioId")?,
             order_id: required_protocol_string(data, "orderId")?,
@@ -368,8 +393,7 @@ pub fn parse_ltp_user_data(payload: &str) -> Result<Option<LtpUserData>> {
             rpnl: required_decimal_string(data, "rpnl")?,
             create_at_ms: required_millis_timestamp(data, "createAt")?,
             exec_type: required_protocol_string(data, "execType")?,
-        }))),
-        _ => Ok(None),
+        })
     }
 }
 
@@ -451,18 +475,17 @@ pub fn build_order_payload(
             "RapidX request requires a positive client order ID"
         ));
     }
-    let (action, args) = match msg.req_type {
+    let mut out = String::with_capacity(384);
+    match msg.req_type {
         TradeRequestType::BinanceNewUMOrder
         | TradeRequestType::BinanceNewMarginOrder
         | TradeRequestType::BinanceLtpNewSpotOrder
         | TradeRequestType::BinanceWsNewUMOrder
         | TradeRequestType::BinanceWsNewMarginOrder => {
-            let params = BinanceNewOrderParams::from_bytes(&msg.params)
+            let params = BinanceNewOrderParamsRef::from_bytes(&msg.params)
                 .ok_or_else(|| anyhow!("decode binance new order params failed"))?;
-            (
-                "place_order",
-                build_ltp_new_order_args_from_binance(logical_exchange, msg.req_type, msg, params)?,
-            )
+            open_action(&mut out, transport_id, "place_order");
+            write_binance_order(&mut out, msg, &params)?;
         }
         TradeRequestType::BinanceCancelUMOrder
         | TradeRequestType::BinanceCancelMarginOrder
@@ -471,26 +494,19 @@ pub fn build_order_payload(
         | TradeRequestType::BinanceWsCancelMarginOrder => {
             let params = BinanceCancelOrderParams::from_bytes(&msg.params)
                 .ok_or_else(|| anyhow!("decode binance cancel order params failed"))?;
-            (
-                "cancel_order",
-                build_ltp_cancel_args_from_binance(msg.client_order_id, params),
-            )
+            open_action(&mut out, transport_id, "cancel_order");
+            let id = if params.orig_client_order_id > 0 {
+                params.orig_client_order_id
+            } else {
+                msg.client_order_id
+            };
+            field(&mut out, "clientOrderId", id);
         }
         TradeRequestType::BinanceModifyUMOrder | TradeRequestType::BinanceWsModifyUMOrder => {
             let params = BinanceModifyOrderParams::from_bytes(&msg.params)
                 .ok_or_else(|| anyhow!("decode binance modify order params failed"))?;
-            if params.order_id <= 0 {
-                return Err(anyhow!(
-                    "RapidX replace_order requires an exchange order ID"
-                ));
-            }
-            (
-                "replace_order",
-                json!({
-                    "orderId": params.order_id.to_string(),
-                    "replacePrice": params.price_qv.decimal_string(),
-                }),
-            )
+            open_action(&mut out, transport_id, "replace_order");
+            write_replace(&mut out, params.order_id, &params.price_qv)?;
         }
         TradeRequestType::OkexNewMarginOrder | TradeRequestType::OkexNewUMOrder => {
             let params = OkexNewOrderRequest {
@@ -499,10 +515,8 @@ pub fn build_order_payload(
             }
             .params_struct()
             .ok_or_else(|| anyhow!("decode okex new order params failed"))?;
-            (
-                "place_order",
-                build_ltp_new_order_args_from_okex(msg.req_type, params)?,
-            )
+            open_action(&mut out, transport_id, "place_order");
+            write_okex_order(&mut out, msg.req_type, &params)?;
         }
         TradeRequestType::OkexCancelMarginOrder | TradeRequestType::OkexCancelUMOrder => {
             let params = OkexCancelOrderRequest {
@@ -511,23 +525,20 @@ pub fn build_order_payload(
             }
             .params_struct()
             .ok_or_else(|| anyhow!("decode okex cancel order params failed"))?;
-            ("cancel_order", build_ltp_cancel_args_from_okex(msg, params))
+            open_action(&mut out, transport_id, "cancel_order");
+            if params.cl_ord_id > 0 {
+                field(&mut out, "clientOrderId", params.cl_ord_id);
+            } else if params.ord_id > 0 {
+                field(&mut out, "orderId", params.ord_id);
+            } else {
+                field(&mut out, "clientOrderId", msg.client_order_id);
+            }
         }
         TradeRequestType::OkexModifyUMOrder => {
             let params = OkexModifyOrderParams::from_bytes(&msg.params)
                 .ok_or_else(|| anyhow!("decode okex modify order params failed"))?;
-            if params.ord_id <= 0 {
-                return Err(anyhow!(
-                    "RapidX replace_order requires an exchange order ID"
-                ));
-            }
-            (
-                "replace_order",
-                json!({
-                    "orderId": params.ord_id.to_string(),
-                    "replacePrice": params.new_price_qv.decimal_string(),
-                }),
-            )
+            open_action(&mut out, transport_id, "replace_order");
+            write_replace(&mut out, params.ord_id, &params.new_price_qv)?;
         }
         _ => {
             return Err(anyhow!(
@@ -535,19 +546,60 @@ pub fn build_order_payload(
                 msg.req_type
             ))
         }
-    };
-
-    serde_json::to_string(&json!({
-        "id": transport_id.to_string(),
-        "action": action,
-        "ts": ltp_timestamp_us(),
-        "args": args,
-    }))
-    .with_context(|| "serialize LTP ws payload")
+    }
+    out.push_str("}}");
+    Ok(out)
 }
 
-fn ltp_timestamp_us() -> String {
-    chrono::Utc::now().timestamp_micros().to_string()
+// Every RapidX value is a JSON string, so the message is written directly.
+fn open_action(out: &mut String, transport_id: i64, action: &str) {
+    let ts = chrono::Utc::now().timestamp_micros();
+    let _ = write!(
+        out,
+        r#"{{"id":"{transport_id}","action":"{action}","ts":"{ts}","args":{{"#
+    );
+}
+
+fn field(out: &mut String, name: &str, value: impl std::fmt::Display) {
+    if !out.ends_with('{') {
+        out.push(',');
+    }
+    let _ = write!(out, r#""{name}":"{value}""#);
+}
+
+fn decimal_field(out: &mut String, name: &str, value: &QuantizedValue) {
+    field(out, name, "");
+    out.pop();
+    let _ = value.write_decimal_to(out);
+    out.push('"');
+}
+
+fn sym_field(out: &mut String, exchange: &str, business: &str, symbol: &str) -> Result<()> {
+    let symbol = normalize_symbol_for_internal(symbol);
+    if symbol
+        .chars()
+        .any(|c| matches!(c, '"' | '\\') || c.is_control())
+    {
+        return Err(anyhow!("invalid RapidX symbol"));
+    }
+    let (base, quote) = extract_assets_from_internal_symbol(&symbol);
+    field(
+        out,
+        "sym",
+        format_args!("{exchange}_{business}_{base}_{quote}"),
+    );
+    Ok(())
+}
+
+fn write_replace(out: &mut String, order_id: i64, price: &QuantizedValue) -> Result<()> {
+    if order_id <= 0 {
+        return Err(anyhow!(
+            "RapidX replace_order requires an exchange order ID"
+        ));
+    }
+    field(out, "orderId", order_id);
+    decimal_field(out, "replacePrice", price);
+    Ok(())
 }
 
 fn header_for_msg(msg: &TradeRequestMsg) -> TradeRequestHeader {
@@ -559,175 +611,91 @@ fn header_for_msg(msg: &TradeRequestMsg) -> TradeRequestHeader {
     }
 }
 
-fn build_ltp_new_order_args_from_binance(
-    logical_exchange: Exchange,
-    req_type: TradeRequestType,
+fn write_binance_order(
+    out: &mut String,
     msg: &TradeRequestMsg,
-    params: BinanceNewOrderParams,
-) -> Result<Value> {
-    let business = match req_type {
+    params: &BinanceNewOrderParamsRef<'_>,
+) -> Result<()> {
+    let business = match msg.req_type {
         TradeRequestType::BinanceLtpNewSpotOrder | TradeRequestType::BinanceWsNewMarginOrder => {
             "SPOT"
         }
         TradeRequestType::BinanceNewMarginOrder => "MARGIN",
-        TradeRequestType::BinanceNewUMOrder | TradeRequestType::BinanceWsNewUMOrder => "PERP",
-        _ => return Err(anyhow!("unsupported binance LTP request: {:?}", req_type)),
+        _ => "PERP",
     };
-    let exchange = match logical_exchange {
-        Exchange::Binance => "BINANCE",
-        Exchange::Okex => "OKX",
-        other => return Err(anyhow!("LTP backend does not support exchange {}", other)),
-    };
-    let sym = ltp_sym(exchange, business, &params.symbol);
     let cash_market_buy = business != "PERP"
         && params.order_type == OrderType::Market
         && params.side == order_common::Side::Buy;
-    let quantity = if cash_market_buy {
+    if cash_market_buy {
         if params.quote_order_qty_qv.is_zero() || !params.quantity_qv.is_zero() {
             return Err(anyhow!(
                 "RapidX cash market buy requires quoteOrderQty and forbids orderQty"
             ));
         }
-        String::new()
-    } else {
-        if !params.quote_order_qty_qv.is_zero() || params.quantity_qv.is_zero() {
-            return Err(anyhow!(
-                "RapidX order requires orderQty and forbids quoteOrderQty"
-            ));
-        }
-        params.quantity_qv.decimal_string()
-    };
-    let mut args = json!({
-        "clientOrderId": msg.client_order_id.to_string(),
-        "sym": sym,
-        "side": params.side.as_str(),
-        "orderType": ltp_order_type(params.order_type)?,
-    });
-    fill_ltp_order_common_args(
-        &mut args,
-        params.order_type,
-        quantity,
-        params.price_qv.decimal_string(),
-        params.reduce_only,
-        if params.order_type.is_limit() {
-            if matches!(
-                req_type,
-                TradeRequestType::BinanceNewUMOrder | TradeRequestType::BinanceWsNewUMOrder
-            ) || params.ws_margin_limit_maker
-            {
-                Some("GTX")
-            } else {
-                Some("GTC")
-            }
-        } else {
-            None
-        },
-    );
-    if cash_market_buy {
-        args.as_object_mut()
-            .expect("LTP order args must be an object")
-            .insert(
-                "quoteOrderQty".to_string(),
-                json!(params.quote_order_qty_qv.decimal_string()),
-            );
+    } else if !params.quote_order_qty_qv.is_zero() || params.quantity_qv.is_zero() {
+        return Err(anyhow!(
+            "RapidX order requires orderQty and forbids quoteOrderQty"
+        ));
     }
-    Ok(args)
+    field(out, "clientOrderId", msg.client_order_id);
+    sym_field(out, "BINANCE", business, params.symbol)?;
+    field(out, "side", params.side.as_str());
+    field(out, "orderType", ltp_order_type(params.order_type)?);
+    if cash_market_buy {
+        decimal_field(out, "quoteOrderQty", &params.quote_order_qty_qv);
+    } else {
+        decimal_field(out, "orderQty", &params.quantity_qv);
+    }
+    if params.order_type.is_limit() {
+        decimal_field(out, "limitPrice", &params.price_qv);
+        let post_only = business == "PERP" || params.ws_margin_limit_maker;
+        field(out, "timeInForce", if post_only { "GTX" } else { "GTC" });
+    }
+    if params.reduce_only {
+        field(out, "reduceOnly", "true");
+    }
+    Ok(())
 }
 
-fn build_ltp_new_order_args_from_okex(
+fn write_okex_order(
+    out: &mut String,
     req_type: TradeRequestType,
-    params: OkexNewOrderParams,
-) -> Result<Value> {
-    let business = match req_type {
-        TradeRequestType::OkexNewMarginOrder => "SPOT",
-        TradeRequestType::OkexNewUMOrder => "PERP",
-        _ => return Err(anyhow!("unsupported okex LTP request: {:?}", req_type)),
+    params: &OkexNewOrderParams,
+) -> Result<()> {
+    use crate::okex::OkexOrderType;
+    let business = if req_type == TradeRequestType::OkexNewUMOrder {
+        "PERP"
+    } else {
+        "SPOT"
     };
-    let sym = ltp_sym("OKX", business, &params.symbol);
-    let order_type = match params.order_type {
-        crate::okex::OkexOrderType::Market => OrderType::Market,
-        _ => OrderType::Limit,
-    };
-    let tif = match params.order_type {
-        crate::okex::OkexOrderType::Ioc => Some("IOC"),
-        crate::okex::OkexOrderType::PostOnly | crate::okex::OkexOrderType::MmpAndPostOnly => {
-            Some("GTX")
-        }
-        crate::okex::OkexOrderType::Fok => Some("FOK"),
-        crate::okex::OkexOrderType::Market => None,
+    let time_in_force = match params.order_type {
+        OkexOrderType::Market => None,
+        OkexOrderType::Ioc => Some("IOC"),
+        OkexOrderType::PostOnly | OkexOrderType::MmpAndPostOnly => Some("GTX"),
+        OkexOrderType::Fok => Some("FOK"),
         _ => Some("GTC"),
     };
-    let mut args = json!({
-        "clientOrderId": params.client_order_id.to_string(),
-        "sym": sym,
-        "side": params.side.as_str(),
-        "orderType": ltp_order_type(order_type)?,
-    });
-    fill_ltp_order_common_args(
-        &mut args,
-        order_type,
-        params.quantity_qv.decimal_string(),
-        params.price_qv.decimal_string(),
-        params.reduce_only,
-        tif,
+    field(out, "clientOrderId", params.client_order_id);
+    sym_field(out, "OKX", business, &params.symbol)?;
+    field(out, "side", params.side.as_str());
+    field(
+        out,
+        "orderType",
+        if time_in_force.is_some() {
+            "LIMIT"
+        } else {
+            "MARKET"
+        },
     );
-    Ok(args)
-}
-
-fn fill_ltp_order_common_args(
-    args: &mut Value,
-    order_type: OrderType,
-    quantity: String,
-    price: String,
-    reduce_only: bool,
-    tif: Option<&str>,
-) {
-    let Some(obj) = args.as_object_mut() else {
-        return;
-    };
-    if !quantity.is_empty() {
-        obj.insert("orderQty".to_string(), json!(quantity));
+    decimal_field(out, "orderQty", &params.quantity_qv);
+    if let Some(time_in_force) = time_in_force {
+        decimal_field(out, "limitPrice", &params.price_qv);
+        field(out, "timeInForce", time_in_force);
     }
-    if order_type.is_limit() {
-        obj.insert("limitPrice".to_string(), json!(price));
-        obj.insert("timeInForce".to_string(), json!(tif.unwrap_or("GTC")));
+    if params.reduce_only {
+        field(out, "reduceOnly", "true");
     }
-    if reduce_only {
-        obj.insert("reduceOnly".to_string(), json!("true"));
-    }
-}
-
-fn build_ltp_cancel_args_from_binance(
-    fallback_client_order_id: i64,
-    params: BinanceCancelOrderParams,
-) -> Value {
-    let client_order_id = if params.orig_client_order_id > 0 {
-        params.orig_client_order_id
-    } else {
-        fallback_client_order_id
-    };
-    json!({
-        "clientOrderId": client_order_id.to_string(),
-    })
-}
-
-fn build_ltp_cancel_args_from_okex(
-    msg: &TradeRequestMsg,
-    params: crate::okex::OkexCancelOrderParams,
-) -> Value {
-    if params.cl_ord_id > 0 {
-        json!({
-            "clientOrderId": params.cl_ord_id.to_string(),
-        })
-    } else if params.ord_id > 0 {
-        json!({
-            "orderId": params.ord_id.to_string(),
-        })
-    } else {
-        json!({
-            "clientOrderId": msg.client_order_id.to_string(),
-        })
-    }
+    Ok(())
 }
 
 fn ltp_order_type(order_type: OrderType) -> Result<&'static str> {
@@ -738,11 +706,6 @@ fn ltp_order_type(order_type: OrderType) -> Result<&'static str> {
     } else {
         Err(anyhow!("LTP backend only supports limit/market orders"))
     }
-}
-
-fn ltp_sym(exchange: &str, business: &str, symbol: &str) -> String {
-    let (base, quote) = extract_assets_from_symbol(&normalize_symbol_for_internal(symbol));
-    format!("{exchange}_{business}_{base}_{quote}")
 }
 
 fn parse_i64_value(v: &Value) -> Option<i64> {
@@ -810,7 +773,7 @@ pub fn warn_if_unsupported_ltp_exchange(exchange: Exchange) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use crate::trade_request::BinanceMarginBorrow;
+    use crate::trade_request::{BinanceMarginBorrow, BinanceNewOrderParams};
     #[test]
     fn existing_order_acknowledgements_require_a_query() {
         for code in [401009, 401117] {
@@ -869,6 +832,36 @@ mod tests {
         assert_eq!(value["args"]["sym"], "BINANCE_PERP_BTC_USDT");
         assert_eq!(value["args"]["timeInForce"], "GTX");
         assert_eq!(value["args"]["reduceOnly"], "true");
+    }
+
+    #[test]
+    fn okx_orders_keep_every_field() {
+        use crate::okex::{OkexNewOrderParams, OkexOrderType};
+        let q = |value| QuantizedValue::from_decimal(value).unwrap();
+        let params = OkexNewOrderParams {
+            side: order_common::Side::Sell,
+            order_type: OkexOrderType::PostOnly,
+            reduce_only: true,
+            quantity_qv: q(3.0),
+            price_qv: q(0.00012),
+            symbol: "BTC-USDT-SWAP".into(),
+            client_order_id: 7,
+        }
+        .to_bytes()
+        .unwrap();
+        let msg = TradeRequestMsg::create(TradeRequestType::OkexNewUMOrder, 1, 7, &params).unwrap();
+        let payload = build_order_payload(Exchange::Okex, &msg, 9).unwrap();
+        let value: Value = serde_json::from_str(&payload).unwrap();
+        assert_eq!(value["id"], "9");
+        assert_eq!(value["action"], "place_order");
+        assert_eq!(
+            value["args"],
+            serde_json::json!({
+                "clientOrderId": "7", "sym": "OKX_PERP_BTC_USDT", "side": "SELL",
+                "orderType": "LIMIT", "orderQty": "3", "limitPrice": "0.00012",
+                "timeInForce": "GTX", "reduceOnly": "true"
+            })
+        );
     }
 
     #[test]

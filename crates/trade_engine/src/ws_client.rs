@@ -46,7 +46,6 @@ use base64::Engine;
 use bytes::Bytes;
 use futures_util::{SinkExt, StreamExt};
 use log::{debug, info, warn};
-use native_tls::TlsConnector;
 use order_common::trade_error_code::hyperliquid::{
     ACTION_AMBIGUOUS as HYPERLIQUID_ACTION_AMBIGUOUS, ACTION_REJECTED as HYPERLIQUID_LOCAL_REJECTED,
 };
@@ -75,7 +74,6 @@ use std::{cell::RefCell, rc::Rc};
 use tokio::net::{lookup_host, TcpSocket, TcpStream};
 use tokio::sync::Notify;
 use tokio::time;
-use tokio_native_tls::TlsConnector as TokioTlsConnector;
 use tokio_tungstenite::{
     client_async,
     tungstenite::{
@@ -88,6 +86,13 @@ use tokio_tungstenite::{
 };
 use tokio_util::sync::CancellationToken;
 use url::Url;
+
+/// The response IPC message carries codes, not text: an accepted action needs no
+/// JSON body. Rejections keep theirs for the log and the restriction hint.
+#[inline]
+fn accepted(status: u16, code: i32) -> bool {
+    (200..300).contains(&status) && code == 0
+}
 
 fn extract_okex_login_timestamp(payload: &str) -> Option<String> {
     let v = serde_json::from_str::<Value>(payload).ok()?;
@@ -1799,10 +1804,7 @@ impl TradeWsClient {
         }
 
         let (ws_stream, _resp) = if url.scheme().eq_ignore_ascii_case("wss") {
-            let native = TlsConnector::builder()
-                .build()
-                .with_context(|| "build tls connector")?;
-            let connector = TokioTlsConnector::from(native);
+            let connector = runtime_common::tls::shared_connector()?;
             let tls = connector
                 .connect(host, stream)
                 .await
@@ -2070,16 +2072,16 @@ impl TradeWsClient {
                 payload
             );
         }
-        let ws_send_start_time_us = get_timestamp_us();
-        if self.exchange == Exchange::Hyperliquid
+        let track_first = self.exchange == Exchange::Hyperliquid
             || self.use_ltp_backend
-            || Self::is_native_modify(msg.req_type)
-        {
-            self.track_inflight(msg, transport_id, ws_send_start_time_us);
-            ws.send(Message::Text(payload)).await?;
-        } else {
-            ws.send(Message::Text(payload)).await?;
-            self.track_inflight(msg, transport_id, ws_send_start_time_us);
+            || Self::is_native_modify(msg.req_type);
+        if track_first {
+            self.track_inflight(msg, transport_id);
+        }
+        ws.send(Message::Text(payload)).await?;
+        crate::order_latency::sent(self.logical_exchange, msg);
+        if !track_first {
+            self.track_inflight(msg, transport_id);
         }
         Ok(())
     }
@@ -2381,21 +2383,14 @@ impl TradeWsClient {
             "https://www.okx.com/api/v5/public/instruments?instType={}",
             inst_type
         );
-        let resp = client
-            .get(&url)
-            .send()
+        let (status, body) = runtime_common::rest::fetch_complete(client.get(&url))
             .await
             .with_context(|| format!("fetch okex instruments failed: instType={inst_type}"))?;
-        let status = resp.status();
-        let body = resp
-            .text()
-            .await
-            .with_context(|| format!("read okex instruments body failed: instType={inst_type}"))?;
-        if !status.is_success() {
+        if !(200..300).contains(&status) {
             return Err(anyhow!(
                 "fetch okex instruments failed: instType={} status={} body={}",
                 inst_type,
-                status.as_u16(),
+                status,
                 truncate_for_log(&body, 256)
             ));
         }
@@ -2484,12 +2479,7 @@ impl TradeWsClient {
         id
     }
 
-    fn track_inflight(
-        &mut self,
-        msg: &TradeRequestMsg,
-        transport_id: i64,
-        _ws_send_start_time_us: i64,
-    ) {
+    fn track_inflight(&mut self, msg: &TradeRequestMsg, transport_id: i64) {
         let flags = Self::inflight_request_flags(msg);
         self.inflight.insert(
             transport_id,
@@ -3640,8 +3630,7 @@ impl TradeWsClient {
         }
 
         if resp.is_order_push() {
-            let Ok(Some(ltp_ws::LtpUserData::Order(order))) = ltp_ws::parse_ltp_user_data(payload)
-            else {
+            let Ok(order) = ltp_ws::LtpOrderPush::from_data(&resp.data) else {
                 warn!("RapidX malformed order push: endpoint={}", self.id);
                 return true;
             };
@@ -3709,19 +3698,24 @@ impl TradeWsClient {
         {
             return;
         }
-        let body_payload = json!({
-            "transport": "ws",
-            "backend": "ltp",
-            "exchange": self.logical_exchange.as_str(),
-            "event": resp.event.as_deref(),
-            "channel": resp.channel.as_deref(),
-            "code": resp.error_code_for_trade_response(),
-            "msg": resp.msg.as_str(),
-            "data": resp.data.clone(),
-            "endpointId": self.id,
-            "localIp": self.local_ip.to_string(),
-        })
-        .to_string();
+        let code = resp.error_code_for_trade_response();
+        let body_payload = if accepted(status, code) {
+            String::new()
+        } else {
+            json!({
+                "transport": "ws",
+                "backend": "ltp",
+                "exchange": self.logical_exchange.as_str(),
+                "event": resp.event.as_deref(),
+                "channel": resp.channel.as_deref(),
+                "code": code,
+                "msg": resp.msg.as_str(),
+                "data": &resp.data,
+                "endpointId": self.id,
+                "localIp": self.local_ip.to_string(),
+            })
+            .to_string()
+        };
         let _ = self.resp_sink.send(TradeExecOutcome {
             req_type: meta.req_type,
             client_order_id,
@@ -3763,19 +3757,23 @@ impl TradeWsClient {
         if !Self::should_publish_ws_open_update(req_type, status, ws_open_update_enabled) {
             return;
         }
-        let body_payload = json!({
-            "transport": "ws",
-            "exchange": "bybit",
-            "code": resp.ret_code,
-            "msg": resp.ret_msg,
-            "data": [{
-                "orderId": resp.order_id,
-                "orderLinkId": resp.order_link_id,
-            }],
-            "endpointId": self.id,
-            "localIp": self.local_ip.to_string(),
-        })
-        .to_string();
+        let body_payload = if accepted(status, resp.ret_code) {
+            String::new()
+        } else {
+            json!({
+                "transport": "ws",
+                "exchange": "bybit",
+                "code": resp.ret_code,
+                "msg": resp.ret_msg,
+                "data": [{
+                    "orderId": resp.order_id,
+                    "orderLinkId": resp.order_link_id,
+                }],
+                "endpointId": self.id,
+                "localIp": self.local_ip.to_string(),
+            })
+            .to_string()
+        };
 
         let _ = self.resp_sink.send(TradeExecOutcome {
             req_type,
@@ -3809,23 +3807,27 @@ impl TradeWsClient {
         if !Self::should_publish_ws_open_update(req_type, status, ws_open_update_enabled) {
             return;
         }
-        let body_payload = json!({
-            "transport": "ws",
-            "exchange": "bitget",
-            "event": resp.event,
-            "topic": resp.topic,
-            "code": resp.code,
-            "msg": resp.msg,
-            "args": [{
-                "orderId": resp.order_id,
-                "clientOid": resp.client_oid,
-                "cTime": resp.create_time_ms,
-                "category": resp.category,
-            }],
-            "endpointId": self.id,
-            "localIp": self.local_ip.to_string(),
-        })
-        .to_string();
+        let body_payload = if resp.is_success() {
+            String::new()
+        } else {
+            json!({
+                "transport": "ws",
+                "exchange": "bitget",
+                "event": resp.event,
+                "topic": resp.topic,
+                "code": resp.code,
+                "msg": resp.msg,
+                "args": [{
+                    "orderId": resp.order_id,
+                    "clientOid": resp.client_oid,
+                    "cTime": resp.create_time_ms,
+                    "category": resp.category,
+                }],
+                "endpointId": self.id,
+                "localIp": self.local_ip.to_string(),
+            })
+            .to_string()
+        };
         let _ = self.resp_sink.send(TradeExecOutcome {
             req_type,
             client_order_id,
@@ -4140,8 +4142,11 @@ impl TradeWsClient {
             endpoint_id: self.id,
             local_ip: self.local_ip.to_string(),
         };
-        let body_payload = match serde_json::to_string(&body) {
-            Ok(payload) => payload,
+        let body_payload = match (!accepted(status, error_code))
+            .then(|| serde_json::to_string(&body))
+            .transpose()
+        {
+            Ok(payload) => payload.unwrap_or_default(),
             Err(err) => {
                 warn!(
                     "trade ws client id={} exchange=binance failed to serialize response body: {}",
@@ -4467,15 +4472,23 @@ impl TradeWsClient {
         } else {
             0
         };
-        info!(
+        debug!(
             "trade ws client id={} exchange=gate recv {} response req_type={:?} client_order_id={} status={} order_id={}",
             self.id, channel, req_type, client_order_id, status, order_id
         );
+        let plain = ["code", "msg", "message", "label", "raw", "payload"]
+            .iter()
+            .all(|key| resp.get(*key).is_none());
+        let body = if plain && accepted(status, 0) {
+            String::new()
+        } else {
+            resp.to_string()
+        };
         let _ = self.resp_sink.send(TradeExecOutcome {
             req_type,
             client_order_id,
             status,
-            body: resp.to_string(),
+            body,
             exchange: self.exchange,
             order_id,
             order_status_u8,
@@ -4755,19 +4768,23 @@ impl TradeWsClient {
             return;
         }
         // Keep the body compact (no raw JSON), but keep a parseable structure for error extraction.
-        let body_payload = json!({
-            "transport": "ws",
-            "exchange": "okex",
-            "code": resp.code,
-            "msg": resp.msg,
-            "data": [{
-                "sCode": resp.data.as_ref().map(|d| d.status_code).unwrap_or(0),
-                "sMsg": resp.data.as_ref().map(|d| d.status_msg.as_str()).unwrap_or(""),
-            }],
-            "endpointId": self.id,
-            "localIp": self.local_ip.to_string(),
-        })
-        .to_string();
+        let body_payload = if accepted(status, resp.code) {
+            String::new()
+        } else {
+            json!({
+                "transport": "ws",
+                "exchange": "okex",
+                "code": resp.code,
+                "msg": resp.msg,
+                "data": [{
+                    "sCode": resp.data.as_ref().map(|d| d.status_code).unwrap_or(0),
+                    "sMsg": resp.data.as_ref().map(|d| d.status_msg.as_str()).unwrap_or(""),
+                }],
+                "endpointId": self.id,
+                "localIp": self.local_ip.to_string(),
+            })
+            .to_string()
+        };
 
         let _ = self.resp_sink.send(TradeExecOutcome {
             req_type,

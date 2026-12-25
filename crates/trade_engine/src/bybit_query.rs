@@ -16,7 +16,7 @@ const BYBIT_POSITION_PAGE_LIMIT: &str = "200";
 const BYBIT_POSITION_MAX_PAGES: usize = 20;
 
 fn bybit_rest_client_builder(local_ip: Option<IpAddr>) -> reqwest::ClientBuilder {
-    let mut builder = Client::builder();
+    let mut builder = runtime_common::rest::client_builder();
     if let Some(local_ip) = local_ip {
         builder = builder.local_address(local_ip);
     }
@@ -70,20 +70,15 @@ pub async fn bybit_rest_get(
         url.push_str(query);
     }
 
-    let resp = client
+    let request = client
         .get(&url)
         .header("X-BAPI-API-KEY", &credentials.api_key)
         .header("X-BAPI-SIGN", sign)
         .header("X-BAPI-SIGN-TYPE", "2")
         .header("X-BAPI-TIMESTAMP", timestamp_ms.to_string())
         .header("X-BAPI-RECV-WINDOW", BYBIT_RECV_WINDOW_MS.to_string())
-        .header(reqwest::header::CONTENT_TYPE, "application/json")
-        .send()
-        .await?;
-
-    let status = resp.status().as_u16();
-    let body = resp.text().await.unwrap_or_default();
-    Ok((status, body))
+        .header(reqwest::header::CONTENT_TYPE, "application/json");
+    runtime_common::rest::fetch_text(request).await
 }
 
 fn truncate_for_error(body: &str, max_len: usize) -> String {
@@ -197,7 +192,7 @@ pub async fn bybit_rest_post(
 
     let url = format!("{}{}", BYBIT_REST_BASE, path);
 
-    let resp = client
+    let request = client
         .post(&url)
         .header("X-BAPI-API-KEY", &credentials.api_key)
         .header("X-BAPI-SIGN", sign)
@@ -205,13 +200,8 @@ pub async fn bybit_rest_post(
         .header("X-BAPI-TIMESTAMP", timestamp_ms.to_string())
         .header("X-BAPI-RECV-WINDOW", BYBIT_RECV_WINDOW_MS.to_string())
         .header(reqwest::header::CONTENT_TYPE, "application/json")
-        .body(body.to_string())
-        .send()
-        .await?;
-
-    let status = resp.status().as_u16();
-    let resp_body = resp.text().await.unwrap_or_default();
-    Ok((status, resp_body))
+        .body(body.to_string());
+    runtime_common::rest::fetch_text(request).await
 }
 
 #[cfg(test)]

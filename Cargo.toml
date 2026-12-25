@@ -121,7 +121,7 @@ path = "src/bin/account_monitor/bitget.rs"
 
 [[bin]]
 name = "bybit_account_monitor"
-path = "src/bin/bybit_account_monitor.rs"
+path = "src/bin/account_monitor/bybit.rs"
 
 [[bin]]
 name = "hyperliquid_account_monitor"
@@ -156,8 +156,28 @@ name = "rapidx_transfer"
 path = "src/bin/rapidx_transfer.rs"
 
 [[bin]]
+name = "tf_mkt_bn"
+path = "src/bin/tf_mkt_bn.rs"
+
+[[bin]]
+name = "tf_mkt_cross"
+path = "src/bin/tf_mkt_cross.rs"
+
+[[bin]]
+name = "mkt_us_sip"
+path = "src/bin/mkt_us_sip.rs"
+
+[[bin]]
 name = "fair_cross"
 path = "src/bin/fair_cross.rs"
+
+[[bin]]
+name = "cross_trade_engine"
+path = "src/bin/cross_trade_engine.rs"
+
+[[bin]]
+name = "cross_account_monitor"
+path = "src/bin/cross_account_monitor.rs"
 
 [[bin]]
 name = "trade_engine"
@@ -416,6 +436,7 @@ serde_json = "1.0"
 clap = { version = "4.0", features = ["derive"] }
 url = "2.4"
 log = "0.4"
+memchr = "2"
 env_logger = "0.10"
 anyhow = "1.0"
 futures = "0.3"
@@ -483,6 +504,7 @@ model-ort = ["dep:mkt_model_runtime"]
 [dev-dependencies]
 prost-cqg = { package = "prost", version = "0.14" }
 tempfile = "3"
+tokio = { version = "1.0", features = ["test-util"] }
 signal_common = { path = "crates/signal_common", features = ["test-utils"] }
 
 [profile.release]

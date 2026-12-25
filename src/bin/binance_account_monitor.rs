@@ -113,6 +113,8 @@ fn init_direct_forwarder(
     exchange: &str,
     exec_venue: Option<order_common::TradingVenue>,
 ) -> Result<()> {
+    // The stream allows one publisher, so a restarted monitor closes its old one first.
+    DIRECT_FORWARDER.with(|cell| cell.borrow_mut().take());
     let state = DirectAccountForwarder {
         forwarder: PmForwarder::new(exchange)?,
         deduper: AccountEventDeduper::new(8192),
@@ -280,18 +282,13 @@ async fn signed_get_binance(
         signature
     );
 
-    let resp = client
-        .get(url)
-        .header("X-MBX-APIKEY", api_key)
-        .send()
-        .await?;
-    let status = resp.status();
-    let body = resp.text().await?;
-    if !status.is_success() {
+    let request = client.get(url).header("X-MBX-APIKEY", api_key);
+    let (status, body) = runtime_common::rest::fetch_complete(request).await?;
+    if !(200..300).contains(&status) {
         anyhow::bail!(
             "binance signed GET failed: path={} status={} body={}",
             path,
-            status.as_u16(),
+            status,
             body
         );
     }
@@ -328,7 +325,7 @@ fn account_query_local_ip(configured: &str) -> Result<IpAddr> {
 
 fn build_binance_rest_client(local_ip: Option<&str>, timeout: Duration) -> Result<Client> {
     let local = account_query_local_ip(local_ip.context("account query requires a local IP")?)?;
-    Client::builder()
+    runtime_common::rest::client_builder()
         .timeout(timeout)
         .local_address(local)
         .no_proxy()
@@ -2110,6 +2107,9 @@ fn spawn_user_stream_path(
 
 /// 打印解析后的账户事件（basic）
 fn log_parsed_event(msg: &Bytes) {
+    if !log::log_enabled!(target: "account_event", log::Level::Info) {
+        return;
+    }
     let Some((event_type, account_scope, payload)) = split_basic_account_event(msg.as_ref()) else {
         return;
     };
@@ -2184,7 +2184,7 @@ fn log_parsed_event(msg: &Bytes) {
         }
         BasicAccountEventType::BorrowInterest => {
             if let Ok(m) = BasicBorrowInterestMsg::from_bytes(payload) {
-                info!(
+                info!(target: "account_event",
                     "Binance BorrowInterest: scope={} ts={} symbol={} borrowed={} interest={}",
                     account_scope.as_str(),
                     m.timestamp,

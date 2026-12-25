@@ -139,7 +139,7 @@ impl BinanceListenKeyService {
     ) -> Result<watch::Receiver<String>> {
         let (tx, rx) = watch::channel(String::new());
 
-        tokio::spawn(async move {
+        runtime_common::hot_core::spawn(async move {
             // 1) 初次创建 listenKey，失败则重试
             // initial creation with retry
             let mut listen_key = loop {
@@ -196,7 +196,7 @@ impl BinanceListenKeyService {
 }
 
 fn build_client(local_ip: Option<&str>) -> Result<Client> {
-    let builder = Client::builder();
+    let builder = runtime_common::rest::client_builder();
     let builder = match local_ip.map(str::trim).filter(|ip| !ip.is_empty()) {
         Some(ip) if ip != "0.0.0.0" => {
             let parsed: IpAddr = ip

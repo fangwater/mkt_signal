@@ -14,7 +14,6 @@ use base64::Engine;
 use chrono::{NaiveDateTime, Utc};
 use log::{debug, info, warn};
 use mkt_parsers::msg::basic_account_msg::BinanceBasicOrderMsg;
-use native_tls::TlsConnector as NativeTlsConnector;
 use openssl::pkey::{Id as PKeyId, PKey, Private};
 use openssl::sign::Signer;
 use order_common::{OrderExecutionStatus, OrderType, Side};
@@ -30,7 +29,7 @@ use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpSocket, TcpStream};
 use tokio::sync::mpsc;
-use tokio_native_tls::{TlsConnector, TlsStream};
+use tokio_native_tls::TlsStream;
 use tokio_util::sync::CancellationToken;
 use url::Url;
 
@@ -369,10 +368,7 @@ impl BinanceSpotFixClient {
             "trade_engine binance_spot_fix",
             trade_engine_tcp_tuning(),
         );
-        let connector = NativeTlsConnector::builder()
-            .build()
-            .context("build native TLS connector for Binance Spot FIX")?;
-        let connector = TlsConnector::from(connector);
+        let connector = runtime_common::tls::shared_connector()?;
         let mut stream = connector
             .connect(&host, tcp)
             .await
@@ -1035,10 +1031,7 @@ impl BinanceSpotFixErListener {
             "account_monitor binance_spot_fix_er",
             trade_engine_tcp_tuning(),
         );
-        let connector = NativeTlsConnector::builder()
-            .build()
-            .context("build native TLS connector for Binance Spot FIX ER listener")?;
-        let connector = TlsConnector::from(connector);
+        let connector = runtime_common::tls::shared_connector()?;
         let mut stream = connector
             .connect(&host, tcp)
             .await

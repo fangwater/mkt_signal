@@ -11,6 +11,7 @@ use mkt_parsers::msg::basic_account_msg::{
 use order_common::{OrderExecutionStatus, TimeInForce};
 use runtime_common::exchange::Exchange;
 use runtime_common::execution_backend::rapidx_portfolio_id;
+use runtime_common::rest::fetch_complete;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::Sha256;
@@ -107,7 +108,7 @@ impl LtpRestClient {
             base_url: base_url.trim_end_matches('/').to_string(),
             creds: LtpCredentials::from_env()?,
             portfolio_id,
-            http: reqwest::Client::builder()
+            http: runtime_common::rest::client_builder()
                 .local_address(local_ip)
                 .timeout(Duration::from_secs(5))
                 .build()
@@ -177,7 +178,7 @@ impl LtpRestClient {
                 secret_key: "fixture".into(),
             },
             portfolio_id: "123".into(),
-            http: reqwest::Client::builder()
+            http: runtime_common::rest::client_builder()
                 .timeout(Duration::from_secs(2))
                 .build()
                 .unwrap(),
@@ -212,22 +213,17 @@ impl LtpRestClient {
             .collect::<Result<BTreeMap<_, _>>>()?;
         let nonce = chrono::Utc::now().timestamp().to_string();
         let signature = sign_params(&self.creds.secret_key, &params, &nonce)?;
-        let response = self
+        let request = self
             .http
             .request(method, format!("{}{}", self.base_url, path))
             .header("X-MBX-APIKEY", &self.creds.api_key)
             .header("nonce", nonce)
             .header("ts", chrono::Utc::now().timestamp_micros().to_string())
             .header("signature", signature)
-            .json(body)
-            .send()
+            .json(body);
+        fetch_complete(request)
             .await
-            .with_context(|| format!("RapidX JSON request {path}"))?;
-        let status = response.status().as_u16();
-        Ok((
-            status,
-            response.text().await.context("read RapidX JSON response")?,
-        ))
+            .with_context(|| format!("RapidX JSON request {path}"))
     }
 
     /// A complete, identity-checked snapshot, shaped like the corresponding WS channel.
@@ -588,25 +584,17 @@ impl LtpRestClient {
         } else {
             format!("{}{}?{}", self.base_url, path, query)
         };
-        let resp = self
+        let request = self
             .http
             .get(&url)
             .header("Content-Type", "application/json")
             .header("X-MBX-APIKEY", self.creds.api_key.as_str())
             .header("nonce", nonce)
             .header("signature", signature)
-            .header("ts", ts)
-            .send()
+            .header("ts", ts);
+        fetch_complete(request)
             .await
-            .with_context(|| format!("LTP signed GET {}", url))?;
-        let status = resp.status().as_u16();
-        let body = resp.text().await.with_context(|| {
-            format!(
-                "read LTP signed GET response body status={} url={}",
-                status, url
-            )
-        })?;
-        Ok((status, body))
+            .with_context(|| format!("LTP signed GET {}", url))
     }
 
     async fn signed_post_query(
@@ -619,25 +607,17 @@ impl LtpRestClient {
         let signature = sign_params(&self.creds.secret_key, params, &nonce)?;
         let query = encode_query(params);
         let url = format!("{}{}?{}", self.base_url, path, query);
-        let resp = self
+        let request = self
             .http
             .post(&url)
             .header("Content-Type", "application/json")
             .header("X-MBX-APIKEY", self.creds.api_key.as_str())
             .header("nonce", nonce)
             .header("signature", signature)
-            .header("ts", ts)
-            .send()
+            .header("ts", ts);
+        fetch_complete(request)
             .await
-            .with_context(|| format!("LTP signed POST {}", url))?;
-        let status = resp.status().as_u16();
-        let body = resp.text().await.with_context(|| {
-            format!(
-                "read LTP signed POST response body status={} url={}",
-                status, url
-            )
-        })?;
-        Ok((status, body))
+            .with_context(|| format!("LTP signed POST {}", url))
     }
 }
 
