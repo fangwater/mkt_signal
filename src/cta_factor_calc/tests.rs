@@ -68,6 +68,12 @@ impl Drop for TestDir {
     }
 }
 
+/// Removed from the live templates: ICX on 2026-11-04, the others on 2026-12-23.
+const RETIRED_SYMBOLS: [&str; 14] = [
+    "ICX", "BEL", "BAND", "ZRX", "KNC", "QTUM", "ONT", "1INCH", "YFI", "KSM", "SNX", "THETA",
+    "ENJ", "IOTA",
+];
+
 #[test]
 fn names_are_market_and_period_scoped_and_spread_inputs_are_ordered() {
     for name in [
@@ -114,7 +120,7 @@ fn four_column_rows_add_venue_period_and_nq_without_collapsing_signal_rules() {
         "config/cta_prep_binance_futures/binance-futures_15min.json",
     ))
     .unwrap();
-    assert_eq!(rx.signal_config().unwrap().factor_rules.len(), 146);
+    assert_eq!(rx.signal_config().unwrap().factor_rules.len(), 92);
     let duplicate = rx
         .factor_rules
         .iter()
@@ -350,7 +356,7 @@ fn empty_symbol_group_strategy_is_a_valid_zero_target_scope() {
 }
 
 #[test]
-fn prep02_templates_keep_5min_15min_after_icx_and_1min_retirement() {
+fn prep02_templates_keep_5min_15min_after_symbol_and_1min_retirement() {
     let plan = Plan::load(std::path::Path::new("config/cta_prep_binance_futures")).unwrap();
     let fixture: Vec<serde_json::Value> = serde_json::from_str(include_str!(
         "../../tests/fixtures/cta_prep02_symbol_groups.json"
@@ -362,8 +368,8 @@ fn prep02_templates_keep_5min_15min_after_icx_and_1min_retirement() {
             continue;
         }
         for symbol in row["symbols"].as_array().unwrap() {
-            // The original import is retained as evidence; ICX was explicitly removed later.
-            if symbol.as_str() == Some("ICX") {
+            // The original import is retained as evidence; retired symbols are skipped.
+            if RETIRED_SYMBOLS.contains(&symbol.as_str().unwrap()) {
                 continue;
             }
             expected.insert((
@@ -397,7 +403,7 @@ fn prep02_templates_keep_5min_15min_after_icx_and_1min_retirement() {
         }
     }
     assert_eq!(tables, 6);
-    assert_eq!(expected.len(), 41);
+    assert_eq!(expected.len(), 28);
     assert!(!plan
         .combinations
         .values()
@@ -405,12 +411,12 @@ fn prep02_templates_keep_5min_15min_after_icx_and_1min_retirement() {
     let hourly = plan
         .combinations
         .values()
-        .filter(|c| c.interval == Interval::Hour)
+        .filter(|c| c.interval == Interval::Hour && c.strategy_group != "prep03")
         .collect::<Vec<_>>();
     assert_eq!(hourly.len(), 4);
     assert_eq!(
         hourly.iter().map(|c| c.factor_rules.len()).sum::<usize>(),
-        326
+        261
     );
     for c in hourly {
         assert!(!c.signal.as_ref().unwrap().enabled);
@@ -430,7 +436,7 @@ fn prep02_templates_keep_5min_15min_after_icx_and_1min_retirement() {
     assert_eq!(actual, expected);
     assert_eq!(plan.symbol_groups.0["top-5"].len(), 5);
     assert_eq!(plan.symbol_groups.0["top-20"].len(), 20);
-    assert_eq!(plan.symbol_groups.0["last-20"].len(), 19);
+    assert_eq!(plan.symbol_groups.0["last-20"].len(), 9);
     let spread = Plan::load(std::path::Path::new("config/cta_factor_spread")).unwrap();
     assert!(spread.symbol_groups.0.is_empty());
     assert!(spread
@@ -479,7 +485,7 @@ fn binance_worker_merges_hourly_with_existing_minute_configurations_without_rede
         Config::load(std::path::Path::new("config/cta_prep_binance_futures.toml")).unwrap();
     let full = group_plan(&config, "prep01");
     let hour = &full.combinations["prep01_binance-futures_1h"];
-    assert_eq!(hour.factor_rules.len(), 114);
+    assert_eq!(hour.factor_rules.len(), 92);
     assert!(hour
         .factors()
         .unwrap()
@@ -521,6 +527,9 @@ fn binance_worker_merges_hourly_with_existing_minute_configurations_without_rede
         .unwrap();
         let combination = &plan.combinations[name];
         for (symbol, row) in table {
+            if RETIRED_SYMBOLS.contains(&symbol.trim_end_matches("USDT")) {
+                continue;
+            }
             for (factor, weight) in row {
                 let id = format!(
                     "binance-futures-{}-{}-{}",
@@ -537,7 +546,7 @@ fn binance_worker_merges_hourly_with_existing_minute_configurations_without_rede
             .keys()
             .all(|id| FactorId::parse(id).unwrap().interval == interval));
     }
-    assert_eq!(plan.calculations.len(), 304);
+    assert_eq!(plan.calculations.len(), 214);
     assert_eq!(plan.topics(), ["binance-futures"]);
     Worker::Perp.validate_plan(&plan).unwrap();
     assert!(Worker::Perp
