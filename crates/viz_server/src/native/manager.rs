@@ -146,7 +146,9 @@ pub struct ContractPositions {
     attributed_lots: i64,
     strategies: Vec<StrategyPosition>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    factor_signals: Option<cta::FactorSignals>,
+    factor_signals: Option<Vec<cta::FactorSignals>>,
+    /// False when the product computes signals but has no group in this account.
+    bound: bool,
 }
 
 #[derive(Serialize)]
@@ -176,10 +178,11 @@ struct Portfolio {
 impl Ledger {
     fn project(
         self,
-        mut signals: BTreeMap<String, (String, cta::FactorSignals)>,
+        mut signals: BTreeMap<String, cta::ProductSignals>,
     ) -> Result<BTreeMap<String, ContractPositions>> {
         // Manager lists only active contracts. A contract every target has left
         // stays visible while Exec still attributes lots there; omitted targets are 0.
+        // Products with factor signals are listed even when flat.
         let markets: BTreeSet<String> = self
             .net_targets
             .keys()
@@ -189,6 +192,7 @@ impl Ledger {
                     .filter(|(_, row)| row.values().any(|lots| *lots != 0))
                     .map(|(market, _)| market),
             )
+            .chain(signals.keys())
             .cloned()
             .collect();
         markets
@@ -230,14 +234,15 @@ impl Ledger {
                     target_lots == net,
                     "strategy totals do not match the Manager net target"
                 );
-                let factor_signals = signals.remove(&market).map(|(group, signals)| {
-                    let aggregate = format!("{group}-1h");
+                let product = signals.remove(&market);
+                let bound = product.as_ref().is_none_or(|product| product.bound);
+                let factor_signals = product.map(|product| {
                     strategies.retain(|row| {
-                        row.name == aggregate
+                        row.name == product.member
                             || row.signal_target_lots != 0
                             || row.attributed_lots != 0
                     });
-                    signals
+                    product.signals
                 });
                 Ok((
                     market,
@@ -246,6 +251,7 @@ impl Ledger {
                         attributed_lots,
                         strategies,
                         factor_signals,
+                        bound,
                     },
                 ))
             })

@@ -387,8 +387,8 @@ async fn strategy_positions_forward_only_the_session_to_the_pinned_manager_sourc
             Ok(Json(json!({
                 "portfolio": {
                     "source_id": "manager-ctp",
-                    "strategy_groups": {"active":{"members":["active-1h","active-retired-1h","beta"]}},
-                    "targets": {"active-1h":{"SHFE:rb2701":3},"active-retired-1h":{"SHFE:rb2701":0},"beta":{"SHFE:rb2701":-2}}
+                    "strategy_groups": {"active":{"members":["active-1h","active-retired-1h","beta"]},"flat":{"members":["flat-1h"]}},
+                    "targets": {"active-1h":{"SHFE:rb2701":3},"active-retired-1h":{"SHFE:rb2701":0},"beta":{"SHFE:rb2701":-2},"flat-1h":{}}
                 },
                 "net_targets":{"SHFE:rb2701":1},
                 "exec_ledger":{"SHFE:rb2701":{"active-1h":2,"beta":-2}}
@@ -400,11 +400,27 @@ async fn strategy_positions_forward_only_the_session_to_the_pinned_manager_sourc
         Json(json!({
             "strategy_group":"held",
             "manager_publication":{"source_id":"another-account"},
-            "factor_signals":{"market":"SHFE:rb2701","decision_ms":999,"rules":[{"factor":"other-account","target_lots":0}]},
-            "products":{"RB":{"strategy_group":"active","manager_publication":{"source_id":"manager-ctp"},
-                "factor_signals":{"market":"SHFE:rb2701","decision_ms":123,"rules":[
-                    {"factor":"alpha","target_lots":3},{"factor":"beta","id":"flat","target_lots":0}
-                ]}}}
+            "exchange":"SHFE","dominant":{"contract":"rb2701"},
+            "frequencies":{"1h":{"enabled":true,"rules":[{"factor":"other-account","flag":0}]}},
+            "products":{
+                "SN":{"strategy_group":"unbound","manager_publication":{"source_id":"manager-ctp"},
+                    "exchange":"SHFE","dominant":{"contract":"sn2701"},
+                    "frequencies":{"1h":{"enabled":true,"rules":[{"factor":"alpha","flag":1}]}}},
+                "RB":{"strategy_group":"active","manager_publication":{"source_id":"manager-ctp"},
+                    "exchange":"SHFE","dominant":{"contract":"rb2705"},"summary":{"contract":"rb2701","member":"active-1h"},
+                    "frequencies":{
+                        "1h":{"enabled":true,"trading":true,"positions":{"decision_ms":123},"rules":[
+                            {"factor":"alpha","flag":1},{"factor":"beta","id":"flat","flag":0}
+                        ]},
+                        "5min":{"enabled":false,"trading":false,"positions":{"decision_ms":0},"rules":[]}
+                    }},
+                "M":{"strategy_group":"flat","manager_publication":{"source_id":"manager-ctp"},
+                    "exchange":"DCE","dominant":{"contract":"m2705"},"summary":null,
+                    "frequencies":{"day":{"enabled":true,"trading":true,"factor":"ts_mom_3d",
+                        "vote":{"position":0.2,"signal_day":20261224},"rule_positions":[-1,null],
+                        "rule_state":{"outcome":{"signal_day":20261224}},
+                        "rules":[{"factor":"alpha","sign":1},{"factor":"beta","sign":-1}]}}}
+            }
         }))
     }));
     let upstream = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -463,9 +479,21 @@ async fn strategy_positions_forward_only_the_session_to_the_pinned_manager_sourc
             "target_lots":1,"attributed_lots":0, "strategies":[
                 {"name":"active-1h","signal_target_lots":3,"target_lots":3,"attributed_lots":2},
                 {"name":"beta","signal_target_lots":-2,"target_lots":-2,"attributed_lots":-2}
-            ], "factor_signals":{"market":"SHFE:rb2701","decision_ms":123,"rules":[
-                {"factor":"alpha","id":null,"target_lots":3},{"factor":"beta","id":"flat","target_lots":0}
-            ]}
+            ], "factor_signals":[{"interval":"1h","trading":true,"decision_ms":123,"signal_day":null,"rules":[
+                {"factor":"alpha","id":null,"signal":1.0},{"factor":"beta","id":"flat","signal":0.0}
+            ]}], "bound":true
+        }, "DCE:m2705": {
+            "target_lots":0,"attributed_lots":0, "strategies":[
+                {"name":"flat-1h","signal_target_lots":0,"target_lots":0,"attributed_lots":0}
+            ], "factor_signals":[{"interval":"day","trading":true,"decision_ms":null,"signal_day":20261224,"rules":[
+                {"factor":"ts_mom_3d","id":null,"signal":0.2},{"factor":"alpha","id":null,"signal":-1.0},
+                {"factor":"beta","id":null,"signal":null}
+            ]}], "bound":true
+        }, "SHFE:sn2701": {
+            "target_lots":0,"attributed_lots":0, "strategies":[], "factor_signals":[
+                {"interval":"1h","trading":false,"decision_ms":null,"signal_day":null,"rules":[
+                    {"factor":"alpha","id":null,"signal":1.0}
+                ]}], "bound":false
         }})
     );
     assert_eq!(
