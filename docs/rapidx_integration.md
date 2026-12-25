@@ -278,8 +278,8 @@ exec-pre-trade `1aff73b1`, trade_engine `2486c3ea`, rapidx_account_monitor
 `ec8f90b1`, persist_manager `2d3676b5`), strategy clock 200 ms. Pre-trade was down
 from 05:54:12 to about 05:57:45 UTC. Account positions were unchanged. Two pooled NEAR
 orders were confirmed cancelled with zero fills at the venue before the restart. The
-first 43 exchange fills all carried a role. Previous binaries, store and logs:
-`run/rx04-update-20261225/old`. The jp-meta RapidX accounts still run older versions.
+first 43 exchange fills all carried a role. The rollout backups were removed at the
+operator's request. The jp-meta RapidX accounts still run older versions.
 
 ## Legacy Journals
 
