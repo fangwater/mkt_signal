@@ -264,6 +264,23 @@ old `persist_manager` holds fills back for execution facts the new monitor no
 longer sends. Before stopping the old owner of a normalized store, wait until its
 pending RapidX projection reaches zero.
 
+A pre-trade stopped with a pooled Paced order open refuses to restart until that
+order's `final_lots` is known. After stopping it, cancel the open orders, query each
+order left in `data/paced_orders` at the venue, and write its executed lots into
+`final_lots` (keep a copy of the original file). Orders cancelled while pre-trade is
+down keep the status `NEW` in the store, so `cta_monitor` reports `orders:stale` for
+them until 2000 newer order records exist.
+
+### el01 RX04, 2026-12-25
+
+`binance_exec_lgq_rx04_23` runs `64bee8bb` for all four binaries (SHA-256 prefixes:
+exec-pre-trade `1aff73b1`, trade_engine `2486c3ea`, rapidx_account_monitor
+`ec8f90b1`, persist_manager `2d3676b5`), strategy clock 200 ms. Pre-trade was down
+from 05:54:12 to about 05:57:45 UTC. Account positions were unchanged. Two pooled NEAR
+orders were confirmed cancelled with zero fills at the venue before the restart. The
+first 43 exchange fills all carried a role. Previous binaries, store and logs:
+`run/rx04-update-20261225/old`. The jp-meta RapidX accounts still run older versions.
+
 ## Legacy Journals
 
 `--import-legacy`, `--dry-run` and `--delivery-dir` were removed together with the
