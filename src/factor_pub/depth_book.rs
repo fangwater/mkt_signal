@@ -11,9 +11,54 @@ pub struct DepthBookFlow {
     removed: [f64; 2],
     touch_added: [f64; 2],
     touch_removed: [f64; 2],
+    stats: DepthUpdateStats,
+    /// Ask changes of the packet being applied, as (price key, notional delta).
+    pending_asks: Vec<(i64, f64)>,
+}
+
+/// Update statistics defined by the research minute files, beyond the 23
+/// depth factors.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct DepthUpdateStats {
+    /// Price-level increases and decreases per `[bid, ask]` side, including
+    /// updates at the touch.
+    pub added: [u64; 2],
+    pub removed: [u64; 2],
+    /// Ask notional added and removed at or inside the best ask **after** the
+    /// packet. Research applies ascending ask rows one at a time, so its ask
+    /// touch follows the updated best; its bid touch equals the prior best.
+    pub ask_touch_after: [f64; 2],
+}
+
+impl DepthUpdateStats {
+    pub fn merge(&mut self, source: &Self) {
+        for side in 0..2 {
+            self.added[side] += source.added[side];
+            self.removed[side] += source.removed[side];
+            self.ask_touch_after[side] += source.ask_touch_after[side];
+        }
+    }
 }
 
 impl DepthBookFlow {
+    pub fn stats(&self) -> DepthUpdateStats {
+        self.stats
+    }
+
+    /// Classify the observed ask changes once the packet has been applied,
+    /// before any crossed-book repair.
+    pub fn settle(&mut self, book: &OrderBook) {
+        let best = book
+            .asks
+            .best_level(false)
+            .map(|level| price_to_key(level.0));
+        for (key, delta) in self.pending_asks.drain(..) {
+            if best.is_some_and(|best| key <= best) {
+                self.stats.ask_touch_after[usize::from(delta < 0.0)] += delta.abs();
+            }
+        }
+    }
+
     pub fn observe(&mut self, book: &OrderBook, bids: &[Level], asks: &[Level]) {
         for (side, levels) in [bids, asks].into_iter().enumerate() {
             let order_side = if side == 0 { &book.bids } else { &book.asks };
@@ -37,6 +82,9 @@ impl DepthBookFlow {
                     .insert(key, amount)
                     .unwrap_or_else(|| order_side.amount_at_price_key(key).unwrap_or(0.0));
                 let delta = (amount - previous) * price;
+                if side == 1 && delta != 0.0 {
+                    self.pending_asks.push((key, delta));
+                }
                 let at_touch = touch.is_some_and(|best| {
                     if side == 0 {
                         price >= best
@@ -46,11 +94,13 @@ impl DepthBookFlow {
                 });
                 if delta > 0.0 {
                     self.added[side] += delta;
+                    self.stats.added[side] += 1;
                     if at_touch {
                         self.touch_added[side] += delta;
                     }
                 } else if delta < 0.0 {
                     self.removed[side] -= delta;
+                    self.stats.removed[side] += 1;
                     if at_touch {
                         self.touch_removed[side] -= delta;
                     }
@@ -250,9 +300,25 @@ mod tests {
         assert_eq!(flow.removed, [294.0, 202.0]);
         assert_eq!(flow.touch_added, [298.0, 0.0]);
         assert_eq!(flow.touch_removed, [0.0, 202.0]);
+        // The repeated 99.0 update is ignored; touch updates are counted.
+        assert_eq!(flow.stats().added, [2, 1]);
+        assert_eq!(flow.stats().removed, [1, 1]);
         let bids: Vec<_> = bids.iter().map(|v| (v.price, v.amount)).collect();
         let asks: Vec<_> = asks.iter().map(|v| (v.price, v.amount)).collect();
         book.apply_update(&bids, &asks, 2, 2);
+        flow.settle(&book);
+        assert_eq!(flow.stats().ask_touch_after, [0.0, 202.0]);
+        // Lifting the best ask exposes 102: both changes now sit at the touch.
+        let mut lifted = DepthBookFlow::default();
+        let update = [
+            Level::from_values(101.0, 0.0),
+            Level::from_values(102.0, 4.0),
+        ];
+        lifted.observe(&book, &[], &update);
+        book.apply_update(&[], &[(101.0, 0.0), (102.0, 4.0)], 3, 3);
+        lifted.settle(&book);
+        assert_eq!(lifted.touch_added, [0.0, 0.0]);
+        assert_eq!(lifted.stats().ask_touch_after, [102.0, 202.0]);
         assert_eq!(book.bids.amount_at_price(99.0), Some(3.0));
         let row = DepthBookBar::from_book(&book, flow);
         assert_eq!(row.depth_bid_add_notional, 298.0);
