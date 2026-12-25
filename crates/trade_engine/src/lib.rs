@@ -24,6 +24,7 @@ pub mod ltp_facts;
 pub mod ltp_finance;
 pub mod ltp_history;
 pub mod ltp_init_leverage;
+pub mod ltp_order_stream;
 pub mod ltp_persist;
 pub mod ltp_rest;
 pub mod ltp_snapshot;

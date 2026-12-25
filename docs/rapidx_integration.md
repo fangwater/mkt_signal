@@ -34,7 +34,7 @@ Binance RapidX Exec deployments can run with borrowing disabled by setting
 `RAPIDX_EXEC_DISABLE_LOAN=1` and `RAPIDX_BINANCE_CASH_BUSINESS_TYPE=SPOT`
 in the same environment. The monitor skips `loan/info` and `loan/maxLoan`,
 and requires complete account and asset snapshots with zero reported debt
-before publishing valid risk. Position, execution and statement recovery are
+before publishing valid risk. Position and statement recovery are
 still required. `exec-pre-trade` skips RapidX automatic repayment and the
 trade engine rejects new `MARGIN` orders before dispatch. The default keeps
 loan checks and the existing cash route.
@@ -174,12 +174,12 @@ readiness. Starting Exec is a separate live action and does not start
   evidence; it is not converted into a fill.
 - Bounded REST snapshots refresh Assets, Positions and Accounts in rotation.
   Complete asset/position snapshots clear previously observed missing identities.
-  After a restart, symbols found in recovered trades are checked too, so something
+  After a restart, symbols found in the last day's trades are checked too, so something
   closed while the monitor was down is published as zero.
   Older snapshots cannot rewind newer updates. Omission clearing uses the
   request-start boundary, not response-arrival time.
   Disconnect/snapshot failure publishes an invalid account risk value.
-- Account REST refresh and execution-history recovery run separately from the
+- Account REST refresh and the one-time trade-gap read run separately from the
   private WS receive loop. Full account snapshots have a 20-second deadline;
   private heartbeats are not blocked by REST pagination.
 - Reported account risk stays gated until fresh Assets, Positions, Accounts,
@@ -192,47 +192,57 @@ readiness. Starting Exec is a separate live action and does not start
 Live account risk, balances and positions use the existing account IPC contract.
 Event `RapidXFinancial` (4020), on the same source-scoped PM stream, carries
 portfolio/exchange, `published_ms`, recovery readiness, the independent Accounts
-observation timestamp, frozen margin (decimal string or null), execution/statement
-pending counts and their recovery checkpoints. Manager consumes it in memory.
+observation timestamp, frozen margin (decimal string or null), the statement
+pending count and its recovery checkpoint. Manager consumes it in memory.
 Periodic emission never refreshes an older Accounts observation. Disconnect
 publishes invalid risk and `recovery_ready=false`. Other consumers ignore this
 financial event. Loan status and portfolio borrowing capacity still use the
 read-only bound `rapidxLoan/loan/info` and `rapidxLoan/loan/maxLoan` endpoints;
 they do not grant strategy borrowing permissions.
 
-Live Trades and REST execution and statement history feed one in-memory queue.
-Recovery runs independently of account REST refreshes and WS reception, in
-one-hour windows with a one-minute overlap. Every start collects the last
-`RAPIDX_FACT_LOOKBACK_HOURS` (default 24), then refreshes the tail every 30
-seconds. A monitor that was down for longer needs a larger value for its next
-start. The venue's retention still applies.
+## Fills
 
-Every page is checked for scope, time, duplicate IDs and stable pagination. Each
-window has a 100-page bound; execution pages are spaced by 2.1 seconds and
-statement pages by 1.5 seconds. The in-memory window start moves only after the
-whole window was accepted, so neither incomplete pagination nor a malformed
-record can skip an interval. WS signed fees and REST split fees and
-rebates remain separate observations of the same fill.
+RapidX fills take the same path as every other venue: the account monitor turns
+them into the ordinary order events, `exec-pre-trade` attributes them by client
+order ID, and `persist_manager` writes the resulting `uniform_orders` row as is.
+`ltp_order_stream.rs` is the only place that knows RapidX splits this over two
+channels:
 
-## Fact Delivery And Ownership
+- `Trades` supplies every fill: price, quantity, maker/taker, fee and
+  `transactionId`, which removes duplicates.
+- `Orders` supplies the order state only. A state that already counts more than
+  the received fills waits up to one second for them. If they do not come, the
+  cumulative totals in `Orders` supply the missing quantity and price, the role
+  stays unknown, and a late trade for that quantity is not counted again.
+- Orders without a numeric client ID (placed by hand) belong to no strategy and
+  are not reported.
 
-The monitor keeps unacknowledged facts in memory (`ltp_facts.rs`), at most 4096
-executions and 4096 statements, and resends them every second until
-`persist_manager` acknowledges the exact content. The account stream never waits
-for this queue: when it is full, a live trade is left to the REST refresh.
+There is no periodic execution query. After a reconnect the monitor reads the
+trades between the two connections once, in one-hour windows spaced by 2.1
+seconds. At startup it reads the last `RAPIDX_FACT_LOOKBACK_HOURS` (default 24)
+once, only to learn which symbols a snapshot may clear; trades from before the
+start are not published as fills.
 
-A crash loses only the queue. The next start reads the same facts from REST, which
-includes the maker/taker role and signed fees, and `persist_manager` discards the
-ones it already has by their stable keys. The monitor therefore needs no journal,
-lock file or checkpoint of its own. An old `data/rapidx_delivery/<source>/delivery.wal`
-is no longer read and can be archived.
+## Statement Delivery And Ownership
+
+Statements have no push channel, so they are read from REST, starting from the
+same lookback and then refreshing the tail every 30 seconds. Every page is checked
+for scope, time, duplicate IDs and stable pagination, with a 100-page bound per
+window. The window start moves only after the whole window was accepted.
+
+The monitor keeps unacknowledged statements in memory (`ltp_facts.rs`, at most
+4096) and resends them every second until `persist_manager` acknowledges the exact
+content. A crash loses only this queue: the next start reads them again and
+`persist_manager` discards known ones by their stable keys. The monitor needs no
+journal, lock file or checkpoint of its own. An old
+`data/rapidx_delivery/<source>/delivery.wal` is no longer read and can be archived.
 
 The sole durable fact owner is the source's Exec `persist_manager`:
 
-- `rapidx_executions`: unchanged execution/fee contract and stable scoped key.
-- `rapidx_execution_roles`: immutable `ExecutionRoleRecord { record, role }`,
-  containing the validated execution observation and `MAKER`/`TAKER`. Unknown
-  venue roles remain unknown and never prevent retaining a valid execution.
+- `rapidx_executions`, `rapidx_execution_roles`: executions received before fills
+  moved to `uniform_orders`. The monitor no longer sends them; the records stay for
+  historical projection and the exporters. Roles are immutable `ExecutionRoleRecord { record, role }`,
+  containing the validated execution observation and `MAKER`/`TAKER`.
 - `rapidx_statements`: the original settlement fact by scoped statement ID.
 - `rapidx_statement_observations`: exact subsequent statement observations whose
   only difference is the already-supported equal before/after available-balance
@@ -244,8 +254,15 @@ export repair sweep or order parquet schema. With replication enabled, each
 insert and its replication outbox share one synchronized RocksDB batch. Duplicate
 receipts do not append duplicate replication rows. A local ACK does not certify
 remote replication; enabling sync later does not backfill earlier acknowledged
-facts. WS/REST deduplication, strategy attribution and `uniform_orders` quantities
-are unchanged. Manager only reads these CFs; it never writes the Exec database.
+facts. Manager only reads these CFs; it never writes the Exec database.
+
+## Deploying The Fill Change
+
+Replace `rapidx_account_monitor` and `persist_manager` together. An old monitor
+sends fills without a role, which the new `persist_manager` stores as unknown; an
+old `persist_manager` holds fills back for execution facts the new monitor no
+longer sends. Before stopping the old owner of a normalized store, wait until its
+pending RapidX projection reaches zero.
 
 ## Legacy Journals
 
@@ -345,8 +362,8 @@ monitor does not append these journals. These are read-only inputs, not live act
 The account monitor recovers `FUNDING_FEE`, `DEDUCT_INTEREST`,
 `LIQUIDATION_FEE` and `LIQ_COMPENSATION` through the documented REST statement
 endpoint. There is no invented statement WS subscription. Recovery uses
-one-hour windows with a 60-second overlap, starting from the same lookback as
-executions, within the endpoint's 90-day retention. Tail refresh runs every 30 seconds. Requests
+one-hour windows with a 60-second overlap, starting from the configured lookback,
+within the endpoint's 90-day retention. Tail refresh runs every 30 seconds. Requests
 within pagination and catch-up windows are spaced by 1.5 seconds; multiple
 deployments sharing credentials still need coordinated rate budgets.
 
@@ -465,7 +482,7 @@ This is implemented and fixture-tested startup wiring, not an authenticated live
 trading certification. Manager's separate native account query/leverage controls
 reject RapidX sources rather than touching native accounts.
 
-- Durable execution-fact replay, read-only execution/order fee reconciliation
+- Read-only execution/order fee reconciliation
   and settlement-ledger recovery/reporting are implemented. Cross-checking ledger
   totals against account snapshots and a normalized strategy PNL view remain
   incomplete. In

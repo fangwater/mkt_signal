@@ -5,13 +5,16 @@ bounded one-order normalizer. `persist_manager::rapidx_uniform` owns projection
 and maintenance. Manager remains a read-only consumer; no runtime dependency on
 the Manager checkout is required.
 
-New orders use factual execution prices, base quantities, timestamps and roles.
-Lifecycle records supply attribution and a quantity-completeness floor. WS and
-REST observations of one transaction produce one fill; conflicting identities,
-prices, quantities or roles refuse projection. Missing raw roles remain Unknown.
-Late role evidence updates the same projected quantity and advances the rewrite
-epoch. Durable dirty-order receipts survive owner restarts. A pending-order count
-prevents consumers from publishing partial NAV generations.
+New orders do not use this projection. Their fills arrive from the account monitor
+with price, quantity and role, and are written to `uniform_orders` directly, as for
+every other venue (see [RapidX integration](rapidx_integration.md#fills)).
+
+The projection remains for orders recorded before that change. Lifecycle records
+supply attribution and a quantity-completeness floor. WS and REST observations of
+one transaction produce one fill; conflicting identities, prices, quantities or
+roles refuse projection. Missing raw roles remain Unknown. Durable dirty-order
+receipts survive owner restarts, and a pending-order count prevents consumers from
+publishing partial NAV generations until the last old order is finished.
 
 Historical normalization preserves already priced lifecycle quantities, prices,
 timestamps and attribution. It recovers missing/unpriced quantities and joins

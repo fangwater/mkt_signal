@@ -1,4 +1,4 @@
-use crate::ltp_ws::{ltp_user_data, LtpUserData};
+use crate::ltp_ws::{ltp_user_data, LtpOrderPush, LtpUserData};
 use anyhow::{anyhow, Result};
 use bytes::Bytes;
 use mkt_parsers::msg::basic_account_msg::{
@@ -116,9 +116,49 @@ pub fn order_event(value: &Value, portfolio_id: &str, exchange: &str) -> Result<
         // They cannot be assigned to a numeric strategy order by guessing an ID.
         return Ok(None);
     }
+    order_bytes(&order, portfolio_id, exchange, None, None)
+}
+
+/// One fill, as other venues attach it to their order event.
+pub struct OrderFill {
+    pub trade_id: i64,
+    pub quantity: f64,
+    pub price: f64,
+    pub is_maker: Option<bool>,
+    pub fee: f64,
+    pub fee_currency: String,
+    pub realized_pnl: f64,
+    pub time_ms: i64,
+}
+
+/// The native order event for `order`. `filled` replaces the reported cumulative
+/// quantity, and only `fill` may then describe a last execution.
+pub fn order_bytes(
+    order: &LtpOrderPush,
+    portfolio_id: &str,
+    exchange: &str,
+    filled: Option<f64>,
+    fill: Option<&OrderFill>,
+) -> Result<Option<Bytes>> {
+    if order.portfolio_id != portfolio_id || !order.exchange_type.eq_ignore_ascii_case(exchange) {
+        return Err(anyhow!("LTP order scope mismatch"));
+    }
     if matches!(order.order_state.as_str(), "NEW" | "REJECT" | "FAIL") {
         return Ok(None);
     }
+    let cumulative = match filled {
+        Some(filled) => filled,
+        None => decimal_text(&order.executed_qty)?,
+    };
+    let (last_quantity, last_price) = match (fill, filled) {
+        (Some(fill), _) => (fill.quantity, fill.price),
+        (None, Some(_)) => (0.0, 0.0),
+        (None, None) => (
+            decimal_text(&order.last_executed_qty)?,
+            decimal_text(&order.last_executed_price)?,
+        ),
+    };
+    let event_ms = fill.map_or(order.update_at_ms, |fill| fill.time_ms);
     if !matches!(
         order.order_state.as_str(),
         "OPEN" | "PARTIALLY_FILLED" | "FILLED" | "CANCELLED" | "REJECT" | "FAIL"
@@ -167,12 +207,12 @@ pub fn order_event(value: &Value, portfolio_id: &str, exchange: &str) -> Result<
             } else {
                 BinanceBasicOrderMsg::VENUE_MARGIN
             },
-            order.update_at_ms,
-            order.update_at_ms,
+            event_ms,
+            event_ms,
             internal_symbol(&order.sym)?,
             order_id,
             client_id,
-            0,
+            fill.map_or(0, |fill| fill.trade_id),
             side.to_u8(),
             typ.to_u8(),
             TimeInForce::from_str(&order.time_in_force)
@@ -183,21 +223,20 @@ pub fn order_event(value: &Value, portfolio_id: &str, exchange: &str) -> Result<
             false,
             decimal_text(&order.limit_price)?,
             decimal_text(&order.order_qty)?,
-            decimal_text(&order.last_executed_qty)?,
-            decimal_text(&order.executed_qty)?,
-            decimal_text(&order.last_executed_price)?,
+            last_quantity,
+            cumulative,
+            last_price,
             decimal_text(&order.executed_avg_price)?,
-            f64::NAN,
-            f64::NAN,
-            String::new(),
+            fill.map_or(f64::NAN, |fill| fill.fee),
+            fill.map_or(f64::NAN, |fill| fill.realized_pnl),
+            fill.map_or(String::new(), |fill| fill.fee_currency.clone()),
         );
         msg.amend_result = match order.action.as_str() {
             "AMEND_COMPLETED" => 0,
             "AMEND_FAILED" => -1,
             _ => BinanceBasicOrderMsg::AMEND_RESULT_NONE,
         };
-        // This lifecycle supplement carries no exchange fill role.
-        msg.set_reported_fill_role(None);
+        msg.set_reported_fill_role(fill.and_then(|fill| fill.is_maker));
         return Ok(Some(wrap(
             BasicAccountEventType::OrderUpdate,
             BasicAccountScope::BinanceUnified,
@@ -217,8 +256,8 @@ pub fn order_event(value: &Value, portfolio_id: &str, exchange: &str) -> Result<
                 .client_order_id
                 .parse()
                 .map_err(|_| anyhow!("non-numeric RapidX clientOrderId"))?,
-            trade_id: 0,
-            reported_is_maker: None,
+            trade_id: fill.map_or(0, |fill| fill.trade_id),
+            reported_is_maker: fill.and_then(|fill| fill.is_maker),
             state: match order.order_state.as_str() {
                 "OPEN" => 2,
                 "PARTIALLY_FILLED" => 3,
@@ -250,13 +289,13 @@ pub fn order_event(value: &Value, portfolio_id: &str, exchange: &str) -> Result<
                 _ => OkexOrderMsg::AMEND_RESULT_NONE,
             },
             price: decimal_text(&order.limit_price)?,
-            fill_price: decimal_text(&order.last_executed_price)?,
-            fill_size: 0.0,
+            fill_price: last_price,
+            fill_size: fill.map_or(0.0, |fill| fill.quantity),
             quantity: decimal_text(&order.order_qty)?,
-            cumulative_filled_quantity: decimal_text(&order.executed_qty)?,
+            cumulative_filled_quantity: cumulative,
             create_time: order.create_at_ms,
-            update_time: order.update_at_ms,
-            fill_time: order.update_at_ms,
+            update_time: event_ms,
+            fill_time: event_ms,
         };
         return Ok(Some(wrap(
             BasicAccountEventType::OrderUpdate,

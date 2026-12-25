@@ -143,26 +143,14 @@ impl UniformOrderPersistor {
                 payload.len(),
                 bbo_spread.len()
             );
-            let result = crate::rapidx_uniform::persist_lifecycle(
+            let result = persist_with_outbox(
                 &self.store,
+                CF_UNIFORM_ORDER,
                 order.key.as_bytes(),
                 payload.as_ref(),
+                order.update_ts,
                 self.sync_enabled,
-            )
-            .and_then(|normalized| {
-                if normalized {
-                    Ok(())
-                } else {
-                    persist_with_outbox(
-                        &self.store,
-                        CF_UNIFORM_ORDER,
-                        order.key.as_bytes(),
-                        payload.as_ref(),
-                        order.update_ts,
-                        self.sync_enabled,
-                    )
-                }
-            });
+            );
             if let Err(err) = result {
                 warn!("persist uniform order failed key={}: {err:#}", order.key);
                 break;
@@ -175,6 +163,8 @@ impl UniformOrderPersistor {
         Ok(crate::rapidx_uniform::marker(&self.store)?.map_or(0, |m| m.pending_orders))
     }
 
+    /// Finishes RapidX orders accepted before their fills arrived with the order
+    /// events. New orders never enter this projection.
     pub(crate) fn poll_normalized(&self) -> Result<usize> {
         crate::rapidx_uniform::poll(&self.store)
     }

@@ -11,18 +11,27 @@ use runtime_common::execution_backend::{
 };
 use runtime_common::{hot_core, ws_connection::WsConnector};
 use serde_json::{json, Value};
-use std::time::Duration;
+use std::collections::BTreeSet;
+use std::time::{Duration, Instant};
 use tokio_tungstenite::tungstenite::Message;
-use trade_engine::ltp_account::{account_events, order_event, PositionSnapshotState};
-use trade_engine::ltp_facts::FactFeed;
+use trade_engine::ltp_account::{account_events, PositionSnapshotState};
+use trade_engine::ltp_facts::{lookback_ms, StatementFeed};
 use trade_engine::ltp_finance::PortfolioFinancialSnapshot;
+use trade_engine::ltp_order_stream::OrderStream;
 use trade_engine::ltp_rest::{LtpBorrowingNotPermitted, LtpRestClient};
 use trade_engine::ltp_snapshot::{AccountSnapshotState, RecoveryReadiness};
 use trade_engine::ltp_ws::{LtpCredentials, LtpWsResponse, DEFAULT_WS_URL};
 
+const HOUR_MS: i64 = 3_600_000;
+/// Trades around the edge of a disconnect are read again; their IDs repeat.
+const GAP_OVERLAP_MS: i64 = 60_000;
+
 struct Forwarder {
     ipc: PmForwarder,
-    facts: FactFeed,
+    statements: StatementFeed,
+    orders: OrderStream,
+    started_ms: i64,
+    known_symbols: BTreeSet<String>,
     portfolio: String,
     exchange: &'static str,
     scope: BasicAccountScope,
@@ -62,7 +71,7 @@ impl Forwarder {
         source: &str,
         snapshot_started_ms: Option<i64>,
     ) -> Result<()> {
-        let Some(mut value) = decode_private_push(payload)? else {
+        let Some(value) = decode_private_push(payload)? else {
             return Ok(());
         };
         let Some(channel) = value.get("channel").and_then(Value::as_str) else {
@@ -75,9 +84,20 @@ impl Forwarder {
         {
             return Ok(());
         }
-        if channel == "Trades" {
-            self.facts.trade(value["data"].take());
-            return Ok(());
+        if matches!(channel, "Orders" | "Trades") {
+            let events = if channel == "Orders" {
+                self.orders.order(&value, Instant::now())?
+            } else {
+                match self.orders.trade(&value["data"], false, Instant::now()) {
+                    Ok(events) => events,
+                    Err(error) => {
+                        // The order totals still account for its quantity.
+                        log::error!("RapidX trade push not usable: {error:#}");
+                        vec![]
+                    }
+                }
+            };
+            return self.send(events);
         }
         let observed_ms = chrono::Utc::now().timestamp_millis();
         self.financial.apply_account(
@@ -85,13 +105,7 @@ impl Forwarder {
             source == "rest_snapshot" && channel == "Assets",
             snapshot_started_ms.unwrap_or(observed_ms),
         )?;
-        let mut events = if channel == "Orders" {
-            order_event(&value, &self.portfolio, self.exchange)?
-                .into_iter()
-                .collect()
-        } else {
-            account_events(&value, &self.portfolio, self.exchange)?
-        };
+        let mut events = account_events(&value, &self.portfolio, self.exchange)?;
         self.positions.reconcile(
             &mut events,
             source == "rest_snapshot" && channel == "Positions",
@@ -148,6 +162,34 @@ impl Forwarder {
         Ok(())
     }
 
+    fn send(&mut self, events: Vec<bytes::Bytes>) -> Result<()> {
+        for event in events {
+            if !self.ipc.send_raw(&event) {
+                bail!("RapidX order IPC delivery failed");
+            }
+        }
+        Ok(())
+    }
+
+    /// Trades of one history window. Those from before this process started only
+    /// name symbols the snapshot may clear.
+    fn recovered(&mut self, rows: Vec<Value>) -> Result<()> {
+        for row in &rows {
+            if trade_time(row).is_some_and(|time| time >= self.started_ms) {
+                match self.orders.trade(row, true, Instant::now()) {
+                    Ok(events) => self.send(events)?,
+                    Err(error) => log::error!("RapidX execution history row: {error:#}"),
+                }
+            }
+            if let Some(symbol) = row["sym"].as_str() {
+                if self.known_symbols.insert(symbol.to_string()) {
+                    self.expect_symbol(symbol)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn invalidate(&mut self) -> Result<()> {
         self.readiness = RecoveryReadiness::default();
         self.publish_invalid_risk()?;
@@ -156,7 +198,7 @@ impl Forwarder {
     }
 
     fn publish_financial(&mut self) -> Result<()> {
-        let stored = self.facts.status();
+        let stored = self.statements.status();
         // A verified account snapshot is also useful while trading risk is held
         // at its fail-closed value. Keep its observation time across heartbeats.
         let equity = self
@@ -173,10 +215,8 @@ impl Forwarder {
             "borrowing_not_permitted":self.borrowing_not_permitted,
             "loan_disabled":self.loan_disabled,
             "frozen_margin":self.financial.frozen_margin,
-            "execution_persistence_pending":stored.executions_pending,
-            "statement_persistence_pending":stored.statements_pending,
-            "statement_history_end_ms":stored.statement_history_end_ms,
-            "execution_history_end_ms":stored.execution_history_end_ms,
+            "statement_persistence_pending":stored.pending,
+            "statement_history_end_ms":stored.history_end_ms,
         }))?;
         let event = BasicAccountEventMsg::create(
             BasicAccountEventType::RapidXFinancial,
@@ -237,6 +277,11 @@ impl Forwarder {
         self.publish_financial()
     }
 
+    fn expire_orders(&mut self) -> Result<()> {
+        let events = self.orders.expire(Instant::now())?;
+        self.send(events)
+    }
+
     /// A position closed while the monitor was down is missing from the next
     /// complete snapshot. Its trade names it, so that snapshot can clear it.
     fn expect_symbol(&mut self, symbol: &str) -> Result<()> {
@@ -248,6 +293,10 @@ impl Forwarder {
         }
         Ok(())
     }
+}
+
+fn trade_time(row: &Value) -> Option<i64> {
+    row["createAt"].as_str()?.parse().ok()
 }
 
 fn is_position(event: &[u8]) -> bool {
@@ -346,6 +395,37 @@ async fn refresh_accounts(
     }
 }
 
+/// Reads the trades between two connections once. Nothing polls afterwards.
+async fn read_gap(
+    rest: LtpRestClient,
+    exchange: &'static str,
+    mut begin: i64,
+    tx: tokio::sync::mpsc::Sender<Vec<Value>>,
+) {
+    let end = chrono::Utc::now().timestamp_millis();
+    let mut retry = Duration::from_secs(3);
+    while begin < end {
+        let until = (begin + HOUR_MS).min(end);
+        match rest.fetch_transaction_history(exchange, begin, until).await {
+            Ok(mut rows) => {
+                rows.sort_by_key(trade_time);
+                if tx.send(rows).await.is_err() {
+                    return;
+                }
+                begin = until;
+                retry = Duration::from_secs(3);
+                // The venue allows 5 execution queries per 10 seconds.
+                tokio::time::sleep(Duration::from_millis(2100)).await;
+            }
+            Err(error) => {
+                log::warn!("RapidX trades of the gap failed, retrying in {retry:?}: {error:#}");
+                tokio::time::sleep(retry).await;
+                retry = (retry * 2).min(Duration::from_secs(60));
+            }
+        }
+    }
+}
+
 pub async fn run(
     exchange: Exchange,
     local_ip: Option<String>,
@@ -377,9 +457,13 @@ pub async fn run(
     } else {
         "OKX"
     };
+    let started_ms = chrono::Utc::now().timestamp_millis();
     let mut forwarder = Forwarder {
         ipc: PmForwarder::new_non_overflowing(&slug)?,
-        facts: FactFeed::start(rest.clone(), wire_exchange).await?,
+        statements: StatementFeed::start(rest.clone(), wire_exchange).await?,
+        orders: OrderStream::new(rest.portfolio_id().to_string(), wire_exchange, started_ms),
+        started_ms,
+        known_symbols: BTreeSet::new(),
         portfolio: rest.portfolio_id().to_string(),
         exchange: wire_exchange,
         scope: if exchange == Exchange::Binance {
@@ -401,7 +485,11 @@ pub async fn run(
     let url = std::env::var("LTP_WS_URL").unwrap_or_else(|_| DEFAULT_WS_URL.to_string());
     let mut financial_tick = tokio::time::interval(Duration::from_secs(5));
     financial_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut order_tick = tokio::time::interval(Duration::from_millis(100));
+    order_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut shutdown = false;
+    // Trades up to here were received or read from history.
+    let mut covered_ms = started_ms - lookback_ms()?;
     loop {
         forwarder.invalidate()?;
         let connect = tokio::time::timeout(
@@ -412,7 +500,7 @@ pub async fn run(
         let connection = loop {
             tokio::select! {
                 result = &mut connect => break Some(result),
-                Some(symbol) = forwarder.facts.traded_symbol() => forwarder.expect_symbol(&symbol)?,
+                _ = order_tick.tick() => forwarder.expire_orders()?,
                 _ = financial_tick.tick() => forwarder.publish_financial()?,
                 _ = stop.changed() => break None,
             }
@@ -432,6 +520,9 @@ pub async fn run(
                 log::info!("RapidX account websocket login successful exchange={wire_exchange}");
                 let (tx, mut rx) = tokio::sync::mpsc::channel(8);
                 workers.push(hot_core::spawn(refresh_accounts(rest.clone(), wire_exchange, loan_disabled, tx)));
+                let (gap_tx, mut gap_rx) = tokio::sync::mpsc::channel(1);
+                workers.push(hot_core::spawn(read_gap(rest.clone(), wire_exchange, covered_ms, gap_tx)));
+                let mut gap_open = true;
                 let mut heartbeat = tokio::time::interval(Duration::from_secs(10));
                 heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
                 let mut waiting_pong = false;
@@ -455,10 +546,21 @@ pub async fn run(
                             }
                         }
                         update = rx.recv() => forwarder.apply_refresh(update.context("RapidX recovery worker stopped")??).await?,
-                        Some(symbol) = forwarder.facts.traded_symbol() => forwarder.expect_symbol(&symbol)?,
+                        rows = gap_rx.recv(), if gap_open => match rows {
+                            Some(rows) => forwarder.recovered(rows)?,
+                            None => {
+                                gap_open = false;
+                                covered_ms = chrono::Utc::now().timestamp_millis() - GAP_OVERLAP_MS;
+                            }
+                        },
+                        _ = order_tick.tick() => forwarder.expire_orders()?,
                         _ = financial_tick.tick() => forwarder.publish_financial()?,
                         _ = heartbeat.tick() => {
                             if waiting_pong { bail!("RapidX account heartbeat expired"); }
+                            if !gap_open {
+                                // Everything before the last answered ping has arrived.
+                                covered_ms = chrono::Utc::now().timestamp_millis() - GAP_OVERLAP_MS;
+                            }
                             ws.send(Message::Text("ping".into())).await?;
                             waiting_pong = true;
                         }
@@ -487,7 +589,7 @@ pub async fn run(
             tokio::select! {
                 _ = stop.changed() => { shutdown = true; break; },
                 _ = &mut backoff => break,
-                Some(symbol) = forwarder.facts.traded_symbol() => forwarder.expect_symbol(&symbol)?,
+                _ = order_tick.tick() => forwarder.expire_orders()?,
                 _ = financial_tick.tick() => forwarder.publish_financial()?,
             }
         }
@@ -495,7 +597,7 @@ pub async fn run(
             break;
         }
     }
-    forwarder.facts.close().await;
+    forwarder.statements.close().await;
     Ok(())
 }
 

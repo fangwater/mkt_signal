@@ -191,6 +191,30 @@ fn new_orders_wait_for_executions_and_keep_duplicate_ws_rest_idempotent() {
 }
 
 #[test]
+fn native_fills_after_the_switch_do_not_enter_the_projection() {
+    let f = fixture();
+    initialize(&f);
+    let mut row = uniform_fill::decode(&lifecycle(10.0, 2.0)).unwrap();
+    row.record.fill_liquidity = FillLiquidity::Maker;
+    let payload = uniform_fill::encode(&row).unwrap();
+    crate::sync::persist_with_outbox(
+        &f.source,
+        UNIFORM,
+        b"00000000000000090000",
+        &payload,
+        1,
+        false,
+    )
+    .unwrap();
+    assert_eq!(poll(&f.source).unwrap(), 0);
+    assert_eq!(marker(&f.source).unwrap().unwrap().pending_orders, 0);
+    let stored = fills(&f.source);
+    assert_eq!(stored.len(), 1);
+    assert_eq!(stored[0].record.amount_update, 2.0);
+    assert_eq!(stored[0].record.fill_liquidity, FillLiquidity::Maker);
+}
+
+#[test]
 fn late_role_changes_one_fill_and_advances_epoch_without_adding_quantity() {
     let f = fixture();
     initialize(&f);

@@ -273,6 +273,8 @@ fn index_role(
     store.put_many_sync(&writes)
 }
 
+/// Only builds the pending state that older stores can still contain.
+#[cfg(test)]
 fn lifecycle_writes(
     store: &RocksDbStore,
     physical_key: &[u8],
@@ -307,6 +309,7 @@ fn lifecycle_writes(
     Ok(Some(writes))
 }
 
+#[cfg(test)]
 pub(crate) fn persist_lifecycle(
     store: &RocksDbStore,
     physical_key: &[u8],
