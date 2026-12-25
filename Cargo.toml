@@ -64,6 +64,10 @@ name = "crypto_tradfi_baseline"
 path = "src/bin/crypto_tradfi_baseline.rs"
 
 [[bin]]
+name = "cta-top6-minutes"
+path = "src/bin/cta_top6_minutes.rs"
+
+[[bin]]
 name = "cta_baseline_seed"
 path = "src/bin/cta_baseline_seed.rs"
 
@@ -317,6 +321,10 @@ path = "src/bin/cta_prep_binance_futures.rs"
 [[bin]]
 name = "cta-cn-futures"
 path = "src/bin/cta_cn_futures.rs"
+
+[[bin]]
+name = "cta-cn-index-option"
+path = "src/bin/cta_cn_index_option.rs"
 
 [[bin]]
 name = "cta-cn-linear"

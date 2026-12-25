@@ -112,8 +112,13 @@ impl Cohorts {
             let changed = old.is_none_or(|v| {
                 v.targets != row.payload.targets
                     || (v.updated_at_us != row.payload.updated_at_us
-                        && v.config == row.payload.config
-                        && v.symbol_overrides == row.payload.symbol_overrides)
+                        && ((v.config == row.payload.config
+                            && v.symbol_overrides == row.payload.symbol_overrides)
+                            // A new Paced duration restarts unfinished parents.
+                            || (row.payload.config.algorithm == ExecAlgorithm::PacedTwap
+                                && (v.config.algorithm != ExecAlgorithm::PacedTwap
+                                    || v.config.twap_minutes
+                                        != row.payload.config.twap_minutes))))
             });
             let ts = row.payload.updated_at_us.unwrap_or(now);
             // Redis is a latest-value index: rereading a row isn't an arrival.
@@ -330,6 +335,22 @@ mod tests {
             c.refresh(&rows, &prev, t + 1000);
             assert!(!c.waiting("ETHUSDT"));
         }
+    }
+    #[test]
+    fn paced_duration_switch_with_an_unchanged_target_counts_as_an_arrival() {
+        let mut c = Cohorts::default();
+        let mut rows = [row("a", 10., 0, 1), row("b", -5., 0, 2)];
+        let prev: BTreeMap<_, _> = rows
+            .iter()
+            .map(|r| (r.name.clone(), r.payload.clone()))
+            .collect();
+        rows[0] = row("a", 10., 0, 61_000_000);
+        rows[0].payload.config.single_order_usdt += 1.;
+        c.refresh(&rows, &prev, 61_000_000);
+        assert!(!c.waiting("ETHUSDT"));
+        rows[0].payload.config.twap_minutes = 37;
+        c.refresh(&rows, &prev, 61_000_000);
+        assert!(c.waiting("ETHUSDT"));
     }
     #[test]
     fn paced_explicit_cohort_waits_for_a_first_ever_peer_and_learns_coalesced_spread() {

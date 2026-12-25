@@ -1,0 +1,28 @@
+{
+  "name": "cn-futures-index-option-01",
+  "bind": "127.0.0.1:19404",
+  "product": "IM",
+  "option_product": "MO",
+  "multiplier": 200,
+  "lots": 1,
+  "rules": [
+    { "factor": "qlib158_STD60", "sign": 1, "smoothing": 60 },
+    { "factor": "oi_corr60", "sign": -1, "smoothing": 60 }
+  ],
+  "archive": {
+    "options": "/mnt/data/fanghaizhou/cn_futures_option_data/baseline_data_1min/ccfx/MO",
+    "futures": "/mnt/data/fanghaizhou/cn_archive/baseline_data_1min/ccfx/IM",
+    "main": "/mnt/data/fanghaizhou/cn_archive/baseline_data_1min_hfq/ccfx/IM"
+  },
+  "vendor_files": "http://10.61.20.11/users/el01/public/tonglian/data",
+  "redis_endpoint": "10.61.20.11:9380",
+  "dominant_url": "http://127.0.0.1:18313/api/v1/dominant",
+  "history_grpc": "http://127.0.0.1:18312",
+  "publication": {
+    "manager_url": "http://127.0.0.1:18211/api",
+    "source_id": "sh_dev_chuangyuan01_ctp",
+    "strategy_group": "cn-futures-index-option-01",
+    "token_env": "CN_INDEX_OPTION_01_PUBLISH_TOKEN",
+    "manager_login": "/home/u171/.config/cn-futures-cta-manager/admin-login.env"
+  }
+}

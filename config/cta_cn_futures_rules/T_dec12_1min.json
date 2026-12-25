@@ -1,0 +1,108 @@
+{
+  "frequencies": {
+    "1min": {
+      "enabled": true,
+      "position_algorithm": "v2",
+      "entry": {
+        "factor_long_quantile": 0.9,
+        "factor_short_quantile": 0.1,
+        "nq_change_enabled": false,
+        "nq_long_quantile": 0.5,
+        "nq_short_quantile": 0.5
+      },
+      "exits": {
+        "factor_exit_quantile_long": 0.3,
+        "factor_exit_quantile_short": 0.7
+      },
+      "rules": [
+        {
+          "factor": "px_cloc_trend720",
+          "id": "px_cloc_trend720_ma1",
+          "sign": -1,
+          "NQ": "关"
+        },
+        {
+          "factor": "px_cloc_trend720",
+          "id": "px_cloc_trend720_ma5",
+          "sign": -1,
+          "NQ": "关",
+          "smoothing": 5
+        },
+        {
+          "factor": "px_cloc_trend720",
+          "id": "px_cloc_trend720_ma15",
+          "sign": -1,
+          "NQ": "关",
+          "smoothing": 15
+        },
+        {
+          "factor": "px_cloc_trend720",
+          "id": "px_cloc_trend720_ma30",
+          "sign": -1,
+          "NQ": "关",
+          "smoothing": 30
+        },
+        {
+          "factor": "px_cloc_trend720",
+          "id": "px_cloc_trend720_ma60",
+          "sign": -1,
+          "NQ": "关",
+          "smoothing": 60
+        },
+        {
+          "factor": "fl_med_skew1440",
+          "id": "fl_med_skew1440_ma1",
+          "sign": 1,
+          "NQ": "关"
+        },
+        {
+          "factor": "fl_med_skew1440",
+          "id": "fl_med_skew1440_ma5",
+          "sign": 1,
+          "NQ": "关",
+          "smoothing": 5
+        },
+        {
+          "factor": "fl_med_skew1440",
+          "id": "fl_med_skew1440_ma30",
+          "sign": 1,
+          "NQ": "关",
+          "smoothing": 30
+        },
+        {
+          "factor": "fl_med_run1440",
+          "id": "fl_med_run1440_ma5",
+          "sign": -1,
+          "NQ": "关",
+          "smoothing": 5
+        },
+        {
+          "factor": "fl_med_run1440",
+          "id": "fl_med_run1440_ma15",
+          "sign": -1,
+          "NQ": "关",
+          "smoothing": 15
+        },
+        {
+          "factor": "fl_med_run1440",
+          "id": "fl_med_run1440_ma30",
+          "sign": -1,
+          "NQ": "关",
+          "smoothing": 30
+        },
+        {
+          "factor": "fl_med_run1440",
+          "id": "fl_med_run1440_ma60",
+          "sign": -1,
+          "NQ": "关",
+          "smoothing": 60
+        }
+      ]
+    }
+  },
+  "aggregate": {
+    "algorithm": "mean",
+    "lots": 1
+  },
+  "dry_run": true
+}

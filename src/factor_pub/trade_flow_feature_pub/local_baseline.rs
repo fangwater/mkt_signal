@@ -2,7 +2,7 @@
 
 use crate::common::amount_threshold::AmountThreshold;
 use crate::depth_pub::orderbook::OrderBook;
-use crate::factor_pub::depth_book::{DepthBookBar, DepthBookFlow};
+use crate::factor_pub::depth_book::{DepthBookBar, DepthBookFlow, DepthUpdateStats};
 use anyhow::Result;
 use bytes::Bytes;
 use mkt_parsers::msg::mkt_msg::Level;
@@ -70,6 +70,10 @@ pub struct BaselineBar {
     pub depth20: BaselineDepth20,
     /// Optional full-book stock and per-bar flow, retained in process for Kafka factors.
     pub full_depth: Option<DepthBookBar>,
+    /// Update statistics of this bar, present with `full_depth`. Not serialized, so
+    /// existing binary histories keep their layout.
+    #[serde(skip)]
+    pub depth_stats: Option<DepthUpdateStats>,
 }
 
 #[derive(Debug, Clone)]
@@ -196,6 +200,7 @@ impl BaselineBar {
                 asks: [(0.0, 0.0); BASELINE_DEPTH_LEVELS],
             },
             full_depth: None,
+            depth_stats: None,
         }
     }
 
@@ -301,6 +306,10 @@ impl BaselineBar {
         match (&mut self.full_depth, &source.full_depth) {
             (Some(target), Some(value)) => target.merge(value),
             (target, value) => *target = value.clone(),
+        }
+        match (&mut self.depth_stats, &source.depth_stats) {
+            (Some(target), Some(value)) => target.merge(value),
+            (target, value) => *target = *value,
         }
     }
 
@@ -626,6 +635,9 @@ impl LocalBaselineAggregator {
         } else {
             self.orderbook
                 .apply_update(&bid_updates, &ask_updates, update_id, timestamp_us);
+            if let Some(flow) = &mut self.depth_flow {
+                flow.settle(&self.orderbook);
+            }
         }
         if !self.orderbook.is_valid() {
             self.orderbook.prune_crossed_by_best_update_id();
@@ -694,6 +706,9 @@ impl LocalBaselineAggregator {
         }
         self.orderbook
             .apply_update(&bid_updates, &ask_updates, update_id, timestamp_us);
+        if let Some(flow) = &mut self.depth_flow {
+            flow.settle(&self.orderbook);
+        }
         if !self.orderbook.is_valid() {
             self.orderbook.prune_crossed_by_best_update_id();
         }
@@ -844,6 +859,7 @@ impl LocalBaselineAggregator {
         let (depth20, is_complete) = self.depth20();
         bar.depth20 = depth20;
         if let Some(flow) = &mut self.depth_flow {
+            bar.depth_stats = Some(flow.stats());
             bar.full_depth = Some(DepthBookBar::from_book(
                 &self.orderbook,
                 std::mem::take(flow),

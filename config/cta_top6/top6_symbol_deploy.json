@@ -1,0 +1,1349 @@
+{
+  "名称": "Top6 单品种部署",
+  "计算文件": "top6_symbol_calc.py",
+  "用法": "python top6_symbol_calc.py --symbol BTCUSDT。读 H5 需要 tables，读日文件需要 pyarrow。六个品种各自独立。目标仓位是该品种全部因子在下一根 bar 要持有的仓位的等权平均。",
+  "标的": [
+    "BTCUSDT",
+    "ETHUSDT",
+    "BNBUSDT",
+    "SOLUSDT",
+    "XRPUSDT",
+    "DOGEUSDT"
+  ],
+  "数据": {
+    "历史": "/mnt/hdd-raid5-72t/liang_torch/crypto_data/baseline_data/depth_book/1m/binance-futures/{SYMBOL}_20210101_20260630.h5，表 /baseline，时间戳为 UTC 秒",
+    "增量": "/mnt/hdd-raid5-72t/liang_torch/crypto_data/baseline_data/depth_book/days/1m/{SYMBOL}/YYYY-MM-DD.parquet，每日 1440 行",
+    "网格": "UTC 连续 1 分钟。拼接后相邻时间戳必须相差 60 秒",
+    "频率": "原始 1 分钟。因子分别在 1h、15m、5m 上计算",
+    "预热": "从 2021-01-01 连续算到当前。RA3 分位窗口 60 日，PCA 和 CCA 30 日，波动 30 日"
+  },
+  "缺失填充": {
+    "状态列": "close、buy_vwap、sell_vwap、bid0p、ask0p、第5到19档买卖价量、depth_n_bid、depth_n_ask、买卖 bps10/20/50/100/all 名义额、买卖 bps_to_10k/50k/100k。缺失时用上一分钟的值向前填。日文件第一分钟若缺失，用上一日最后一分钟",
+    "流量列": "加撤单名义额和笔数、触价加撤单、买卖成交额、大单小单、买卖笔数。缺失填 0，禁止向前填",
+    "midp": "ask0p 和 bid0p 填完后，midp = 0.5*(ask0p+bid0p)",
+    "历史H5": "2021-01-01 至 2026-06-30 的 H5 已经按上述规则填好"
+  },
+  "公式": {
+    "公共": {
+      "EPS": "1e-9",
+      "ln_div": "分子和分母都有限且都大于 0 时取 ln(分子/分母)，再截到 [-5,5]；否则为空",
+      "clip": "截到给定上下界",
+      "zscore": "滚动窗口均值和标准差，标准差 ddof=1，最少样本 max(8, 窗口//4)。z=(x-均值)/标准差，标准差<=1e-12 为空，再截到 [-3,3]。fill0 时把空值填 0",
+      "gate_tanh": "1 + 0.5 * tanh(z/1.5)",
+      "gate_sig": "1 / (1 + exp(-clip(z,-5,5)))",
+      "float32": "特征算完后，非有限值改成空，再转 float32，引擎读取时再转回 float64"
+    },
+    "1分钟到bar": {
+      "标签": "bar 的 ts 取这根 bar 第一分钟的 ts。1h=60 根，15m=15 根，5m=5 根。day = ts // 86400，UTC",
+      "close": "这根 bar 最后一分钟的 close。只用于收益和波动，不进特征",
+      "ret": "相邻 bar 收盘收益 close[t]/close[t-1]-1。第一根为 0。任一收盘价非正或非有限时该根为 0",
+      "存量": "盘口存量、冲击、档位数、几何量，对 bar 内 1 分钟取 nanmean",
+      "流量": "加撤单、成交额、成交笔数，对 bar 内 1 分钟取 nansum",
+      "触价扣除": "bid_add = max(depth_bid_add_notional - depth_touch_bid_add_notional, 0)，bid_sub、ask_add、ask_sub 同样。笔数不扣触价",
+      "壳层": "先把存量 NaN 当 0、负数当 0。s1=bps20-bps10，s2=bps50-bps20，s3=bps100-bps50，s4=all-bps100，gt50=all-bps50，gt20=all-bps20，差额小于 0 记 0",
+      "几何": "只用第 5 到第 19 档。名义额 = max(价格*数量, 0)。距离 bp = clip(|价格-midp|*1e4/midp, 0, 5000)。HHI 为名义额权重的平方和。最大墙为名义额最大的那一档。质心为权重乘距离。最大缺口为相邻档价差 bp，截到 [0,2000]。L20 = log1p(各档名义额)，买卖各保留 15 列。收成 bar 时每一档单独对 bar 内分钟取 nanmean，结果是 根数×15，不能把 15 档拉成一列。1h 的 L20 对数均值 = ln(该档 bar 内名义额均值 + 1)，同样保留 15 列。15m 的 L20 为该档 bar 内 log1p(名义额) 的均值",
+      "半衰期分钟": "churn = 0.5*(加+撤)+1e-9。ln_tau = ln(all+1e-9) - ln(churn)。T06 用 bar 内 ln_tau_bid - ln_tau_ask 的中位数。T07 用 bid 的 10% 分位减 ask 的 10% 分位。分位为 numpy 线性分位",
+      "滑点": "买滑点 bp = clip((buy_vwap-midp)/midp*1e4, -50, 200)，buy_vwap 非有限或不大于 0 时为 0。卖滑点用 (midp-sell_vwap)。bar 滑点 = sum(分钟滑点*对应成交额) / (sum(成交额)+1)"
+    },
+    "盘口特征": {
+      "中间量": "1408 和 5m 的 T 特征：ch_b = 0.5*(s_ba+s_bs)+1e-9，m_ball = b_all+1e-9，tau_b = m_ball/ch_b，卖侧同样。加单半衰期 tau_add_b = m_ball/(s_ba+1e-9)。撤单半衰期用 s_bs。笔数半衰期 tau_cnt_b = (b_n+1)/(0.5*(加笔+撤笔)+1)。平均加单额 avg_add_b = s_ba/(加笔+1)，平均撤单额同样",
+      "T01_AddHalfLife_Asym": "ln_div(tau_add_b, tau_add_a)",
+      "T02_SubHalfLife_Asym": "ln_div(tau_sub_b, tau_sub_a)",
+      "T04_Count_HalfLife_Asym": "ln_div(tau_cnt_b, tau_cnt_a)",
+      "T05_WhaleVsGrid_HL_Div": "clip(ln_div(tau_b,tau_a,-50,50) - ln_div(tau_cnt_b,tau_cnt_a,-50,50), -5, 5)",
+      "T06_Intra1m_HL_Med_Asym": "clip(bar 内半衰期差的中位数, -5, 5)",
+      "T07_Intra1m_HL_Q10_Fragility": "clip(bid 半衰期 10% 分位 - ask 半衰期 10% 分位, -5, 5)",
+      "T09_HL_Shell10_20_Asym": "ln_div(b_s1/ch_b, a_s1/ch_a)",
+      "T12_HL_Shell_gt100_Asym": "ln_div(b_s4/ch_b, a_s4/ch_a)",
+      "T13_HL_TermSlope_FarVsNear": "T12 - T09",
+      "T16_HL_WtImb_gt50": "(tau_b*(b_gt50+1) - tau_a*(a_gt50+1)) / (tau_b*(b_gt50+1) + tau_a*(a_gt50+1) + 1e-9)",
+      "T17_Impact100_Adj_HL_Asym": "ln_div(tau_b/(b_i100+1e-3), tau_a/(a_i100+1e-3))",
+      "T18_Impact50_Adj_HL_Asym": "ln_div(tau_b/(b_i50+1e-3), tau_a/(a_i50+1e-3))",
+      "T19_Churn_x_Impact100_Asym": "ln_div(ch_a*(a_i100+1e-3), ch_b*(b_i100+1e-3))",
+      "T21_ImpQ90_x_Stock_Hollow": "ln_div((a_i100 的 bar 内 90% 分位+1e-3)*(a_gt50+1), (b_i100 的 bar 内 90% 分位+1e-3)*(b_gt50+1))",
+      "T23_OuterWall_CommitMass_Asym": "ln_div(tau_b*(b_wsz+1)/(b_wbps+1), tau_a*(a_wsz+1)/(a_wbps+1))",
+      "T24_OuterHHI_x_HL_Asym": "ln_div(tau_b*(b_hhi+1e-4), tau_a*(a_hhi+1e-4))",
+      "T25_OuterVacuum_x_Churn_Asym": "ln_div((a_maxgap+1e-3)/tau_a, (b_maxgap+1e-3)/tau_b)",
+      "T26_OuterCoM_Norm_HL_Asym": "ln_div(tau_b/(b_com+1), tau_a/(a_com+1))",
+      "T27_OuterWall_StockShare_Asym": "ln_div((b_wsz+1)/m_ball, (a_wsz+1)/m_aall)",
+      "T28_AvgAddSz_x_HL_Asym": "ln_div((avg_add_b+1e-9)*tau_b, (avg_add_a+1e-9)*tau_a)",
+      "T29_CancelSz_Rel_Stock_Asym": "ln_div((avg_sub_b+1e-9)/m_ball, (avg_sub_a+1e-9)/m_aall)",
+      "T30_AddSz_Rel_Stock_Asym": "ln_div((avg_add_b+1e-9)/m_ball, (avg_add_a+1e-9)/m_aall)",
+      "T32_Churn_Per_Level_Asym": "ln_div(ch_b/(b_n+1), ch_a/(a_n+1))",
+      "T35_HalfLife_Base_Asym": "ln_div(tau_b, tau_a)",
+      "T39_DepthPath_Eff_Asym": "bid 路径效率减 ask 路径效率。路径效率 = (bar 末 gt50 - bar 初 gt50) / (bar 内 gt50 相邻差的绝对值之和 + 1e-9)",
+      "T40_Consolidation_Elast_Asym": "clip((bid 的 dlog_all - dlog_n) - (ask 的 dlog_all - dlog_n), -3, 3)。dlog 用本 bar 最后一分钟存量相对上一 bar 最后一分钟",
+      "T41_Shell50_100_Imb_Mean": "clip(ln((b_s3+1)/(a_s3+1)), -5, 5)",
+      "T42_Shell_Sandwich_Div": "bar 均值 imb12 减 bar 均值 imb4。imb12=(b_s1+b_s2-a_s1-a_s2)/(b_s1+b_s2+a_s1+a_s2+1e-9)，imb4=(b_s4-a_s4)/(b_s4+a_s4+1e-9)",
+      "T43_TotDeepDepth_Level": "ln(b_gt50 + a_gt50 + 2)",
+      "T44_TotHalfLife_Level": "ln(0.5*(tau_b+tau_a) + 1e-9)",
+      "T45_Intra1m_ChurnCV_Asym": "clip(ln((ask 分钟 churn 变异系数+1e-3)/(bid 分钟 churn 变异系数+1e-3)), -5, 5)。变异系数 = 分钟标准差 ddof=0 / (分钟均值+1e-9)，分钟 churn 先加 1e-9",
+      "HLG_T17_Impact100_Adj_HL_Asym": "T17 * (1 + 0.55*tanh(z44/1.5))。z44 是 T44 的 14 日 zscore，空值填 0。1h 窗口 336 根",
+      "P38_V3_OrthRes_TermSlope": "见正交残差。1h",
+      "Q22_15m_V3_OrthRes_TermSlope": "见正交残差。15m，算法与 P38 相同",
+      "正交残差": "16 列依次为 T35,T30,T13,T41,T17,T23,T39,T04,T05,T07,T19,T24,T27,T32,T40,T45。日 d 只用 [d-30, d-1] 且 16 列都有限的 bar。每列用这段历史的均值和 ddof=1 标准差标准化，标准差<=1e-8 时改用 1，再截到 [-5,5]。相关矩阵 = 0.95*clip(样本相关,-1,1)+0.05*I，样本相关分母为 n-1。特征分解后特征值下限 1e-6，按特征值从大到小排。第一天若某主成分第 0 个载荷 <0 则整列变号，之后与前一日同号主成分点积为负则变号，只处理前 5 个主成分。当日 bar 用同一均值标准差标准化并截到 [-5,5]。残差 = 标准化后的 T13 减去 PC1 得分乘 PC1 在 T13 上的载荷。历史有限行少于 30 则当日为空",
+      "V3_16_Gate_CCA_x_T13": "T13 * gate_tanh(zscore(当日 L20 CCA1, 336, fill0))。CCA 用 1h 的买卖 L20 对数均值，窗口 30 日，见 CCA",
+      "M15_08_L20_CCA1_30d": "15m 买卖 L20 的 30 日 CCA1，算在日上，再铺回当日每一根 15m bar"
+    },
+    "CCA": {
+      "窗口": "日 d 只用 [d-30, d-1]。任一侧有非有限值的行丢掉。有限行少于 30 则当日为空",
+      "标准化": "各列用历史均值和 ddof=1 标准差，标准差<=1e-8 时改用 1，截到 [-5,5]",
+      "矩阵": "Ca = 0.95*(Za'Za)/(n-1) + 0.05*I，Cb 同样。交叉相关 Cab = Za'Zb/(n-1)，不加岭。逆平方根用特征分解，特征值下限 1e-6",
+      "CCA1": "对 invsqrt(Ca) @ Cab @ invsqrt(Cb) 做 SVD。奇异值截到 [0, 0.9999]。CCA1 = clip(最大奇异值, 0, 1)",
+      "MI": "MI = -sum(ln(max(1-奇异值平方, 1e-4)))",
+      "L20输入_1h": "买卖各 15 列，列值是 ln(该档 bar 内名义额均值 + 1)",
+      "L20输入_15m": "买卖各 15 列，列值是 bar 内 log1p(该档名义额) 的均值"
+    },
+    "成交特征": {
+      "中间量": "720 和 5m 成交特征把存量加 1，流量加 1。ch_b = 0.5*(s_ba+s_bs)+1。s_buy = 买成交额+1，s_sell = 卖成交额+1，大单小单和笔数同样加 1。avg_add_b = (s_ba+1)/(买加笔+1)",
+      "thl_all": "clip(ln((m_ball/s_sell)/(m_aall/s_buy)), -5, 5)",
+      "thl_gt50": "clip(ln(((b_gt50+1)/s_sell)/((a_gt50+1)/s_buy)), -5, 5)",
+      "thl_lrg": "clip(ln(((b_gt50+1)/s_lsell)/((a_gt50+1)/s_lbuy)), -5, 5)",
+      "thl_slope": "clip(ln(((b_s4+1)/s_sell)/((a_s4+1)/s_buy)) - ln(((b_s1+1)/s_sell)/((a_s1+1)/s_buy)), -5, 5)",
+      "qhl_all": "clip(ln((m_ball/ch_b)/(m_aall/ch_a)), -5, 5)",
+      "qhl_slope": "clip(ln(((b_s4+1)/ch_b)/((a_s4+1)/ch_a)) - ln(((b_s1+1)/ch_b)/((a_s1+1)/ch_a)), -5, 5)",
+      "addsz_rel": "clip(ln((avg_add_b/(b_gt50+1))/(avg_add_a/(a_gt50+1))), -5, 5)",
+      "s_tot": "ln((s_buy+s_sell)/((b_gt50+1)+(a_gt50+1)))",
+      "s_lrg": "ln((s_lbuy+s_lsell)/((b_gt50+1)+(a_gt50+1)))",
+      "s_lrgsh": "(s_lbuy+s_lsell)/(s_buy+s_sell)",
+      "s_slip": "ln((max(bslip,0.05)+max(sslip,0.05))/((b_i100+1e-3)+(a_i100+1e-3)))",
+      "门": "g_tot30 = gate_tanh(zscore(s_tot, 30日, fill0))。g_tot14、g_lrg14、g_lrgsh14、g_slip14 用 14 日。sig_tot 和 sig_lrg 用 gate_sig。1h 的 14 日是 336 根，15m 是 1344 根，5m 是 4032 根。30 日按同样 bar 数乘 30/14",
+      "DT15_02_TradeHL_gt50_Asym": "thl_gt50",
+      "DT15_03_TradeHL_Large_gt50_Asym": "thl_lrg",
+      "DT15_04_TradeHL_TermSlope": "thl_slope",
+      "DT15_05_TradeHL_x_QuoteHL_Asym": "0.5*(thl_all+qhl_all)",
+      "DT15_32_Gate_SweepVol_x_TradeHL": "thl_all * gate_tanh(zscore(s_tot, 14日, fill0))",
+      "DT5_03_TradeHL_Large_gt50_Asym": "thl_lrg",
+      "DT5_04_TradeHL_TermSlope": "thl_slope",
+      "DT5_05_TradeHL_x_QuoteHL_Asym": "0.5*(thl_all+qhl_all)",
+      "DT5_32_Gate_SweepVol_x_TradeHL": "thl_all * gate_tanh(zscore(s_tot, 14日, fill0))",
+      "DT23_RealizedSlip_x_HL_Asym": "clip(0.1*(max(bslip,0)-max(sslip,0)) + 0.5*qhl_all, -5, 5)",
+      "DD15_21_GateTot30_x_TradeHL_All": "thl_all * g_tot30",
+      "DD15_22_GateTot14_x_TradeHL_gt50": "thl_gt50 * g_tot14",
+      "DD15_24_GateTot14_x_TradeHL_Slope": "thl_slope * g_tot14",
+      "DD15_25_GateLrg14_x_TradeHL_All": "thl_all * g_lrg14",
+      "DD15_27_GateLrgSh14_x_TradeHL_All": "thl_all * g_lrgsh14",
+      "DD15_28_GateTot14_x_QuoteHL_All": "qhl_all * g_tot14",
+      "DD15_29_GateTot14_x_QuoteHL_Slope": "qhl_slope * g_tot14",
+      "DD15_30_GateTot14_x_AddSzRelStk": "addsz_rel * g_tot14",
+      "DD15_31_GateLrg14_x_AddSzRelStk": "addsz_rel * g_lrg14",
+      "DD15_35_SigTot14_x_TradeHL_All": "thl_all * sig_tot",
+      "DD15_36_SigLrg14_x_TradeHL_All": "thl_all * sig_lrg",
+      "DD15_37_SigTot14_x_AddSzRelStk": "addsz_rel * sig_tot",
+      "DD15_39_GateMI_x_TradeHL_All": "thl_all * gate_tanh(zscore(MI_bid+MI_ask, 14日, fill0))。MI 为空时按 0 加总",
+      "DD5": "5m 的 DD5 与同号 DD15 公式相同，窗口按 5m 根数",
+      "SG10_GateTot14_x_QuoteHL_All": "qhl_all * g_tot14",
+      "SG17_GateSlip14_x_QuoteHL_All": "qhl_all * g_slip14",
+      "SG18_GateSlip14_x_AddSzRelStk": "addsz_rel * g_slip14",
+      "SG23_SigTot14_x_AddSzRelStk": "addsz_rel * sig_tot",
+      "SG24_CalmGate_x_TradeHL_All": "thl_all * (1 - 0.5*tanh(zscore(s_tot, 14日, fill0)/1.5))",
+      "联合CCA的买卖块": "买盘深度 6 列：ln(b_s1+1), ln(b_s3+1), ln(b_s4+1), ln(b_n+1), ln(b_i100+1e-3), ln(m_ball/ch_b)。买盘成交 6 列：ln(s_sell), ln(s_lsell), ln(s_ssell), ln(s_scnt), ln(s_ba+1), ln(s_bs+1)。卖盘深度同样用卖侧壳层。卖盘成交用买成交、大买、小买、买笔数、卖加、卖撤。MI 用 30 日 CCA"
+    }
+  },
+  "引擎": {
+    "C14": {
+      "类型": "连续仓位，范围 (-1,1)",
+      "1h": {
+        "平滑": 4,
+        "平滑最少": 1,
+        "Z窗口": 336,
+        "Z最少": 84,
+        "EWM半衰期": 12
+      },
+      "15m": {
+        "平滑": 16,
+        "平滑最少": 4,
+        "Z窗口": 1344,
+        "Z最少": 336,
+        "EWM半衰期": 48
+      },
+      "公式": "特征滚动均值。再在 Z 窗口上算 (平滑-均值)/标准差，标准差 ddof=1，标准差<=1e-12 为空，截到 [-3,3]。EWM 半衰期见上，adjust=True，min_periods=1，空值填 0。仓位 = tanh(ewm/1.5)"
+    },
+    "C30": {
+      "类型": "连续仓位，范围 (-1,1)",
+      "1h": {
+        "平滑": 12,
+        "平滑最少": 3,
+        "Z窗口": 720,
+        "Z最少": 180,
+        "EWM半衰期": 24
+      },
+      "15m": {
+        "平滑": 48,
+        "平滑最少": 12,
+        "Z窗口": 2880,
+        "Z最少": 720,
+        "EWM半衰期": 96
+      },
+      "5m": {
+        "平滑": 144,
+        "平滑最少": 36,
+        "Z窗口": 8640,
+        "Z最少": 2160,
+        "EWM半衰期": 288
+      },
+      "公式": "与 C14 相同，窗口换成 C30"
+    },
+    "RA2": {
+      "类型": "离散仓位，只取 -1、0、+1",
+      "1h": {
+        "平滑": 12,
+        "平滑最少": 3,
+        "Z窗口": 336,
+        "Z最少": 224,
+        "分位窗口": 720,
+        "分位最少": 360
+      },
+      "15m": {
+        "平滑": 48,
+        "平滑最少": 12,
+        "Z窗口": 1344,
+        "Z最少": 896,
+        "分位窗口": 2880,
+        "分位最少": 1440
+      },
+      "公式": "特征先转 float32 再转回 float64，滚动均值后再做一次同样转换。内部滞后一根并向前填充。两步 Z：窗口均值加减 3 倍标准差截断，再重算 Z，标准差<=1e-12 记 0，再向前填充。滚动分位含当前根，并列取上界，即窗口内小于等于当前值的个数除以窗口内有限值个数。正分位和负分位各走一遍滞回。持多且分位<0.30 平仓，持空且分位>0.70 平仓；空仓时分位>0.90 开多，分位<0.10 开空；同一根允许先平后开。分位为空时仓位保持不变。符号 +1 用正分位仓位，符号 -1 用负分位仓位"
+    },
+    "RA3": {
+      "类型": "离散仓位，只取 -1、0、+1",
+      "1h": {
+        "平滑": 12,
+        "平滑最少": 3,
+        "Z窗口": 720,
+        "Z最少": 480,
+        "分位窗口": 1440,
+        "分位最少": 720
+      },
+      "15m": {
+        "平滑": 48,
+        "平滑最少": 12,
+        "Z窗口": 2880,
+        "Z最少": 1920,
+        "分位窗口": 5760,
+        "分位最少": 2880
+      },
+      "5m": {
+        "平滑": 144,
+        "平滑最少": 36,
+        "Z窗口": 8640,
+        "Z最少": 5760,
+        "分位窗口": 17280,
+        "分位最少": 8640
+      },
+      "公式": "与 RA2 相同，窗口换成 RA3"
+    },
+    "连续符号": "符号 +1 用原仓位，符号 -1 用原仓位取负"
+  },
+  "波动缩放": {
+    "公式": "日收益的 30 日标准差，ddof=1，最少 10 日，乘 sqrt(365)，再滞后 1 日。缺失填 0.60，下限 0.18。scale = clip(0.50/vol, 0.30, 1.80)。同一日的每根 bar 用同一个 scale",
+    "1408": "日收益 = 当日最后一根 close / 上一日最后一根 close - 1",
+    "720和740": "日收益 = 当日各根 ret 之和。样本第一日为空",
+    "频率": "每个因子用自己那一档频率的 bar 计算 scale"
+  },
+  "执行": {
+    "C14和C30": "先把引擎仓位乘上当根 scale，再滞后一根。执行仓位[t] = 引擎仓位[t-1] * scale[t-1]。最新一根 t 走完后，下一根要持有的仓位 = 引擎仓位[t] * scale[t]",
+    "RA2和RA3": "引擎内部已经滞后一根。执行仓位[t] = 引擎仓位[t] * scale[t]。最新一根 t 走完后，用特征[t] 再算一步滞回，得到下一根要持有的引擎仓位，再乘下一根 bar 的 scale",
+    "总滞后": "一根该因子自己的 bar",
+    "成本": "若记账，换手 = abs(执行仓位[t]-执行仓位[t-1])，单边成本 0.0002",
+    "更新": "一根 bar 的最后一分钟走完后才能计算该 bar。算出的新仓位从下一根 bar 开始持有。脚本打印的是这个新仓位"
+  },
+  "组合": {
+    "BTCUSDT": {
+      "条数": 88,
+      "权重": "1/88",
+      "因子": [
+        {
+          "因子": "15m_C30_DD15_21_GateTot30_x_TradeHL_All",
+          "符号": 1,
+          "频率": "15m",
+          "库": "720",
+          "引擎": "C30",
+          "特征": "DD15_21_GateTot30_x_TradeHL_All",
+          "权重": "1/88"
+        },
+        {
+          "因子": "15m_C30_DD15_24_GateTot14_x_TradeHL_Slope",
+          "符号": 1,
+          "频率": "15m",
+          "库": "720",
+          "引擎": "C30",
+          "特征": "DD15_24_GateTot14_x_TradeHL_Slope",
+          "权重": "1/88"
+        },
+        {
+          "因子": "15m_C30_DD15_25_GateLrg14_x_TradeHL_All",
+          "符号": 1,
+          "频率": "15m",
+          "库": "720",
+          "引擎": "C30",
+          "特征": "DD15_25_GateLrg14_x_TradeHL_All",
+          "权重": "1/88"
+        },
+        {
+          "因子": "15m_C30_DD15_27_GateLrgSh14_x_TradeHL_All",
+          "符号": 1,
+          "频率": "15m",
+          "库": "720",
+          "引擎": "C30",
+          "特征": "DD15_27_GateLrgSh14_x_TradeHL_All",
+          "权重": "1/88"
+        },
+        {
+          "因子": "15m_C30_DD15_28_GateTot14_x_QuoteHL_All",
+          "符号": 1,
+          "频率": "15m",
+          "库": "720",
+          "引擎": "C30",
+          "特征": "DD15_28_GateTot14_x_QuoteHL_All",
+          "权重": "1/88"
+        },
+        {
+          "因子": "15m_C30_DD15_29_GateTot14_x_QuoteHL_Slope",
+          "符号": 1,
+          "频率": "15m",
+          "库": "720",
+          "引擎": "C30",
+          "特征": "DD15_29_GateTot14_x_QuoteHL_Slope",
+          "权重": "1/88"
+        },
+        {
+          "因子": "15m_C30_DD15_35_SigTot14_x_TradeHL_All",
+          "符号": 1,
+          "频率": "15m",
+          "库": "720",
+          "引擎": "C30",
+          "特征": "DD15_35_SigTot14_x_TradeHL_All",
+          "权重": "1/88"
+        },
+        {
+          "因子": "15m_C30_DD15_36_SigLrg14_x_TradeHL_All",
+          "符号": 1,
+          "频率": "15m",
+          "库": "720",
+          "引擎": "C30",
+          "特征": "DD15_36_SigLrg14_x_TradeHL_All",
+          "权重": "1/88"
+        },
+        {
+          "因子": "15m_C30_DD15_39_GateMI_x_TradeHL_All",
+          "符号": 1,
+          "频率": "15m",
+          "库": "720",
+          "引擎": "C30",
+          "特征": "DD15_39_GateMI_x_TradeHL_All",
+          "权重": "1/88"
+        },
+        {
+          "因子": "15m_C30_DT15_02_TradeHL_gt50_Asym",
+          "符号": 1,
+          "频率": "15m",
+          "库": "720",
+          "引擎": "C30",
+          "特征": "DT15_02_TradeHL_gt50_Asym",
+          "权重": "1/88"
+        },
+        {
+          "因子": "15m_C30_DT15_03_TradeHL_Large_gt50_Asym",
+          "符号": 1,
+          "频率": "15m",
+          "库": "720",
+          "引擎": "C30",
+          "特征": "DT15_03_TradeHL_Large_gt50_Asym",
+          "权重": "1/88"
+        },
+        {
+          "因子": "15m_C30_DT15_04_TradeHL_TermSlope",
+          "符号": 1,
+          "频率": "15m",
+          "库": "720",
+          "引擎": "C30",
+          "特征": "DT15_04_TradeHL_TermSlope",
+          "权重": "1/88"
+        },
+        {
+          "因子": "15m_C30_DT15_05_TradeHL_x_QuoteHL_Asym",
+          "符号": 1,
+          "频率": "15m",
+          "库": "720",
+          "引擎": "C30",
+          "特征": "DT15_05_TradeHL_x_QuoteHL_Asym",
+          "权重": "1/88"
+        },
+        {
+          "因子": "15m_C30_DT15_32_Gate_SweepVol_x_TradeHL",
+          "符号": 1,
+          "频率": "15m",
+          "库": "720",
+          "引擎": "C30",
+          "特征": "DT15_32_Gate_SweepVol_x_TradeHL",
+          "权重": "1/88"
+        },
+        {
+          "因子": "15m_C30_TS_T01_AddHalfLife_Asym",
+          "符号": 1,
+          "频率": "15m",
+          "库": "1408",
+          "引擎": "C30",
+          "特征": "T01_AddHalfLife_Asym",
+          "权重": "1/88"
+        },
+        {
+          "因子": "15m_C30_TS_T02_SubHalfLife_Asym",
+          "符号": 1,
+          "频率": "15m",
+          "库": "1408",
+          "引擎": "C30",
+          "特征": "T02_SubHalfLife_Asym",
+          "权重": "1/88"
+        },
+        {
+          "因子": "15m_C30_TS_T06_Intra1m_HL_Med_Asym",
+          "符号": 1,
+          "频率": "15m",
+          "库": "1408",
+          "引擎": "C30",
+          "特征": "T06_Intra1m_HL_Med_Asym",
+          "权重": "1/88"
+        },
+        {
+          "因子": "15m_C30_TS_T07_Intra1m_HL_Q10_Fragility",
+          "符号": 1,
+          "频率": "15m",
+          "库": "1408",
+          "引擎": "C30",
+          "特征": "T07_Intra1m_HL_Q10_Fragility",
+          "权重": "1/88"
+        },
+        {
+          "因子": "15m_C30_TS_T12_HL_Shell_gt100_Asym",
+          "符号": 1,
+          "频率": "15m",
+          "库": "1408",
+          "引擎": "C30",
+          "特征": "T12_HL_Shell_gt100_Asym",
+          "权重": "1/88"
+        },
+        {
+          "因子": "15m_C30_TS_T13_HL_TermSlope_FarVsNear",
+          "符号": 1,
+          "频率": "15m",
+          "库": "1408",
+          "引擎": "C30",
+          "特征": "T13_HL_TermSlope_FarVsNear",
+          "权重": "1/88"
+        },
+        {
+          "因子": "15m_C30_TS_T16_HL_WtImb_gt50",
+          "符号": 1,
+          "频率": "15m",
+          "库": "1408",
+          "引擎": "C30",
+          "特征": "T16_HL_WtImb_gt50",
+          "权重": "1/88"
+        },
+        {
+          "因子": "15m_C30_TS_T24_OuterHHI_x_HL_Asym",
+          "符号": 1,
+          "频率": "15m",
+          "库": "1408",
+          "引擎": "C30",
+          "特征": "T24_OuterHHI_x_HL_Asym",
+          "权重": "1/88"
+        },
+        {
+          "因子": "15m_C30_TS_T25_OuterVacuum_x_Churn_Asym",
+          "符号": 1,
+          "频率": "15m",
+          "库": "1408",
+          "引擎": "C30",
+          "特征": "T25_OuterVacuum_x_Churn_Asym",
+          "权重": "1/88"
+        },
+        {
+          "因子": "15m_C30_TS_T26_OuterCoM_Norm_HL_Asym",
+          "符号": 1,
+          "频率": "15m",
+          "库": "1408",
+          "引擎": "C30",
+          "特征": "T26_OuterCoM_Norm_HL_Asym",
+          "权重": "1/88"
+        },
+        {
+          "因子": "15m_C30_TS_T28_AvgAddSz_x_HL_Asym",
+          "符号": 1,
+          "频率": "15m",
+          "库": "1408",
+          "引擎": "C30",
+          "特征": "T28_AvgAddSz_x_HL_Asym",
+          "权重": "1/88"
+        },
+        {
+          "因子": "15m_C30_TS_T35_HalfLife_Base_Asym",
+          "符号": 1,
+          "频率": "15m",
+          "库": "1408",
+          "引擎": "C30",
+          "特征": "T35_HalfLife_Base_Asym",
+          "权重": "1/88"
+        },
+        {
+          "因子": "15m_RA2_DD15_24_GateTot14_x_TradeHL_Slope",
+          "符号": 1,
+          "频率": "15m",
+          "库": "720",
+          "引擎": "RA2",
+          "特征": "DD15_24_GateTot14_x_TradeHL_Slope",
+          "权重": "1/88"
+        },
+        {
+          "因子": "15m_RA2_DD15_29_GateTot14_x_QuoteHL_Slope",
+          "符号": 1,
+          "频率": "15m",
+          "库": "720",
+          "引擎": "RA2",
+          "特征": "DD15_29_GateTot14_x_QuoteHL_Slope",
+          "权重": "1/88"
+        },
+        {
+          "因子": "1h_C30_DT23_RealizedSlip_x_HL_Asym",
+          "符号": 1,
+          "频率": "1h",
+          "库": "720",
+          "引擎": "C30",
+          "特征": "DT23_RealizedSlip_x_HL_Asym",
+          "权重": "1/88"
+        },
+        {
+          "因子": "1h_C30_SG10_GateTot14_x_QuoteHL_All",
+          "符号": 1,
+          "频率": "1h",
+          "库": "720",
+          "引擎": "C30",
+          "特征": "SG10_GateTot14_x_QuoteHL_All",
+          "权重": "1/88"
+        },
+        {
+          "因子": "1h_C30_SG17_GateSlip14_x_QuoteHL_All",
+          "符号": 1,
+          "频率": "1h",
+          "库": "720",
+          "引擎": "C30",
+          "特征": "SG17_GateSlip14_x_QuoteHL_All",
+          "权重": "1/88"
+        },
+        {
+          "因子": "1h_C30_SG24_CalmGate_x_TradeHL_All",
+          "符号": 1,
+          "频率": "1h",
+          "库": "720",
+          "引擎": "C30",
+          "特征": "SG24_CalmGate_x_TradeHL_All",
+          "权重": "1/88"
+        },
+        {
+          "因子": "1h_C30_TS_HLG_T17_Impact100_Adj_HL_Asym",
+          "符号": 1,
+          "频率": "1h",
+          "库": "1408",
+          "引擎": "C30",
+          "特征": "HLG_T17_Impact100_Adj_HL_Asym",
+          "权重": "1/88"
+        },
+        {
+          "因子": "1h_C30_TS_T01_AddHalfLife_Asym",
+          "符号": 1,
+          "频率": "1h",
+          "库": "1408",
+          "引擎": "C30",
+          "特征": "T01_AddHalfLife_Asym",
+          "权重": "1/88"
+        },
+        {
+          "因子": "1h_C30_TS_T02_SubHalfLife_Asym",
+          "符号": 1,
+          "频率": "1h",
+          "库": "1408",
+          "引擎": "C30",
+          "特征": "T02_SubHalfLife_Asym",
+          "权重": "1/88"
+        },
+        {
+          "因子": "1h_C30_TS_T06_Intra1m_HL_Med_Asym",
+          "符号": 1,
+          "频率": "1h",
+          "库": "1408",
+          "引擎": "C30",
+          "特征": "T06_Intra1m_HL_Med_Asym",
+          "权重": "1/88"
+        },
+        {
+          "因子": "1h_C30_TS_T07_Intra1m_HL_Q10_Fragility",
+          "符号": 1,
+          "频率": "1h",
+          "库": "1408",
+          "引擎": "C30",
+          "特征": "T07_Intra1m_HL_Q10_Fragility",
+          "权重": "1/88"
+        },
+        {
+          "因子": "1h_C30_TS_T12_HL_Shell_gt100_Asym",
+          "符号": 1,
+          "频率": "1h",
+          "库": "1408",
+          "引擎": "C30",
+          "特征": "T12_HL_Shell_gt100_Asym",
+          "权重": "1/88"
+        },
+        {
+          "因子": "1h_C30_TS_T16_HL_WtImb_gt50",
+          "符号": 1,
+          "频率": "1h",
+          "库": "1408",
+          "引擎": "C30",
+          "特征": "T16_HL_WtImb_gt50",
+          "权重": "1/88"
+        },
+        {
+          "因子": "1h_C30_TS_T17_Impact100_Adj_HL_Asym",
+          "符号": 1,
+          "频率": "1h",
+          "库": "1408",
+          "引擎": "C30",
+          "特征": "T17_Impact100_Adj_HL_Asym",
+          "权重": "1/88"
+        },
+        {
+          "因子": "1h_C30_TS_T18_Impact50_Adj_HL_Asym",
+          "符号": 1,
+          "频率": "1h",
+          "库": "1408",
+          "引擎": "C30",
+          "特征": "T18_Impact50_Adj_HL_Asym",
+          "权重": "1/88"
+        },
+        {
+          "因子": "1h_C30_TS_T24_OuterHHI_x_HL_Asym",
+          "符号": 1,
+          "频率": "1h",
+          "库": "1408",
+          "引擎": "C30",
+          "特征": "T24_OuterHHI_x_HL_Asym",
+          "权重": "1/88"
+        },
+        {
+          "因子": "1h_C30_TS_T25_OuterVacuum_x_Churn_Asym",
+          "符号": 1,
+          "频率": "1h",
+          "库": "1408",
+          "引擎": "C30",
+          "特征": "T25_OuterVacuum_x_Churn_Asym",
+          "权重": "1/88"
+        },
+        {
+          "因子": "1h_C30_TS_T26_OuterCoM_Norm_HL_Asym",
+          "符号": 1,
+          "频率": "1h",
+          "库": "1408",
+          "引擎": "C30",
+          "特征": "T26_OuterCoM_Norm_HL_Asym",
+          "权重": "1/88"
+        },
+        {
+          "因子": "1h_C30_TS_T28_AvgAddSz_x_HL_Asym",
+          "符号": 1,
+          "频率": "1h",
+          "库": "1408",
+          "引擎": "C30",
+          "特征": "T28_AvgAddSz_x_HL_Asym",
+          "权重": "1/88"
+        },
+        {
+          "因子": "1h_C30_TS_T35_HalfLife_Base_Asym",
+          "符号": 1,
+          "频率": "1h",
+          "库": "1408",
+          "引擎": "C30",
+          "特征": "T35_HalfLife_Base_Asym",
+          "权重": "1/88"
+        },
+        {
+          "因子": "5m_C30_DD5_21_GateTot30_x_TradeHL_All",
+          "符号": 1,
+          "频率": "5m",
+          "库": "740",
+          "引擎": "C30",
+          "特征": "DD5_21_GateTot30_x_TradeHL_All",
+          "权重": "1/88"
+        },
+        {
+          "因子": "5m_C30_DD5_22_GateTot14_x_TradeHL_gt50",
+          "符号": 1,
+          "频率": "5m",
+          "库": "740",
+          "引擎": "C30",
+          "特征": "DD5_22_GateTot14_x_TradeHL_gt50",
+          "权重": "1/88"
+        },
+        {
+          "因子": "5m_C30_DD5_24_GateTot14_x_TradeHL_Slope",
+          "符号": 1,
+          "频率": "5m",
+          "库": "740",
+          "引擎": "C30",
+          "特征": "DD5_24_GateTot14_x_TradeHL_Slope",
+          "权重": "1/88"
+        },
+        {
+          "因子": "5m_C30_DD5_25_GateLrg14_x_TradeHL_All",
+          "符号": 1,
+          "频率": "5m",
+          "库": "740",
+          "引擎": "C30",
+          "特征": "DD5_25_GateLrg14_x_TradeHL_All",
+          "权重": "1/88"
+        },
+        {
+          "因子": "5m_C30_DD5_27_GateLrgSh14_x_TradeHL_All",
+          "符号": 1,
+          "频率": "5m",
+          "库": "740",
+          "引擎": "C30",
+          "特征": "DD5_27_GateLrgSh14_x_TradeHL_All",
+          "权重": "1/88"
+        },
+        {
+          "因子": "5m_C30_DD5_28_GateTot14_x_QuoteHL_All",
+          "符号": 1,
+          "频率": "5m",
+          "库": "740",
+          "引擎": "C30",
+          "特征": "DD5_28_GateTot14_x_QuoteHL_All",
+          "权重": "1/88"
+        },
+        {
+          "因子": "5m_C30_DD5_29_GateTot14_x_QuoteHL_Slope",
+          "符号": 1,
+          "频率": "5m",
+          "库": "740",
+          "引擎": "C30",
+          "特征": "DD5_29_GateTot14_x_QuoteHL_Slope",
+          "权重": "1/88"
+        },
+        {
+          "因子": "5m_C30_DD5_35_SigTot14_x_TradeHL_All",
+          "符号": 1,
+          "频率": "5m",
+          "库": "740",
+          "引擎": "C30",
+          "特征": "DD5_35_SigTot14_x_TradeHL_All",
+          "权重": "1/88"
+        },
+        {
+          "因子": "5m_C30_DD5_36_SigLrg14_x_TradeHL_All",
+          "符号": 1,
+          "频率": "5m",
+          "库": "740",
+          "引擎": "C30",
+          "特征": "DD5_36_SigLrg14_x_TradeHL_All",
+          "权重": "1/88"
+        },
+        {
+          "因子": "5m_C30_DD5_39_GateMI_x_TradeHL_All",
+          "符号": 1,
+          "频率": "5m",
+          "库": "740",
+          "引擎": "C30",
+          "特征": "DD5_39_GateMI_x_TradeHL_All",
+          "权重": "1/88"
+        },
+        {
+          "因子": "5m_C30_DT5_03_TradeHL_Large_gt50_Asym",
+          "符号": 1,
+          "频率": "5m",
+          "库": "740",
+          "引擎": "C30",
+          "特征": "DT5_03_TradeHL_Large_gt50_Asym",
+          "权重": "1/88"
+        },
+        {
+          "因子": "5m_C30_DT5_04_TradeHL_TermSlope",
+          "符号": 1,
+          "频率": "5m",
+          "库": "740",
+          "引擎": "C30",
+          "特征": "DT5_04_TradeHL_TermSlope",
+          "权重": "1/88"
+        },
+        {
+          "因子": "5m_C30_DT5_05_TradeHL_x_QuoteHL_Asym",
+          "符号": 1,
+          "频率": "5m",
+          "库": "740",
+          "引擎": "C30",
+          "特征": "DT5_05_TradeHL_x_QuoteHL_Asym",
+          "权重": "1/88"
+        },
+        {
+          "因子": "5m_C30_DT5_32_Gate_SweepVol_x_TradeHL",
+          "符号": 1,
+          "频率": "5m",
+          "库": "740",
+          "引擎": "C30",
+          "特征": "DT5_32_Gate_SweepVol_x_TradeHL",
+          "权重": "1/88"
+        },
+        {
+          "因子": "5m_C30_T02_SubHalfLife_Asym",
+          "符号": 1,
+          "频率": "5m",
+          "库": "740",
+          "引擎": "C30",
+          "特征": "T02_SubHalfLife_Asym",
+          "权重": "1/88"
+        },
+        {
+          "因子": "5m_C30_T07_Intra1m_HL_Q10_Fragility",
+          "符号": 1,
+          "频率": "5m",
+          "库": "740",
+          "引擎": "C30",
+          "特征": "T07_Intra1m_HL_Q10_Fragility",
+          "权重": "1/88"
+        },
+        {
+          "因子": "5m_C30_T12_HL_Shell_gt100_Asym",
+          "符号": 1,
+          "频率": "5m",
+          "库": "740",
+          "引擎": "C30",
+          "特征": "T12_HL_Shell_gt100_Asym",
+          "权重": "1/88"
+        },
+        {
+          "因子": "5m_C30_T13_HL_TermSlope_FarVsNear",
+          "符号": 1,
+          "频率": "5m",
+          "库": "740",
+          "引擎": "C30",
+          "特征": "T13_HL_TermSlope_FarVsNear",
+          "权重": "1/88"
+        },
+        {
+          "因子": "5m_C30_T16_HL_WtImb_gt50",
+          "符号": 1,
+          "频率": "5m",
+          "库": "740",
+          "引擎": "C30",
+          "特征": "T16_HL_WtImb_gt50",
+          "权重": "1/88"
+        },
+        {
+          "因子": "5m_C30_T17_Impact100_Adj_HL_Asym",
+          "符号": 1,
+          "频率": "5m",
+          "库": "740",
+          "引擎": "C30",
+          "特征": "T17_Impact100_Adj_HL_Asym",
+          "权重": "1/88"
+        },
+        {
+          "因子": "5m_C30_T24_OuterHHI_x_HL_Asym",
+          "符号": 1,
+          "频率": "5m",
+          "库": "740",
+          "引擎": "C30",
+          "特征": "T24_OuterHHI_x_HL_Asym",
+          "权重": "1/88"
+        },
+        {
+          "因子": "5m_C30_T28_AvgAddSz_x_HL_Asym",
+          "符号": 1,
+          "频率": "5m",
+          "库": "740",
+          "引擎": "C30",
+          "特征": "T28_AvgAddSz_x_HL_Asym",
+          "权重": "1/88"
+        },
+        {
+          "因子": "5m_C30_T35_HalfLife_Base_Asym",
+          "符号": 1,
+          "频率": "5m",
+          "库": "740",
+          "引擎": "C30",
+          "特征": "T35_HalfLife_Base_Asym",
+          "权重": "1/88"
+        },
+        {
+          "因子": "15m_C30_DD15_30_GateTot14_x_AddSzRelStk",
+          "符号": -1,
+          "频率": "15m",
+          "库": "720",
+          "引擎": "C30",
+          "特征": "DD15_30_GateTot14_x_AddSzRelStk",
+          "权重": "1/88"
+        },
+        {
+          "因子": "15m_C30_DD15_31_GateLrg14_x_AddSzRelStk",
+          "符号": -1,
+          "频率": "15m",
+          "库": "720",
+          "引擎": "C30",
+          "特征": "DD15_31_GateLrg14_x_AddSzRelStk",
+          "权重": "1/88"
+        },
+        {
+          "因子": "15m_C30_DD15_37_SigTot14_x_AddSzRelStk",
+          "符号": -1,
+          "频率": "15m",
+          "库": "720",
+          "引擎": "C30",
+          "特征": "DD15_37_SigTot14_x_AddSzRelStk",
+          "权重": "1/88"
+        },
+        {
+          "因子": "15m_C30_TS_T29_CancelSz_Rel_Stock_Asym",
+          "符号": -1,
+          "频率": "15m",
+          "库": "1408",
+          "引擎": "C30",
+          "特征": "T29_CancelSz_Rel_Stock_Asym",
+          "权重": "1/88"
+        },
+        {
+          "因子": "15m_C30_TS_T30_AddSz_Rel_Stock_Asym",
+          "符号": -1,
+          "频率": "15m",
+          "库": "1408",
+          "引擎": "C30",
+          "特征": "T30_AddSz_Rel_Stock_Asym",
+          "权重": "1/88"
+        },
+        {
+          "因子": "1h_C30_SG18_GateSlip14_x_AddSzRelStk",
+          "符号": -1,
+          "频率": "1h",
+          "库": "720",
+          "引擎": "C30",
+          "特征": "SG18_GateSlip14_x_AddSzRelStk",
+          "权重": "1/88"
+        },
+        {
+          "因子": "1h_C30_SG23_SigTot14_x_AddSzRelStk",
+          "符号": -1,
+          "频率": "1h",
+          "库": "720",
+          "引擎": "C30",
+          "特征": "SG23_SigTot14_x_AddSzRelStk",
+          "权重": "1/88"
+        },
+        {
+          "因子": "1h_C30_TS_T29_CancelSz_Rel_Stock_Asym",
+          "符号": -1,
+          "频率": "1h",
+          "库": "1408",
+          "引擎": "C30",
+          "特征": "T29_CancelSz_Rel_Stock_Asym",
+          "权重": "1/88"
+        },
+        {
+          "因子": "1h_C30_TS_T30_AddSz_Rel_Stock_Asym",
+          "符号": -1,
+          "频率": "1h",
+          "库": "1408",
+          "引擎": "C30",
+          "特征": "T30_AddSz_Rel_Stock_Asym",
+          "权重": "1/88"
+        },
+        {
+          "因子": "1h_C30_TS_T42_Shell_Sandwich_Div",
+          "符号": -1,
+          "频率": "1h",
+          "库": "1408",
+          "引擎": "C30",
+          "特征": "T42_Shell_Sandwich_Div",
+          "权重": "1/88"
+        },
+        {
+          "因子": "1h_RA3_TS_T27_OuterWall_StockShare_Asym",
+          "符号": -1,
+          "频率": "1h",
+          "库": "1408",
+          "引擎": "RA3",
+          "特征": "T27_OuterWall_StockShare_Asym",
+          "权重": "1/88"
+        },
+        {
+          "因子": "5m_C30_DD5_30_GateTot14_x_AddSzRelStk",
+          "符号": -1,
+          "频率": "5m",
+          "库": "740",
+          "引擎": "C30",
+          "特征": "DD5_30_GateTot14_x_AddSzRelStk",
+          "权重": "1/88"
+        },
+        {
+          "因子": "5m_C30_DD5_31_GateLrg14_x_AddSzRelStk",
+          "符号": -1,
+          "频率": "5m",
+          "库": "740",
+          "引擎": "C30",
+          "特征": "DD5_31_GateLrg14_x_AddSzRelStk",
+          "权重": "1/88"
+        },
+        {
+          "因子": "5m_C30_DD5_37_SigTot14_x_AddSzRelStk",
+          "符号": -1,
+          "频率": "5m",
+          "库": "740",
+          "引擎": "C30",
+          "特征": "DD5_37_SigTot14_x_AddSzRelStk",
+          "权重": "1/88"
+        },
+        {
+          "因子": "5m_C30_T21_ImpQ90_x_Stock_Hollow",
+          "符号": -1,
+          "频率": "5m",
+          "库": "740",
+          "引擎": "C30",
+          "特征": "T21_ImpQ90_x_Stock_Hollow",
+          "权重": "1/88"
+        },
+        {
+          "因子": "5m_C30_T27_OuterWall_StockShare_Asym",
+          "符号": -1,
+          "频率": "5m",
+          "库": "740",
+          "引擎": "C30",
+          "特征": "T27_OuterWall_StockShare_Asym",
+          "权重": "1/88"
+        },
+        {
+          "因子": "5m_C30_T29_CancelSz_Rel_Stock_Asym",
+          "符号": -1,
+          "频率": "5m",
+          "库": "740",
+          "引擎": "C30",
+          "特征": "T29_CancelSz_Rel_Stock_Asym",
+          "权重": "1/88"
+        },
+        {
+          "因子": "5m_C30_T30_AddSz_Rel_Stock_Asym",
+          "符号": -1,
+          "频率": "5m",
+          "库": "740",
+          "引擎": "C30",
+          "特征": "T30_AddSz_Rel_Stock_Asym",
+          "权重": "1/88"
+        },
+        {
+          "因子": "5m_RA3_T21_ImpQ90_x_Stock_Hollow",
+          "符号": -1,
+          "频率": "5m",
+          "库": "740",
+          "引擎": "RA3",
+          "特征": "T21_ImpQ90_x_Stock_Hollow",
+          "权重": "1/88"
+        }
+      ]
+    },
+    "ETHUSDT": {
+      "条数": 14,
+      "权重": "1/14",
+      "因子": [
+        {
+          "因子": "15m_C30_DD15_24_GateTot14_x_TradeHL_Slope",
+          "符号": 1,
+          "频率": "15m",
+          "库": "720",
+          "引擎": "C30",
+          "特征": "DD15_24_GateTot14_x_TradeHL_Slope",
+          "权重": "1/14"
+        },
+        {
+          "因子": "15m_C30_DD15_29_GateTot14_x_QuoteHL_Slope",
+          "符号": 1,
+          "频率": "15m",
+          "库": "720",
+          "引擎": "C30",
+          "特征": "DD15_29_GateTot14_x_QuoteHL_Slope",
+          "权重": "1/14"
+        },
+        {
+          "因子": "15m_C30_DT15_04_TradeHL_TermSlope",
+          "符号": 1,
+          "频率": "15m",
+          "库": "720",
+          "引擎": "C30",
+          "特征": "DT15_04_TradeHL_TermSlope",
+          "权重": "1/14"
+        },
+        {
+          "因子": "15m_C30_TS_T13_HL_TermSlope_FarVsNear",
+          "符号": 1,
+          "频率": "15m",
+          "库": "1408",
+          "引擎": "C30",
+          "特征": "T13_HL_TermSlope_FarVsNear",
+          "权重": "1/14"
+        },
+        {
+          "因子": "15m_C30_TS_T28_AvgAddSz_x_HL_Asym",
+          "符号": 1,
+          "频率": "15m",
+          "库": "1408",
+          "引擎": "C30",
+          "特征": "T28_AvgAddSz_x_HL_Asym",
+          "权重": "1/14"
+        },
+        {
+          "因子": "1h_C30_TS_HLG_T17_Impact100_Adj_HL_Asym",
+          "符号": 1,
+          "频率": "1h",
+          "库": "1408",
+          "引擎": "C30",
+          "特征": "HLG_T17_Impact100_Adj_HL_Asym",
+          "权重": "1/14"
+        },
+        {
+          "因子": "1h_C30_TS_T28_AvgAddSz_x_HL_Asym",
+          "符号": 1,
+          "频率": "1h",
+          "库": "1408",
+          "引擎": "C30",
+          "特征": "T28_AvgAddSz_x_HL_Asym",
+          "权重": "1/14"
+        },
+        {
+          "因子": "1h_C30_V123_V3_16_Gate_CCA_x_T13",
+          "符号": 1,
+          "频率": "1h",
+          "库": "1408",
+          "引擎": "C30",
+          "特征": "V3_16_Gate_CCA_x_T13",
+          "权重": "1/14"
+        },
+        {
+          "因子": "5m_C30_DD5_24_GateTot14_x_TradeHL_Slope",
+          "符号": 1,
+          "频率": "5m",
+          "库": "740",
+          "引擎": "C30",
+          "特征": "DD5_24_GateTot14_x_TradeHL_Slope",
+          "权重": "1/14"
+        },
+        {
+          "因子": "5m_C30_DD5_29_GateTot14_x_QuoteHL_Slope",
+          "符号": 1,
+          "频率": "5m",
+          "库": "740",
+          "引擎": "C30",
+          "特征": "DD5_29_GateTot14_x_QuoteHL_Slope",
+          "权重": "1/14"
+        },
+        {
+          "因子": "5m_C30_DT5_04_TradeHL_TermSlope",
+          "符号": 1,
+          "频率": "5m",
+          "库": "740",
+          "引擎": "C30",
+          "特征": "DT5_04_TradeHL_TermSlope",
+          "权重": "1/14"
+        },
+        {
+          "因子": "5m_C30_T13_HL_TermSlope_FarVsNear",
+          "符号": 1,
+          "频率": "5m",
+          "库": "740",
+          "引擎": "C30",
+          "特征": "T13_HL_TermSlope_FarVsNear",
+          "权重": "1/14"
+        },
+        {
+          "因子": "5m_C30_T17_Impact100_Adj_HL_Asym",
+          "符号": 1,
+          "频率": "5m",
+          "库": "740",
+          "引擎": "C30",
+          "特征": "T17_Impact100_Adj_HL_Asym",
+          "权重": "1/14"
+        },
+        {
+          "因子": "5m_C30_T28_AvgAddSz_x_HL_Asym",
+          "符号": 1,
+          "频率": "5m",
+          "库": "740",
+          "引擎": "C30",
+          "特征": "T28_AvgAddSz_x_HL_Asym",
+          "权重": "1/14"
+        }
+      ]
+    },
+    "BNBUSDT": {
+      "条数": 9,
+      "权重": "1/9",
+      "因子": [
+        {
+          "因子": "15m_C14_PCA15_Q22_15m_V3_OrthRes_TermSlope",
+          "符号": 1,
+          "频率": "15m",
+          "库": "1408",
+          "引擎": "C14",
+          "特征": "Q22_15m_V3_OrthRes_TermSlope",
+          "权重": "1/9"
+        },
+        {
+          "因子": "15m_RA2_DD15_24_GateTot14_x_TradeHL_Slope",
+          "符号": 1,
+          "频率": "15m",
+          "库": "720",
+          "引擎": "RA2",
+          "特征": "DD15_24_GateTot14_x_TradeHL_Slope",
+          "权重": "1/9"
+        },
+        {
+          "因子": "15m_RA2_DD15_29_GateTot14_x_QuoteHL_Slope",
+          "符号": 1,
+          "频率": "15m",
+          "库": "720",
+          "引擎": "RA2",
+          "特征": "DD15_29_GateTot14_x_QuoteHL_Slope",
+          "权重": "1/9"
+        },
+        {
+          "因子": "1h_C14_PCA_P38_V3_OrthRes_TermSlope",
+          "符号": 1,
+          "频率": "1h",
+          "库": "1408",
+          "引擎": "C14",
+          "特征": "P38_V3_OrthRes_TermSlope",
+          "权重": "1/9"
+        },
+        {
+          "因子": "1h_RA3_DT23_RealizedSlip_x_HL_Asym",
+          "符号": 1,
+          "频率": "1h",
+          "库": "720",
+          "引擎": "RA3",
+          "特征": "DT23_RealizedSlip_x_HL_Asym",
+          "权重": "1/9"
+        },
+        {
+          "因子": "1h_RA3_TS_T07_Intra1m_HL_Q10_Fragility",
+          "符号": 1,
+          "频率": "1h",
+          "库": "1408",
+          "引擎": "RA3",
+          "特征": "T07_Intra1m_HL_Q10_Fragility",
+          "权重": "1/9"
+        },
+        {
+          "因子": "1h_RA3_TS_T24_OuterHHI_x_HL_Asym",
+          "符号": 1,
+          "频率": "1h",
+          "库": "1408",
+          "引擎": "RA3",
+          "特征": "T24_OuterHHI_x_HL_Asym",
+          "权重": "1/9"
+        },
+        {
+          "因子": "5m_RA3_T24_OuterHHI_x_HL_Asym",
+          "符号": 1,
+          "频率": "5m",
+          "库": "740",
+          "引擎": "RA3",
+          "特征": "T24_OuterHHI_x_HL_Asym",
+          "权重": "1/9"
+        },
+        {
+          "因子": "5m_C30_T27_OuterWall_StockShare_Asym",
+          "符号": -1,
+          "频率": "5m",
+          "库": "740",
+          "引擎": "C30",
+          "特征": "T27_OuterWall_StockShare_Asym",
+          "权重": "1/9"
+        }
+      ]
+    },
+    "SOLUSDT": {
+      "条数": 2,
+      "权重": "1/2",
+      "因子": [
+        {
+          "因子": "15m_RA3_TS_T43_TotDeepDepth_Level",
+          "符号": 1,
+          "频率": "15m",
+          "库": "1408",
+          "引擎": "RA3",
+          "特征": "T43_TotDeepDepth_Level",
+          "权重": "1/2"
+        },
+        {
+          "因子": "1h_RA3_TS_T43_TotDeepDepth_Level",
+          "符号": 1,
+          "频率": "1h",
+          "库": "1408",
+          "引擎": "RA3",
+          "特征": "T43_TotDeepDepth_Level",
+          "权重": "1/2"
+        }
+      ]
+    },
+    "XRPUSDT": {
+      "条数": 2,
+      "权重": "1/2",
+      "因子": [
+        {
+          "因子": "15m_RA2_V123_15m_M15_08_L20_CCA1_30d",
+          "符号": 1,
+          "频率": "15m",
+          "库": "1408",
+          "引擎": "RA2",
+          "特征": "M15_08_L20_CCA1_30d",
+          "权重": "1/2"
+        },
+        {
+          "因子": "1h_RA3_TS_T43_TotDeepDepth_Level",
+          "符号": 1,
+          "频率": "1h",
+          "库": "1408",
+          "引擎": "RA3",
+          "特征": "T43_TotDeepDepth_Level",
+          "权重": "1/2"
+        }
+      ]
+    },
+    "DOGEUSDT": {
+      "条数": 2,
+      "权重": "1/2",
+      "因子": [
+        {
+          "因子": "15m_RA3_TS_T43_TotDeepDepth_Level",
+          "符号": 1,
+          "频率": "15m",
+          "库": "1408",
+          "引擎": "RA3",
+          "特征": "T43_TotDeepDepth_Level",
+          "权重": "1/2"
+        },
+        {
+          "因子": "1h_RA3_TS_T43_TotDeepDepth_Level",
+          "符号": 1,
+          "频率": "1h",
+          "库": "1408",
+          "引擎": "RA3",
+          "特征": "T43_TotDeepDepth_Level",
+          "权重": "1/2"
+        }
+      ]
+    }
+  },
+  "品种仓位": {
+    "单因子": "该因子最新一根 bar 走完后，从下一根 bar 开始持有的仓位",
+    "连续": "引擎仓位[最新完成 bar] * scale[最新完成 bar]。scale 与仓位一起滞后，跨日时下一根仍先用刚完成那一根的 scale",
+    "RA": "用最新完成 bar 的特征再推进一步滞回，再乘下一根 bar 的 scale。下一根若进入新的 UTC 日，scale 用刚结束这一日的日收益更新",
+    "未走完的慢频率": "1h 和 15m 因子在自己的下一根完成前，继续持有当前这档已经给出的仓位",
+    "品种目标": "该品种全部因子当前应持有仓位的算术平均",
+    "不做": "六个品种不再互相平均"
+  }
+}

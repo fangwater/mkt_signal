@@ -3892,6 +3892,91 @@ fn index_minute_rule_file_builds_through_the_api() {
     assert!(super::api::build(&product, &frequencies, true).is_err());
 }
 
+/// The index list of 2026-12-24: IC and IM hold the plain mean of their
+/// factor positions, rounded to lots.
+#[test]
+fn index_corr07_rule_files_hold_the_rounded_mean() {
+    use crate::cta_factor_calc::config::Interval;
+    for (symbol, text, count) in [
+        (
+            "IC",
+            include_str!("../../config/cta_cn_futures_rules/IC_corr07_1min.json"),
+            13,
+        ),
+        (
+            "IM",
+            include_str!("../../config/cta_cn_futures_rules/IM_corr07_1min.json"),
+            7,
+        ),
+    ] {
+        let request: super::api::FactorsRequest = serde_json::from_str(text).unwrap();
+        let mut product = config().new_product(symbol).unwrap();
+        product.history_days = 90;
+        product.aggregate = request.aggregate.clone().unwrap();
+        let mut cfg = super::api::build(&product, &request.frequencies, true).unwrap();
+        cfg.validate().unwrap();
+        let minute = cfg.for_interval(Interval::Minute);
+        assert_eq!(minute.rules.len(), count);
+        assert!(minute.rules.iter().all(|r| r.new_factor().is_some()));
+
+        let mut summary = super::summary::Summary::new(&cfg).unwrap();
+        assert!(summary.decide(Some(6.0 / 13.0), "X", 1));
+        assert_eq!(summary.target_lots(), 0);
+        assert!(summary.decide(Some(-7.0 / 13.0), "X", 2));
+        assert_eq!(summary.target_lots(), -1);
+        // No second hysteresis: back below a half is flat at once.
+        assert!(summary.decide(Some(-6.0 / 13.0), "X", 3));
+        assert_eq!(summary.target_lots(), 0);
+        assert!(summary.decide(Some(0.5), "X", 4));
+        assert_eq!(summary.target_lots(), 1);
+        cfg.aggregate.lots = Some(3);
+        summary.configure(&cfg);
+        assert!(summary.decide(Some(0.5), "X", 5));
+        assert_eq!(summary.target_lots(), 2);
+        assert!(!summary.decide(Some(0.6), "X", 6));
+        assert!(summary.decide(Some(-1.0), "X", 7));
+        assert_eq!(summary.target_lots(), -3);
+        assert!(summary.flatten(8).is_some());
+        assert_eq!(summary.target_lots(), 0);
+        assert_eq!(summary.view()["algorithm"], "mean");
+        // Back on the thresholds the held direction carries the product lots.
+        cfg.aggregate.algorithm = super::config::AggregateAlgorithm::V3;
+        summary.configure(&cfg);
+        assert!(summary.decide(Some(1.0), "X", 9));
+        assert_eq!(summary.target_lots(), 3);
+    }
+}
+
+/// The bond list of 2026-12-25: three factors of T under twelve smoothings,
+/// each rule with its own ledger key.
+#[test]
+fn bond_rule_file_builds_twelve_distinct_rules() {
+    use crate::cta_factor_calc::config::Interval;
+    let request: super::api::FactorsRequest = serde_json::from_str(include_str!(
+        "../../config/cta_cn_futures_rules/T_dec12_1min.json"
+    ))
+    .unwrap();
+    let mut product = config().new_product("T").unwrap();
+    assert_eq!(product.exchange, "CFFEX");
+    product.history_days = 240;
+    product.aggregate = request.aggregate.clone().unwrap();
+    let cfg = super::api::build(&product, &request.frequencies, true).unwrap();
+    cfg.validate().unwrap();
+    let minute = cfg.for_interval(Interval::Minute);
+    let keys: std::collections::BTreeSet<_> = minute.rules.iter().map(|r| r.key()).collect();
+    assert_eq!((minute.rules.len(), keys.len()), (12, 12));
+    assert!(minute.rules.iter().all(
+        |r| r.new_factor().is_some() && r.key() == format!("{}_ma{}", r.factor, r.smoothing())
+    ));
+    Engine::new(&minute, Ledger::default()).unwrap();
+    // One lot is held from a mean of a half: six factors more on one side.
+    let mut summary = super::summary::Summary::new(&cfg).unwrap();
+    assert!(summary.decide(Some(0.5), "T2703", 1));
+    assert_eq!(summary.target_lots(), 1);
+    assert!(summary.decide(Some(5.0 / 12.0), "T2703", 2));
+    assert_eq!(summary.target_lots(), 0);
+}
+
 /// Dumps every 1-minute bar's raw / z / quantile / position of the index
 /// list and the v3 product direction, from the research 1-minute HFQ files,
 /// for the Python reference (/tmp/idx26/ref.py):
@@ -3911,9 +3996,12 @@ fn index_minute_parity_dump() {
         env("PARITY_TO").parse().unwrap(),
     );
     std::fs::create_dir_all(&out).unwrap();
-    let request: super::api::FactorsRequest = serde_json::from_str(include_str!(
-        "../../config/cta_cn_futures_rules/IF_IH_IC_IM_1min.json"
-    ))
+    // PARITY_RULES names another rule file of config/cta_cn_futures_rules,
+    // PARITY_BARS another directory of bars.
+    let rules = std::env::var("PARITY_RULES").unwrap_or_else(|_| "IF_IH_IC_IM_1min.json".into());
+    let request: super::api::FactorsRequest = serde_json::from_slice(
+        &std::fs::read(std::path::Path::new("config/cta_cn_futures_rules").join(rules)).unwrap(),
+    )
     .unwrap();
     let combination = crate::cta_perp::config::CombinationConfig {
         open_long: 0.3,
@@ -3921,9 +4009,9 @@ fn index_minute_parity_dump() {
         close_long: 0.1,
         close_short: -0.1,
     };
-    let root = std::path::Path::new(
-        "/mnt/hdd-raid5-72t/liang_torch/cn_futures_data/baseline_data_1min_hfq/ccfx",
-    );
+    let root = std::path::PathBuf::from(std::env::var("PARITY_BARS").unwrap_or_else(|_| {
+        "/mnt/hdd-raid5-72t/liang_torch/cn_futures_data/baseline_data_1min_hfq/ccfx".into()
+    }));
     let symbols: Vec<String> = std::env::var("PARITY_SYMBOLS")
         .unwrap_or_else(|_| "IF,IH,IC,IM".into())
         .split(',')

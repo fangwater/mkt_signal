@@ -587,6 +587,37 @@ mod tests {
         assert_eq!(plan.maker_lots(end, 360, 360, 0, 1, 100), 0);
     }
 
+    #[test]
+    fn duration_or_algorithm_switch_restarts_only_unfinished_work() {
+        let config = |algorithm, twap_minutes| BatchExecConfig {
+            algorithm,
+            twap_minutes,
+            ..Default::default()
+        };
+        let paced = |minutes| config(ExecAlgorithm::PacedTwap, minutes);
+        let mut p = parent(1, "dynamic");
+        p.update_config(paced(60)).unwrap();
+        let received = get_timestamp_us() - 10 * MINUTE_US;
+        p.active_target.as_mut().unwrap().generation_time = received;
+        assert!(!p.paced_clock_restarts(&paced(60)));
+        assert!(!p.paced_clock_restarts(&config(ExecAlgorithm::Batch, 5)));
+        assert!(p.paced_clock_restarts(&paced(5)));
+        p.update_config(paced(5)).unwrap();
+        // Without a new generation the shorter window has already expired.
+        let now = get_timestamp_us();
+        assert!(p.paced_deadline().unwrap() < now);
+        p.update_target(
+            p.current_target().unwrap(),
+            now,
+            b"batch_exec:dynamic".to_vec(),
+        );
+        assert_eq!(p.paced_wait_limit(), Some(now + 5 * MINUTE_US - RELEASE_US));
+        p.update_config(config(ExecAlgorithm::Batch, 5)).unwrap();
+        assert!(p.paced_clock_restarts(&paced(5)));
+        p.virtual_position_qty = Some(1.);
+        assert!(!p.paced_clock_restarts(&paced(5)));
+    }
+
     fn working() -> (BatchExecStrategy, Rc<RefCell<StrategyManager>>) {
         let mut leader = parent(1, "a");
         let peer = parent(2, "b");

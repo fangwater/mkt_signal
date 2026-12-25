@@ -1,16 +1,54 @@
 # 国内期货 CTA 目标手数进程
 
-最后更新：2026-12-17
+最后更新：2026-12-25
+
+> **2026-12-24 起全部实例在 10.61.10.32（用户 `u171`）的 `/mnt/data/fanghaizhou/<实例>` 运行**，行情 gRPC、Manager 和云端隧道也在那台机器上。接口、路径对照和运维见 market_replay 仓库的 `docs/cn_production_host.md`。172.16.30.38 上的同名目录只作留底，不得再启动，否则会重复发布目标。下文按日期记录的旧路径保持原样。
 
 国内 CTA 按类型和编号隔离，每个实例一个目录和同名 PM2 进程：
 
-| 实例（PM2 / 目录 `~/<实例>`） | 程序 | 端口 | 面板 | Manager 账户 / 策略组 |
+| 实例（PM2 / 目录 `/mnt/data/fanghaizhou/<实例>`） | 程序 | 端口 | 面板 | Manager 账户 / 策略组 |
 | --- | --- | --- | --- | --- |
 | `cn-futures-time-series-01` | `cta-cn-futures` | 19401 | `/cta-cn-futures/time-series/01/` | 创元实盘 `sh_dev_chuangyuan01_ctp` / `cn-futures-time-series-01-<品种>`，成员 `<组>-summary` |
 | `cn-futures-time-series-02` | `cta-cn-futures` | 19403 | `/cta-cn-futures/time-series/02/` | `cn-futures-paper02` / `cn-futures-time-series-02`（IF）与 `…-<品种>` |
 | `cn-futures-cross-sectional-01` | `cta-cn-linear` | 19402 | `/cta-cn-futures/cross-sectional/01/` | `cn-futures-paper01` / `cn-futures-cross-sectional-01`，成员 `<组>-<品种>` |
+| `cn-futures-index-option-01` | `cta-cn-index-option` | 19404（仅本机 `/state`） | 无 | 创元实盘 `sh_dev_chuangyuan01_ctp` / `cn-futures-index-option-01`，成员 `<组>-im` |
 
 控制脚本 `scripts/cta_cn_futures_ctl.py -i time-series/01|time-series/02|cross-sectional/01`。
+
+## 股指 1 分钟：IC、IM期货、IM期权（2026-12-24）
+
+用户给定的“股指1分钟 0.7相关过滤最终版”，上创元实盘。三个袖子各自取因子仓位的等权均值，
+目标 = round(均值 × 满仓手数)，恰好一半时向远离 0 的方向取整，不再过第二次开平阈值。满仓每袖子 1 手，IF、IH 不交易。
+
+| 袖子 | 因子数 | 进程 / 成员 | 规则 |
+| --- | --- | --- | --- |
+| IC | 13 | 时序 01 / `cn-futures-time-series-01-ic-summary` | [IC_corr07_1min.json](../config/cta_cn_futures_rules/IC_corr07_1min.json) |
+| IM 期货 | 7 | 时序 01 / `cn-futures-time-series-01-im-summary` | [IM_corr07_1min.json](../config/cta_cn_futures_rules/IM_corr07_1min.json) |
+| IM 期权 | 2 | `cn-futures-index-option-01` / `cn-futures-index-option-01-im` | [cn_futures_index_option_01.json](../config/cta_cn_index_option/cn_futures_index_option_01.json) |
+
+- **合成方式 `mean`**：`aggregate.algorithm` 新增的取值，其他品种不变。1 手时均值绝对值到 0.5 才有仓位：
+  2026-09-01 至 12-23，IC 约 5% 的分钟持仓，IM 期货约 22%，IM 期权（12-23 止 75 个交易日）约 67%。
+- **`lv0_pskew_turn360` 的原子数学上恒为 0**（卖一、买一到中间价等距），符号只是浮点舍入。按规格保留，
+  只有复权价格逐位一致时才能复现。
+- **期权引导**：用上一交易日收盘后锁定的月份（现为 IM2701），价格取该月期货；下单仍用 IM 主力合约。
+- **期权行情**：Redis `mdl.13.78.*` 为主，同一数据的落盘文件 `mdl_13_78_0.csv` 每 3 秒续读补齐；期货分钟由五档行情合成，
+  缺失时用 gRPC 补。一分钟的合约到齐即决策，最迟分钟结束后 20 秒。15:00 那根约 27 分钟后才到，只影响下一交易日。
+- **期权仓位无账本**：每次决策从归档状态重放当天全部分钟，迟到数据和重启自动得到同一结果。
+  归档最后一日不是上一交易日时不交易并报错。`data/position.json` 只记录已发布的目标和待清零的旧合约。
+- **核对**：与用户脚本 `index_corr07_calc.py` 加规格流程逐根比较，IC、IM 期货 1.8 万根、期权引导 17,779 根，
+  原值误差在浮点精度内，仓位差异 0。重放命令：
+  `cta-cn-index-option --config <配置> --replay out.csv [--through YYYYMMDD] [--vendor-file mdl_13_78_0.csv]`。
+
+## 国债 T 1 分钟 12 条（2026-12-25）
+
+用户给定的“10年期国债T 1分钟 12条”，上创元实盘（时序 01，成员 `cn-futures-time-series-01-t-summary`），只交易 T，TF、TL、TS 不交易。
+规则：[T_dec12_1min.json](../config/cta_cn_futures_rules/T_dec12_1min.json)；合成方式与股指相同（`mean`，round(均值 × 手数)），满仓 1 手。
+
+- 三个因子原值 × 不同平滑窗口共 12 条，规则 id 为 `<因子>_ma<平滑窗口>`。`fl_med_run1440` 的连续段长度从段起点累计，可超出 1440 根窗口。
+- **原值大部分时间缺失**：最高价等于最低价的分钟、没有中单的分钟都会让整个窗口缺失。2026 年 `px_cloc_trend720` 约 5% 的分钟有原值，
+  两个中单因子约 20%，其余按规格沿用上一值。`px_cloc_trend720` 最长约 115 个交易日没有原值，所以 `history_days` 用 240。
+- **核对**：2026-06-01 至 12-23 共 35,955 根与用户脚本 `bond_t_dec12_calc.py` 加规格流程逐根比较，12 条仓位差异 0。
+- 起始因子仓位取自 12-24 收盘的重放（均值 +2/12，目标 0 手）。
 
 ## 实例命名与板块参数（2026-12-17）
 
@@ -495,7 +533,8 @@ GET `/api/config` 无需授权；POST `/api/preview`、`/api/config` 需要实�
 仅通过环境本地脚本：
 
 ```bash
-cd /home/fanghaizhou/cn-futures-time-series-01
+# 在 10.61.10.32 上，用户 u171
+cd /mnt/data/fanghaizhou/cn-futures-time-series-01
 ./scripts/cta_cn_futures_process.sh status
 ./scripts/cta_cn_futures_process.sh preflight --execute
 ./scripts/cta_cn_futures_process.sh restart --execute

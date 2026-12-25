@@ -17,8 +17,9 @@
 
 前置条件
   - worker（PM2 进程 cn-futures-time-series-01）正在运行。
-  - 写入凭据默认读取 ~/cn-futures-time-series-01/data/config-access-token（查询类命令不需要 token）。
-  - 接口地址已写死为 http://127.0.0.1:19401（只监听本机），所以要在部署 worker 的机器上运行。
+  - 写入凭据默认读取 <部署根目录>/<实例>/data/config-access-token（查询类命令不需要 token）；
+    部署根目录是 10.61.10.32 的 /mnt/data/fanghaizhou，可用环境变量 CN_CTA_ROOT 指定。
+  - 接口地址已写死为 http://127.0.0.1:19401（只监听本机），所以要在部署 worker 的机器（10.61.10.32）上运行。
   - 可用 --url / --token-file 或环境变量 CN_CTA_URL / CN_CTA_TOKEN_FILE 指向其他实例。
 
 基本规则（执行前请先了解）
@@ -40,7 +41,7 @@
   factors 品种 频段 --rules 文件   替换该频段的因子规则并立即重算        是
   factors 品种 频段 --disable|--enable|--remove   关闭 / 启用 / 删除频段   是
                                 （v3 下关闭或删除的频段因子不再参与平均，品种仓位随之重新评估）
-  aggregate 品种 [--lots N|auto] [--algorithm v3|per_frequency] [阈值...]   是
+  aggregate 品种 [--lots N|auto] [--algorithm v3|mean|per_frequency] [阈值...]   是
   recompute [品种...] [--freq 频段]   立即重算最后一根已收盘 bar         是
   add 品种 [频段 --rules 文件]     新增本实例没有的品种（下线状态）      否（上线后才交易）
   config get [文件]              导出整份配置                       否
@@ -85,7 +86,13 @@ import urllib.request
 from pathlib import Path
 
 DEFAULT_URL = "http://127.0.0.1:19401"
-DEFAULT_TOKEN = Path.home() / "cn-futures-time-series-01" / "data" / "config-access-token"
+# The workers run on 10.61.10.32 under /mnt/data/fanghaizhou, not in the user's home.
+PRODUCTION_ROOT = Path("/mnt/data/fanghaizhou")
+DEPLOY_ROOT = Path(
+    os.environ.get("CN_CTA_ROOT")
+    or (PRODUCTION_ROOT if (PRODUCTION_ROOT / "cn-futures-time-series-01").is_dir() else Path.home())
+)
+DEFAULT_TOKEN = DEPLOY_ROOT / "cn-futures-time-series-01" / "data" / "config-access-token"
 # Named like the public panel paths /cta-cn-futures/<kind>/<NN>/.
 INSTANCES = {
     "time-series/01": {"url": DEFAULT_URL, "dir": "cn-futures-time-series-01", "linear": False},
@@ -110,7 +117,7 @@ cn-futures-time-series-01 操作手册
 ==========================
 
 下文 ctl 指本脚本：交付目录里的 `./ctl`（或 `python3 cta_cn_futures_ctl.py`）。
-实例：部署目录 ~/cn-futures-time-series-01，PM2 进程 cn-futures-time-series-01，接口 http://127.0.0.1:19401。
+实例：10.61.10.32 的 /mnt/data/fanghaizhou/cn-futures-time-series-01，PM2 进程 cn-futures-time-series-01，接口 http://127.0.0.1:19401。
 
 
 一、基本规则
@@ -919,7 +926,7 @@ def main() -> int:
         "  ctl aggregate RB --open-long 0.6 --open-short -0.6\n  ctl aggregate RB --algorithm per_frequency",
     )
     p.add_argument("symbol", metavar="品种")
-    p.add_argument("--algorithm", choices=("v3", "per_frequency"), help="v3（默认，品种一个仓位）或 per_frequency（每个频段各自持仓）")
+    p.add_argument("--algorithm", choices=("v3", "mean", "per_frequency"), help="v3（默认，品种一个仓位，均值过开平阈值）、mean（目标 = 均值×手数四舍五入，不过阈值）或 per_frequency（每个频段各自持仓）")
     p.add_argument("--lots", help="品种手数（正整数），或 auto")
     for key, text in (
         ("open_long", "均值高于此值开多（默认 0.5）"),
@@ -961,7 +968,7 @@ def main() -> int:
     args = parser.parse_args()
     instance = INSTANCES[args.instance]
     explicit = args.token_file or os.environ.get("CN_CTA_TOKEN_FILE")
-    token_file = Path(explicit) if explicit else Path.home() / instance["dir"] / "data" / "config-access-token"
+    token_file = Path(explicit) if explicit else DEPLOY_ROOT / instance["dir"] / "data" / "config-access-token"
     client = Client(
         args.url or instance["url"], token_file, "" if explicit else EMBEDDED_TOKENS.get(args.instance, "")
     )

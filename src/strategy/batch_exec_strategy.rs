@@ -2136,6 +2136,22 @@ impl BatchExecStrategy {
         Ok(())
     }
 
+    /// Whether installing `config` gives unfinished work a new Paced duration.
+    /// The caller restamps the target so the remainder is spread over the full
+    /// new window; the old receipt time could already be past its deadline.
+    pub fn paced_clock_restarts(&self, config: &BatchExecConfig) -> bool {
+        if config.algorithm != ExecAlgorithm::PacedTwap
+            || (self.config.algorithm == ExecAlgorithm::PacedTwap
+                && self.config.twap_minutes == config.twap_minutes)
+        {
+            return false;
+        }
+        self.current_target().is_some_and(|target| {
+            self.virtual_position_qty()
+                .is_none_or(|qty| (target.qty - qty).abs() > QTY_EPS)
+        })
+    }
+
     fn finish_config_transition_if_settled(&mut self, now_ts: i64) {
         if !self.config_transition_in_progress || self.has_execution_in_flight() {
             return;

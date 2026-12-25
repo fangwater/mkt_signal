@@ -188,11 +188,28 @@ enum Atom {
     MicroVwap,
     /// (`x_lrg_b5` / `fl_small`) / `px_shadow`.
     SrC186bc4347,
+    // Index 1-minute list of 2026-12-24.
+    /// Buy volume minus sell volume, in lots.
+    NetVolume,
+    /// `FifthLevelSkew` on the best level: mathematically 0, so its sign is
+    /// the rounding residue of the prices.
+    BestLevelSkew,
+    /// Mid of high and low over the close, minus 1.
+    RangeMidDeviation,
+    /// (close - open) / (high - low).
+    Body,
+    CountImbalance,
+    // Bond 1-minute list of 2026-12-25.
+    /// imb(medium buy, medium sell) (`fl_med`).
+    MediumImbalance,
+    /// Signed length, up to and including the bar, of the run of equal
+    /// `MediumImbalance` signs; 0 on a zero imbalance.
+    MediumRun,
 }
 
 impl Atom {
     /// Every atom, in declaration order (the per-bar cache index).
-    const ALL: [Atom; 51] = [
+    const ALL: [Atom; 58] = [
         Self::CloseReturn,
         Self::ShadowFlow,
         Self::OpenClose,
@@ -244,6 +261,13 @@ impl Atom {
         Self::Micro,
         Self::MicroVwap,
         Self::SrC186bc4347,
+        Self::NetVolume,
+        Self::BestLevelSkew,
+        Self::RangeMidDeviation,
+        Self::Body,
+        Self::CountImbalance,
+        Self::MediumImbalance,
+        Self::MediumRun,
     ];
 }
 
@@ -294,6 +318,13 @@ enum Op {
     Burst(usize),
     /// Mean positive square over mean negative square.
     Semivar(usize),
+    /// Mean sign.
+    SignMean(usize),
+    /// Covariance of the close log return with the atom over the atom's variance.
+    Impact(usize),
+    /// Mean length of the positive runs minus that of the negative runs, over
+    /// the bars of a signed run length atom; a side without a bar counts 0.
+    Run(usize),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -375,10 +406,22 @@ pub enum Factor {
     PxVwaptwapCorr1440,
     Bk20CostSigncorr1440,
     PxGapStdterm60_1440,
+    // Index 1-minute list of 2026-12-24.
+    RawVolImpact1440,
+    PxVwapretTurn90,
+    PxHlPos1440,
+    Lv0PskewTurn360,
+    PxMidSigncorr240,
+    CPxBodyFlCntW240,
+    Lv4PskewSignmean360,
+    // Bond 1-minute list of 2026-12-25.
+    PxClocTrend720,
+    FlMedSkew1440,
+    FlMedRun1440,
 }
 
 impl Factor {
-    pub const ALL: [Factor; 73] = [
+    pub const ALL: [Factor; 83] = [
         Self::SrCb388dfcc7,
         Self::PxOcSigncorr15,
         Self::Bk20NtlMean15,
@@ -452,6 +495,16 @@ impl Factor {
         Self::PxVwaptwapCorr1440,
         Self::Bk20CostSigncorr1440,
         Self::PxGapStdterm60_1440,
+        Self::RawVolImpact1440,
+        Self::PxVwapretTurn90,
+        Self::PxHlPos1440,
+        Self::Lv0PskewTurn360,
+        Self::PxMidSigncorr240,
+        Self::CPxBodyFlCntW240,
+        Self::Lv4PskewSignmean360,
+        Self::PxClocTrend720,
+        Self::FlMedSkew1440,
+        Self::FlMedRun1440,
     ];
 
     pub fn name(self) -> &'static str {
@@ -529,6 +582,16 @@ impl Factor {
             Self::PxVwaptwapCorr1440 => "px_vwaptwap_corr1440",
             Self::Bk20CostSigncorr1440 => "bk20_cost_signcorr1440",
             Self::PxGapStdterm60_1440 => "px_gap_stdterm_60_1440",
+            Self::RawVolImpact1440 => "raw_vol_impact1440",
+            Self::PxVwapretTurn90 => "px_vwapret_turn90",
+            Self::PxHlPos1440 => "px_hl_pos1440",
+            Self::Lv0PskewTurn360 => "lv0_pskew_turn360",
+            Self::PxMidSigncorr240 => "px_mid_signcorr240",
+            Self::CPxBodyFlCntW240 => "c_px_body_fl_cnt_w240",
+            Self::Lv4PskewSignmean360 => "lv4_pskew_signmean360",
+            Self::PxClocTrend720 => "px_cloc_trend720",
+            Self::FlMedSkew1440 => "fl_med_skew1440",
+            Self::FlMedRun1440 => "fl_med_run1440",
         }
     }
 
@@ -557,11 +620,15 @@ impl Factor {
             | Op::Tail(w)
             | Op::Std(w)
             | Op::Burst(w)
+            | Op::SignMean(w)
+            | Op::Run(w)
             | Op::Semivar(w) => w + lagged,
             Op::Acf(w) | Op::Turn(w) | Op::Persist(w) | Op::Lead(w) => w + 1 + lagged,
             Op::AcfLag(w, lag) => w + lag + lagged,
             // The close return reaches the bar before the window.
-            Op::CorrReturn(w) | Op::SignCorr(w) | Op::UpDown(w) => w + lagged.max(1),
+            Op::CorrReturn(w) | Op::SignCorr(w) | Op::UpDown(w) | Op::Impact(w) => {
+                w + lagged.max(1)
+            }
             Op::CorrWith(other, w) => w + lagged.max(usize::from(other.lagged())),
             Op::StdTerm(_, long) => long + lagged,
         }
@@ -659,6 +726,16 @@ impl Factor {
             Self::PxVwaptwapCorr1440 => (VwapTwap, Op::CorrReturn(1440)),
             Self::Bk20CostSigncorr1440 => (BookCost, Op::SignCorr(1440)),
             Self::PxGapStdterm60_1440 => (GapReturn, Op::StdTerm(60, 1440)),
+            Self::RawVolImpact1440 => (NetVolume, Op::Impact(1440)),
+            Self::PxVwapretTurn90 => (VwapReturn, Op::Turn(90)),
+            Self::PxHlPos1440 => (RangeMidDeviation, Op::Positive(1440)),
+            Self::Lv0PskewTurn360 => (BestLevelSkew, Op::Turn(360)),
+            Self::PxMidSigncorr240 => (MidDeviation, Op::SignCorr(240)),
+            Self::CPxBodyFlCntW240 => (Body, Op::CorrWith(CountImbalance, 240)),
+            Self::Lv4PskewSignmean360 => (FifthLevelSkew, Op::SignMean(360)),
+            Self::PxClocTrend720 => (CloseLocation, Op::Trend(720)),
+            Self::FlMedSkew1440 => (MediumImbalance, Op::Skew(1440)),
+            Self::FlMedRun1440 => (MediumRun, Op::Run(1440)),
         }
     }
 }
@@ -716,6 +793,25 @@ fn book_qualified(bar: &Input) -> bool {
     bar.bids.iter().chain(&bar.asks).all(|level| {
         level.price.is_finite() && level.price > 0.0 && level.qty.is_finite() && level.qty >= 0.0
     }) && bar.asks[0].price >= bar.bids[0].price
+}
+
+/// Distance of the level's ask above the best mid minus that of its bid below
+/// it, both over the mid.
+fn level_skew(bar: &Input, level: usize) -> Option<f64> {
+    let (bid0, ask0) = (bar.bids[0].price, bar.asks[0].price);
+    let (bid, ask) = (bar.bids[level].price, bar.asks[level].price);
+    if ![bid0, ask0, bid, ask].iter().all(|p| p.is_finite())
+        || bid <= 0.0
+        || ask <= 0.0
+        || ask0 < bid0
+    {
+        return None;
+    }
+    let mid = (bid0 + ask0) / 2.0;
+    if !exceeds(mid, 0.0) {
+        return None;
+    }
+    finite((ask - mid) / mid - (mid - bid) / mid)
 }
 
 /// Slope of ln(quantity) on the level number over the levels with quantity.
@@ -845,25 +941,24 @@ fn atom(kind: Atom, bars: &VecDeque<Input>, i: usize) -> Option<f64> {
             }
             imbalance(bid, ask)
         }
-        Atom::FifthLevelSkew => {
-            let (bid0, ask0) = (bar.bids[0].price, bar.asks[0].price);
-            let (bid4, ask4) = (bar.bids[4].price, bar.asks[4].price);
-            if ![bid0, ask0, bid4, ask4].iter().all(|p| p.is_finite())
-                || bid4 <= 0.0
-                || ask4 <= 0.0
-                || ask0 < bid0
-            {
-                return None;
-            }
-            let mid = (bid0 + ask0) / 2.0;
-            if !exceeds(mid, 0.0) {
-                return None;
-            }
-            finite((ask4 - mid) / mid - (mid - bid4) / mid)
-        }
+        Atom::FifthLevelSkew => level_skew(bar, 4),
+        Atom::BestLevelSkew => level_skew(bar, 0),
         Atom::TwapReturn => log_ratio(bar.twap, previous()?.twap),
         Atom::MidDeviation => deviation(bar.close, bar.mid),
         Atom::LargeNetShare => share(bar.net_buy_large, bar.amount),
+        Atom::NetVolume => finite(bar.buy_volume - bar.sell_volume),
+        Atom::RangeMidDeviation => deviation(0.5 * (bar.high + bar.low), bar.close),
+        Atom::Body => {
+            let range = bar.high - bar.low;
+            exceeds(range, 0.0)
+                .then(|| safe_div(bar.close - bar.open, range))
+                .flatten()
+        }
+        Atom::CountImbalance => imbalance(bar.buy_count, bar.sell_count),
+        Atom::MediumImbalance => imbalance(bar.medium_buy, bar.medium_sell),
+        Atom::MediumRun => (0..=i)
+            .map(|j| atom(Atom::MediumImbalance, bars, j))
+            .fold(None, next_run),
         Atom::SlopeDifference => {
             if !book_qualified(bar) {
                 return None;
@@ -1058,6 +1153,14 @@ fn atom(kind: Atom, bars: &VecDeque<Input>, i: usize) -> Option<f64> {
     }
 }
 
+/// The signed run length after a bar of `value`, from that of the bar before
+/// it: a zero or missing value ends the run.
+fn next_run(previous: Option<f64>, value: Option<f64>) -> Option<f64> {
+    let side = sign(value?);
+    let previous = previous.filter(|run| sign(*run) == side).unwrap_or(0.0);
+    Some(previous + side)
+}
+
 /// Per-bar atom values of a bar history, oldest first.
 trait Atoms {
     fn count(&self) -> usize;
@@ -1110,6 +1213,18 @@ pub fn correlation(x: &[f64], z: &[f64]) -> Option<f64> {
     }
     let cov = x.iter().zip(z).map(|(a, b)| a * b).sum::<f64>() / n - mx * mz;
     finite(cov / (vx * vz).sqrt())
+}
+
+/// Covariance of the two over the variance of `flow`.
+fn impact(returns: &[f64], flow: &[f64]) -> Option<f64> {
+    let n = flow.len() as f64;
+    let spread = variance(flow);
+    if !exceeds(spread, TINY) {
+        return None;
+    }
+    let cov =
+        returns.iter().zip(flow).map(|(r, f)| r * f).sum::<f64>() / n - mean(returns) * mean(flow);
+    safe_div(cov, spread)
 }
 
 pub fn skew(values: &[f64]) -> Option<f64> {
@@ -1249,6 +1364,27 @@ fn evaluate(factor: Factor, bars: &impl Atoms) -> Option<f64> {
             }
             Some(same as f64 / pairs as f64)
         }
+        Op::SignMean(w) => {
+            let values = window(kind, bars, w, 0)?;
+            Some(values.into_iter().map(sign).sum::<f64>() / w as f64)
+        }
+        Op::Run(w) => {
+            let runs = window(kind, bars, w, 0)?;
+            let side = |sign: f64| {
+                let lengths = runs.iter().map(|run| run * sign).filter(|run| *run > 0.0);
+                let (count, sum) = lengths.fold((0usize, 0.0), |(n, s), run| (n + 1, s + run));
+                (count > 0).then(|| sum / count as f64)
+            };
+            let (buy, sell) = (side(1.0), side(-1.0));
+            if buy.is_none() && sell.is_none() {
+                return None;
+            }
+            finite(buy.unwrap_or(0.0) - sell.unwrap_or(0.0))
+        }
+        Op::Impact(w) => impact(
+            &window(Atom::CloseReturn, bars, w, 0)?,
+            &window(kind, bars, w, 0)?,
+        ),
         Op::Burst(w) => {
             let values = window(kind, bars, w, 0)?;
             let rising = values.iter().filter(|v| **v > 0.0).sum::<f64>();
@@ -1283,8 +1419,14 @@ impl Series {
     pub fn push(&mut self, bar: Input) {
         let pair: VecDeque<Input> = self.last.take().into_iter().chain([bar]).collect();
         let i = pair.len() - 1;
-        self.atoms
-            .push_back(Atom::ALL.map(|kind| atom(kind, &pair, i)));
+        let mut atoms = Atom::ALL.map(|kind| atom(kind, &pair, i));
+        // A run reaches back past the pair, and past the kept bars.
+        let previous = self
+            .atoms
+            .back()
+            .and_then(|before| before[Atom::MediumRun as usize]);
+        atoms[Atom::MediumRun as usize] = next_run(previous, atoms[Atom::MediumImbalance as usize]);
+        self.atoms.push_back(atoms);
         if self.atoms.len() > KEPT_BARS {
             self.atoms.pop_front();
         }
@@ -1583,6 +1725,98 @@ mod tests {
             Some(Factor::PxMidTrend240)
         );
         assert_eq!(Factor::daily("baseline_037"), None);
+    }
+
+    #[test]
+    fn index_corr07_atoms_and_operators() {
+        let level = |price: f64| Level { price, qty: 1.0 };
+        let mut bar = Input {
+            open: 10.0,
+            high: 12.0,
+            low: 8.0,
+            close: 11.0,
+            buy_count: 3.0,
+            sell_count: 1.0,
+            buy_volume: 7.0,
+            sell_volume: 9.0,
+            ..Input::default()
+        };
+        bar.bids[0] = level(10.0);
+        bar.asks[0] = level(10.2);
+        let one = |bar: &Input, kind| atom(kind, &bars([bar.clone()]), 0);
+        assert_eq!(one(&bar, Atom::NetVolume), Some(-2.0));
+        assert_eq!(one(&bar, Atom::Body), Some(0.25));
+        assert_eq!(one(&bar, Atom::CountImbalance), Some(0.5));
+        assert_eq!(one(&bar, Atom::RangeMidDeviation), Some(10.0 / 11.0 - 1.0));
+        // Only rounding is left on the best level; the other levels may be missing.
+        assert!(one(&bar, Atom::BestLevelSkew).unwrap().abs() < 1e-15);
+        assert_eq!(one(&bar, Atom::FifthLevelSkew), None);
+        bar.high = 8.0;
+        assert_eq!(one(&bar, Atom::Body), None);
+        bar.bids[0] = level(10.4);
+        assert_eq!(one(&bar, Atom::BestLevelSkew), None);
+
+        // return = 2 * flow + 1: the regression slope is 2.
+        let flow = [1.0, -2.0, 4.0, 0.0];
+        let returns = flow.map(|f| 2.0 * f + 1.0);
+        assert!((impact(&returns, &flow).unwrap() - 2.0).abs() < 1e-12);
+        assert_eq!(impact(&returns, &[3.0; 4]), None);
+
+        assert_eq!(Factor::RawVolImpact1440.bars(), 1441);
+        assert_eq!(Factor::PxVwapretTurn90.bars(), 92);
+        assert_eq!(Factor::PxHlPos1440.bars(), 1440);
+        assert_eq!(Factor::CPxBodyFlCntW240.bars(), 240);
+        assert_eq!(Factor::Lv4PskewSignmean360.bars(), 360);
+    }
+
+    #[test]
+    fn medium_runs_keep_their_length_across_the_window_edge() {
+        let flow = |sign: i32| Input {
+            medium_buy: f64::from(2 + sign),
+            medium_sell: 2.0,
+            ..Input::default()
+        };
+        let runs = |signs: &[i32]| {
+            let mut series = Series::default();
+            let direct = bars(signs.iter().map(|s| flow(*s)));
+            for bar in &direct {
+                series.push(bar.clone());
+            }
+            let cached: Vec<_> = (0..signs.len())
+                .map(|i| Atoms::value(&series, Atom::MediumRun, i))
+                .collect();
+            for (i, value) in cached.iter().enumerate() {
+                assert_eq!(*value, atom(Atom::MediumRun, &direct, i));
+            }
+            cached.into_iter().flatten().collect::<Vec<_>>()
+        };
+        assert_eq!(
+            runs(&[1, 1, -1, -1, -1, 0, -1, 1]),
+            [1.0, 2.0, -1.0, -2.0, -3.0, 0.0, -1.0, 1.0]
+        );
+        // 2000 buys, longer than the kept bars, then 40 sells: the window holds
+        // buy lengths 601..=2000 and sell lengths 1..=40.
+        let mut series = Series::default();
+        for i in 0..2040 {
+            series.push(flow(if i < 2000 { 1 } else { -1 }));
+        }
+        let expected = (601.0 + 2000.0) / 2.0 - 41.0 / 2.0;
+        let value = Series::value(&series, Factor::FlMedRun1440).unwrap();
+        assert!((value - expected).abs() < 1e-9);
+        // Only zero imbalances: neither side has a length.
+        let mut zero = Series::default();
+        for _ in 0..1440 {
+            zero.push(flow(0));
+        }
+        assert_eq!(Series::value(&zero, Factor::FlMedRun1440), None);
+        // One buy: the empty sell side counts 0.
+        zero.push(flow(1));
+        assert_eq!(Series::value(&zero, Factor::FlMedRun1440), Some(1.0));
+        // A missing bar voids the window and ends the run.
+        zero.push(Input::default());
+        assert_eq!(Series::value(&zero, Factor::FlMedRun1440), None);
+        assert_eq!(next_run(Some(3.0), None), None);
+        assert_eq!(next_run(None, Some(0.5)), Some(1.0));
     }
 
     #[test]

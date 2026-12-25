@@ -1,11 +1,16 @@
 #!/usr/bin/env python3
-"""Persistent reverse SSH TCP tunnels, with one supervised connection per service."""
+"""Persistent reverse SSH TCP tunnels, with one PM2-supervised connection per service.
+
+systemd user services run with oom_score_adj 200, so the kernel kills these small SSH
+processes before the large jobs that exhaust the host. PM2 started from a login shell uses 0.
+"""
 import argparse
 import ipaddress
 import json
 import os
 from pathlib import Path
 import re
+import signal
 import subprocess
 import time
 import tomllib
@@ -55,44 +60,52 @@ def select(cfg, name):
     return forwards
 
 
-def unit(name):
-    return f"{BASE.name}@{name}.service"
+def app(name):
+    return f"{BASE.name}-{name}"
 
 
-def systemctl(*args):
-    subprocess.run(["systemctl", "--user", *args], check=True)
+def pm2(*args):
+    # PM2 stores the caller's environment in its dump. Pass only what it needs.
+    env = {k: os.environ[k] for k in ("HOME", "USER", "PATH", "PM2_HOME") if k in os.environ}
+    return subprocess.run(["pm2", *args], env=env, check=True, capture_output=True, text=True).stdout
 
 
 def properties(name):
-    result = subprocess.run(["systemctl", "--user", "show", unit(name),
-                             "--property=ActiveState,SubState,MainPID,NRestarts,ExecMainStatus"],
-                            capture_output=True, text=True, check=True)
-    return dict(line.split("=", 1) for line in result.stdout.splitlines() if "=" in line)
+    listing = pm2("jlist")
+    for row in json.loads(listing[listing.index("["):]):
+        if row["name"] != app(name):
+            continue
+        state = row["pm2_env"]
+        if Path(state["pm_cwd"]).resolve() != BASE:
+            raise RuntimeError("the PM2 name belongs to another environment")
+        pid = row.get("pid") or 0
+        try:
+            oom = int(Path(f"/proc/{pid}/oom_score_adj").read_text()) if pid else None
+        except FileNotFoundError:
+            oom = None
+        return {"status": state["status"], "pid": pid,
+                "restarts": state["restart_time"], "oom_score_adj": oom}
+    return {"status": "absent", "pid": 0, "restarts": 0, "oom_score_adj": None}
 
 
-def install(cfg):
-    if not re.fullmatch(r"[/a-zA-Z0-9_.-]+", str(BASE)):
-        raise RuntimeError("unsupported environment path")
+def start(name):
+    status = properties(name)["status"]
+    if status == "online":
+        return
+    if status != "absent":
+        pm2("delete", app(name))
     (BASE / "logs").mkdir(mode=0o700, exist_ok=True)
-    units = Path.home() / ".config/systemd/user"
-    units.mkdir(parents=True, exist_ok=True)
-    content = (
-        f"[Unit]\nDescription={BASE.name} TCP service tunnel %i\n"
-        "After=network-online.target\nWants=network-online.target\nStartLimitIntervalSec=0\n\n"
-        "[Service]\nType=simple\n"
-        f"WorkingDirectory={BASE}\nExecStart=/usr/bin/bash {BASE}/scripts/local_service_tunnel.sh run --service %i\n"
-        "Restart=always\nRestartSec=5\nTimeoutStopSec=15\nKillMode=control-group\n"
-        "UMask=0077\nNoNewPrivileges=true\n"
-        f"StandardOutput=append:{BASE}/logs/%i.log\n"
-        f"StandardError=append:{BASE}/logs/%i.log\n\n"
-        "[Install]\nWantedBy=default.target\n"
-    )
-    path = units / f"{BASE.name}@.service"
-    if path.exists() and path.read_text() != content:
-        raise RuntimeError("existing tunnel unit differs; preserve operator changes")
-    path.write_text(content)
-    systemctl("daemon-reload")
-    systemctl("enable", *(unit(f["name"]) for f in cfg["forwards"]))
+    log = str(BASE / f"logs/{name}.log")
+    # The default restart limit would leave a tunnel down after a long outage.
+    pm2("start", str(BASE / "scripts/local_service_tunnel.sh"), "--name", app(name),
+        "--interpreter", "none", "--cwd", str(BASE), "--restart-delay", "5000",
+        "--max-restarts", "1000000000", "--output", log, "--error", log,
+        "--", "run", "--service", name)
+
+
+def stop(name):
+    if properties(name)["status"] != "absent":
+        pm2("delete", app(name))
 
 
 def ssh_args(cfg, forward):
@@ -107,18 +120,17 @@ def ssh_args(cfg, forward):
 
 def check_reconnect(cfg, name):
     before = properties(name)
-    siblings = {f["name"]: properties(f["name"])["MainPID"]
+    siblings = {f["name"]: properties(f["name"])["pid"]
                 for f in cfg["forwards"] if f["name"] != name}
-    if before.get("ActiveState") != "active" or before.get("MainPID") == "0":
-        raise RuntimeError("tunnel must be active before the reconnect check")
-    systemctl("kill", "--kill-whom=main", "--signal=KILL", unit(name))
+    if before["status"] != "online" or not before["pid"]:
+        raise RuntimeError("tunnel must be online before the reconnect check")
+    os.kill(before["pid"], signal.SIGKILL)
     deadline = time.monotonic() + 25
     while time.monotonic() < deadline:
         after = properties(name)
-        if (after.get("ActiveState") == "active"
-                and after.get("MainPID") not in ("0", before["MainPID"])
-                and int(after.get("NRestarts", "0")) > int(before.get("NRestarts", "0"))):
-            if any(properties(other)["MainPID"] != pid for other, pid in siblings.items()):
+        if (after["status"] == "online" and after["pid"] not in (0, before["pid"])
+                and after["restarts"] > before["restarts"]):
+            if any(properties(other)["pid"] != pid for other, pid in siblings.items()):
                 raise RuntimeError("another service unexpectedly restarted")
             print(json.dumps({"automatic_restart_verified": True, "name": name,
                               "other_service_pids_unchanged": True, "service": after}, indent=2))
@@ -131,25 +143,28 @@ def main():
     os.umask(0o077)
     os.chdir(BASE)
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=("install", "start", "stop", "restart", "status", "run", "check-reconnect"))
+    parser.add_argument("action", choices=("start", "stop", "restart", "status", "run", "check-reconnect"))
     parser.add_argument("--service", help="one named service; omit for all on start/stop/restart/status")
     args = parser.parse_args()
     cfg = config()
     forwards = select(cfg, args.service)
     if args.action in ("run", "check-reconnect") and args.service is None:
         raise RuntimeError("this action requires --service NAME")
-    if args.action == "install":
-        install(cfg)
-    elif args.action == "run":
+    if args.action == "run":
         command = ssh_args(cfg, forwards[0])
         os.execv(command[0], command)
     elif args.action == "check-reconnect":
         check_reconnect(cfg, args.service)
     elif args.action in ("start", "stop", "restart"):
-        systemctl(args.action, *(unit(f["name"]) for f in forwards))
+        for forward in forwards:
+            if args.action != "start":
+                stop(forward["name"])
+            if args.action != "stop":
+                start(forward["name"])
+        pm2("save")
     else:
         print(json.dumps({"remote_bind": "127.0.0.1", "services": [
-            {**f, "unit": unit(f["name"]), "service": properties(f["name"])} for f in forwards
+            {**f, "app": app(f["name"]), "service": properties(f["name"])} for f in forwards
         ]}, indent=2))
 
 

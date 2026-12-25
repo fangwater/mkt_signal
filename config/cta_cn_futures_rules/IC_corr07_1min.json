@@ -1,0 +1,99 @@
+{
+  "frequencies": {
+    "1min": {
+      "enabled": true,
+      "position_algorithm": "v2",
+      "entry": {
+        "factor_long_quantile": 0.9,
+        "factor_short_quantile": 0.1,
+        "nq_change_enabled": false,
+        "nq_long_quantile": 0.5,
+        "nq_short_quantile": 0.5
+      },
+      "exits": {
+        "factor_exit_quantile_long": 0.3,
+        "factor_exit_quantile_short": 0.7
+      },
+      "rules": [
+        {
+          "factor": "raw_vol_impact1440",
+          "sign": 1,
+          "NQ": "关",
+          "smoothing": 15
+        },
+        {
+          "factor": "lv4_pskew_skew240",
+          "sign": 1,
+          "NQ": "关"
+        },
+        {
+          "factor": "px_twapret_persist240",
+          "sign": 1,
+          "NQ": "关"
+        },
+        {
+          "factor": "px_shadow_trend720",
+          "sign": -1,
+          "NQ": "关"
+        },
+        {
+          "factor": "px_hl_pos1440",
+          "sign": 1,
+          "NQ": "关",
+          "smoothing": 60
+        },
+        {
+          "factor": "px_vwaptwap_corr1440",
+          "sign": -1,
+          "NQ": "关",
+          "smoothing": 15
+        },
+        {
+          "factor": "bk5_log_corr1440",
+          "sign": -1,
+          "NQ": "关",
+          "smoothing": 60
+        },
+        {
+          "factor": "c_px_gap_bk20_slope_w1440",
+          "sign": -1,
+          "NQ": "关"
+        },
+        {
+          "factor": "lv0_pskew_turn360",
+          "sign": -1,
+          "NQ": "关",
+          "smoothing": 30
+        },
+        {
+          "factor": "px_mid_signcorr240",
+          "sign": -1,
+          "NQ": "关",
+          "smoothing": 60
+        },
+        {
+          "factor": "bk20_dist_turn360",
+          "sign": -1,
+          "NQ": "关",
+          "smoothing": 5
+        },
+        {
+          "factor": "c_px_body_fl_cnt_w240",
+          "sign": -1,
+          "NQ": "关",
+          "smoothing": 60
+        },
+        {
+          "factor": "bk5_cost_skew240",
+          "sign": -1,
+          "NQ": "关"
+        }
+      ]
+    }
+  },
+  "aggregate": {
+    "algorithm": "mean",
+    "lots": 1
+  },
+  "dry_run": true
+}
