@@ -20,6 +20,15 @@ pub fn load(plan: &Plan) -> Result<BTreeMap<String, [f64; 2]>> {
         .filter(|c| c.id.is_formula() && requires_amount_thresholds(&c.id.factor))
         .map(|c| c.id.market)
         .collect::<BTreeSet<_>>();
+    load_markets(&markets)
+}
+
+/// Current monthly `[medium, large]` thresholds keyed by `binance-futures:SYMBOL`.
+pub(crate) fn load_binance_futures() -> Result<BTreeMap<String, [f64; 2]>> {
+    load_markets(&BTreeSet::from([Market::BinanceFutures]))
+}
+
+fn load_markets(markets: &BTreeSet<Market>) -> Result<BTreeMap<String, [f64; 2]>> {
     if markets.is_empty() {
         return Ok(BTreeMap::new());
     }
@@ -31,7 +40,7 @@ pub fn load(plan: &Plan) -> Result<BTreeMap<String, [f64; 2]>> {
     connection.set_write_timeout(Some(Duration::from_secs(1)))?;
     let mut pipeline = redis::pipe();
     pipeline.atomic();
-    for market in &markets {
+    for market in markets {
         let key = format!("{}:amount-thresholds", market.name());
         pipeline
             .cmd("HGETALL")
@@ -48,8 +57,8 @@ pub fn load(plan: &Plan) -> Result<BTreeMap<String, [f64; 2]>> {
     );
     let month = Utc::now().format("%Y-%m").to_string();
     let mut result = BTreeMap::new();
-    for (market, hashes) in markets.into_iter().zip(hashes.chunks_exact(2)) {
-        result.extend(parse(market, &hashes[0], &hashes[1], &month)?);
+    for (market, hashes) in markets.iter().zip(hashes.chunks_exact(2)) {
+        result.extend(parse(*market, &hashes[0], &hashes[1], &month)?);
     }
     Ok(result)
 }

@@ -1,0 +1,25 @@
+# Top6 per-symbol positions. Relative paths start at this file.
+book = "top6_symbol_deploy.json"
+history_dir = "../data/cta_top6"
+strategy_name = "cta-top6-bn-pos"
+
+[position]
+# Read again every second. false keeps calculating and sends nothing.
+enabled = true
+# USDT held per symbol when its target (mean of its factors) is 1.0.
+max_pos_u = 1000.0
+# A symbol is resized only when its notional moves by at least this much.
+min_change_u = 20.0
+
+[kafka]
+group_id = "cta-top6"
+client_id = "cta-top6"
+enable_partition_eof = true
+brokers = "156.231.137.189:1501"
+payload_compression = "zlib"
+poll_timeout_ms = 1000
+enable_auto_commit = false
+security_protocol = "none"
+broker_addr_rewrites = [
+  { from_host = "10.140.140.55", to_host = "156.231.137.189" },
+]

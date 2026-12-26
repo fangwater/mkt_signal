@@ -11,4 +11,4 @@ pub mod symbol_filter;
 mod catalog;
 pub use catalog::requires_amount_thresholds;
 mod normalize;
-mod thresholds;
+pub(crate) mod thresholds;

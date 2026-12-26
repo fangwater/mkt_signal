@@ -1,6 +1,13 @@
 # 隔离核心分配登记(jp-meta-elvpn / sg)
 
-最后更新于 2026-12-24 08:09 UTC。**部署、迁移、下线任何绑核进程时，请同步更新本表。**
+最后更新于 2026-12-25 15:38 UTC。**部署、迁移、下线任何绑核进程时，请同步更新本表。**
+
+2026-12-25 15:38 UTC，JP 新增 `cta-top6`（PID 1306278，CPU 19），目录 `~/cta-top6`，经目录内
+`scripts/cta_top6_process.sh start --execute` 启动，绑核取自 `env.sh` 的 `CTA_TOP6_CPUS`。读取 Kafka `binance-futures`，
+计算 BTC/ETH/BNB/SOL/XRP/DOGE 共 117 个因子。2026-12-26 01:10 UTC 起向
+Manager 策略 `cta-top6-bn-pos`（创建者 `lgq`）发布仓位，以 `lgq_cta_ctaker`、1 份绑定 `binance_exec_lgq_rx02_27`，
+原有 4 个 Prep03 绑定保留。
+其他进程未重启。CPU 46/47 为网卡中断核，不可绑定。
 
 2026-12-24 08:09 UTC，JP 新增 Paced TWAP 的合约 CDF 发布，代码 `ff397ecf`，目录 `~/paced_cdf/<venue>`，
 经目录内 `scripts/paced_cdf_pbs.sh start-klines|start` 启动。`paced_cdf_binance_futures_klines`（PID 877153，CPU 44，

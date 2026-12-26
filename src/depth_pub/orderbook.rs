@@ -240,6 +240,16 @@ impl OrderBook {
         *self = replacement;
     }
 
+    /// Drop every level beyond the best `n` of each side.
+    pub fn retain_best(&mut self, n: usize) {
+        if let Some(&(price, _)) = self.bids.top_n(n + 1, true).get(n) {
+            self.bids.remove_leq(price);
+        }
+        if let Some(&(price, _)) = self.asks.top_n(n + 1, false).get(n) {
+            self.asks.remove_geq(price);
+        }
+    }
+
     /// 获取最优 N 档
     pub fn get_depth(&self, n: usize) -> (Vec<(f64, f64)>, Vec<(f64, f64)>) {
         let bids = self.bids.top_n(n, true);

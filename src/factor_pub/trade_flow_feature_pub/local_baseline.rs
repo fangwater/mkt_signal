@@ -533,6 +533,9 @@ pub struct LocalBaselineAggregator {
     depth_flow: Option<DepthBookFlow>,
     /// Present for native bars finalized by a completed Kafka period watermark.
     period_watermark_ms: Option<i64>,
+    /// Levels per side kept at the first book update of each UTC day.
+    daily_book_levels: Option<usize>,
+    book_day: Option<i64>,
 }
 
 impl Default for LocalBaselineAggregator {
@@ -554,7 +557,16 @@ impl LocalBaselineAggregator {
             next_book_update_id: 1,
             depth_flow: None,
             period_watermark_ms: None,
+            daily_book_levels: None,
+            book_day: None,
         }
+    }
+
+    /// Restart the retained Kafka book from its best `levels` per side every UTC
+    /// midnight. Tardis day files begin with such a finite snapshot, so total
+    /// depth and level counts in research data are rebuilt from it each day.
+    pub fn restart_book_daily(&mut self, levels: usize) {
+        self.daily_book_levels = Some(levels);
     }
 
     /// Aggregate one native bar directly from period events. Empty intervals
@@ -686,6 +698,12 @@ impl LocalBaselineAggregator {
         let mut completed = Vec::new();
         if !self.advance_to(timestamp_us, &mut completed) {
             return completed;
+        }
+        if let Some(levels) = self.daily_book_levels {
+            let day = timestamp_us.div_euclid(86_400_000_000);
+            if self.book_day.replace(day).is_some_and(|old| old != day) {
+                self.orderbook.retain_best(levels);
+            }
         }
         self.start_depth_bar(timestamp_us);
 
@@ -956,6 +974,43 @@ fn align(timestamp_ms: i64, bar_ms: i64) -> i64 {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn daily_restart_keeps_the_best_levels_after_the_old_day_closes() {
+        const DAY_US: i64 = 86_400_000_000;
+        let levels = |rows: &[(f64, f64)]| -> Vec<Level> {
+            rows.iter()
+                .map(|&(p, a)| Level::from_values(p, a))
+                .collect()
+        };
+        let run = |daily: bool| {
+            let mut agg = LocalBaselineAggregator::new();
+            agg.enable_full_depth();
+            if daily {
+                agg.restart_book_daily(2);
+            }
+            let bids = levels(&[(99.0, 1.0), (98.0, 1.0), (97.0, 1.0)]);
+            let asks = levels(&[(101.0, 1.0), (102.0, 1.0), (103.0, 1.0)]);
+            for ts in [DAY_US - 120_000_000, DAY_US - 60_000_000] {
+                agg.on_retained_book(ts, false, &bids, &asks);
+            }
+            for ts in [DAY_US + 1_000_000, DAY_US + 61_000_000] {
+                agg.on_retained_book(ts, false, &levels(&[(98.5, 1.0)]), &[]);
+            }
+            agg.drain_sixty_second_bars()
+                .iter()
+                .map(|b| {
+                    let depth = b.full_depth.as_ref().unwrap();
+                    (depth.depth_n_bid, depth.depth_n_ask)
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(run(true).last(), Some(&(3.0, 2.0)));
+        assert_eq!(run(false).last(), Some(&(4.0, 3.0)));
+        // The last minute of the old day still sees the complete book.
+        let bars = run(true);
+        assert_eq!(bars[bars.len() - 2], (3.0, 3.0));
+    }
+
     #[test]
     fn full_depth_bars_close_before_updates_and_exclude_snapshots_from_flow() {
         let mut agg = super::LocalBaselineAggregator::new();

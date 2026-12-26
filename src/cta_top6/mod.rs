@@ -6,6 +6,7 @@
 //! `docs/reference/top6_symbol_calc.py` is the reference implementation.
 pub mod bars;
 mod features;
+pub mod live;
 mod stats;
 
 use anyhow::{ensure, Context, Result};

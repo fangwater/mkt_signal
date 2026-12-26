@@ -174,6 +174,59 @@ impl Minute {
         out
     }
 
+    /// Inverse of [`Minute::values`]; missing values stay NaN.
+    pub fn from_values(values: &[f64]) -> Option<Self> {
+        let mut v = values.iter().copied();
+        let mut next = || v.next();
+        let (ts, close) = (next()?, next()?);
+        let mut side = || -> Option<BookSide> {
+            let touch = next()?;
+            let mut notional = [0.0; 5];
+            for x in &mut notional {
+                *x = next()?;
+            }
+            let levels = next()?;
+            let bps_to = [next()?, next()?];
+            let mut outer = [(0.0, 0.0); OUTER_LEVELS];
+            for x in &mut outer {
+                *x = (next()?, next()?);
+            }
+            Some(BookSide {
+                touch,
+                notional,
+                levels,
+                bps_to,
+                outer,
+                add: next()?,
+                sub: next()?,
+                add_count: next()?,
+                sub_count: next()?,
+                touch_add: next()?,
+                touch_sub: next()?,
+            })
+        };
+        let book = [side()?, side()?];
+        let mut trade = || -> Option<TradeSide> {
+            Some(TradeSide {
+                vwap: next()?,
+                amount: next()?,
+                large: next()?,
+                small: next()?,
+                count: next()?,
+            })
+        };
+        let trade = [trade()?, trade()?];
+        if !ts.is_finite() || v.next().is_some() {
+            return None;
+        }
+        Some(Self {
+            ts: ts as i64,
+            close,
+            book,
+            trade,
+        })
+    }
+
     pub fn fill_missing(&mut self, previous: Option<&Minute>) {
         fn state(value: &mut f64, previous: Option<f64>) {
             if !value.is_finite() {
