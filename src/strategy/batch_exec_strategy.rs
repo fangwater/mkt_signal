@@ -3476,6 +3476,11 @@ impl BatchExecStrategy {
             return;
         };
         self.finish_child_order_meta(client_order_id, meta, cancel_siblings_on_unfilled_live);
+        if !self.pool.has_reservation(client_order_id) {
+            if let Some(manager) = MonitorChannel::try_order_manager() {
+                manager.borrow_mut().retire_exec_child(client_order_id);
+            }
+        }
     }
 
     fn finish_child_order_meta(
@@ -5288,6 +5293,43 @@ mod tests {
         strategy.batches.get_mut(&1).unwrap().child_order_ids = BTreeSet::from([101, 102, 103]);
         strategy.next_batch_at_us = i64::MAX;
         strategy
+    }
+
+    #[test]
+    fn completed_batch_children_age_out_after_the_owner_releases_them() {
+        crate::pre_trade::monitor_channel::tests::install_binance_arb_hedge_exposure_fixture(
+            0.0, 0.0, false,
+        );
+        let manager = MonitorChannel::instance().order_manager();
+        let mut strategy = strategy_with_orphan_batch(&[(101, 0, 1.0, 1.0)]);
+        let meta = strategy.orphaned_child_orders.remove(&101).unwrap();
+        let mut first = None;
+        for _ in 0..=order_common::RECENT_EXEC_ORDERS {
+            let id = strategy.next_order_id();
+            first.get_or_insert(id);
+            manager.borrow_mut().create_order(
+                strategy.exec_venue,
+                id,
+                OrderType::Limit,
+                strategy.symbol.clone(),
+                Side::Buy,
+                1.0,
+                100.0,
+                false,
+                1.0,
+            );
+            strategy.child_orders.insert(id, meta.clone());
+            assert!(strategy.is_strategy_order(id));
+            manager.borrow_mut().apply_remote_update(id, |o| {
+                o.status = OrderExecutionStatus::Filled;
+                o.cumulative_filled_quantity = 1.0;
+            });
+            strategy.finish_child_order(id);
+            assert!(!strategy.is_strategy_order(id));
+            assert!(manager.borrow().get(id).is_some());
+        }
+        assert!(manager.borrow().get(first.unwrap()).is_none());
+        assert_eq!(manager.borrow().count(), order_common::RECENT_EXEC_ORDERS);
     }
 
     #[test]

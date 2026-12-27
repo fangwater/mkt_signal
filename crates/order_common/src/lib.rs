@@ -590,10 +590,52 @@ pub struct ProtectedCumulativeFill {
     pub rollback_detected: bool,
 }
 
+/// Late engine/query responses still need the original quantities, multiplier
+/// and exchange ID. Keep a process-wide window, independent of symbol count.
+pub const RECENT_EXEC_ORDERS: usize = 8_192;
+
+#[derive(Default)]
+struct FinishedExecOrders {
+    ids: Vec<Option<i64>>,
+    slots: FastHashMap<i64, usize>,
+    next: usize,
+}
+
+impl FinishedExecOrders {
+    // Explicit removal, reopening or reuse invalidates the old slot without
+    // scanning the ring. It must never evict a later order with the same ID.
+    fn forget(&mut self, id: i64) {
+        if let Some(slot) = self.slots.remove(&id) {
+            self.ids[slot] = None;
+        }
+    }
+
+    fn push(&mut self, id: i64) -> Option<i64> {
+        if self.slots.contains_key(&id) {
+            return None;
+        }
+        let slot = self.next;
+        self.next = (slot + 1) % RECENT_EXEC_ORDERS;
+        let expired = if self.ids.len() < RECENT_EXEC_ORDERS {
+            self.ids.push(Some(id));
+            None
+        } else {
+            let old = self.ids[slot].replace(id);
+            if let Some(old) = old {
+                self.slots.remove(&old);
+            }
+            old
+        };
+        self.slots.insert(id, slot);
+        expired
+    }
+}
+
 /// 订单管理器
 pub struct OrderManager {
     orders: FastHashMap<i64, Order>, //映射order id到order
     active_order_ids: BTreeSet<i64>,
+    finished_exec: FinishedExecOrders,
     pending_limit_order_count: FastHashMap<String, i32>, //单个交易品种当前有多少待成交的maker单
     pending_limit_buy_order_count: FastHashMap<String, i32>,
     pending_limit_sell_order_count: FastHashMap<String, i32>,
@@ -614,6 +656,7 @@ impl OrderManager {
         Self {
             orders: fast_hash_map(),
             active_order_ids: BTreeSet::new(),
+            finished_exec: FinishedExecOrders::default(),
             pending_limit_order_count: fast_hash_map(),
             pending_limit_buy_order_count: fast_hash_map(),
             pending_limit_sell_order_count: fast_hash_map(),
@@ -1082,6 +1125,7 @@ impl OrderManager {
         let prev = self.orders.insert(order_id, order);
 
         if let Some(prev_order) = prev {
+            self.finished_exec.forget(order_id);
             if let Some((scope, symbol, side)) = Self::pending_limit_key(&prev_order) {
                 self.decrement_pending_limit_count_normalized(scope, &symbol, side);
             }
@@ -1147,6 +1191,9 @@ impl OrderManager {
         let after_key = Self::pending_limit_key(order);
         let status = order.status;
         if was_terminal != status.is_terminal() {
+            if was_terminal {
+                self.finished_exec.forget(order_id);
+            }
             self.index_order_status(order_id, status);
         }
 
@@ -1198,11 +1245,28 @@ impl OrderManager {
         })
     }
 
+    /// Called only after Batch/Chase release their child. Terminal status alone
+    /// does not imply that an orphan's owner has applied its final fill.
+    pub fn retire_exec_child(&mut self, order_id: i64) {
+        if !self
+            .orders
+            .get(&order_id)
+            .is_some_and(|order| order.status.is_terminal())
+        {
+            return;
+        }
+        if let Some(expired) = self.finished_exec.push(order_id) {
+            // Terminal orders have already left the active and pending indexes.
+            self.orders.remove(&expired);
+        }
+    }
+
     /// 移除订单
     pub fn remove(&mut self, order_id: i64) -> Option<Order> {
         let removed = self.orders.remove(&order_id);
 
         if let Some(ref order) = removed {
+            self.finished_exec.forget(order_id);
             self.active_order_ids.remove(&order_id);
             // 如果是限价单，减少计数
             if let Some((scope, symbol, side)) = Self::pending_limit_key(order) {
@@ -1232,6 +1296,7 @@ impl OrderManager {
     pub fn clear(&mut self) {
         self.orders.clear();
         self.active_order_ids.clear();
+        self.finished_exec = FinishedExecOrders::default();
         self.pending_limit_order_count.clear();
         self.pending_limit_buy_order_count.clear();
         self.pending_limit_sell_order_count.clear();
@@ -1639,6 +1704,152 @@ mod tests {
             false,
             1.0,
         );
+    }
+
+    fn finish_exec_order(manager: &mut OrderManager, id: i64) {
+        insert_test_order(manager, id);
+        manager.apply_remote_update(id, |order| {
+            order.status = match id % 3 {
+                0 => OrderExecutionStatus::Cancelled,
+                1 => OrderExecutionStatus::Filled,
+                _ => OrderExecutionStatus::Rejected,
+            };
+        });
+        manager.retire_exec_child(id);
+    }
+
+    #[test]
+    fn exec_retention_bounds_churn_without_releasing_live_or_unreconciled_orders() {
+        let mut manager = OrderManager::new(None);
+        for id in [-3, -2, -1] {
+            insert_test_order(&mut manager, id);
+        }
+        manager.update(-2, |o| {
+            o.status = OrderExecutionStatus::Create;
+            o.cumulative_filled_quantity = 0.5;
+        });
+        // A terminal orphan still waiting for the position owner to accept it.
+        manager.update(-1, |o| o.status = OrderExecutionStatus::Cancelled);
+        manager.retire_exec_child(-3);
+        manager.retire_exec_child(-2);
+        let n = if cfg!(debug_assertions) {
+            50_000
+        } else {
+            1_000_000
+        };
+        for id in 0..n {
+            finish_exec_order(&mut manager, id);
+            manager.retire_exec_child(id); // duplicate completion
+        }
+        assert_eq!(manager.count(), RECENT_EXEC_ORDERS + 3);
+        assert_eq!(manager.finished_exec.ids.len(), RECENT_EXEC_ORDERS);
+        assert_eq!(manager.finished_exec.slots.len(), RECENT_EXEC_ORDERS);
+        assert!(manager.orders.capacity() < 4 * RECENT_EXEC_ORDERS);
+        assert!(manager.finished_exec.slots.capacity() < 4 * RECENT_EXEC_ORDERS);
+        assert!(manager.get(n - RECENT_EXEC_ORDERS as i64 - 1).is_none());
+        assert!(manager.get(n - RECENT_EXEC_ORDERS as i64).is_some());
+        assert_eq!(
+            manager.get(-1).unwrap().status,
+            OrderExecutionStatus::Cancelled
+        );
+        assert_eq!(manager.get(-2).unwrap().cumulative_filled_quantity, 0.5);
+        assert_eq!(
+            manager
+                .active_orders()
+                .map(|o| o.client_order_id)
+                .collect::<Vec<_>>(),
+            [-3, -2]
+        );
+        assert_eq!(manager.get_symbol_pending_limit_order_count("BTCUSDT"), 2);
+        assert_eq!(
+            manager.get_symbol_pending_limit_order_count_by_side("BTCUSDT", Side::Buy),
+            2
+        );
+    }
+
+    #[test]
+    fn old_exec_slots_cannot_evict_replacements_or_reopened_orders() {
+        let mut manager = OrderManager::new(None);
+        for id in 1..=3 {
+            finish_exec_order(&mut manager, id);
+        }
+        insert_test_order(&mut manager, 1);
+        manager.update(2, |o| o.status = OrderExecutionStatus::Create);
+        manager.remove(3);
+        finish_exec_order(&mut manager, 3);
+        for id in 4..(RECENT_EXEC_ORDERS as i64 + 3) {
+            finish_exec_order(&mut manager, id);
+        }
+        assert_eq!(manager.active_orders().count(), 2);
+        assert_eq!(manager.get_symbol_pending_limit_order_count("BTCUSDT"), 2);
+        assert_eq!(
+            manager.get(3).unwrap().status,
+            OrderExecutionStatus::Cancelled
+        );
+        finish_exec_order(&mut manager, RECENT_EXEC_ORDERS as i64 + 3);
+        assert!(manager.get(3).is_none());
+        manager.clear();
+        finish_exec_order(&mut manager, 4);
+        assert_eq!(manager.finished_exec.ids, [Some(4)]);
+        assert_eq!(manager.finished_exec.slots.len(), 1);
+    }
+
+    #[test]
+    fn recent_exec_child_preserves_late_response_context_and_idempotency() {
+        let mut manager = OrderManager::new(None);
+        insert_test_order(&mut manager, 1);
+        manager.apply_remote_update(1, |o| {
+            o.qty_multiplier = 0.1;
+            o.set_exchange_order_id(17);
+            o.cumulative_filled_quantity = 0.5;
+            o.status = OrderExecutionStatus::Cancelled;
+        });
+        manager.retire_exec_child(1);
+        let order = manager.get(1).unwrap();
+        assert_eq!(manager.venue_qty_to_base_by_order(1, 0.5), Some(0.05));
+        assert_eq!(order.exchange_order_id, Some(17));
+        assert_eq!(
+            OrderManager::should_skip_idempotent_order_update(
+                &order,
+                ExecutionType::Canceled,
+                OrderStatus::Canceled,
+                18,
+                0.25,
+                "test",
+                1,
+            ),
+            Some(OrderUpdateSkipReason::DuplicateStatus)
+        );
+        for qty in [0.25, 0.5] {
+            assert_eq!(
+                OrderManager::should_skip_idempotent_trade_update(
+                    &order,
+                    OrderStatus::PartiallyFilled,
+                    qty,
+                    1,
+                    "test",
+                    1,
+                ),
+                Some(TradeUpdateSkipReason::StaleOrDuplicatePartial)
+            );
+        }
+        let late = OrderQueryTradeUpdate::new(
+            &order,
+            17,
+            2,
+            0.75,
+            Some(100.0),
+            Some(OrderStatus::PartiallyFilled),
+            TimeInForce::GTX,
+        );
+        assert_eq!(
+            OrderManager::compute_uniform_amount_update_from_cumulative(
+                order.cumulative_filled_quantity,
+                late.cumulative_filled_quantity()
+            ),
+            Some(0.25)
+        );
+        assert_eq!(manager.active_orders().count(), 0);
     }
 
     #[test]

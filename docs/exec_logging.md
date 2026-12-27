@@ -1,6 +1,28 @@
 # Exec runtime logging
 
-最后更新：2026-10-18 UTC
+最后更新：2026-12-27 UTC
+
+## Crypto Exec terminal order retention
+
+BatchExec and ChaseExec keep the last 8,192 completed children per order
+manager for late trade-engine and query responses. The window advances in
+completion order across symbols. A child becomes eligible after its strategy
+releases it and any shared reservation. Pending submissions, working orders
+and unresolved orphans remain outside the window. The orphan tracker retains
+its own requirement that the owner accept the final fill before removal.
+
+The window preserves exchange IDs, quantity conversion and cumulative fill
+checks. After eviction, a response that requires missing local context follows
+the existing missing-order path. An unmatched compact response may therefore
+lack an audit record if more than 8,192 children completed before it arrived.
+Private order and trade updates retain their independent unmatched routing.
+Eviction leaves persisted history and strategy allocations intact.
+
+Run `cargo test --release -p order_common --lib exec_retention_bounds_churn`
+to exercise one million completions with duplicate callbacks, outstanding
+orders and an unreconciled terminal. The test checks the order table and its
+eviction index. The limit applies to completed children only, so compare
+anonymous memory at similar live-order counts over multiple trading cycles.
 
 ## el01 direct Binance market data
 

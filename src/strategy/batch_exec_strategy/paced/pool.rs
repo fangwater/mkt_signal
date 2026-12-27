@@ -28,6 +28,10 @@ pub(in crate::strategy::batch_exec_strategy) struct PoolState {
     live: BTreeMap<i64, (u64, Rc<Shared>)>,
 }
 impl PoolState {
+    pub(in crate::strategy::batch_exec_strategy) fn has_reservation(&self, order: i64) -> bool {
+        self.live.contains_key(&order)
+    }
+
     pub(in crate::strategy::batch_exec_strategy) fn blocked(&self) -> bool {
         self.held
             || self.journal.as_ref().is_some_and(|j| j.borrow().failed)

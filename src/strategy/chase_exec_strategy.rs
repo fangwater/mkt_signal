@@ -1946,6 +1946,9 @@ impl ChaseExecStrategy {
         let Some(meta) = self.children.remove(&client_order_id) else {
             return;
         };
+        if let Some(manager) = MonitorChannel::try_order_manager() {
+            manager.borrow_mut().retire_exec_child(client_order_id);
+        }
         let remainder = (meta.order_base_qty - meta.accounted_fill_base_qty).max(0.0);
         if remainder <= QTY_EPS {
             return;
@@ -3286,6 +3289,40 @@ mod tests {
             .apply_internal_cross_fill(0.4, &invalid, 1_000)
             .is_err());
         assert_eq!(strategy.virtual_position_qty, Some(0.0));
+    }
+
+    #[test]
+    fn cancelled_chase_children_age_out_even_when_the_target_has_expired() {
+        crate::pre_trade::monitor_channel::tests::install_binance_arb_hedge_exposure_fixture(
+            0.0, 0.0, false,
+        );
+        let manager = MonitorChannel::instance().order_manager();
+        let mut strategy = make_strategy();
+        for _ in 0..=order_common::RECENT_EXEC_ORDERS {
+            let id = strategy.next_order_id();
+            manager.borrow_mut().create_order(
+                strategy.exec_venue,
+                id,
+                OrderType::Limit,
+                strategy.symbol.clone(),
+                Side::Buy,
+                1.0,
+                100.0,
+                false,
+                1.0,
+            );
+            strategy
+                .children
+                .insert(id, maker_child_meta(Side::Buy, 1.0, 0.0, 7));
+            manager
+                .borrow_mut()
+                .apply_remote_update(id, |o| o.status = OrderExecutionStatus::Cancelled);
+            strategy.finish_child_order(id);
+            assert!(!strategy.is_strategy_order(id));
+            assert!(manager.borrow().get(id).is_some());
+        }
+        assert_eq!(manager.borrow().count(), order_common::RECENT_EXEC_ORDERS);
+        assert_eq!(strategy.taker_pending_base_qty, 0.0);
     }
 
     #[test]
