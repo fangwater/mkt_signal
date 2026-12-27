@@ -136,6 +136,41 @@ impl Portfolio {
                 self.planned(s, self.reference_capital(f)).floor() as u32
             })
     }
+    /// 同向卫星所合计，计入其他在途单。复核原单时只扣回自己的剩余量。
+    /// 容量以本金、计划、合约上限和本次测试预算中最小的一项计。
+    pub fn pair_budget(
+        &self,
+        asset: usize,
+        venue: usize,
+        side: i8,
+        own: u32,
+        trial_cap: Option<f64>,
+    ) -> ([i64; 3], u32, u64) {
+        let Some(a) = self.assets.get(asset).filter(|_| venue <= BINANCE) else {
+            return ([0; 3], 0, 0);
+        };
+        let Some(f) = self.frame.as_ref() else {
+            return (a.inv.pos, 0, 0);
+        };
+        let c = self.reference_capital(f);
+        let cap = (self.limits.entry_fraction * c).min(trial_cap.unwrap_or(f64::INFINITY));
+        let n = ((cap / a.per_lot()).floor() as u32)
+            .min(self.planned(&a.spec, c).floor() as u32)
+            .min(a.spec.contracts[venue].max_inventory_lots)
+            .min(a.spec.contracts[BINANCE].max_inventory_lots);
+        let mut used = 0;
+        for i in 0..BINANCE {
+            used += a.inv.pos[i].unsigned_abs();
+            if a.inv.pos[i] * i64::from(side) >= 0 {
+                used += (a.inv.working[i][dir(side)] as u64).saturating_sub(if i == venue {
+                    u64::from(own)
+                } else {
+                    0
+                });
+            }
+        }
+        (a.inv.pos, n, used.max(a.inv.pos[BINANCE].unsigned_abs()))
+    }
     /// 预览不改变额度。发单必须调用 reserve 在同一单写者内复核并提交。
     pub fn preview(&self, r: Request) -> Decision {
         self.quote(r, Trial::New)

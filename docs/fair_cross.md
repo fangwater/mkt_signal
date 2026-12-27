@@ -1,14 +1,14 @@
 # fair_cross 三所套利
 
-**Binance 是定价锚，首腿 maker 只在 Bitget、Gate 挂出。** 三所都可以承担 maker 或 taker 对冲。净仓为零时，Binance 也不先用 maker 释放已有的配对库存。Bitget 和 Gate 同向偏离时可以同时挂买，也可以同时挂卖。两份报价共用一个方向限额。按两单都成交预留额度，按收到回报后的合计净仓决定可用的反向 maker 数量。还要分别管三所毛仓、抵押品、资金费和跨所基差。净仓为零只说明方向风险已配平。
+**Gate 或 Bitget 在 L1 挂 Maker，Binance RX 承接反向净量。** 配平时保留库存，原卫星所反向信号驱动两腿只减仓。经济性 IOC 走 RX，紧急减险仅能减少真实仓位。见[配对、资金费、库存与收益](../crates/fair_cross/PAIR.md)。
 
 [两个只读服务与报单量计算](../crates/fair_cross/SERVERS.md) 包含本机启动、快照协议、Trade 与 Uniform 核对，以及盘前数量和实际委托量的区别。
 
 ## 当前可运行范围
 
-**[Strategy 与 Intra 的逐层对照](../crates/fair_cross/STRATEGY.md)** · [高清架构图](../crates/fair_cross/STRATEGY.svg) · [风控算法和参数依据](../crates/fair_cross/SIZING.md)
+**[Strategy 与 Intra 的逐层对照](../crates/fair_cross/STRATEGY.md)** · [交易全图](../crates/fair_cross/STRATEGY.svg) · [风控算法和参数依据](../crates/fair_cross/SIZING.md)
 
-`pre_trade --fair-cross replay` 已接入原 `StrategyManager` 和 `OrderManager`，按标的注册 `FairCrossStrategy`，所有标的共用 `FairPortfolio`。在本地复核报撤、改单、限价 IOC 和查单请求，输出 `wire` 与 `queries`。未接实盘发布。`jp-meta-elvpn` 使用 `pre_trade --fair-cross observe` 订阅原有三所账户流，由独立的 `fair_cross_viz` 推送。[直接打开 JP 面板](http://13.115.227.29:4191/cross/fair_cross/)，沿用 Delist 登录。详见[运行说明](../crates/fair_cross/SERVERS.md)。此入口没有开机撤单或订单发送端。JP 启用 `--gate-equity-query`，只在 Gate 权益停更时通过现有 Query IPC 补查。2026-12-27 01:06 UTC 三所引擎已允许接单，Fair Cross 未启动自动报价。
+`pre_trade --fair-cross trial` 在同一策略线程调用定价和 `StrategyManager`，真实报撤必须显式指定 `--execute`。`replay` 和 `shadow` 不发送交易指令。[限时运行与核账](../crates/fair_cross/TRIAL.md)说明执行约束。
 
 - [报单与撤单依据](../crates/fair_cross/ATTRIBUTION.md) 记录 `from_key`、报单和复核阈值、全部撤单原因、因子值与当时权重、原挂价对照和成交配对。使用 `--audit-dir` 时可离线生成逐单 HTML 与 CSV。可选 `--retain-original` 只用于文件演练，比较追价余量不足时撤回和留原价的后续路径。[逐笔对照](../../../tradfi_signal_research/research/fair-cross-pricing/order-control/index.html) · [原生消息演练](../../../tradfi_signal_research/research/fair-cross-pricing/order-control/account/index.html)
 
@@ -30,13 +30,14 @@ flowchart TB
   B["tf_mkt_cross · L1 / Public Trades"] --> S
   C["mkt_us_sip · 可选美股截面"] --> S
   D["cross_account_monitor · 三所私报"] --> S
-  subgraph Hot["一个组合 · 一个策略线程 · 回放已接"]
+  subgraph Hot["一个组合 · 一个策略线程"]
     S["State · 映射、缺口、订单、持仓"] --> G["Risk · 权限和限额"]
     G --> P["Pricing · fair_price / basis / transmission"]
     P --> Q["Queue · 纯 L1 诊断 / Fill · 待接 P40、损耗"]
     Q --> A1["Policy · 净仓优先、撤改、开仓"]
     A1 --> R["同一 Risk 复核两腿与预留"]
-    R --> O["只读意图及原因 · 无交易出口"]
+    R --> O["Intent 与归因证据"]
+    O -->|trial 显式执行| J["订单 IPC 与查询"]
   end
   O -->|预分配、满即返回| T["冷端 · 数据核对与回放"]
   T -->|已校验参数槽，事件间切换| P
@@ -125,7 +126,7 @@ Bitget 先挂买 5，Gate 随后加入。Gate 先成交，Bitget 仍有优势，
 ## 订单与风险
 
 1. 样例要求买入时该所 fair 高于卖一，卖出时低于买一。买挂买一，卖挂卖一。报价对 fair 和 Binance 反向挂价均须留有余量。采用 maker −0.5 bp、缓冲 0.4 bp。Binance 即时 taker 深度不作为入场硬条件。
-2. 第一笔首腿成交后，撤该笔未成部分。另一家未成交的余单只在原价仍为同侧最优且优势仍成立时保留。已知净仓绝对值扣除反向未终态余量，只补剩余缺口。新挂对冲在三所中按本所 fair 下的费后优势选择，同分优先 Binance。已挂对冲仍有优势时保留或改价。若原对冲失去优势，撤单时仍预留未知余量，收到终态后重选。样例只处理一个单向报价周期。历史回放另按盘前参数、仓位、排队和风控选所。
+2. 仅对已确认成交扣除反向未决量后的缺口报 RX。配平库存按原卫星所反向信号释放，限时验证只运行一组。
 3. 当前只做确认成交后的对冲。无成交回报的预测性抢 taker 未开启。演练中的 protect 由输入显式触发，保护限价只是动作输出。历史回放另外模拟 IOC 到达后的实际可成交量和成本。
 4. [改价编码](../src/pre_trade/order_manager.rs) 使用原有订单请求、量化价格和 WS 路由。Gate 合约走 [futures.order_amend](https://github.com/gateio/gatews/blob/master/go/_examples/futures_order_test.go)，须有交易所订单 ID，[不改总数量](https://github.com/gateio/gateapi-python/blob/master/docs/FuturesOrderAmendment.md)。Bitget UTA 走 [modify-order](https://www.bitget.com/docs/uta/websocket/private/Modify-Order-Channel)，优先使用 orderId，缺失才使用 clientOid，关闭自动撤单与自动调价。两所都只改限价。
 5. Gate 第一帧 ACK 不确认价格。Bitget 异步受理或 Gate 缺少有效在挂结果时，用 202 标出待核对。断线、发送结果不明和超时进入待核对状态，不能重发相同改价或释放库存。接回写入前还需把查单、限频和实际账户回报接到统一状态机。

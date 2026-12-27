@@ -1,5 +1,7 @@
 # Fair Cross 的组合预算与单笔数量
 
+[配对、库存与收益](PAIR.md) · [交易策略](STRATEGY.md)
+
 [Strategy 架构](STRATEGY.md) · [组合账本](src/sizing/book.rs) · [数量算法](src/sizing/size.rs) · [账户边界](src/sizing/account.rs) · [合成参数](../../scripts/fair_cross/sizing_reference.json)
 
 **两家卫星所共用一个方向预算。** 先问两边同时成交时，Binance 能否承接，再决定分别挂多少。只有成交回报会改变实际仓位。撤单在途仍计入风险，已成对的仓位继续占用各所保证金。

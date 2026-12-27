@@ -1,5 +1,7 @@
 # fair_cross · 组合监控、订单归因与报单量
 
+[配对、库存与收益](PAIR.md) · [交易策略](STRATEGY.md)
+
 [真实行情 Shadow 联调与实单边界](SHADOW.md)
 
 [JP 三所账户](http://13.115.227.29:4191/cross/fair_cross/) · [本机合成演示](http://127.0.0.1:18741/) · [本机订单归因](http://127.0.0.1:18742/) · [校验结果、截图与数量表](../../../../tradfi_signal_research/research/fair-servers/README.md)

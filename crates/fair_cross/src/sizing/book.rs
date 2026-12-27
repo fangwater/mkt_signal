@@ -232,6 +232,8 @@ impl Portfolio {
                         && s.base_atoms_per_lot.max(c.native_atoms_per_lot)
                             <= ((1_i64 << 53) - 1) / i64::from(c.max_order_lots)
                         && nonnegative(c.min_notional)
+                        && c.funding
+                            .is_none_or(|f| f.next_us > 0 && f.rate_bp.abs() < 1e4)
                         && positive(c.mm_rate)
                         && c.im_rate >= c.mm_rate
                         && c.im_rate <= 1.

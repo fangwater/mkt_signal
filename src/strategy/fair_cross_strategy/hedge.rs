@@ -29,6 +29,16 @@ pub struct HedgeReview {
 }
 
 impl HedgeReview {
+    pub(super) fn emergency(self) -> bool {
+        matches!(
+            self.trigger,
+            HedgeTrigger::PortfolioRisk
+                | HedgeTrigger::ResidualBudget
+                | HedgeTrigger::NoBook
+                | HedgeTrigger::NoFair
+                | HedgeTrigger::Stopped
+        )
+    }
     pub(super) fn reason(self) -> Option<Reason> {
         match self.trigger {
             HedgeTrigger::Passive | HedgeTrigger::NoExecutableIoc => None,
@@ -177,7 +187,7 @@ impl FairCrossStrategy {
         // 纯经济信号没有可行的 IOC 路线时，不丢掉仍合规的 Maker 队列。
         // 交易权限、深度和原生步长必须能同时满足。硬风控仍优先撤回。
         if trigger == HedgeTrigger::AdverseFair
-            && ![BINANCE, 0, 1].into_iter().any(|v| {
+            && ![BINANCE].into_iter().any(|v| {
                 self.ioc_price(x, v, review).is_some_and(|(price, _)| {
                     x.book.can_protect_after_cancels(Request {
                         asset: self.asset,

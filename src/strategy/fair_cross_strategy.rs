@@ -3,7 +3,9 @@
 mod execution;
 mod hedge;
 pub use hedge::{HedgeReview, HedgeTrigger};
+mod pair;
 mod policy;
+pub use pair::{PairAction, PairDecision, INVENTORY_SKEW_BP};
 mod query;
 mod rate;
 pub use rate::{Bucket, RateLimits, Throttle, VenueLimits};
@@ -90,6 +92,7 @@ pub struct Intent {
     pub price: f64,
     pub remaining: u32,
     pub sizing: Decision,
+    pub pair: PairDecision,
     pub test: Option<Test>,
     pub queue: Option<QueueL1>,
     /// 复核净仓时的定价和风险证据，与挂单本身的 Test 分开记录。
@@ -116,6 +119,7 @@ struct Working {
     stage: Stage,
     role: Role,
     link: OrderLink,
+    pair: PairDecision,
     ticket: Ticket,
     desired: f64,
     sent_us: i64,
@@ -384,6 +388,50 @@ impl FairPortfolio {
             t.draining = false;
         }
         !x.locked()
+    }
+    /// 成交事实来自本地账本。独立账户快照只能复核同一组仓位，不得接管外部库存。
+    pub fn position_atoms(&self, asset: usize) -> Option<[i64; 3]> {
+        let x = self.0.borrow();
+        let unit = x.book.spec(asset)?.base_atoms_per_lot;
+        let [a, b, c] = x.book.positions(asset)?;
+        Some([
+            a.checked_mul(unit)?,
+            b.checked_mul(unit)?,
+            c.checked_mul(unit)?,
+        ])
+    }
+    pub fn refresh_pair_trial(
+        &self,
+        now: i64,
+        asset: usize,
+        atoms: [i64; 3],
+        frame: Frame,
+    ) -> bool {
+        if atoms[BINANCE] == 0
+            || atoms.iter().map(|&v| i128::from(v)).sum::<i128>() != 0
+            || (atoms[0] == 0) == (atoms[1] == 0)
+            || self.position_atoms(asset) != Some(atoms)
+        {
+            return false;
+        }
+        let mut x = self.0.borrow_mut();
+        if x.trial.is_none()
+            || x.locked()
+            || x.orders.active_orders().next().is_some()
+            || !frame.reconciled
+            || frame.transfer_pending
+            || frame.fill_seq != x.book.fill_seq()
+            || frame.accounts.iter().enumerate().any(|(i, a)| {
+                a.other_gross != 0.
+                    || (atoms[i] != 0) != (a.maintenance > 0.)
+                    || (atoms[i] == 0) != a.zero_mm_verified
+            })
+            || !x.advance(now)
+            || !x.book.reconcile(frame)
+        {
+            return false;
+        }
+        !x.locked() && !x.book.hedge_risk_breached()
     }
     pub fn has_working(&self) -> bool {
         self.0.borrow().orders.active_orders().next().is_some()

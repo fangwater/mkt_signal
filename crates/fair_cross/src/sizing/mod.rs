@@ -50,7 +50,16 @@ pub struct Limits {
 
 #[derive(Clone, Copy, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct Funding {
+    pub next_us: i64,
+    pub rate_bp: f64,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Contract {
+    #[serde(default)]
+    pub funding: Option<Funding>,
     pub enabled: bool,
     pub native_atoms_per_lot: i64,
     pub native_step_atoms: i64,

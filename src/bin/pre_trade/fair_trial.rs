@@ -74,7 +74,16 @@ struct Balance {
 }
 #[derive(Deserialize, Clone)]
 #[serde(deny_unknown_fields)]
+struct PairProof {
+    asset: usize,
+    base_atoms: [i64; 3],
+    maintenance: [f64; 3],
+    uni_mmr: f64,
+}
+#[derive(Deserialize, Clone)]
+#[serde(deny_unknown_fields)]
 struct Attestation {
+    pair: Option<PairProof>,
     kind: String,
     run: u64,
     observed_us: i64,
@@ -87,7 +96,12 @@ impl Attestation {
     fn frame(&self, run: u64, t: i64, after: i64, state: State, seq: u64) -> Option<Frame> {
         let from = self.started_us.min(self.gate_refresh_us);
         let end = from.checked_add(60_000_000)?;
-        if self.kind != "verified_flat"
+        if self.kind
+            != if self.pair.is_some() {
+                "verified_pair"
+            } else {
+                "verified_flat"
+            }
             || self.run != run
             || from <= 0
             || self.started_us <= after
@@ -108,15 +122,37 @@ impl Attestation {
                 return None;
             }
         }
+        if let Some(p) = &self.pair {
+            if !p.uni_mmr.is_finite()
+                || p.uni_mmr <= 2.
+                || p.base_atoms[2] == 0
+                || p.maintenance.iter().enumerate().any(|(i, &m)| {
+                    !m.is_finite()
+                        || m < 0.
+                        || (m > 0.) != (p.base_atoms[i] != 0)
+                        || 2. * m >= self.accounts[i].collateral
+                })
+            {
+                return None;
+            }
+        }
         let accounts = std::array::from_fn(|i| {
             let b = &self.accounts[i];
-            // 建账时 MM、贷款、在途、普通及条件订单已全部核零。零 MM 时使用实际抵押余额。
+            let maintenance = self.pair.as_ref().map_or(0., |p| p.maintenance[i]);
             let native = match i {
                 0 => Native::BitgetUTA {
                     effective_equity: b.collateral,
                 },
-                1 => Native::GateUA { r_percent: 0. },
-                _ => Native::BinanceRXPM { uni_mmr: 0. },
+                1 => Native::GateUA {
+                    r_percent: if maintenance > 0. {
+                        100. * b.collateral / maintenance
+                    } else {
+                        0.
+                    },
+                },
+                _ => Native::BinanceRXPM {
+                    uni_mmr: self.pair.as_ref().map_or(0., |p| p.uni_mmr),
+                },
             };
             Account {
                 ts_us: self.observed_us,
@@ -128,8 +164,8 @@ impl Attestation {
                 equity: b.equity,
                 collateral: b.collateral,
                 available: b.available,
-                maintenance: 0.,
-                zero_mm_verified: true,
+                maintenance,
+                zero_mm_verified: maintenance == 0.,
                 other_gross: 0.,
                 stress: 0.,
                 extra_debit: 0.,
@@ -225,6 +261,9 @@ struct Counters {
     replies: [u64; 3],
     queries: [u64; 3],
     confirmed_cancel_races: u64,
+    pair_frames: u64,
+    paired_episodes: u64,
+    completed_episodes: u64,
     errors: u64,
 }
 #[derive(Serialize)]
@@ -255,6 +294,17 @@ enum Trace {
         at: i64,
         venue: usize,
         seq: u64,
+    },
+    Inventory {
+        at: i64,
+        seq: u64,
+        asset: usize,
+        venue: usize,
+        decision: Option<u64>,
+        base_atoms: [i64; 3],
+        paired_atoms: u64,
+        net_atoms: i64,
+        via_query: bool,
     },
     Progress {
         at: i64,
@@ -335,6 +385,7 @@ struct Driver {
     counts: Counters,
     latency: Latency,
     first_priced_us: Option<i64>,
+    has_pair: bool,
     start: i64,
     until: i64,
     expiry: i64,
@@ -374,7 +425,11 @@ impl Driver {
         });
     }
     fn refresh(&mut self, t: i64, begin: bool) -> Result<()> {
-        if self.halt || !self.health.ready() || !self.flat() {
+        if self.halt
+            || !self.health.ready()
+            || self.risk.has_working()
+            || self.risk.needs_reconciliation()
+        {
             return Ok(());
         }
         let Some(a) = self.fresh.as_ref().filter(|a| a.observed_us > self.checked) else {
@@ -383,23 +438,87 @@ impl Driver {
         let Some(f) = a.frame(self.run, t, self.after, self.health, self.risk.fill_seq()) else {
             return Ok(());
         };
-        if self.start == 0 {
-            if !begin || !self.execute {
+        if let Some(p) = &a.pair {
+            if self.start == 0
+                || self.focus != Some(p.asset)
+                || self.risk.position_atoms(p.asset) != Some(p.base_atoms)
+            {
                 return Ok(());
             }
-            self.start = t;
-            self.until = t + i64::from(self.seconds) * 1_000_000;
-            self.risk.bound_trial(self.until, TRIAL_MAX_ENTRY)?;
-            self.risk.budget_residuals(true)?;
-            ensure!(self.tx.is_some(), "missing preallocated trial ports");
+            ensure!(
+                self.risk.refresh_pair_trial(t, p.asset, p.base_atoms, f),
+                "inconsistent pair account state"
+            );
+            self.counts.pair_frames += 1;
+        } else {
+            if !self.flat() {
+                return Ok(());
+            }
+            if self.start == 0 {
+                if !begin || !self.execute {
+                    return Ok(());
+                }
+                self.start = t;
+                self.until = t + i64::from(self.seconds) * 1_000_000;
+                self.risk.bound_trial(self.until, TRIAL_MAX_ENTRY)?;
+                self.risk.budget_residuals(true)?;
+                ensure!(self.tx.is_some(), "missing preallocated trial ports");
+            }
+            ensure!(
+                self.risk.refresh_flat_trial(t, f),
+                "inconsistent trial account state"
+            );
         }
-        ensure!(
-            self.risk.refresh_flat_trial(t, f),
-            "inconsistent trial account state"
-        );
         self.checked = f.ts_us;
         self.expiry = f.valid_until_us;
         self.counts.frames += 1;
+        Ok(())
+    }
+    fn inventory(&mut self, at: i64, venue: usize, via_query: bool) -> Result<()> {
+        let asset = self.focus.context("missing inventory owner")?;
+        let a = self
+            .risk
+            .position_atoms(asset)
+            .context("position overflow")?;
+        let net_atoms = a[0]
+            .checked_add(a[1])
+            .and_then(|n| n.checked_add(a[2]))
+            .context("net overflow")?;
+        let paired_atoms = if a[2] == 0 {
+            0
+        } else {
+            a[2].unsigned_abs().min(
+                a[..2]
+                    .iter()
+                    .filter(|v| v.signum() == -a[2].signum())
+                    .map(|v| v.unsigned_abs())
+                    .sum(),
+            )
+        };
+        let decision = self
+            .mgr
+            .fair_cross_mut(self.ids[asset])
+            .and_then(|s| s.last_fill_key())
+            .map(|k| k.decision);
+        if paired_atoms > 0 && net_atoms == 0 && !self.has_pair {
+            self.has_pair = true;
+            self.counts.paired_episodes += 1;
+        }
+        if self.has_pair && a == [0; 3] {
+            self.has_pair = false;
+            self.counts.completed_episodes += 1;
+        }
+        self.log(Trace::Inventory {
+            at,
+            seq: self.risk.fill_seq(),
+            asset,
+            venue,
+            decision,
+            base_atoms: a,
+            paired_atoms,
+            net_atoms,
+            via_query,
+        });
         Ok(())
     }
     fn dispatch(&mut self) -> Result<()> {
@@ -453,6 +572,9 @@ impl Driver {
         }
         if self.focus.is_some() && self.flat() {
             self.focus = None;
+            if self.counts.completed_episodes >= 3 {
+                self.stop();
+            }
         }
         Ok(())
     }
@@ -583,6 +705,9 @@ impl Driver {
                     receipt,
                     seq: self.risk.fill_seq(),
                 });
+                if old != self.risk.fill_seq() {
+                    self.inventory(at, v, false)?;
+                }
                 self.dispatch()?;
             }
             Ok(())
@@ -645,6 +770,9 @@ impl Driver {
                     venue: i,
                     seq: self.risk.fill_seq(),
                 });
+                if old != self.risk.fill_seq() {
+                    self.inventory(at, i, true)?;
+                }
                 self.dispatch()?;
             }
         }
@@ -682,6 +810,13 @@ fn load(args: &Args, tx: rtrb::Producer<Trace>) -> Result<(Driver, pricing::feed
         "unexpected pricing configuration"
     );
     for (i, (m, a)) in c.mapping.iter().zip(&c.plan.assets).enumerate() {
+        ensure!(
+            !args.execute
+                || a.contracts
+                    .iter()
+                    .all(|k| !k.enabled || k.funding.is_some()),
+            "missing funding timestamp"
+        );
         let id = m.id as usize;
         let source = table.assets.get(id).context("invalid symbol id")?;
         ensure!(
@@ -736,6 +871,7 @@ fn load(args: &Args, tx: rtrb::Producer<Trace>) -> Result<(Driver, pricing::feed
         counts: Counters::default(),
         latency: Latency::default(),
         first_priced_us: None,
+        has_pair: false,
         start: 0,
         until: 0,
         expiry: 0,
@@ -883,7 +1019,7 @@ pub(super) fn run(args: Args) -> Result<()> {
         && fault.is_none()
         && d.counts.errors == 0
         && if args.execute {
-            d.start > 0 && now() >= d.until
+            d.start > 0 && (now() >= d.until || d.counts.completed_episodes >= 3)
         } else {
             dry_verified && d.health.ready() && d.counts.prices > 0
         };
@@ -912,6 +1048,7 @@ mod tests {
     fn trial_start_requires_independent_flat_after_last_fill_and_both_channels() {
         let mut a = Attestation {
             kind: "verified_flat".into(),
+            pair: None,
             run: 12,
             started_us: 100,
             gate_refresh_us: 98,

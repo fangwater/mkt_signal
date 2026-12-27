@@ -98,9 +98,10 @@ impl FairCrossStrategy {
         let can_reprice = std::mem::take(&mut o.rate_deferred) || fresh;
         let p = o.link.price();
         let left = o.lots - o.filled;
-        let test = self.quotes[v]
+        let decision = self.quotes[v]
             .zip(self.quotes[BINANCE])
-            .map(|(q, b)| q.test(o.side, b, x, self.asset, v));
+            .map(|(q, b)| x.pair_test(self.asset, v, o.side, q, b, left));
+        let test = decision.map(|d| d.0);
         if fresh {
             o.queue = self.quotes[v].and_then(|q| {
                 let (price, size) = q.level(o.side);
@@ -147,6 +148,11 @@ impl FairCrossStrategy {
                         .spec(self.asset)
                         .is_some_and(|a| a.can_exit_each_fill(v, q.top.bid, b.top.bid))
                 })
+        {
+            constraints |= Reason::RiskStop.bit();
+        }
+        if o.role == Role::Entry
+            && decision.is_some_and(|(test, p)| test.allowed() && left > p.signal_cap)
         {
             constraints |= Reason::RiskStop.bit();
         }
@@ -217,6 +223,7 @@ impl FairCrossStrategy {
             key,
             price: o.desired,
             remaining: left,
+            pair: decision.map(|t| t.1).unwrap_or(o.pair),
             sizing: d,
             test,
             queue: o.queue,
@@ -233,16 +240,18 @@ impl FairCrossStrategy {
         };
         let fixed = self.slots.iter().flatten().next().map(|o| o.side);
         let carry = x.book.accumulating(self.asset);
+        let pos = x.book.positions(self.asset).expect("registered asset");
         let mut choices = [None; 2];
         for (v, choice) in choices.iter_mut().enumerate() {
             let Some(q) = self.quotes[v].filter(|_| self.slots[v].is_none()) else {
                 continue;
             };
-            for s in [1, -1] {
+            let first = if pos[v] > 0 { -1 } else { 1 };
+            for s in [first, -first] {
                 if fixed.is_some_and(|a| a != s) || carry.is_some_and(|pair| pair != (v, s)) {
                     continue;
                 }
-                let test = q.test(s, bn, x, self.asset, v);
+                let (test, pair) = x.pair_test(self.asset, v, s, q, bn, 0);
                 if !test.allowed() {
                     continue;
                 }
@@ -254,7 +263,14 @@ impl FairCrossStrategy {
                         .base_atoms_per_lot;
                     (trial.max_entry * ATOMS as f64 / (test.touch * unit as f64)).floor() as u32
                 });
-                let req = request(self.asset, v, s, Purpose::Entry, test.touch, lots);
+                let req = request(
+                    self.asset,
+                    v,
+                    s,
+                    Purpose::Entry,
+                    test.touch,
+                    lots.min(pair.signal_cap),
+                );
                 let d = x.book.preview(req);
                 self.last_decision[v] = Some(d);
                 if d.limit == fair_cross::sizing::Limit::ResidualBudget {
@@ -262,8 +278,7 @@ impl FairCrossStrategy {
                         t.residual.rejected_checks[v] += 1;
                     }
                 }
-                // 限时联调只有一个组合可承担风险。已有跨所配平库存时，
-                // 仅允许同标的两腿均为 ReduceOnly 的反向机会，不能累计毛仓。
+                // 限时只运行一组。已有配对只接受原卫星所的反向机会，同方向余量不能越过本组总额。
                 if x.trial.is_some()
                     && x.book.gross() > 0.
                     && carry != Some((v, s))
@@ -306,7 +321,13 @@ impl FairCrossStrategy {
                 }
             }
         }
-        if choices[0].map(|c| c.1.local_bp) < choices[1].map(|c| c.1.local_bp) {
+        let rank = |c: &(Request, Test, Decision)| {
+            (
+                c.2.reduce_only,
+                c.1.local_bp.min(c.1.hedge_bp) - c.1.buffer_bp,
+            )
+        };
+        if choices[0].as_ref().map(rank) < choices[1].as_ref().map(rank) {
             choices.swap(0, 1);
         }
         let Some((mut req, t, d)) = choices[0] else {
@@ -340,8 +361,14 @@ impl FairCrossStrategy {
             }
         }
         self.place(x, req, Some(t), None);
-        if let Some((other, t, _)) = second {
-            self.place(x, other, Some(t), None);
+        if let Some((mut r, _, _)) = second {
+            if let Some(q) = self.quotes[r.venue] {
+                let (t, pair) = x.pair_test(self.asset, r.venue, r.side, q, bn, 0);
+                r.lots = r.lots.min(pair.signal_cap);
+                if t.allowed() && r.lots > 0 {
+                    self.place(x, r, Some(t), None);
+                }
+            }
         }
     }
     fn exit_pair(&mut self, x: &mut Shared, pos: [i64; 3]) {
@@ -391,10 +418,11 @@ impl FairCrossStrategy {
     fn hedge(&mut self, x: &mut Shared, review: HedgeReview, n: u32) {
         let s = review.side;
         let protect = review.reason().is_some();
+        // 正常周期和经济止损都只能通过 RX 配对。停机、强风控、数据故障只准真实减仓。
+        let emergency = review.emergency();
         let mut best = None;
-        // 中性条件优先 Binance。其他场所须有更优报价并独立通过实际腿的保证金审批。
         for v in [BINANCE, 0, 1] {
-            if self.slots[v].is_some() {
+            if self.slots[v].is_some() || (!emergency && v != BINANCE) {
                 continue;
             }
             let (purpose, price, test, score) = if protect {
@@ -415,16 +443,8 @@ impl FairCrossStrategy {
             let r = request(self.asset, v, s, purpose, price, n);
             let d = x.book.preview(r);
             self.last_decision[v] = Some(d);
-            // 已有反向持仓时只在原有对手腿减仓，禁止切换到第三所增加毛仓。
-            if x.trial.is_some() && !d.reduce_only {
-                let pos = x.book.positions(self.asset).expect("registered asset");
-                // RX 部分成交后允许对剩余已确认净量续挂，不得增开第三所。
-                let resuming = x.trial.is_some_and(|t| t.residual.budget > 0.)
-                    && pos[BINANCE].signum() == i64::from(s)
-                    && pos[..BINANCE].iter().any(|p| p.signum() == -i64::from(s));
-                if x.closing() || v != BINANCE || (pos[BINANCE] != 0 && !resuming) {
-                    continue;
-                }
+            if emergency && !d.reduce_only {
+                continue;
             }
             if d.lots > 0 && best.is_none_or(|(_, _, old)| score > old) {
                 let (role, bits) = if let Some(why) = review.reason() {
@@ -454,6 +474,42 @@ impl FairCrossStrategy {
             return;
         }
         let v = r.venue;
+        let pair = if r.purpose == Purpose::Entry {
+            let Some((q, bn)) = self.quotes[v].zip(self.quotes[BINANCE]) else {
+                return;
+            };
+            let (t, meta) = x.pair_test(self.asset, v, r.side, q, bn, 0);
+            if !t.allowed() || meta.signal_cap < r.lots {
+                return;
+            }
+            meta
+        } else {
+            let (positions, capacity, occupied) =
+                x.book
+                    .pair_budget(self.asset, v, r.side, 0, x.trial.map(|t| t.max_entry));
+            let hard =
+                r.purpose == Purpose::PairExit || hedge_review.is_some_and(|h| h.emergency());
+            if !hard && v != BINANCE {
+                return;
+            }
+            let action = if hard {
+                PairAction::EmergencyReduce
+            } else if positions[v] * i64::from(r.side) < 0 {
+                PairAction::HedgeClose
+            } else {
+                PairAction::HedgeOpen
+            };
+            PairDecision {
+                action,
+                positions,
+                capacity,
+                occupied,
+                utilization: (occupied as f64 / f64::from(capacity.max(1))).min(1.),
+                funding_cost_bp: 0.,
+                required_bp: test.map_or(0., |t| t.buffer_bp),
+                signal_cap: r.lots,
+            }
+        };
         let (d, ticket) = x.book.reserve(r);
         self.last_decision[v] = Some(d);
         let Some(ticket) = ticket else { return };
@@ -531,6 +587,7 @@ impl FairCrossStrategy {
             stage: Stage::New,
             role,
             link,
+            pair,
             ticket,
             desired: r.price,
             sent_us: x.now,
@@ -545,6 +602,7 @@ impl FairCrossStrategy {
             key,
             price: r.price,
             remaining: d.lots,
+            pair,
             sizing: d,
             test,
             queue,

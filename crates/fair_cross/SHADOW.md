@@ -1,5 +1,7 @@
 # Fair Cross 行情与订单联调
 
+[配对、库存与收益](PAIR.md) · [交易策略](STRATEGY.md)
+
 `fair_cross --pricing` 订阅已存在的公开行情。结束后，`pre_trade --fair-cross shadow` 在本地按原时钟读取闭合行情、盘前规则、费率和有限期的账户核验，经过策略、风控和交易编码器。它没有交易或查询发布端。每个动作立即收到一条模拟账户回报，不模拟成交。
 
 ```mermaid

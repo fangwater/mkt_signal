@@ -1,5 +1,7 @@
 # Fair Cross 的委托路由、私报与查单
 
+[配对、库存与收益](PAIR.md) · [交易策略](STRATEGY.md)
+
 **首腿在 Gate 或 Bitget 挂 Maker，预留 Binance RX 反向承接能力。** 订单的归属、数量和原因由同一个 `FairCrossStrategy` 维护。能否发单由调用方、[组合风控](SIZING.md)和[策略约束](STRATEGY.md)共同决定。下文的离线演练不会发单。
 
 ## 一笔订单怎样走完

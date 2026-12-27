@@ -111,6 +111,9 @@ pub(super) struct PrivateReceipt {
     pub terminal: bool,
     order: i64,
     venue_event_us: i64,
+    // 限价不得替代成交价。完整费用、逐笔角色与拆单按三所成交记录独立复核。
+    reported_fill_price: Option<f64>,
+    exchange_order: i64,
     status: &'static str,
     price: f64,
     cumulative: f64,
@@ -178,6 +181,10 @@ pub(super) fn apply_private(
                 terminal: u.status().is_finished(),
                 order: u.client_order_id(),
                 venue_event_us: u.event_time(),
+                reported_fill_price: (u.last_executed_price.is_finite()
+                    && u.last_executed_price > 0.)
+                    .then_some(u.last_executed_price),
+                exchange_order: u.order_id(),
                 status: u.status().as_str(),
                 price: u.price(),
                 cumulative: u.cumulative_filled_quantity(),

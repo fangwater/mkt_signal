@@ -1,0 +1,141 @@
+"""Synthetic single-owner inventory attestations, with no network or credentials."""
+
+import unittest
+from shadow_account import inventory, verified_balances
+
+
+def contract(unit):
+    return dict(native_atoms_per_lot=unit, native_step_atoms=unit, enabled=True)
+
+
+class AccountProof(unittest.TestCase):
+    def setUp(self):
+        self.plan = dict(
+            plan=dict(
+                assets=[
+                    dict(
+                        symbol="COPPERUSDT",
+                        base_atoms_per_lot=1000000,
+                        contracts=[contract(u) for u in (1000000, 100000000, 1000000)],
+                    )
+                ]
+            )
+        )
+        self.balances = dict(
+            bg_mode=dict(accountMode="unified", holdMode="one_way_mode"),
+            bg_account=dict(
+                assets=[dict(loan=0, debt=0, locked=0)],
+                accountEquity=2000,
+                effEquity=2000,
+                positionValue=0,
+                imr=0,
+                mmr=0,
+            ),
+            bg_pos=dict(list=None),
+            bg_orders=dict(list=[]),
+            bg_algo=[],
+            gt_mode=dict(position_mode="single", in_dual_mode=False),
+            gt_account=dict(
+                mode="multi_currency",
+                locked=False,
+                refresh_time=30000,
+                unified_account_total_liab=0,
+                total_initial_margin=10,
+                total_maintenance_margin=1,
+                unified_account_total_equity=2000,
+                total_margin_balance=1999,
+                total_available_margin=1989,
+            ),
+            gt_orders=[],
+            gt_algo=[],
+            gt_pos=[dict(contract="XCU_USDT", mode="single", size=2)],
+            rx_account=[
+                dict(
+                    exchangeType="BINANCE",
+                    portfolioId="test",
+                    accountStatus="NORMAL",
+                    positionMode="NET",
+                    debtMargin=0,
+                    frozenMargin=0,
+                    positionValue=20,
+                    maintainMargin=1,
+                    uniMMR=100,
+                    perpMargin=10,
+                    equity=2000,
+                    validMargin=1999,
+                    availableMargin=1989,
+                )
+            ],
+            rx_pos=[
+                dict(
+                    portfolioId="test",
+                    positionSide="NET",
+                    exchangeType="BINANCE",
+                    sym="BINANCE_PERP_COPPER_USDT",
+                    positionQty="-0.02",
+                )
+            ],
+            rx_orders=dict(totalSize=0, list=[], page=1),
+            rx_algo=dict(totalSize=0, list=[], page=1),
+        )
+
+    def attest(self, plan=None):
+        return verified_balances(self.balances, 30000100, 30000000, "test", plan)
+
+    def test_cannot_boot_or_finish_with_positions(self):
+        with self.assertRaises(ValueError):
+            self.attest()
+        p = self.attest(self.plan)["pair"]
+        self.assertEqual(p["base_atoms"], [0, 2000000, -2000000])
+        self.assertEqual(p["maintenance"], [0, 1, 1])
+
+    def test_bitget_short_requires_positive_quantity(self):
+        b = self.balances
+        b["gt_pos"] = []
+        b["gt_account"].update(total_initial_margin=0, total_maintenance_margin=0)
+        b["bg_pos"]["list"] = [
+            dict(
+                symbol="COPPERUSDT",
+                category="USDT-FUTURES",
+                posSide="short",
+                qty="0.02",
+            )
+        ]
+        b["bg_account"].update(imr=10, mmr=1, positionValue=20)
+        b["rx_pos"][0]["positionQty"] = "0.02"
+        self.assertEqual(
+            self.attest(self.plan)["pair"]["base_atoms"], [-2000000, 0, 2000000]
+        )
+        b["bg_pos"]["list"][0]["qty"] = "-0.02"
+        with self.assertRaises(ValueError):
+            self.attest(self.plan)
+
+    def test_mismatch_or_unknown_scope_fails_closed(self):
+        for k, v in (
+            ("portfolioId", "other"),
+            ("positionSide", "LONG"),
+            ("positionQty", "0.02"),
+            ("positionQty", "-0.01"),
+            ("positionQty", "-0.025"),
+            ("sym", "X"),
+        ):
+            with self.subTest(k=k, v=v), self.assertRaises(ValueError):
+                inventory(
+                    {**self.balances, "rx_pos": [{**self.balances["rx_pos"][0], k: v}]},
+                    self.plan,
+                    "test",
+                )
+
+    def test_no_renewal_with_outstanding_or_low_margin(self):
+        for key in ("gt_orders", "bg_algo", "gt_algo"):
+            self.balances[key] = [{}]
+            with self.assertRaises(ValueError):
+                self.attest(self.plan)
+            self.balances[key] = []
+        self.balances["rx_account"][0]["uniMMR"] = 2
+        with self.assertRaises(ValueError):
+            self.attest(self.plan)
+
+
+if __name__ == "__main__":
+    unittest.main()

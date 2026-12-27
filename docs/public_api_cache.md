@@ -513,3 +513,7 @@ listener or Nginx configuration and never routes private requests through the ca
 The 12:51 UTC deployment briefly used an extra order-rule cache; it is superseded
 by `0128f5f5`, published to JP Delist at 13:51 UTC. Existing cache configuration
 is unchanged; verification is recorded in `docs/delist_risk_server.md`.
+
+### Fair Cross 限时配对的 Funding 快照
+
+`scripts/fair_cross/shadow_account.py` 在创建交易计划时直连官方公开 GET。Binance USDⓈ-M `/fapi/v1/premiumIndex` 取 `lastFundingRate` 和 `nextFundingTime`，Bitget `/api/v2/mix/market/current-fund-rate` 取 `fundingRate` 和 `nextUpdate`，Gate `/api/v4/futures/usdt/contracts` 复用合约列表的 `funding_rate` 和 `funding_next_apply`。每次打包各读一次，策略线程只读计划。各所签名账户、订单、成交、RX 规格和费率均不经过公共缓存。无 Nginx 路由变更。

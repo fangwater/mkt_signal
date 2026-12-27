@@ -85,17 +85,17 @@ $$
 
 | 决策 | 实际参与判断的条件 |
 |---|---|
-| 首腿 Maker | 三项全部通过。演练中若两所方向冲突，选本所余量最大的方向。同向可双挂。仅固定 `--budget` 对照均分向下取整。[Strategy](STRATEGY.md) 的单所可使用整批，双挂先拆再复核 |
-| 复核首腿 | 最新一档仍通过且不触发状态约束时保留。价格变化时申请改价。已部分成交撤余量，另一首腿成交后本单离开同侧一档也撤 |
-| 被动对冲 Maker | 先扣已预留反向余量。只对剩余净仓选所，排除可能自成交的场所，按本所费后余量选最高，平分优先 Binance。存续期间只检查本所余量和状态约束 |
-| 保护 IOC | 显式停开，所有挂单终态后仍有敞口，等新盘口再按最优对侧一档给限价。无 Maker 穿价检查 |
+| 首腿 Maker | 穿价、两项费后余量、[库存和资金费门槛](PAIR.md)、双腿风控共同通过。限时运行同时一组 |
+| 复核首腿 | 最新一档、信号数量与状态均通过则保留，价格变化时申请改价。部分成交撤余量，合规的小额尾量可继续在原档排队 |
+| 被动对冲 Maker | 已确认净量扣除在途反向量，只在 Binance RX 复核本所余量和状态 |
+| 保护 IOC | 方向恶化或回吐走 RX。紧急减险限已持仓所 ReduceOnly，单独归因 |
 | 行情失效 | 行情缺口、过期或参考价不可用单独记 `invalidate`，只读探针在下一次报价复核记录，不能当作成功撤单 |
 
 `price_checks` 记录角色使用的价格检查位。`test.failed` 保留全套价格诊断值，`key.reasons` 才是本次真实决策的原因。例子中被动对冲只用本所余量，不能把未参与的穿价条件解释为撤单原因。演练中的 `risk_stop` 来自显式 Protect 事件，尚无真实账户 UniMMR 输入。
 
 ### 常驻策略的对冲归因
 
-前表描述独立演练。`pre_trade --fair-cross replay` 在挂价检查之外，还单独记录 [净仓复核](STRATEGY.md) 的 `intent.hedge_review`。例如净多时 `local_bp` 很高，仍可能因为 `exit_edge_bp` 触发 `adverse_fair` 而撤回卖出对冲。该原因使用 `fair_reversed` 位，和首腿的同名原因通过 `role`、`trigger` 区分。回吐上限、组合风控与显式停开均使用 `risk_stop` 位，明细分别为 `giveback`、`portfolio_risk` 和 `stopped`。保护性报单同时带 `protective_ioc` 位。单龄不触发任何退出位。
+`pre_trade --fair-cross replay` 在挂价检查之外，还单独记录 [净仓复核](STRATEGY.md) 的 `intent.hedge_review`。例如净多时 `local_bp` 很高，仍可能因为 `exit_edge_bp` 触发 `adverse_fair` 而撤回卖出对冲。该原因使用 `fair_reversed` 位，和首腿的同名原因通过 `role`、`trigger` 区分。回吐上限、组合风控与显式停开均使用 `risk_stop` 位，明细分别为 `giveback`、`portfolio_risk` 和 `stopped`。保护性报单同时带 `protective_ioc` 位。单龄不触发任何退出位。
 
 ### 如何判断因子有没有改变决策
 

@@ -1,5 +1,7 @@
 # fair_cross 定价与行情校对
 
+[配对、库存与收益](PAIR.md) · [交易策略](STRATEGY.md)
+
 [限时实单与退出条件](TRIAL.md) · [执行路由与私报](EXECUTION.md) · [行情和 Shadow](SHADOW.md)
 
 [Intra 与 Fair Cross 架构对照](STRATEGY.md) · [策略全图](STRATEGY.svg) · [跨所风控与动态单量](SIZING.md) · [只读账户推送](SERVERS.md)

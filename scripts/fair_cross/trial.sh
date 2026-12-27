@@ -35,7 +35,7 @@ attest() (
     set -a
     source ./account.env >/dev/null 2>&1
     set +a
-    python3 -I -B "$d/read.py" --read-account --attest-run "$run" > "$d/flat.tmp" || exit 1
+    python3 -I -B "$d/read.py" --read-account --attest-run "$run" "$@" > "$d/flat.tmp" || exit 1
     mv "$d/flat.tmp" "$d/flat.json"
 )
 [[ ! -e $d/STOP && ! -e $d/consumed ]] || exit 2
@@ -55,7 +55,7 @@ while kill -0 "$worker" 2>/dev/null;do
     sleep 1 || true
     ((++i))
     if (( i%15==0 )) && kill -0 "$worker" 2>/dev/null;then
-        if ! (set -e;attest) 2>>"$d/$label.refresh.err";then echo "fresh flat check unavailable" >> "$d/$label.refresh.err";fi
+        if ! (set -e;attest --inventory-plan "$d/session.json") 2>>"$d/$label.refresh.err";then echo "fresh account check unavailable" >> "$d/$label.refresh.err";fi
     fi
 done
 rc=0

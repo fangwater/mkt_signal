@@ -19,8 +19,8 @@ REASONS = dict(
     self_cross="存在自成交风险", exposure_covered="已无同方向对冲需求", partial_fill="部分成交后撤余量",
     other_filled_off_touch="另一首腿已成交，本单偏离一档", fair_reversed="FairPrice 未越过对侧一档",
     local_edge="本所费后优势不足", hedge_edge="Binance 对冲余量不足", touch_changed="一档变化且原信号仍通过",
-    entry_edge="FairPrice 穿过对侧，且本所和对冲余量均达标", passive_hedge="有未覆盖敞口，选择费后优势最大的可挂场所",
-    protective_ioc="停止开仓后仍有净仓，选择最优对侧限价保护")
+    entry_edge="FairPrice 穿过对侧，且本所和对冲余量均达标", passive_hedge="有未覆盖敞口，在 Binance RX 本侧一档挂单配对",
+    protective_ioc="按触发原因在 RX 主动配对，或对已确认仓位紧急减仓")
 NAMES = ("imbalance cube micro_bps imb_pulse ofi8 ofi32 mid8 mid32 net_trades micro_move "
          "fast_pulse spread_imb bn_basket_imbalance bn_basket_momentum").split()
 LABELS = dict(place="报单", amend="改单", cancel="撤单", invalidate="数据失效", retain="保留原价",

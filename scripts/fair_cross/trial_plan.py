@@ -5,6 +5,7 @@ import json
 import os
 import shutil
 import time
+import math
 from pathlib import Path
 
 from shadow_plan import HERE, require, trial_budget, universe
@@ -13,6 +14,36 @@ from shadow_plan import HERE, require, trial_budget, universe
 def prepare(day, symbols, fees, rules, run):
     cfg = trial_budget()
     start, stop, assets, mapping = universe(day, symbols, fees, rules, cfg)
+    # 三所下一次结算按各自的时钟取值。启用路由缺字段时拒绝生成试跑包。
+    lookup = [
+        {q["symbol"]: q for q in rules["bg_funding"]},
+        {q["name"]: q for q in rules["gt_contracts"]},
+        {q["symbol"]: q for q in rules["bn_funding"]},
+    ]
+    for a in assets:
+        for i, (v, rate, ts, factor) in enumerate(
+            (
+                ("bitget", "fundingRate", "nextUpdate", 1000),
+                ("gate", "funding_rate", "funding_next_apply", 1000000),
+                ("binance_rx", "lastFundingRate", "nextFundingTime", 1000),
+            )
+        ):
+            if not a["contracts"][i]["enabled"]:
+                continue
+            name = (
+                a["symbol"] if i == 2 else fees["by_symbol"][a["symbol"]][v]["symbol"]
+            )
+            r = lookup[i].get(name)
+            require(
+                r and r.get(ts) and r.get(rate) not in (None, ""),
+                "missing funding for enabled contract",
+            )
+            bp = float(r[rate]) * 10000
+            require(math.isfinite(bp) and abs(bp) < 10000, "invalid funding rate")
+            a["contracts"][i]["funding"] = {
+                "rate_bp": bp,
+                "next_us": int(r[ts]) * factor,
+            }
     require(0 < run < 2**63 and start < stop, "invalid run")
     return {
         "kind": "bounded_trial",
