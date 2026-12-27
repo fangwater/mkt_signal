@@ -168,3 +168,26 @@ value bytes, and SHA-256. The recorded fills must form the start of the signed
 order, with the same native client, market, side, price, size, trade timestamp,
 strategy, and matched cumulative quantity. Keep those bytes in place and append
 only the missing fills. Undeclared positive rows still reject the batch.
+
+### Full maker fill with its original frozen allocation
+
+For an explicitly reviewed completion of both account and strategy history,
+set `allow_frozen_full_completion=true` and use `attribution_kind=frozen_full_new`.
+Pin the only `original_new_record` in `uniform_orders` and the sole FILLED
+`trade_updates_unmatched` report in `existing_raw_trade_records`. Include the
+original positive `native_client_order_id` and the verified Binance USD-M
+`tickSize` and `stepSize` as decimal strings. The signed LIMIT/GTX maker trade
+must fill the entire order in one trade at its limit. The original quantity
+and price must equal the signed values or their exact native reconstruction
+from integer lots and ticks. There is no floating-point tolerance.
+
+For a solo order, copy its original `batch_exec:` name. For a shared order,
+use the original partition's `fill_key(0, total)` as
+`inferred_original_from_key`. Verify its frozen names, generations, units,
+lots and settled total against the saved Exec journal before import. The
+sender occupies the first leg of a shared order. All same-symbol orders
+with the same client high bits must have this sender, including solo orders.
+That check does not supply the allocation. The exact original NEW supplies it.
+The importer adds only one physical uniform fill per order plus repair audit
+records. It leaves raw reports, Redis allocations and journal receipts intact.
+Check the resulting account and every strategy leg with a separate reader.

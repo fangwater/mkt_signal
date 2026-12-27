@@ -19,6 +19,7 @@ use std::{
 const REPAIRS: &str = "native_fill_repairs";
 /// Maximum lag of a terminal order report event time behind the signed REST updateTime.
 const TERMINAL_EVENT_LAG_US: i64 = 10_000;
+const FROZEN_FULL: &str = "frozen_full_new";
 const UNASSIGNED_NATIVE: &str = "external_account_fill:binance_usdm_unassigned";
 const JP_META_TRADE03_ROOT: &str = "/home/ubuntu/binance_exec_trade03";
 const JP_META_TRADE03_DB_IDENTITY: &str = "5c8307f1-22aa-4045-a815-39f0d09325fa";
@@ -388,6 +389,106 @@ fn preserved_native_fill(facts: &Value) -> Result<BTreeMap<(String, String), Vec
     Ok(result)
 }
 
+// Exec constructs native limit prices and quantities as integer ticks/lots
+// times their grid size. This can differ from parsing the final REST decimal.
+fn frozen_units(value: f64, signed: BigDecimal, step: BigDecimal) -> Result<i64> {
+    use bigdecimal::ToPrimitive;
+    ensure!(step > BigDecimal::from(0), "invalid frozen grid");
+    let units = (&signed / &step)
+        .to_i64()
+        .context("invalid frozen unit count")?;
+    let grid: f64 = step.to_string().parse()?;
+    ensure!(
+        (1..=1_i64 << 52).contains(&units)
+            && &step * BigDecimal::from(units) == signed
+            && grid.is_finite()
+            && grid > 0.0
+            && value.is_finite()
+            && (value == units as f64 * grid || value == signed.to_string().parse::<f64>()?),
+        "original NEW differs from the signed exchange grid"
+    );
+    Ok(units)
+}
+
+// BatchExec's try_pool places the sender first and uses that strategy's
+// client ID sequence. This checks the sender only. All legs, including the
+// other owners, must still match the original NEW in frozen_new.
+fn frozen_sender(owner: &str) -> Result<String> {
+    if owner.starts_with("paced_exec:") {
+        let plan = persist_common::paced::Partition::parse(owner.as_bytes())?;
+        return Ok(plan.0[0].0.clone());
+    }
+    ensure!(
+        owner.starts_with("batch_exec:") && named_exec_owner(owner),
+        "invalid frozen sender"
+    );
+    Ok(owner.to_owned())
+}
+
+// One original NEW and one full native maker report. There is no strategy
+// lookup here: only a byte-identical owner or a fully executed frozen plan.
+fn frozen_new(facts: &Value) -> Result<Option<(&str, Vec<u8>)>> {
+    let row = &facts["manifest_row"];
+    if row["attribution_kind"] != FROZEN_FULL {
+        return Ok(None);
+    }
+    let o = &facts["exchange_order"];
+    let t = &facts["exchange_trade"];
+    let (key, bytes) = pinned_raw_bytes(&row["original_new_record"], "uniform_orders")?;
+    let new = decode_uniform_order_record(&bytes)?;
+    let (client, external) = client_identity(o)?;
+    let raw = row["existing_raw_trade_records"]
+        .as_array()
+        .context("missing frozen fill report")?;
+    ensure!(
+        !external
+            && row["native_client_order_id"] == client
+            && raw.len() == 1
+            && raw[0]["cf"] == "trade_updates_unmatched"
+            && o["status"] == "FILLED"
+            && o["type"] == "LIMIT"
+            && o["timeInForce"] == "GTX"
+            && t["maker"] == true
+            && decimal(t, "qty")? == decimal(o, "origQty")?
+            && decimal(t, "price")? == decimal(o, "price")?
+            && new.status == "NEW"
+            && new.amount_update == 0.0
+            && new.client_order_id == client
+            && new.symbol == string(o, "symbol")?
+            && new.side == string(o, "side")?
+            && new.order_type == order_common::OrderType::Limit.as_str()
+            && new.trading_venue == TradingVenue::BinanceFutures.as_str(),
+        "frozen NEW differs from the full maker execution"
+    );
+    let lots = frozen_units(
+        new.amount_init,
+        decimal(o, "origQty")?,
+        decimal(row, "stepSize")?,
+    )?;
+    frozen_units(new.price, decimal(o, "price")?, decimal(row, "tickSize")?)?;
+    let (_, report) = pinned_raw_bytes(&raw[0], "trade_updates_unmatched")?;
+    ensure!(
+        decode_trade_record(&report)?.order_status.as_deref() == Some("FILLED"),
+        "frozen execution is not final"
+    );
+    let from = string(row, "inferred_original_from_key")?;
+    if new.from_key.starts_with("paced_exec:") {
+        let plan = persist_common::paced::Partition::parse(new.from_key.as_bytes())?;
+        ensure!(
+            plan.total() == lots
+                && plan.key()? == new.from_key.as_bytes()
+                && plan.fill_key(0, plan.total())? == from.as_bytes(),
+            "completed allocation differs from original frozen NEW"
+        );
+    } else {
+        ensure!(
+            from.starts_with("batch_exec:") && named_exec_owner(from) && from == new.from_key,
+            "batch owner differs from original NEW"
+        );
+    }
+    Ok(Some((key, bytes)))
+}
+
 fn verify_fill_rows(rows: &[Mutation], facts: &Value) -> Result<()> {
     let preserved = preserved_raw(facts)?;
     let reuse = !preserved.is_empty();
@@ -655,12 +756,18 @@ impl Inputs {
                     "manifest order/time mismatch"
                 );
                 let from = string(r, "inferred_original_from_key")?;
+                let frozen = r["attribution_kind"] == FROZEN_FULL;
+                ensure!(
+                    !frozen || (!external && manifest["allow_frozen_full_completion"] == true),
+                    "frozen full completion not enabled"
+                );
                 let unassigned = !external
                     && from == UNASSIGNED_NATIVE
                     && manifest["allow_unassigned_native"] == true
                     && r["attribution_kind"] == "signed_account_unassigned";
                 ensure!(
-                    ((!external && named_exec_owner(from))
+                    (frozen
+                        || (!external && named_exec_owner(from))
                         || unassigned
                         || (external
                             && from == "external_account_fill:ios"
@@ -681,6 +788,9 @@ impl Inputs {
                     facts_value["provenance"] = json!(
                         "REST mobile reduce-only MARKET fill; no Exec strategy identity; native negative order-ID placeholder; original client string preserved in audit; no synthetic WS event"
                     );
+                } else if frozen {
+                    frozen_new(&facts_value)?;
+                    facts_value["provenance"] = json!("Full maker fill from signed REST and original unmatched report. Attribution verified against the pinned NEW. No Exec allocation replay.");
                 } else if unassigned {
                     facts_value["native_client_identity"] = json!({"value":client,
                         "scheme":"original_exchange_client_id", "original_exchange_client_id":o["clientOrderId"],
@@ -824,8 +934,27 @@ impl Inputs {
     }
     fn plan(&self, db: &DB, received: i64) -> Result<Plan> {
         let mut reviewed = BTreeSet::new();
+        let mut frozen_clients = BTreeMap::new();
         let mut recorded = BTreeSet::new();
         for (id, facts) in &self.facts {
+            if let Some((key, bytes)) = frozen_new(facts)? {
+                let client = client_identity(&facts["exchange_order"])?.0;
+                ensure!(
+                    frozen_clients.insert(client, key).is_none(),
+                    "duplicate frozen client"
+                );
+                ensure!(
+                    db.get_cf(
+                        db.cf_handle("uniform_orders")
+                            .context("missing uniform CF")?,
+                        key
+                    )?
+                    .as_deref()
+                        == Some(bytes.as_slice())
+                        && reviewed.insert(("uniform_orders".into(), key.into())),
+                    "frozen NEW absent, changed or reused"
+                );
+            }
             let native = preserved_native_fill(facts)?;
             if !native.is_empty() {
                 recorded.insert(id);
@@ -936,6 +1065,9 @@ impl Inputs {
                             .insert(r.from_key.clone());
                     }
                     if targets.contains_key(&r.client_order_id) {
+                        if let Some(original) = frozen_clients.get(&r.client_order_id) {
+                            ensure!(key == *original, "conflicting frozen client history");
+                        }
                         ensure!(
                             r.amount_update == 0.0
                                 || reviewed.contains(&(name.to_owned(), key.to_owned())),
@@ -997,6 +1129,24 @@ impl Inputs {
                 }
             }
         }
+        for facts in self.facts.values() {
+            let row = &facts["manifest_row"];
+            if row["attribution_kind"] != FROZEN_FULL {
+                continue;
+            }
+            let client = integer(row, "native_client_order_id")?;
+            let symbol = string(&facts["exchange_order"], "symbol")?;
+            let expected = frozen_sender(string(row, "inferred_original_from_key")?)?;
+            let observed = attribution
+                .get(&(symbol.to_owned(), client >> 32))
+                .context("no frozen sender evidence")?;
+            for owner in observed {
+                ensure!(
+                    frozen_sender(owner)? == expected,
+                    "conflicting frozen sender for {symbol}"
+                );
+            }
+        }
         if !self.manifest["excluded_hbar"].is_null() {
             ensure!(
                 hbar_uniform && hbar_raw,
@@ -1020,7 +1170,7 @@ impl Inputs {
             let (client, external) = client_identity(o)?;
             let market = o["type"] == "MARKET";
             let from = string(&facts["manifest_row"], "inferred_original_from_key")?;
-            if !external {
+            if !external && facts["manifest_row"]["attribution_kind"] != FROZEN_FULL {
                 let observed = attribution.get(&(symbol.to_owned(), client >> 32));
                 if from == UNASSIGNED_NATIVE {
                     ensure!(
@@ -2184,6 +2334,187 @@ mod tests {
         assert_eq!(preserved_raw(&facts).unwrap().len(), 2);
         facts["exchange_order"]["updateTime"] = json!(update_ms - 11);
         assert!(preserved_raw(&facts).is_err());
+    }
+
+    #[test]
+    fn frozen_grid_requires_exact_decimal_lots_and_native_value() {
+        let qty = BigDecimal::from_str("0.3").unwrap();
+        let step = BigDecimal::from_str("0.1").unwrap();
+        assert_eq!(
+            frozen_units(3.0 * 0.1, qty.clone(), step.clone()).unwrap(),
+            3
+        );
+        assert!(frozen_units(0.3000000000001, qty.clone(), step.clone()).is_err());
+        assert!(frozen_units(0.31, BigDecimal::from_str("0.31").unwrap(), step).is_err());
+        assert!(frozen_units(0.3, qty, BigDecimal::from(0)).is_err());
+    }
+
+    #[test]
+    fn complete_frozen_new_keeps_exact_legs_and_rejects_changed_owners() {
+        let f = fixture();
+        let mut m = f.input.manifest.clone();
+        let c = &f.input.checklist;
+        let order = &c["orders"][0];
+        let o = &order["exchange_order"];
+        let t = &order["exchange_trades"][0];
+        let client = integer(order, "client_order_id").unwrap();
+        let symbol = string(o, "symbol").unwrap();
+        let qty = positive(t, "qty").unwrap();
+        let legs = json!([["batch_exec:a", 10, 285, 0], ["batch_exec:b", 11, 285, 0]]);
+        let mut new = uniform(
+            symbol,
+            client,
+            &format!("paced_exec:{legs}"),
+            0.0,
+            positive(o, "price").unwrap(),
+        );
+        new.side = Side::Sell as u8;
+        new.ttype = order_common::OrderType::Limit as u8;
+        new.status = OrderStatus::New.to_u8();
+        new.amount_init = qty;
+        let ub = native_codec::append_bbo_spread(
+            native_codec::serialize_uniform_order(&new, 50, symbol, qty, 0.0),
+            "",
+        )
+        .unwrap();
+        let raw = RestTrade {
+            symbol: symbol.to_string(),
+            order_id: integer(o, "orderId").unwrap(),
+            client,
+            maker: true,
+            side: Side::Sell,
+            price: positive(t, "price").unwrap(),
+            time: micros(t, "time").unwrap(),
+            cumulative: qty,
+            status: OrderStatus::Filled,
+        };
+        let rb = native_codec::serialize_trade_update(&raw, 51, symbol, qty);
+        let pin = |cf: &str, key: i64, b: &[u8]| json!({"cf":cf,"key":format!("{key:020}"),"value_hex":hex::encode(b),"value_sha256":sha(b)});
+        let db = f.input.open(true).unwrap();
+        db.put_cf(
+            db.cf_handle("uniform_orders").unwrap(),
+            format!("{:020}", 50),
+            &ub,
+        )
+        .unwrap();
+        db.put_cf(
+            db.cf_handle("trade_updates_unmatched").unwrap(),
+            format!("{:020}", 51),
+            &rb,
+        )
+        .unwrap();
+        {
+            // Other orders in this sender's sequence can be solo BatchExec orders.
+            let index = m["rows"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .position(|r| r["client_order_id"] == o["clientOrderId"])
+                .unwrap();
+            let key = 100 + index as i64;
+            let solo = uniform(symbol, client + 10000, "batch_exec:a", 0.0, 1.0);
+            let raw = native_codec::append_bbo_spread(
+                native_codec::serialize_uniform_order(&solo, key, symbol, 0.0, 0.0),
+                "",
+            )
+            .unwrap();
+            db.put_cf(
+                db.cf_handle("uniform_orders").unwrap(),
+                format!("{key:020}"),
+                raw,
+            )
+            .unwrap();
+        }
+        let before = native_rows(&db);
+        drop(db);
+        let row = m["rows"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|r| r["client_order_id"] == o["clientOrderId"])
+            .unwrap();
+        row["native_client_order_id"] = json!(client);
+        row["existing_raw_trade_records"] = json!([pin("trade_updates_unmatched", 51, &rb)]);
+        row["inferred_original_from_key"] =
+            json!(r#"paced_exec:[["batch_exec:a",10,285,285],["batch_exec:b",11,285,285]]"#);
+        row["attribution_kind"] = json!(FROZEN_FULL);
+        row["stepSize"] = json!("1");
+        row["tickSize"] = json!("0.00001");
+        row["original_new_record"] = pin("uniform_orders", 50, &ub);
+        let mut counts = BTreeMap::<String, usize>::new();
+        for r in m["rows"].as_array().unwrap() {
+            *counts
+                .entry(string(r, "inferred_original_from_key").unwrap().into())
+                .or_default() += 1;
+        }
+        m["from_key_counts"] = json!(counts);
+        let parse = |m: &Value| {
+            Inputs::from_bytes(
+                &serde_json::to_vec(&f.input.binding).unwrap(),
+                &serde_json::to_vec(m).unwrap(),
+                CHECKLIST.as_bytes(),
+            )
+        };
+        assert!(parse(&m).is_err());
+        m["allow_frozen_full_completion"] = json!(true);
+        for replacement in [
+            r#"paced_exec:[["batch_exec:b",10,285,285],["batch_exec:a",11,285,285]]"#,
+            r#"paced_exec:[["batch_exec:a",10,285,284],["batch_exec:b",11,285,285]]"#,
+            r#"paced_exec:[["batch_exec:a",10,285,285],["batch_exec:b",12,285,285]]"#,
+            "batch_exec:a",
+        ] {
+            let mut bad = m.clone();
+            let r = bad["rows"]
+                .as_array_mut()
+                .unwrap()
+                .iter_mut()
+                .find(|r| r["attribution_kind"] == FROZEN_FULL)
+                .unwrap();
+            r["inferred_original_from_key"] = json!(replacement);
+            assert!(
+                matches!(parse(&bad), Err(e) if e.to_string().contains("completed allocation differs"))
+            );
+        }
+        let input = parse(&m).unwrap();
+        {
+            let key = format!("{:020}", 52);
+            let insert = |bytes: &[u8]| {
+                let db = input.open(true).unwrap();
+                db.put_cf(db.cf_handle("uniform_orders").unwrap(), &key, bytes)
+                    .unwrap();
+            };
+            insert(&ub);
+            assert!(
+                matches!(input.run(false, None), Err(e) if e.to_string().contains("conflicting frozen client"))
+            );
+            let wrong = uniform(symbol, client + 9999, "batch_exec:b", 0.0, 1.0);
+            insert(
+                &native_codec::append_bbo_spread(
+                    native_codec::serialize_uniform_order(&wrong, 52, symbol, 0.0, 0.0),
+                    "",
+                )
+                .unwrap(),
+            );
+            assert!(
+                matches!(input.run(false, None), Err(e) if e.to_string().contains("conflicting frozen sender"))
+            );
+            let db = input.open(true).unwrap();
+            db.delete_cf(db.cf_handle("uniform_orders").unwrap(), &key)
+                .unwrap();
+        }
+        let result = input.run(true, Some(&f.root.join("paced-copy"))).unwrap();
+        assert_eq!((result.uniform_rows, result.trade_rows), (24, 23));
+        assert_eq!(input.run(false, None).unwrap().add_fills, 0);
+        input.rollback(&result.batch_id.unwrap(), true).unwrap();
+        assert_eq!(native_rows(&input.open(false).unwrap()), before);
+        let row = m["rows"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|r| r["client_order_id"] == o["clientOrderId"])
+            .unwrap();
+        row["original_new_record"]["value_sha256"] = json!("0".repeat(64));
+        assert!(parse(&m).is_err());
     }
 
     fn mobile_fixture() -> Fixture {
