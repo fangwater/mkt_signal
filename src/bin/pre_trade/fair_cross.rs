@@ -19,6 +19,8 @@ use std::{
     path::PathBuf,
 };
 
+#[path = "fair_latency.rs"]
+mod latency;
 #[path = "fair_observer.rs"]
 mod observer;
 #[path = "fair_ports.rs"]
@@ -364,7 +366,7 @@ pub(super) fn run() -> Result<()> {
                     Event::Private { frame_hex } => {
                         let bytes = hex::decode(frame_hex)?;
                         if !terminal_packets.contains(&bytes)
-                            && reports::apply_private(&risk, &mut mgr, &bytes, now_us)?
+                            && reports::apply_private(&risk, &mut mgr, &bytes, now_us)?.terminal
                         {
                             terminal_packets.insert(bytes);
                         }

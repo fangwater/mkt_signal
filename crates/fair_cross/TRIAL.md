@@ -80,3 +80,35 @@ q_0 = h \left\lfloor \frac{1}{h} \min\left(\frac{0.0075 C}{M}, \frac{45}{P}\righ
 3. [fair_trial.rs](../../src/bin/pre_trade/fair_trial.rs)通过 SPSC 把订单、时点价格和 14 项贡献交给日志线程。实单 `from_key.source=3`。按 `run`、原始报单决策、版本和动作查报撤原因。IPC 投递、传输 ACK、私报、查单和累计量增加必须分开统计。无私报不等于未成交，未知单不补发。
 4. 数值检查分开看 `prices`、`priced`、`grid_rejections`、`place`、`replies`、`private`、`filled_increments` 和 `final_reserved`。三个交易所数组按 Bitget、Gate、Binance RX 排列。结束必须再通过三所独立空仓检查。策略只确认本地终态，交易所核账才确认实际仓位。
 5. 生产常驻、断点接管、实盘成交的 Trade 与 Uniform 配平、真实手续费及延迟分位数验收另行处理。一次限时试跑不验证长期盈利。
+
+## 运行中怎样测时
+
+试跑沿用订单 IPC 和账户私报。没有为测延迟另发委托。单写线程在启动时分配 [tf_mkt 固定直方图](../../src/tf_mkt/stats.rs)，直接沿用行情读取时钟，退出后计算分位数。响应和原生私报的标识随已有 SPSC 日志交给写盘线程。原始日志属于账户私有数据。
+
+[行情测时](../../src/bin/pre_trade/fair_latency.rs)只统计试跑计时开启后、停开前、盘前目标内的三所合约。BBO 与 Public Trades 分开。以下字段在退出记录的 `latency_us` 中，以微秒计。直方图返回桶上沿，量化误差上界约 3.2%。`invalid_times` 统计缺失或反向的关键时钟。两个交易所字段的逆序单独保留在 `match_push.neg` 中，分位数按零桶处理。
+
+| 字段 | 起点 → 终点 | 用途 |
+|---|---|---|
+| `match_push` | 交易所撮合 → 推送 | 观察交易所内部时间，受原生时间精度制约 |
+| `push_recv` | 交易所推送 → JP 收到 | 包含时钟偏差及本机收包，不能解释为纯网络时间 |
+| `match_recv` | 交易所撮合 → JP 收到 | 和独立行情测度对齐 |
+| `recv_publish` / `publish_read` | 收到 → 发布 / 发布 → 试跑读到 | 处理、IPC 和轮询等待 |
+| `match_read` | 撮合 → 试跑读到 | 直接观察策略可见时钟。回放从撮合时间起算时采用这一段 |
+| `bn_read_decision` / `bn_match_decision` | Binance 合约行情读到 / 撮合 → 定价时点 | 只含至少一所分所定价可用的时点，包含同毫秒合并等待，不重复加到行情延迟 |
+
+[离线统计](../../scripts/fair_cross/trial_latency.py)校验本轮二进制归因键、动作计数以及回报条数。对每个场所、角色和动作分别计数。没有样本时保留空值。同笔委托重复改价且同类响应未决时放弃歧义配对。私报只接受同一订单两次动作之间唯一且状态匹配的零成交回报，报改还要匹配价格。累计量增加的私报另计。
+
+```bash
+python3 -B scripts/fair_cross/trial_latency.py --csv /private/actions-us.csv \
+    < /private/trial.jsonl > /private/latency.json
+```
+
+| 字段 | 起点 → 终点 |
+|---|---|
+| `dispatch_us` | 决策时间戳 → IPC 发送调用前 |
+| `ack_us` | IPC 发送调用前 → 策略读到成功交易响应 |
+| `private_us` | IPC 发送调用前 → 策略读到对应私报 |
+| `send_event_us` / `event_read_us` | IPC 发送调用前 → 原生订单事件时间 / 原生事件时间 → 策略读到私报 |
+| `fill_event_read_us` | 原生订单事件时间 → 策略读到累计量增加的私报 |
+
+订单统计用原始微秒差取中位数。少于 20 个样本不列 p95，少于 100 个不列 p99。ACK 和私报均为含返回路径的本机间隔。原生订单事件时间通常只有毫秒精度，部分场所可能回退到推送时间。跨时钟差保留负值，不能直接当作精确的撮合或撤单生效时延。不得将 ACK 除以二当作订单单程时间。成交回报延迟必须有真实的累计量增加样本。

@@ -105,12 +105,23 @@ pub(super) fn encode(u: &dyn OrderUpdate) -> Result<Bytes> {
     Ok(BasicAccountEventMsg::create(Kind::OrderUpdate, scope, b).to_bytes())
 }
 
+/// 从已验证的同一条原生私报提取日志字段，无二次解码或订单查找。
+#[derive(serde::Serialize)]
+pub(super) struct PrivateReceipt {
+    pub terminal: bool,
+    order: i64,
+    venue_event_us: i64,
+    status: &'static str,
+    price: f64,
+    cumulative: f64,
+}
+
 pub(super) fn apply_private(
     risk: &FairPortfolio,
     mgr: &mut StrategyManager,
     frame: &[u8],
     observed_us: i64,
-) -> Result<bool> {
+) -> Result<PrivateReceipt> {
     let (kind, scope, b) = split_basic_account_event(frame).context("bad account frame")?;
     ensure!(
         kind == Kind::OrderUpdate && frame.len() == BASIC_ACCOUNT_EVENT_HEADER_LEN + b.len(),
@@ -163,7 +174,14 @@ pub(super) fn apply_private(
                 "invalid order encoding"
             );
             deliver(&u)?;
-            Ok(u.status().is_finished())
+            Ok(PrivateReceipt {
+                terminal: u.status().is_finished(),
+                order: u.client_order_id(),
+                venue_event_us: u.event_time(),
+                status: u.status().as_str(),
+                price: u.price(),
+                cumulative: u.cumulative_filled_quantity(),
+            })
         }};
     }
     match scope {

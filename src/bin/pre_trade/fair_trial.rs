@@ -1,6 +1,7 @@
 //! JP 限时运行。定价、策略、账本和 IPC 由同一线程推进，热路径不访问磁盘。
 //! 盘前计划不含账户状态。独立 GET 建账只允许空仓，持仓及订单以私报和查单推进。
 use super::{
+    latency::Latency,
     ports::{self, Ports, State, NAMES},
     reports, FairPortfolio, Frame, Intent, Plan, RateLimits, StrategyManager,
 };
@@ -19,7 +20,9 @@ use mkt_signal::{
     strategy::{fair_cross_strategy::TRIAL_MAX_ENTRY, Strategy},
     tf_mkt::msg::TfMsg,
 };
-use order_common::{QueryEngineResponse, QueryEngineResponseMessage, TradeEngineResponse};
+use order_common::{
+    QueryEngineResponse, QueryEngineResponseMessage, TradeEngineResponse, TradeRequestKind,
+};
 use runtime_common::{ipc_service_name::build_service_name, time_util::get_timestamp_us as now};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -232,13 +235,16 @@ enum Trace {
     Response {
         at: i64,
         venue: usize,
+        order: i64,
+        action: Option<Action>,
         code: i32,
         success: bool,
     },
     Private {
         at: i64,
         venue: usize,
-        terminal: bool,
+        #[serde(flatten)]
+        receipt: reports::PrivateReceipt,
         seq: u64,
     },
     Query {
@@ -323,6 +329,7 @@ struct Driver {
     fresh: Option<Attestation>,
     health: State,
     counts: Counters,
+    latency: Latency,
     start: i64,
     until: i64,
     expiry: i64,
@@ -444,6 +451,19 @@ impl Driver {
         }
         Ok(())
     }
+    fn observe_market(&mut self, m: &TfMsg, t: i64) {
+        if self.start > 0
+            && t >= self.start
+            && t < self.until
+            && !self.halt
+            && self
+                .indexes
+                .get(m.asset as usize)
+                .is_some_and(Option::is_some)
+        {
+            self.latency.observe(m, t);
+        }
+    }
     fn price(&mut self, row: Row) -> Result<()> {
         let t = row.price.decision_us;
         self.counts.prices += 1;
@@ -460,6 +480,14 @@ impl Driver {
                 .any(|l| l.status == "ok" && l.fair_price.is_some());
         if ready {
             self.counts.priced += 1;
+            if self.start > 0 && !self.halt && t < self.until {
+                self.latency
+                    .read_decision
+                    .add(t.saturating_sub(row.visible_us));
+                self.latency
+                    .match_decision
+                    .add(t.saturating_sub(row.price.bn.source_us));
+            }
         }
         if self.start == 0 && ready {
             self.refresh(t, true)?;
@@ -538,7 +566,7 @@ impl Driver {
             if k == Kind::OrderUpdate {
                 ensure!(self.risk.advance(at), "private clock rollback");
                 let old = self.risk.fill_seq();
-                let done = reports::apply_private(&self.risk, &mut self.mgr, b, at)?;
+                let receipt = reports::apply_private(&self.risk, &mut self.mgr, b, at)?;
                 self.counts.private[v] += 1;
                 if old != self.risk.fill_seq() {
                     self.after = at;
@@ -546,7 +574,7 @@ impl Driver {
                 self.log(Trace::Private {
                     at,
                     venue: v,
-                    terminal: done,
+                    receipt,
                     seq: self.risk.fill_seq(),
                 });
                 self.dispatch()?;
@@ -572,6 +600,13 @@ impl Driver {
                 self.log(Trace::Response {
                     at,
                     venue: i,
+                    order: response.client_order_id(),
+                    action: match response.request_kind() {
+                        TradeRequestKind::Open => Some(Action::Place),
+                        TradeRequestKind::Modify => Some(Action::Amend),
+                        TradeRequestKind::Cancel => Some(Action::Cancel),
+                        TradeRequestKind::Other => None,
+                    },
                     code: response.error_code(),
                     success: response.is_request_success(),
                 });
@@ -689,6 +724,7 @@ fn load(args: &Args, tx: rtrb::Producer<Trace>) -> Result<(Driver, pricing::feed
         fresh: None,
         health: State::default(),
         counts: Counters::default(),
+        latency: Latency::default(),
         start: 0,
         until: 0,
         expiry: 0,
@@ -784,14 +820,18 @@ pub(super) fn run(args: Args) -> Result<()> {
             }
             if let Some(s) = bn.receive()? {
                 engine.publisher(0, s.origin());
-                if let Some(row) = engine.tf(now(), false, &s)? {
+                let read = now();
+                if let Some(row) = engine.tf(read, false, &s)? {
                     d.price(row)?;
                 }
+                d.observe_market(&s, read);
                 data = true;
             }
             if let Some(s) = cross.receive()? {
                 engine.publisher(1, s.origin());
-                engine.tf(now(), true, &s)?;
+                let read = now();
+                engine.tf(read, true, &s)?;
+                d.observe_market(&s, read);
                 data = true;
             }
             Ok(data)
@@ -830,7 +870,9 @@ pub(super) fn run(args: Args) -> Result<()> {
         } else {
             dry_verified && d.health.ready() && d.counts.prices > 0
         };
-    let result = serde_json::json!({"mode":"trial","trading":args.execute,"max_entry":TRIAL_MAX_ENTRY,"run":d.run,"complete":complete,"start":d.start,"until":d.until,"ended":now(),"health":d.health,"counts":d.counts,"filled_increments":d.risk.fill_seq(),"final_reserved":d.risk.gross(),"flat_local":flat,"requires_query":d.risk.needs_reconciliation(),"grid_rejections":d.risk.grid_rejections(),"dry_verified":dry_verified});
+    let ended = now();
+    let latency_us = std::mem::take(&mut d.latency).finish();
+    let result = serde_json::json!({"latency_us":latency_us,"mode":"trial","trading":args.execute,"max_entry":TRIAL_MAX_ENTRY,"run":d.run,"complete":complete,"start":d.start,"until":d.until,"ended":ended,"health":d.health,"counts":d.counts,"filled_increments":d.risk.fill_seq(),"final_reserved":d.risk.gross(),"flat_local":flat,"requires_query":d.risk.needs_reconciliation(),"grid_rejections":d.risk.grid_rejections(),"dry_verified":dry_verified});
     drop(d);
     writer
         .join()
