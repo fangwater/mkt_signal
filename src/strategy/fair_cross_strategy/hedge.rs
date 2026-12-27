@@ -9,6 +9,7 @@ pub enum HedgeTrigger {
     AdverseFair,
     Giveback,
     PortfolioRisk,
+    ResidualBudget,
     Stopped,
     NoBook,
     NoFair,
@@ -118,8 +119,34 @@ impl FairCrossStrategy {
             self.favorable_mid = Some((side, best));
             1e4 * f64::from(side) * (mid - best) / mid
         });
+        // 只统计无法直接报 RX 的净量。可报的常规成交立即交给对冲，不与尾量混记。
+        let mut residual_breach = false;
+        if let (Some(t), Some(b)) = (&mut x.trial, top) {
+            let maker = if side == 1 { b.bid } else { b.ask };
+            if t.residual.budget > 0.
+                && spec
+                    .minimum_order(BINANCE, maker)
+                    .is_some_and(|m| net.unsigned_abs() < u64::from(m))
+            {
+                let high = (0..BINANCE)
+                    .filter(|&v| x.book.positions(self.asset).is_some_and(|pos| pos[v] != 0))
+                    .filter_map(|v| x.book.execution_top(self.asset, v))
+                    .fold(b.ask, |high, q| high.max(q.ask));
+                let amount = net.unsigned_abs() as f64 * spec.base_atoms_per_lot as f64
+                    / ATOMS as f64
+                    * high;
+                if amount > t.residual.budget {
+                    residual_breach = true;
+                    t.residual.over_budget_checks += 1;
+                } else {
+                    t.residual.peak_waiting = t.residual.peak_waiting.max(amount);
+                }
+            }
+        }
         let trigger = if x.closing() {
             HedgeTrigger::Stopped
+        } else if residual_breach {
+            HedgeTrigger::ResidualBudget
         } else if x.book.hedge_risk_breached() {
             HedgeTrigger::PortfolioRisk
         } else if top.is_none() {

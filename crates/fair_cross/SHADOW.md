@@ -51,9 +51,9 @@ target/release/pre_trade --fair-cross shadow --plan "$D/plan.json" \
   --rate-limits scripts/fair_cross/rate_limits.json --run-id "$RUN" > "$D/actions.jsonl"
 ```
 
-要复核 [45 U 限时试跑](TRIAL.md)，给建计划的 `shadow_plan.py` 加上 `--trial-budget`，给回放进程加上 `--trial-seconds 900 --trial-max-entry 45 --require-exit-grid`。前者采用 75% 切片、分所毛仓 60 U、杠杆 1 倍及全额 IM/MM 压力。后者限制首腿、单组和时窗，并校验每一步能按当前价格退出。只改首腿上限会被原来的 25% 切片继续限制。
+要复核 [45 U 限时试跑](TRIAL.md)，给建计划的 `shadow_plan.py` 加上 `--trial-budget`，给回放进程加上 `--trial-seconds 900 --trial-max-entry 45 --budget-residuals`。前者采用 75% 切片、分所毛仓 60 U、杠杆 1 倍及全额 IM/MM 压力。后者限制首腿、单组和时窗，并校验 5 U 尾量预算。用 `--require-exit-grid` 替换 `--budget-residuals` 可复现旧的逐格退出限制，两项互斥。回放只模拟 ACK，成交后的累计与退出需另外注入订单回报测试。只改首腿上限会被原来的 25% 切片继续限制。
 
-原 15 U 对照保留参考计划，传 `--trial-seconds 900 --trial-max-entry 15`。两档都可在离线回放中去掉 `--require-exit-grid` 检查仅满足整单门槛的候选。实单入口始终检查部分成交退出。实际覆盖时长最多为有效时窗与归档的交集。输出的 `complete` 代表归档闭合，另需用 `last_event_us` 核对是否覆盖整个 `trial_window_us`。
+原 15 U 对照保留参考计划，传 `--trial-seconds 900 --trial-max-entry 15`。两档都可在离线回放中省略两种附加筛选检查仅满足整单门槛的候选。实单入口始终使用尾量预算。实际覆盖时长最多为有效时窗与归档的交集。输出的 `complete` 代表归档闭合，另需用 `last_event_us` 核对是否覆盖整个 `trial_window_us`。
 
 按相同参数再跑一次到 `repeat.jsonl`。两次都要成功退出，最后一行须有 `complete=true`。运行以下核验。
 

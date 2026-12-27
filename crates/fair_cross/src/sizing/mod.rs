@@ -141,6 +141,7 @@ pub enum Limit {
     Direction,
     NoFlip,
     HedgeFirst,
+    ResidualBudget,
     ConfirmedNet,
     RiskUnit,
     Slice,

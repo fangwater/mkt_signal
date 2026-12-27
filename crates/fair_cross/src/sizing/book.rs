@@ -147,6 +147,8 @@ enum Stream {
 }
 
 pub struct Portfolio {
+    /// 仅单组限额试跑启用。按同一币种计价，包含方向余量上限和整组首腿上限。
+    pub(super) residual: Option<(f64, f64)>,
     pub(super) id: u64,
     pub(super) limits: Limits,
     pub(super) assets: Vec<Asset>,
@@ -262,6 +264,7 @@ impl Portfolio {
             assets.push(a);
         }
         Ok(Self {
+            residual: None,
             id: NEXT_BOOK.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             limits: l,
             assets,
@@ -289,6 +292,37 @@ impl Portfolio {
     }
     pub fn fill_seq(&self) -> u64 {
         self.fill_seq
+    }
+    pub fn enable_residuals(&mut self, cap: f64, entry: f64) -> Result<()> {
+        ensure!(
+            self.residual.is_none()
+                && self.fill_seq == 0
+                && self.gross() == 0.
+                && positive(cap)
+                && positive(entry)
+                && cap < entry,
+            "invalid residual limits"
+        );
+        self.residual = Some((cap, entry));
+        Ok(())
+    }
+
+    /// 只允许单一卫星所、原方向、尚不足 RX 一笔 Maker 的净仓继续积累。
+    /// 未决委托、信号、额度和组合约束仍由 quote 在试算和预留时各检查一次。
+    pub fn accumulating(&self, asset: usize) -> Option<(usize, i8)> {
+        let (cap, _) = self.residual?;
+        let a = self.assets.get(asset)?;
+        let net = a.inv.net();
+        let v = (0..BINANCE).find(|&v| a.inv.pos[v] != 0 && a.inv.pos[v] == net)?;
+        if a.inv.pos[BINANCE] != 0 {
+            return None;
+        }
+        let top = self.execution_top(asset, BINANCE)?;
+        let local = self.execution_top(asset, v)?;
+        let px = if net > 0 { top.ask } else { top.bid };
+        (net.unsigned_abs() < u64::from(a.spec.minimum_order(BINANCE, px)?)
+            && a.spec.residual_bound(v, local, top)? <= cap)
+            .then_some((v, net.signum() as i8))
     }
     pub fn positions(&self, asset: usize) -> Option<[i64; 3]> {
         self.assets.get(asset).map(|a| a.inv.pos)

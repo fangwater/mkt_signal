@@ -29,6 +29,16 @@ use std::{any::Any, cell::RefCell, collections::VecDeque, rc::Rc};
 
 /// 仅限时试跑允许的首腿名义上限。普通生产组合仍由其盘前额度约束。
 pub const TRIAL_MAX_ENTRY: f64 = 45.;
+/// 单组内未达到 RX 可报量的净敞口预算。已可对冲的净仓仍按原策略立即处理。
+pub const TRIAL_RESIDUAL: f64 = 5.;
+#[derive(Debug, Default, Clone, Copy, Serialize)]
+pub struct ResidualStats {
+    pub budget: f64,
+    pub rejected_checks: [u64; 2],
+    pub carry_orders: [u64; 2],
+    pub peak_waiting: f64,
+    pub over_budget_checks: u64,
+}
 pub const VENUES: [TradingVenue; 3] = [
     TradingVenue::BitgetFutures,
     TradingVenue::GateFutures,
@@ -141,6 +151,7 @@ struct Trial {
     require_exit_grid: bool,
     draining: bool,
     grid_rejections: [u64; 2],
+    residual: ResidualStats,
 }
 struct Shared {
     trial: Option<Trial>,
@@ -303,21 +314,46 @@ impl FairPortfolio {
             require_exit_grid: false,
             draining: false,
             grid_rejections: [0; 2],
+            residual: ResidualStats::default(),
         });
         Ok(())
     }
-    /// 限时试跑必须能按最小成交步长双向退出。实单归因只有单独的试跑入口能选择。
-    pub fn require_exit_grid(&self, live: bool) -> Result<()> {
+    /// 旧的逐格退出限制仅用于同窗回放对照。
+    pub fn require_exit_grid(&self) -> Result<()> {
         let mut x = self.0.borrow_mut();
         ensure!(x.seq == 0 && !x.stopped, "trial already started");
         let b = x
             .trial
             .as_mut()
             .ok_or_else(|| anyhow::anyhow!("missing trial bounds"))?;
-        ensure!(!b.require_exit_grid, "trial mode already set");
-        b.live = live;
+        ensure!(
+            !b.require_exit_grid && b.residual.budget == 0.,
+            "trial mode already set"
+        );
         b.require_exit_grid = true;
         Ok(())
+    }
+    pub fn budget_residuals(&self, live: bool) -> Result<()> {
+        let mut x = self.0.borrow_mut();
+        ensure!(x.seq == 0 && !x.stopped, "trial already started");
+        let mut b = x
+            .trial
+            .ok_or_else(|| anyhow::anyhow!("missing trial bounds"))?;
+        ensure!(
+            !b.require_exit_grid && b.residual.budget == 0.,
+            "trial mode already set"
+        );
+        x.book.enable_residuals(TRIAL_RESIDUAL, b.max_entry)?;
+        b.live = live;
+        b.residual.budget = TRIAL_RESIDUAL;
+        x.trial = Some(b);
+        Ok(())
+    }
+    pub fn residual_stats(&self) -> ResidualStats {
+        self.0
+            .borrow()
+            .trial
+            .map_or_else(ResidualStats::default, |b| b.residual)
     }
     pub fn grid_rejections(&self) -> [u64; 2] {
         self.0.borrow().trial.map_or([0; 2], |b| b.grid_rejections)

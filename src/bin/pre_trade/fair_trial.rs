@@ -17,7 +17,10 @@ use mkt_parsers::msg::basic_account_msg::{
 };
 use mkt_signal::{
     fair_runtime::pricing::{self, feed::Row},
-    strategy::{fair_cross_strategy::TRIAL_MAX_ENTRY, Strategy},
+    strategy::{
+        fair_cross_strategy::{ResidualStats, TRIAL_MAX_ENTRY, TRIAL_RESIDUAL},
+        Strategy,
+    },
     tf_mkt::msg::TfMsg,
 };
 use order_common::{
@@ -263,7 +266,7 @@ enum Trace {
         active: bool,
         gross: f64,
         locked: bool,
-        grid_rejections: [u64; 2],
+        residual: ResidualStats,
     },
 }
 /// 自动停止文件与账户快照由冷线程轮询。订单归因序列化只在此处发生。
@@ -365,7 +368,7 @@ impl Driver {
             active: self.risk.has_working(),
             gross: self.risk.gross(),
             locked: self.risk.locked(),
-            grid_rejections: self.risk.grid_rejections(),
+            residual: self.risk.residual_stats(),
         });
     }
     fn refresh(&mut self, t: i64, begin: bool) -> Result<()> {
@@ -385,7 +388,7 @@ impl Driver {
             self.start = t;
             self.until = t + i64::from(self.seconds) * 1_000_000;
             self.risk.bound_trial(self.until, TRIAL_MAX_ENTRY)?;
-            self.risk.require_exit_grid(true)?;
+            self.risk.budget_residuals(true)?;
             self.tx = Some([Tx::open(0)?, Tx::open(1)?, Tx::open(2)?]);
         }
         ensure!(
@@ -872,7 +875,7 @@ pub(super) fn run(args: Args) -> Result<()> {
         };
     let ended = now();
     let latency_us = std::mem::take(&mut d.latency).finish();
-    let result = serde_json::json!({"latency_us":latency_us,"mode":"trial","trading":args.execute,"max_entry":TRIAL_MAX_ENTRY,"run":d.run,"complete":complete,"start":d.start,"until":d.until,"ended":ended,"health":d.health,"counts":d.counts,"filled_increments":d.risk.fill_seq(),"final_reserved":d.risk.gross(),"flat_local":flat,"requires_query":d.risk.needs_reconciliation(),"grid_rejections":d.risk.grid_rejections(),"dry_verified":dry_verified});
+    let result = serde_json::json!({"latency_us":latency_us,"mode":"trial","trading":args.execute,"max_entry":TRIAL_MAX_ENTRY,"run":d.run,"complete":complete,"start":d.start,"until":d.until,"ended":ended,"health":d.health,"counts":d.counts,"filled_increments":d.risk.fill_seq(),"final_reserved":d.risk.gross(),"flat_local":flat,"requires_query":d.risk.needs_reconciliation(),"residual_limit":TRIAL_RESIDUAL,"residual":d.risk.residual_stats(),"dry_verified":dry_verified});
     drop(d);
     writer
         .join()

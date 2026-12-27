@@ -1454,10 +1454,10 @@ fn trial_exit_waits_for_each_reduce_only_ioc_before_the_next() {
 #[test]
 fn trial_uses_native_fill_steps_and_records_the_right_source() {
     let x = fixture();
-    assert!(x.require_exit_grid(true).is_err());
+    assert!(x.budget_residuals(true).is_err());
     x.bound_trial(T + 1000, 15.).unwrap();
-    x.require_exit_grid(true).unwrap();
-    assert!(x.require_exit_grid(false).is_err());
+    x.budget_residuals(true).unwrap();
+    assert!(x.require_exit_grid().is_err());
     let mut s = FairCrossStrategy::new(8, 0, "XAUUSDT".into(), x.clone());
     s.handle_quotes(T, book(T));
     let a = x.pop().unwrap();
@@ -1477,7 +1477,7 @@ fn trial_uses_native_fill_steps_and_records_the_right_source() {
 fn trial_normal_signal_sizes_on_the_grid_and_cancels_over_cap_reprice() {
     let x = fixture();
     x.bound_trial(T + 1000, 45.).unwrap();
-    x.require_exit_grid(true).unwrap();
+    x.budget_residuals(true).unwrap();
     let mut s = FairCrossStrategy::new(8, 0, "XAUUSDT".into(), x.clone());
     s.handle_quotes(T, book(T));
     let a = x.pop().unwrap();
@@ -1518,7 +1518,7 @@ fn trial_ledger_requires_flat_to_rearm_and_never_reopens_after_stop() {
     let mut f: Frame = serde_json::from_value(row["input"]["frame"].clone()).unwrap();
     let mut s = FairCrossStrategy::new(8, 0, "XAUUSDT".into(), x.clone());
     x.bound_trial(T + 200, 15.).unwrap();
-    x.require_exit_grid(true).unwrap();
+    x.budget_residuals(true).unwrap();
     s.handle_quotes(T, book(T));
     let a = x.pop().unwrap();
     let id = a.key.order as i64;
@@ -1560,7 +1560,7 @@ fn trial_ledger_requires_flat_to_rearm_and_never_reopens_after_stop() {
 fn trial_cancel_fill_waits_for_hedge_terminal_and_protects_only_real_quantity() {
     let x = fixture();
     x.bound_trial(T + 40, 15.).unwrap();
-    x.require_exit_grid(true).unwrap();
+    x.budget_residuals(true).unwrap();
     let mut s = FairCrossStrategy::new(8, 0, "XAUUSDT".into(), x.clone());
     s.handle_quotes(T, book(T));
     let a = x.pop().unwrap();
@@ -1594,4 +1594,248 @@ fn trial_cancel_fill_waits_for_hedge_terminal_and_protects_only_real_quantity() 
     s.apply_order_update(&update(&x, rid, filled, OrderStatus::Filled));
     assert_eq!(x.positions(0), Some([0; 3]));
     assert!(x.gross() == 0. && x.pop().is_none() && !x.has_working() && !x.needs_reconciliation());
+}
+
+fn small_lots(rx_step: i64, rx_min: f64, local_min: f64) -> (FairPortfolio, FairCrossStrategy) {
+    let mut p: Plan =
+        serde_json::from_str(include_str!("../../../scripts/fair_cross/sizing_plan.json")).unwrap();
+    let a = &mut p.assets[0];
+    a.base_atoms_per_lot = 1_000_000;
+    for (v, c) in a.contracts.iter_mut().enumerate() {
+        c.native_atoms_per_lot = 1_000_000;
+        c.native_step_atoms = c.native_atoms_per_lot * if v == BINANCE { rx_step } else { 1 };
+        c.min_notional = if v == BINANCE { rx_min } else { local_min };
+    }
+    let x = fixture_plan(p);
+    x.bound_trial(T + 50_000, TRIAL_MAX_ENTRY).unwrap();
+    x.budget_residuals(true).unwrap();
+    assert!(x.budget_residuals(false).is_err());
+    let s = FairCrossStrategy::new(8, 0, "XAUUSDT".into(), x.clone());
+    (x, s)
+}
+
+fn first_small(x: &FairPortfolio, s: &mut FairCrossStrategy) -> i64 {
+    s.handle_quotes(T, book(T));
+    let a = x.pop().unwrap();
+    assert_eq!(
+        (a.key.venue, a.key.role, a.key.source, a.key.side),
+        (0, Role::Entry, 3, 1)
+    );
+    assert!(s.prepare_intent(&a).is_ok());
+    assert!(x.pop().is_none());
+    a.key.order as i64
+}
+
+#[test]
+fn residual_keeps_valid_maker_counts_only_cumulative_and_hedges_at_minimum() {
+    let (x, mut s) = small_lots(1, 5., 4.9);
+    let id = first_small(&x, &mut s);
+    let p = update(&x, id, 0.02, OrderStatus::PartiallyFilled);
+    for _ in 0..2 {
+        s.apply_order_update(&p);
+    }
+    s.handle_period_clock(T + 2);
+    s.handle_quotes(T + 3, book(T + 3));
+    assert_eq!((x.positions(0), x.fill_seq()), (Some([2, 0, 0]), 1));
+    assert!(x.pop().is_none());
+    s.apply_order_update(&update(&x, id, 0.04, OrderStatus::PartiallyFilled));
+    assert!(x.pop().is_none());
+    assert!((4.0..4.01).contains(&x.residual_stats().peak_waiting));
+    s.apply_order_update(&update(&x, id, 0.05, OrderStatus::PartiallyFilled));
+    let cancel = x.pop().unwrap();
+    let h = x.pop().unwrap();
+    assert_eq!(
+        (cancel.key.action, cancel.key.order),
+        (Action::Cancel, id as u64)
+    );
+    assert_eq!(
+        (h.key.venue, h.key.side, h.key.role, h.remaining),
+        (2, -1, Role::Hedge, 5)
+    );
+    assert!(s.prepare_intent(&h).is_ok() && x.pop().is_none());
+    // 在途继续成交只改变真实净仓，不重复发出已预留的对冲。
+    s.apply_order_update(&update(&x, id, 0.08, OrderStatus::Canceled));
+    let hid = h.key.order as i64;
+    s.apply_order_update(&update(&x, hid, 0.03, OrderStatus::PartiallyFilled));
+    assert!(x.pop().is_none());
+    s.apply_order_update(&update(&x, hid, 0.05, OrderStatus::Filled));
+    assert_eq!(x.positions(0), Some([8, 0, -5]));
+    assert!(x.pop().is_none());
+}
+
+#[test]
+fn residual_cancels_bad_signal_then_reuses_only_remaining_budget_with_fresh_signal() {
+    let (x, mut s) = small_lots(1, 5., 4.9);
+    let id = first_small(&x, &mut s);
+    s.apply_order_update(&update(&x, id, 0.01, OrderStatus::PartiallyFilled));
+    let mut bad = book(T + 1);
+    bad[0].as_mut().unwrap().buy = 99.;
+    s.handle_quotes(T + 1, bad);
+    let a = x.pop().unwrap();
+    assert_eq!(a.key.action, Action::Cancel);
+    assert_ne!(a.key.reasons & Reason::FairReversed.bit(), 0);
+    s.handle_quotes(T + 2, book(T + 2));
+    assert!(x.pop().is_none());
+    s.apply_order_update(&update(&x, id, 0.03, OrderStatus::Canceled));
+    s.handle_period_clock(T + 3);
+    assert!(x.pop().is_none());
+    let mut wrong = book(T + 4);
+    wrong[0] = None;
+    s.handle_quotes(T + 4, wrong);
+    assert!(x.pop().is_none());
+    let mut opposite = book(T + 5);
+    opposite[0].as_mut().unwrap().top.bid = 100.03;
+    opposite[0].as_mut().unwrap().top.ask = 100.05;
+    s.handle_quotes(T + 5, opposite);
+    assert!(x.pop().is_none());
+    s.handle_quotes(T + 6, book(T + 6));
+    let a = x.pop().unwrap();
+    assert_eq!((a.key.venue, a.key.side, a.key.role), (0, 1, Role::Entry));
+    assert_eq!(
+        (a.sizing.committed_lots, a.sizing.portfolio_net_lots),
+        (3, 3)
+    );
+    assert!(3. * 1.01 + a.price * f64::from(a.remaining) * 0.01 <= 45.);
+    assert_eq!(x.residual_stats().carry_orders, [1, 0]);
+    s.apply_order_update(&update(&x, a.key.order as i64, 0.02, OrderStatus::Canceled));
+    let h = x.pop().unwrap();
+    assert_eq!((h.key.venue, h.key.role, h.remaining), (2, Role::Hedge, 5));
+    assert!(x.pop().is_none());
+}
+
+#[test]
+fn residual_budget_blocks_large_unhedgeable_steps_before_entry() {
+    let (x, mut s) = small_lots(10, 5., 0.);
+    s.handle_quotes(T, book(T));
+    assert!(x.pop().is_none());
+    assert_eq!(x.residual_stats().rejected_checks, [1, 1]);
+    assert_eq!(x.gross(), 0.);
+}
+
+#[test]
+fn residual_mixed_steps_floor_then_unwind_unequal_legs_without_flipping() {
+    let (x, mut s) = small_lots(2, 4., 0.);
+    let id = first_small(&x, &mut s);
+    s.apply_order_update(&update(&x, id, 0.07, OrderStatus::Canceled));
+    let h = x.pop().unwrap();
+    assert_eq!((h.key.venue, h.remaining), (2, 6));
+    s.apply_order_update(&update(&x, h.key.order as i64, 0.06, OrderStatus::Filled));
+    assert_eq!(x.positions(0), Some([7, 0, -6]));
+    assert!(x.pop().is_none());
+    s.handle_period_clock(T + 50_000);
+    for (v, qty, side) in [(0, 7, -1), (2, 6, 1)] {
+        let reduce = x.pop().unwrap();
+        assert_eq!(
+            (
+                reduce.key.venue,
+                reduce.key.role,
+                reduce.remaining,
+                reduce.key.side
+            ),
+            (v, Role::Protect, qty, side)
+        );
+        assert!(
+            reduce.sizing.reduce_only && s.prepare_intent(&reduce).is_ok() && x.pop().is_none()
+        );
+        s.apply_order_update(&update(
+            &x,
+            reduce.key.order as i64,
+            f64::from(qty) / 100.,
+            OrderStatus::Filled,
+        ));
+    }
+    assert!(x.gross() == 0. && x.pop().is_none() && !x.needs_reconciliation());
+}
+
+#[test]
+fn residual_drain_allows_only_legal_local_reduce_and_does_not_invent_exit() {
+    for min in [0., 4.9] {
+        let (x, mut s) = small_lots(1, 5., min);
+        let id = first_small(&x, &mut s);
+        s.apply_order_update(&update(&x, id, 0.01, OrderStatus::Canceled));
+        assert!(x.pop().is_none());
+        s.handle_period_clock(T + 50_000);
+        if min == 0. {
+            let ioc = x.pop().unwrap();
+            assert_eq!(
+                (ioc.key.venue, ioc.key.side, ioc.remaining, ioc.key.role),
+                (0, -1, 1, Role::Protect)
+            );
+            assert!(ioc.sizing.reduce_only);
+            s.apply_order_update(&update(&x, ioc.key.order as i64, 0.01, OrderStatus::Filled));
+            assert_eq!(x.gross(), 0.);
+        } else {
+            assert!(x.locked() && x.gross() > 0.);
+            assert_eq!(x.positions(0), Some([1, 0, 0]));
+        }
+        assert!(x.pop().is_none());
+    }
+}
+
+#[test]
+fn residual_partial_hedge_can_resume_after_terminal_only() {
+    let (x, mut s) = small_lots(1, 5., 0.);
+    let id = first_small(&x, &mut s);
+    s.apply_order_update(&update(&x, id, 0.15, OrderStatus::Canceled));
+    let h = x.pop().unwrap();
+    let hid = h.key.order as i64;
+    s.apply_order_update(&update(&x, hid, 0.05, OrderStatus::PartiallyFilled));
+    assert!(x.pop().is_none());
+    s.apply_order_update(&update(&x, hid, 0.05, OrderStatus::Canceled));
+    let rest = x.pop().unwrap();
+    assert_eq!(
+        (rest.key.venue, rest.key.side, rest.key.role, rest.remaining),
+        (2, -1, Role::Hedge, 10)
+    );
+    assert!(x.pop().is_none());
+}
+
+#[test]
+fn residual_jump_cancels_before_local_protection_and_does_not_count_unconfirmed() {
+    let (x, mut s) = small_lots(1, 5., 0.);
+    let id = first_small(&x, &mut s);
+    s.apply_order_update(&update(&x, id, 0.04, OrderStatus::PartiallyFilled));
+    assert!(x.pop().is_none());
+    let mut moved = book(T + 1);
+    moved[0].as_mut().unwrap().top.ask = 130.;
+    s.handle_quotes(T + 1, moved);
+    let cancel = x.pop().unwrap();
+    assert_eq!(cancel.key.action, Action::Cancel);
+    assert_eq!(
+        cancel.hedge_review.unwrap().trigger,
+        HedgeTrigger::ResidualBudget
+    );
+    assert!(x.pop().is_none() && x.residual_stats().over_budget_checks > 0);
+    s.apply_order_update(&update(&x, id, 0.04, OrderStatus::Canceled));
+    let ioc = x.pop().unwrap();
+    assert_eq!(
+        (ioc.key.venue, ioc.remaining, ioc.key.role),
+        (0, 4, Role::Protect)
+    );
+    assert!(ioc.sizing.reduce_only && x.pop().is_none());
+}
+
+#[test]
+fn residual_partial_sell_on_gate_uses_rx_bid_and_buy_hedge() {
+    let (x, mut s) = small_lots(1, 5., 0.);
+    let mut quotes = book(T);
+    quotes[0] = None;
+    let gate = quotes[1].as_mut().unwrap();
+    gate.top.bid = 100.03;
+    gate.top.ask = 100.05;
+    gate.sell = 100.;
+    gate.buy = 100.;
+    s.handle_quotes(T, quotes);
+    let entry = x.pop().unwrap();
+    assert_eq!((entry.key.venue, entry.key.side), (1, -1));
+    let id = entry.key.order as i64;
+    s.apply_order_update(&update(&x, id, 0.04, OrderStatus::PartiallyFilled));
+    assert!(x.pop().is_none());
+    s.apply_order_update(&update(&x, id, 0.05, OrderStatus::Canceled));
+    let h = x.pop().unwrap();
+    assert_eq!(
+        (h.key.venue, h.key.side, h.key.role, h.remaining),
+        (2, 1, Role::Hedge, 5)
+    );
+    assert_eq!(h.price, 100.);
 }

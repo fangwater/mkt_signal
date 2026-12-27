@@ -44,12 +44,29 @@ impl FairCrossStrategy {
         }
         if let Some(review) = exposure {
             let protect = review.reason().is_some();
+            if !protect && !x.locked() && x.book.accumulating(self.asset).is_some() {
+                // 只等原单继续成交。撤成后只能由下一次同标的的真实入场信号重新申请额度。
+                if fresh && self.slots.iter().all(Option::is_none) {
+                    self.enter(x);
+                }
+                return;
+            }
             // 每次回报都复核方向和余量。撤单在途不能用旧信号提前吃单。
             if protect && self.slots.iter().any(Option::is_some) {
                 return;
             }
             if !protect && self.slots.iter().flatten().any(|o| o.role == Role::Protect) {
                 return;
+            }
+            if x.closing()
+                && x.trial.is_some_and(|t| t.residual.budget > 0.)
+                && pos[BINANCE] != 0
+                && pos[..BINANCE].iter().any(|&p| p != 0)
+            {
+                self.exit_pair(x, pos);
+                if self.slots.iter().any(Option::is_some) {
+                    return;
+                }
             }
             self.hedge(x, review, net.unsigned_abs().min(u32::MAX as u64) as u32);
         } else if x.trial.is_some()
@@ -92,12 +109,22 @@ impl FairCrossStrategy {
         }
         let mut d = x.book.review(&o.ticket, p);
         let mut constraints = 0;
-        if o.filled > 0 && o.role == Role::Entry {
+        let partial = o.filled > 0 && x.trial.is_some_and(|t| t.residual.budget > 0.);
+        if o.filled > 0
+            && o.role == Role::Entry
+            && x.book.accumulating(self.asset) != Some((v, o.side))
+        {
             constraints |= Reason::PartialFill.bit();
         }
         if let Some(t) = test {
-            if can_reprice && d.lots == left && p != t.touch {
+            if partial && p != t.touch {
+                // 余量可能小于最小新单。离开一档时只撤，不把原单剩余量当作可改单数量。
+                constraints |= Reason::TouchChanged.bit();
+            } else if can_reprice && d.lots == left && p != t.touch {
                 d = x.book.review(&o.ticket, t.touch);
+            }
+            if partial && o.role == Role::Entry {
+                constraints |= t.failed;
             }
         }
         self.last_decision[v] = Some(d);
@@ -205,13 +232,14 @@ impl FairCrossStrategy {
             return;
         };
         let fixed = self.slots.iter().flatten().next().map(|o| o.side);
+        let carry = x.book.accumulating(self.asset);
         let mut choices = [None; 2];
         for (v, choice) in choices.iter_mut().enumerate() {
             let Some(q) = self.quotes[v].filter(|_| self.slots[v].is_none()) else {
                 continue;
             };
             for s in [1, -1] {
-                if fixed.is_some_and(|a| a != s) {
+                if fixed.is_some_and(|a| a != s) || carry.is_some_and(|pair| pair != (v, s)) {
                     continue;
                 }
                 let test = q.test(s, bn, x, self.asset, v);
@@ -229,10 +257,16 @@ impl FairCrossStrategy {
                 let req = request(self.asset, v, s, Purpose::Entry, test.touch, lots);
                 let d = x.book.preview(req);
                 self.last_decision[v] = Some(d);
+                if d.limit == fair_cross::sizing::Limit::ResidualBudget {
+                    if let Some(t) = &mut x.trial {
+                        t.residual.rejected_checks[v] += 1;
+                    }
+                }
                 // 限时联调只有一个组合可承担风险。已有跨所配平库存时，
                 // 仅允许同标的两腿均为 ReduceOnly 的反向机会，不能累计毛仓。
                 if x.trial.is_some()
                     && x.book.gross() > 0.
+                    && carry != Some((v, s))
                     && !(d.reduce_only && d.anchor_reduce_only)
                 {
                     continue;
@@ -311,8 +345,15 @@ impl FairCrossStrategy {
         }
     }
     fn exit_pair(&mut self, x: &mut Shared, pos: [i64; 3]) {
-        let Some(v) = (0..BINANCE).find(|&v| pos[v] != 0 && pos[v] == -pos[BINANCE]) else {
+        let Some(local) =
+            (0..BINANCE).find(|&v| pos[v] != 0 && pos[v].signum() == -pos[BINANCE].signum())
+        else {
             return;
+        };
+        let v = if pos[local].abs() >= pos[BINANCE].abs() {
+            local
+        } else {
+            BINANCE
         };
         let side = -pos[v].signum() as i8;
         let Some(q) = x.book.execution_top(self.asset, v) else {
@@ -377,7 +418,11 @@ impl FairCrossStrategy {
             // 已有反向持仓时只在原有对手腿减仓，禁止切换到第三所增加毛仓。
             if x.trial.is_some() && !d.reduce_only {
                 let pos = x.book.positions(self.asset).expect("registered asset");
-                if x.closing() || v != BINANCE || pos[BINANCE] != 0 {
+                // RX 部分成交后允许对剩余已确认净量续挂，不得增开第三所。
+                let resuming = x.trial.is_some_and(|t| t.residual.budget > 0.)
+                    && pos[BINANCE].signum() == i64::from(s)
+                    && pos[..BINANCE].iter().any(|p| p.signum() == -i64::from(s));
+                if x.closing() || v != BINANCE || (pos[BINANCE] != 0 && !resuming) {
                     continue;
                 }
             }
@@ -412,6 +457,11 @@ impl FairCrossStrategy {
         let (d, ticket) = x.book.reserve(r);
         self.last_decision[v] = Some(d);
         let Some(ticket) = ticket else { return };
+        if r.purpose == Purpose::Entry && d.portfolio_net_lots != 0 {
+            if let Some(t) = &mut x.trial {
+                t.residual.carry_orders[v] += 1;
+            }
+        }
         self.counter += 1;
         x.seq += 1;
         let id = (i64::from(self.id) << 32) | i64::from(self.counter);

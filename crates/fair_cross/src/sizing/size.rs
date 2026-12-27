@@ -9,6 +9,7 @@ enum Trial<'a> {
     New,
     Existing(&'a Ticket),
     AfterCancels,
+    ClosingPair,
 }
 
 /// 只在手数缩小时记录新约束，等值时沿用先命中的原因，便于逐单复核。
@@ -156,6 +157,64 @@ impl Portfolio {
         };
         self.quote(req, Trial::Existing(t))
     }
+    /// 两腿已部分配平且差额不足单独报单时，按各自真实持仓分两次减仓。
+    /// 先减较大腿，只允许整腿已可报且另一腿也可执行的情况。回报后重新走净仓保护。
+    fn drain_pair(&self, r: Request, inv: Inventory) -> Decision {
+        let invalid = || Decision::empty(r.lots).reject(Limit::NoFlip, Some(r.venue));
+        let v = r.venue;
+        let Some(k) = (0..3).find(|&k| k != v && inv.pos[k] != 0) else {
+            return invalid();
+        };
+        if (0..3).any(|i| i != v && i != k && inv.pos[i] != 0)
+            || (v != BINANCE && k != BINANCE)
+            || inv.pos[v].signum() != -inv.pos[k].signum()
+            || inv.pos[v].abs() < inv.pos[k].abs()
+            || inv.pos[v] * i64::from(r.side) >= 0
+            || inv.outstanding(1) != 0
+            || inv.outstanding(-1) != 0
+            || !self.accounts_ready()
+        {
+            return invalid();
+        }
+        let Some(spec) = self.spec(r.asset) else {
+            return invalid();
+        };
+        let Some(top) = self.execution_top(r.asset, k) else {
+            return invalid();
+        };
+        let (px, depth) = if inv.pos[k] > 0 {
+            (top.bid, top.bid_size)
+        } else {
+            (top.ask, top.ask_size)
+        };
+        let other = inv.pos[k].unsigned_abs();
+        if !self.frame.is_some_and(|f| f.accounts[k].reduce)
+            || self.balances().is_none_or(|b| b[k].halt)
+            || spec
+                .minimum_order(k, px)
+                .is_none_or(|n| other < u64::from(n))
+            || other > u64::from(spec.contracts[k].max_order_lots)
+            || other
+                > u64::from(lots(
+                    depth * self.limits.depth_fraction,
+                    spec.base_atoms_per_lot,
+                ))
+        {
+            return invalid();
+        }
+        let mut d = self.quote(
+            Request {
+                purpose: Purpose::Protect,
+                ..r
+            },
+            Trial::ClosingPair,
+        );
+        if !d.reduce_only || i64::from(d.lots) != inv.pos[v].abs() {
+            return invalid();
+        }
+        d.anchor_reduce_only = true;
+        d
+    }
     fn quote(&self, r: Request, trial: Trial<'_>) -> Decision {
         let mut d = Decision::empty(r.lots);
         let Some(a) = self.assets.get(r.asset) else {
@@ -166,13 +225,20 @@ impl Portfolio {
         let pair_exit = r.purpose == Purpose::PairExit;
         let entry = r.purpose == Purpose::Entry || pair_exit;
         if v > BINANCE
-            || (entry && v == BINANCE)
+            || (entry && v == BINANCE && !(pair_exit && self.residual.is_some()))
             || !matches!(s, 1 | -1)
             || r.lots == 0
             || !positive(r.price)
             || r.price > a.price
         {
             return d;
+        }
+        if pair_exit
+            && self.residual.is_some()
+            && matches!(trial, Trial::New)
+            && (a.inv.net() != 0 || v == BINANCE)
+        {
+            return self.drain_pair(r, a.inv);
         }
         // 另一所断流时，只有可信本所的 IOC 可以减少已确认仓位；禁止跨所新开。
         // 下方仍检查净仓、反向在途、ReduceOnly 权限、接管与一档数量。
@@ -191,7 +257,7 @@ impl Portfolio {
         }
         let mut inv = a.inv;
         match trial {
-            Trial::New => {}
+            Trial::New | Trial::ClosingPair => {}
             Trial::AfterCancels => inv.working = [[0; 2]; 3],
             Trial::Existing(_) => {
                 if inv.working[v][dir(s)] < i64::from(r.lots) {
@@ -233,12 +299,29 @@ impl Portfolio {
         {
             return d.reject(Limit::NoFlip, Some(v));
         }
-        if entry {
-            if inv.net() != 0 {
+        let resting =
+            self.residual.is_some() && matches!(trial, Trial::Existing(t) if t.filled > 0);
+        let carried = if entry && inv.net() != 0 {
+            if pair_exit
+                || inv.outstanding(1) != 0
+                || inv.outstanding(-1) != 0
+                || self.accumulating(r.asset) != Some((v, s))
+            {
                 return d.reject(Limit::HedgeFirst, None);
             }
-            let already = inv.working[BITGET][dir(s)] + inv.working[GATE][dir(s)];
+            inv.net().abs()
+        } else {
+            0
+        };
+        if entry {
+            let already = inv.working[BITGET][dir(s)] + inv.working[GATE][dir(s)] + carried;
             d.committed_lots = already;
+            if let Some((_, cap)) = self.residual.filter(|_| !resting && !pair_exit) {
+                // 老成交按日内价格上界计值。换单也只能动用原组尚未使用的金额。
+                let available = cap - carried as f64 * a.per_lot();
+                let left = lots(available / r.price, spec.base_atoms_per_lot);
+                clamp(&mut d, i64::from(left), Limit::EntryBudget, Some(v));
+            }
             let remaining = i64::from(d.unit_lots) - already;
             let budget = i64::from(d.entry_cap_lots) - already;
             clamp(&mut d, remaining, Limit::RiskUnit, None);
@@ -247,7 +330,12 @@ impl Portfolio {
             clamp(&mut d, budget, Limit::EntryBudget, None);
         } else {
             d.committed_lots = inv.outstanding(s);
-            let remaining = -i64::from(s) * inv.net() - d.committed_lots;
+            let signed = if matches!(trial, Trial::ClosingPair) {
+                inv.pos[v]
+            } else {
+                inv.net()
+            };
+            let remaining = -i64::from(s) * signed - d.committed_lots;
             clamp(&mut d, remaining, Limit::ConfirmedNet, None);
         }
         if d.lots == 0 {
@@ -339,7 +427,10 @@ impl Portfolio {
             if min > f64::from(c.max_order_lots) {
                 return d.reject(Limit::MinOrder, Some(k));
             }
-            let minimum = c.min_lots.max(min as u32);
+            let mut minimum = c.min_lots.max(min as u32);
+            if k != v {
+                minimum = minimum.saturating_sub(carried as u32);
+            }
             if minimum > min_lots {
                 min_lots = minimum;
                 min_at = k;
@@ -375,13 +466,15 @@ impl Portfolio {
                 d.limited_at = why.1;
             }
         }
-        // 风险和一档深度的上限可能不是该所可报的整数步长，绝不能向上凑量。
+        // 原单部分成交后只允许原价保留。交易所已接受的余量不是一次新报单。
+        // 新单仍须满足本所最小委托，累计数量向下对齐两所公倍数，绝不向上凑量。
         let step = spec.order_step(v, entry);
         if step == 0 {
             return d.reject(Limit::MinOrder, Some(v));
         }
-        if d.lots % step != 0 {
-            d.lots -= d.lots % step;
+        let extra = ((i64::from(d.lots) + carried) % i64::from(step)) as u32;
+        if !resting && extra != 0 {
+            d.lots = d.lots.saturating_sub(extra);
             if d.lots == 0 {
                 return d.reject(Limit::MinOrder, Some(v));
             }
@@ -391,8 +484,19 @@ impl Portfolio {
                 return d.reject(Limit::Invalid, Some(v));
             }
         }
-        if d.lots > 0 && d.lots < min_lots {
+        if !resting && d.lots > 0 && d.lots < min_lots {
             return d.reject(Limit::MinOrder, Some(min_at));
+        }
+        if r.purpose == Purpose::Entry && d.lots > 0 {
+            if let Some((cap, _)) = self.residual {
+                if a.book[v]
+                    .zip(a.book[BINANCE])
+                    .and_then(|(q, b)| spec.residual_bound(v, q, b))
+                    .is_none_or(|n| n > cap)
+                {
+                    return d.reject(Limit::ResidualBudget, Some(v));
+                }
+            }
         }
         d.base_atoms = i64::from(d.lots) * spec.base_atoms_per_lot;
         d.native_atoms = i64::from(d.lots) * spec.contracts[v].native_atoms_per_lot;

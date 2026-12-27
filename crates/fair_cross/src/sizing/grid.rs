@@ -60,8 +60,7 @@ impl Instrument {
         Ok(k)
     }
 
-    /// 限时联调没有外部库存可用来合并尾量。两腿最小成交都应能逐格反向减仓。
-    /// 不假设 RX 或 UTA 豁免 ReduceOnly 的最低名义。按当前 bid 校验，不能保证未来价格。
+    /// 历史回放对照。旧筛选要求任意一格都能直接退出。
     pub fn can_exit_each_fill(&self, v: usize, local_bid: f64, anchor_bid: f64) -> bool {
         if v >= BINANCE {
             return false;
@@ -80,6 +79,45 @@ impl Instrument {
                         >= k.min_notional * super::ATOMS as f64
             })
     }
+    /// 给定报单价，同时满足该所数量、名义和原生步长的最小委托。平仓也不假定豁免。
+    pub fn minimum_order(&self, venue: usize, px: f64) -> Option<u32> {
+        let c = self.contracts.get(venue)?;
+        if !c.enabled || !super::positive(px) {
+            return None;
+        }
+        let amount =
+            (c.min_notional / (px * self.base_atoms_per_lot as f64 / super::ATOMS as f64)).ceil();
+        if amount > f64::from(c.max_order_lots) {
+            return None;
+        }
+        let step = c.step_lots();
+        let n = c
+            .min_lots
+            .max(amount as u32)
+            .div_ceil(step)
+            .checked_mul(step)?;
+        (n <= c.max_order_lots).then_some(n)
+    }
+
+    /// 两所部分成交形成的净量落在 gcd 格上。取 RX 门槛以下的最大可达净量，
+    /// 同时覆盖对冲向下取整和卫星所本地平仓的尾数。两端按 bid 求门槛，用较高 ask 计风险。
+    pub fn residual_bound(&self, v: usize, local: crate::Top, anchor: crate::Top) -> Option<f64> {
+        if v >= BINANCE || !local.valid() || !anchor.valid() {
+            return None;
+        }
+        let step = self.contracts[v].step_lots();
+        let grid = gcd(
+            i64::from(step),
+            i64::from(self.contracts[BINANCE].step_lots()),
+        ) as u32;
+        let rx = (self.minimum_order(BINANCE, anchor.bid)? - 1) / grid * grid;
+        let sat = (self.minimum_order(v, local.bid)? - 1) / step * step;
+        Some(
+            f64::from(rx.max(sat)) * self.base_atoms_per_lot as f64 / super::ATOMS as f64
+                * local.ask.max(anchor.ask),
+        )
+    }
+
     /// 首腿确保整单在 Binance 可承接。实际对冲只按选中场所的步长向下取整。
     pub fn order_step(&self, venue: usize, entry: bool) -> u32 {
         let local = self.contracts[venue].step_lots();

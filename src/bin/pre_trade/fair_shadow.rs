@@ -47,6 +47,9 @@ pub(super) struct Args {
     trial_max_entry: Option<f64>,
     #[arg(long, requires = "trial_seconds")]
     require_exit_grid: bool,
+    /// 使用与限时实单相同的小额敞口预算。不能与历史逐格退出对照同时启用。
+    #[arg(long, requires = "trial_seconds", conflicts_with = "require_exit_grid")]
+    budget_residuals: bool,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -490,7 +493,9 @@ pub(super) fn run(args: Args) -> Result<()> {
                 let end = t + i64::from(seconds) * 1_000_000;
                 d.risk.bound_trial(end, max_entry)?;
                 if args.require_exit_grid {
-                    d.risk.require_exit_grid(false)?;
+                    d.risk.require_exit_grid()?;
+                } else if args.budget_residuals {
+                    d.risk.budget_residuals(false)?;
                 }
                 trial_window = Some((t, end));
             }
@@ -541,7 +546,7 @@ pub(super) fn run(args: Args) -> Result<()> {
         d.out,
         "{}",
         json!({"mode":"shadow","complete":true,"intraday":args.intraday,"fee_as_of":spec.fee_as_of,
-        "require_exit_grid":args.require_exit_grid, "grid_rejections":d.risk.grid_rejections(),
+        "residual":d.risk.residual_stats(), "require_exit_grid":args.require_exit_grid, "grid_rejections":d.risk.grid_rejections(),
         "trial_seconds":args.trial_seconds,"trial_window_us":trial_window,
         "trial_max_entry":args.trial_seconds.map(|_|max_entry),"last_event_us":last,"limits_blocked":throttled,"run":args.run_id,"accounts_checked":checked,"by_asset":by_asset,
         "peak_reserved":d.peak,"acks":d.acked,"final_reserved":d.risk.gross(),"fills":0,"trading":false})
