@@ -6,7 +6,7 @@ import json
 from collections import Counter, defaultdict
 from decimal import Decimal as D
 from pathlib import Path
-from attribution import unpack, NAMES, REASONS, require
+from attribution import unpack, NAMES, REASONS, require, verify_prior_gate
 
 UNIT = 10**8
 ACTIONS = ("build", "hedge_open", "unwind", "hedge_close", "emergency_reduce")
@@ -53,6 +53,7 @@ def signal(row, session):
         primary=k["primary"],
         reasons=[r for j, r in enumerate(REASONS) if k["reasons"] & (1 << j)],
         trigger=(a.get("hedge_review") or {}).get("trigger"),
+        pair_edge_bp=(a.get("hedge_review") or {}).get("pair_edge_bp"),
         reduce=a["sizing"]["reduce_only"],
         anchor_reduce=a["sizing"]["anchor_reduce_only"],
         requested_price=a["price"],
@@ -107,11 +108,22 @@ def summarize(c, asset, positions):
     notional = abs(sum(map(cash, legs["build"])))
     paired = any(p["paired_atoms"] and not p["net_atoms"] for p in c["curve"])
     hard = any(r["leg"] == "emergency_reduce" for r in rows)
+    rx_triggers = sorted(
+        {
+            r["trigger"] or "unknown"
+            for r in rows
+            if r["venue"] == 2
+            and r["leg"] != "emergency_reduce"
+            and r["role"] == "protect"
+        }
+    )
     flat = not any(positions)
     normal = flat and paired and not hard and all(qty(x) == q for x in ACTIONS[:4])
     status = (
         "open"
         if not flat
+        else "protected"
+        if normal and any(t != "pair_edge" for t in rx_triggers)
         else "natural"
         if normal
         else "emergency"
@@ -141,6 +153,7 @@ def summarize(c, asset, positions):
         satellite=v,
         side=side,
         status=status,
+        rx_ioc=rx_triggers,
         paired=paired,
         emergency=hard,
         start_us=lo,
@@ -174,6 +187,7 @@ def audit(session, events, fills):
     orders = {}
     signals = {}
     updates = {}
+    prior_gate = []
     counts = Counter()
     frames = []
     pos = [0] * 3
@@ -194,7 +208,10 @@ def audit(session, events, fills):
             require(orders.get(oid) == k["opened_by"], "unknown order")
             continue
         if what == "private":
-            updates.setdefault(row["seq"], (row["venue"], row["order"]))
+            if row.get("prior_flat"):
+                prior_gate.append(row)
+            else:
+                updates.setdefault(row["seq"], (row["venue"], row["order"]))
         if what != "inventory":
             continue
         i = row["seq"]
@@ -249,6 +266,7 @@ def audit(session, events, fills):
         frames.append(p)
         counts[origin] += abs(delta)
         pos = new
+    verify_prior_gate(prior_gate, e)
     require(
         len(frames) == e["filled_increments"] and (not any(pos) or not e["flat_local"]),
         "seal mismatch",
@@ -311,6 +329,8 @@ def audit(session, events, fills):
                     )
                 },
                 "leg": x,
+                "role": s["role"],
+                "trigger": s["trigger"],
             }
         )
     for i, n in counts.items():
@@ -371,23 +391,17 @@ def save(data, output):
             writer.writerows(rows)
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("directory", type=Path)
-    parser.add_argument("output", type=Path)
-    args = parser.parse_args()
-
+def load_closed(directory):
     def read(name):
-        return json.loads((args.directory / name).read_bytes())
+        return json.loads((directory / name).read_bytes())
 
     session = read("session.json")
     rows = [
-        json.loads(s)
-        for s in (args.directory / "trial.jsonl").read_bytes().splitlines()
+        json.loads(s) for s in (directory / "trial.jsonl").read_bytes().splitlines()
     ]
     data = audit(session, rows, read("fills.json"))
     data["flat_verified"] = False
-    proof = args.directory / "trial.after.json"
+    proof = directory / "trial.after.json"
     if proof.is_file():
         end = read("trial.after.json")
         data["flat_verified"] = (
@@ -397,6 +411,32 @@ def main():
             and data["flat_local"]
             and not data["requires_query"]
         )
+    return data
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("directory", type=Path)
+    parser.add_argument("output", type=Path)
+    parser.add_argument(
+        "--include",
+        type=Path,
+        action="append",
+        default=[],
+        help="已封口的独立运行目录。时间与决策号分开保留",
+    )
+    args = parser.parse_args()
+    data = load_closed(args.directory)
+    if args.include:
+        history = [load_closed(p) for p in args.include]
+        stop = data["start_us"]
+        for item in sorted(history, key=lambda x: x["start_us"], reverse=True):
+            require(
+                item["flat_verified"] and item["end_us"] <= stop,
+                "unverified or overlapping prior window",
+            )
+            stop = item["start_us"]
+        data["history"] = history
     save(data, args.output)
     print(
         len(data["signals"]),

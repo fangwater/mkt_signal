@@ -6,7 +6,7 @@ from pair_ledger import audit
 from decimal import Decimal as D
 
 
-def sample(hard=False):
+def sample(hard=False, rx_ioc=None):
     session = dict(
         run=7,
         plan=dict(
@@ -33,7 +33,7 @@ def sample(hard=False):
         closing = i > 2
         if closing and hard:
             leg = "emergency_reduce"
-        role = 3 if hard and closing else 1 if v == 0 else 2
+        role = 3 if (hard and closing) or (i == 2 and rx_ioc) else 1 if v == 0 else 2
         r = {1: 11, 2: 12, 3: 13}[role]
         ts = i * 1000000
         raw = KEY.pack(
@@ -63,6 +63,7 @@ def sample(hard=False):
                         reduce_only=closing, anchor_reduce_only=closing and not v
                     ),
                     pair=pair,
+                    hedge_review={"trigger": rx_ioc} if i == 2 and rx_ioc else None,
                 ),
             )
         )
@@ -130,6 +131,18 @@ class Audit(unittest.TestCase):
         c = audit(*sample(True))["cycles"][0]
         self.assertEqual(c["status"], "emergency")
         self.assertEqual(D(c["other"]), D("0.004"))
+
+    def test_rx_risk_ioc_is_not_an_economic_roundtrip(self):
+        for trigger in ("account_window", "giveback", "adverse_fair", "pair_edge"):
+            with self.subTest(trigger=trigger):
+                c = audit(*sample(rx_ioc=trigger))["cycles"][0]
+                self.assertEqual(c["rx_ioc"], [trigger])
+                self.assertEqual(
+                    c["status"], "natural" if trigger == "pair_edge" else "protected"
+                )
+                self.assertEqual(D(c["net"]), D("0.0112"))
+                self.assertTrue(c["paired"])
+                self.assertFalse(c["emergency"])
 
     def test_bad_evidence_rejected(self):
         for k in (

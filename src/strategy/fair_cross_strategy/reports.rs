@@ -235,6 +235,14 @@ impl FairCrossStrategy {
         }
         if delta {
             self.last_fill_key = receipt.price_key;
+            // 单一卫星腿的 PostOnly 成交以成交回报对应限价作保守边界。
+            // 无法唯一确认版本时保留常规对冲逻辑，不估算可锁定收益。
+            if o.role == Role::Entry && x.trial.is_some() {
+                let cost = o.pair.funding_cost_bp.max(0.);
+                self.paired_cost = receipt.price_key.and_then(|_| {
+                    hedge::EntryBound::merge(self.paired_cost, v, o.side, u.price(), cost)
+                });
+            }
         }
         if ack != Ack::Pending && o.stage == Stage::Reconcile {
             x.unresolved -= 1;

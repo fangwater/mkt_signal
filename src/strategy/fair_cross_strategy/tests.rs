@@ -2046,3 +2046,75 @@ fn paired_renewal_requires_exact_units_and_no_working_orders() {
     assert!(x.refresh_pair_trial(T + 1, 0, atoms, f));
     assert_eq!(x.position_atoms(0), Some(atoms));
 }
+
+#[test]
+fn a_lost_rx_book_does_not_send_an_ioc_to_the_satellite() {
+    let (x, mut s) = small_lots(1, 5., 4.9);
+    let id = first_small(&x, &mut s);
+    let qty = x.order(id).unwrap().quantity;
+    s.apply_order_update(&update(&x, id, qty, OrderStatus::Filled));
+    let h = x.pop().unwrap();
+    assert_eq!(h.key.role, Role::Hedge);
+    s.apply_order_update(&update(&x, h.key.order as i64, 0., OrderStatus::New));
+    let mut q = book(T + 2);
+    q[BINANCE] = None;
+    s.handle_quotes(T + 2, q);
+    let cancel = x.pop().unwrap();
+    assert_eq!(cancel.key.action, Action::Cancel);
+    s.apply_order_update(&update(&x, h.key.order as i64, 0., OrderStatus::Canceled));
+    assert!(x.pop().is_none());
+    x.trial_renewal_risk(true);
+    s.handle_quotes(T + 3, book(T + 3));
+    let ioc = x.pop().unwrap();
+    assert_eq!(
+        (ioc.key.venue, ioc.key.role, ioc.pair.action),
+        (2, Role::Protect, PairAction::HedgeOpen)
+    );
+    assert_eq!(
+        ioc.hedge_review.unwrap().trigger,
+        HedgeTrigger::AccountWindow
+    );
+    finish_fill(&x, &mut s, ioc);
+    assert_eq!(x.position_atoms(0).unwrap().iter().sum::<i64>(), 0);
+}
+
+#[test]
+fn queue_loss_needs_a_positive_basis_adjusted_edge_for_economic_ioc() {
+    for enough in [true, false] {
+        let (x, mut s) = small_lots(1, 5., 4.9);
+        let id = first_small(&x, &mut s);
+        let qty = x.order(id).unwrap().quantity;
+        s.apply_order_update(&update(&x, id, qty, OrderStatus::Filled));
+        let h = x.pop().unwrap();
+        assert_eq!(h.key.role, Role::Hedge);
+        s.apply_order_update(&update(&x, h.key.order as i64, 0., OrderStatus::New));
+        let mut q = book(T + 2);
+        q[BINANCE] = None;
+        s.handle_quotes(T + 2, q);
+        let c = x.pop().unwrap();
+        assert_eq!(c.key.action, Action::Cancel);
+        s.apply_order_update(&update(&x, h.key.order as i64, 0., OrderStatus::Canceled));
+        assert!(x.pop().is_none());
+        let mut next = book(T + 4);
+        if !enough {
+            next[0].as_mut().unwrap().buy = 99.9;
+        }
+        s.handle_quotes(T + 4, next);
+        let result = x.pop().unwrap();
+        assert_eq!(result.key.venue, 2);
+        let review = result.hedge_review.unwrap();
+        assert_eq!(review.pair_edge_bp.unwrap() > review.buffer_bp, enough);
+        assert_eq!(
+            review.trigger,
+            if enough {
+                HedgeTrigger::PairEdge
+            } else {
+                HedgeTrigger::Passive
+            }
+        );
+        assert_eq!(
+            result.key.role,
+            if enough { Role::Protect } else { Role::Hedge }
+        );
+    }
+}

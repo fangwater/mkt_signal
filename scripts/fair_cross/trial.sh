@@ -63,9 +63,9 @@ wait "$worker" || rc=$?
 # 只确认已经为空，不做额外撤单、清仓、改模式或转账。
 # Gate 合约的持仓和挂单可能先归零，统一账户的 IM 稍后刷新。只在合约为空、
 # 未结量和债务为零、仅统一 IM 滞后时重复签名读，绝不延长交易时间。
-for attempt in {1..12};do
+for attempt in {1..36};do
     if attest 2>"$d/$label.after.err"; then break;fi
-    [[ $attempt -lt 12 ]] && grep -qx 'ValueError: Gate initial margin pending' "$d/$label.after.err" || exit 1
+    [[ $attempt -lt 36 ]] && grep -qx 'ValueError: Gate initial margin pending' "$d/$label.after.err" || exit 1
     printf '%d\n' "$attempt" >>"$d/$label.margin-pending"
     sleep 5
 done

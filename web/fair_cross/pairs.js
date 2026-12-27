@@ -2,7 +2,8 @@
 const $ = id => document.getElementById(id);
 const V = ["Bitget","Gate","Binance RX"];
 const colors = ["#66c5ff","#a69bff","#f5c46d","#57e4c1","#ff929b"];
-const states = {natural:"自然四腿",emergency:"配平后强退",unpaired:"未完整配平",open:"持有中"};
+const states = {natural:"自然四腿",protected:"含风险对冲的四腿",emergency:"配平后强退",unpaired:"未完整配平",open:"持有中"};
+const triggers={pair_edge:"配对边际",adverse_fair:"定价逆向",giveback:"回吐保护",account_window:"账户核验临近失效",passive:"被动配对",no_book:"缺有效盘口",no_fair:"定价失效",stopped:"停止交易",portfolio_risk:"组合风险",residual_budget:"尾量超限",no_executable_ioc:"没有可执行 IOC"};
 const legs = {build:"卫星建仓",hedge_open:"RX 配对",unwind:"卫星反向",hedge_close:"RX 减仓",emergency_reduce:"紧急减仓"};
 const action = {place:"报单",amend:"改价",cancel:"撤单"};
 const venueTime = new Intl.DateTimeFormat("zh-CN",{timeZone:"Asia/Shanghai",hour12:false,hour:"2-digit",minute:"2-digit",second:"2-digit",fractionalSecondDigits:3});
@@ -45,10 +46,11 @@ function details(){
   if(!s){$("why").textContent="该范围没有委托决策。";return}
   const reason=s.reasons.map(r=>(r==="risk_stop"&&s.risk_detail)||ledger.reasons[r]||r).join(" · ");
   const title=[time(s.time_us),V[s.venue],s.symbol,s.side>0?"买":"卖",legs[s.leg],action[s.action],s.reduce?"ReduceOnly":"",s.delivered?"":"发送未确认"].filter(Boolean);
-  $("why").append(text("strong",title.join("  ·  ")),text("div",reason+(s.trigger?"  /  "+s.trigger:"")));
+  $("why").append(text("strong",title.join("  ·  ")),text("div",reason+(s.trigger?"  /  "+(triggers[s.trigger]||s.trigger)+" ("+s.trigger+")":"")));
   const line=(a)=>$("why").append(text("p",a.join("    ·    ")));
   line(["FairPrice "+fmt(s.fair,8),"委托价 "+fmt(s.requested_price,8),"本所 "+fmt(s.local_bp,3)+" bp","配对 "+fmt(s.hedge_bp,3)+" bp","门槛 "+fmt(s.required_bp,3)+" bp","Basis "+fmt(s.basis_bp,3)+" bp"]);
   line(["库存 "+s.occupied+" / "+s.capacity+" 格","使用率 "+fmt(s.utilization*100,2)+"%","预测资金成本 "+fmt(s.funding_cost_bp,3)+" bp","信号上限 "+s.signal_cap+" 格","挂单余量 "+fmt(s.remaining,0)+" 格","初报 #"+s.opened_by]);
+  if(s.pair_edge_bp!=null)line(["RX 主动配对相对优势 "+fmt(s.pair_edge_bp,4)+" bp","已扣分所定价差与费用"]);
   if(!s.terms_bp){$("terms").append(text("p","本次无有效因子快照。"));return}
   s.terms_bp.map((v,i)=>[ledger.factors[i],v]).sort((a,b)=>Math.abs(b[1])-Math.abs(a[1])).forEach(([name,v])=>{
     const e=text("div","");e.append(text("span",name),text("span",fmt(v,5),colour(v)));$("terms").append(e);
@@ -61,31 +63,56 @@ function summary(){
   const groups=selection.filter(c=>c.paired).length;
   const kpis=$("kpis");kpis.replaceChildren();
   for(const [label,value,shade] of [
-    ["完整建对 / 自然四腿",groups+" / "+n("natural")],
+    ["建对 / 自然四腿 / 风险四腿",groups+" / "+n("natural")+" / "+n("protected")],
     ["强退 / 未配平退出",n("emergency")+" / "+n("unpaired")],
-    ["实际净额 · U",fmt(total,7),colour(total)],
+    ["实际净额 · U",fmt(total,8),colour(total)],
     ["峰值配对 · U",fmt(Math.max(0,...selection.map(c=>c.peak_pair)),3)],
     ["峰值净敞口 · U",fmt(Math.max(0,...selection.map(c=>c.peak_net)),3)]
   ]){
     const item=text("div","");item.append(text("small",label),text("strong",value,shade));kpis.append(item);
   }
+  const all=$("cycle").value==="all";
+  const owned=new Set(selection.flatMap(c=>c.fills.map(f=>f.opened_by)));
+  const actions=ledger.signals.filter(s=>all||owned.has(s.opened_by));
+  $("activity").textContent=V.map((v,i)=>{
+    const n=a=>actions.filter(s=>s.venue===i&&s.action===a).length;
+    return v+"  报 "+n("place")+"  /  改 "+n("amend")+"  /  撤 "+n("cancel");
+  }).join("　　");
+  const counts=new Map();
+  for(const s of actions.filter(s=>s.action==="cancel")){
+    const label=s.risk_detail||ledger.reasons[s.primary]||s.primary;
+    if(!counts.has(label))counts.set(label,[]);
+    counts.get(label).push(s.decision);
+  }
+  $("causes").replaceChildren();
+  for(const [label,group] of [...counts].sort((a,b)=>b[1].length-a[1].length)){
+    const btn=link(label+"  × "+group.length,()=>{
+      const current=group.indexOf(Number($("decision").value));
+      $("decision").value=group[(current+1)%group.length];details();
+      $("decision").scrollIntoView({block:"center"});
+    });
+    btn.title="定位到一条撤单决策，再次点击切换同类样本";
+    $("causes").append(btn);
+  }
   const risks=[];
-  if(!ledger.complete||!ledger.flat_verified)risks.push("运行未完成或账户尚未复核。");
+  if(!ledger.complete)risks.push("窗口提前结束，已核对的成交保留在下表。");
+  if(!ledger.flat_verified)risks.push("三所空仓状态待核对。");
   if(selection.some(c=>c.status==="open"))risks.push("存在未平仓位。");
   if(selection.some(c=>c.funding==null))risks.push("跨结算的资金费待核。");
   if(selection.some(c=>Number(c.pending_rx_rebate)>0))risks.push("RX 返佣为交易所报告值，入账待核。");
   if(selection.some(c=>c.fills.some(f=>!f.liquidity)))risks.push("部分成交的 Maker / Taker 身份待核。");
   $("alert").textContent=risks.join(" ");
-  table("pnl",["周期","标的","结果","建对价差","反向价差","其他","返佣","扣费","资金费","净额","首腿 bp"],
+  table("pnl",["周期","标的","结果","RX 主动配对原因","建对价差","反向价差","其他","返佣","扣费","资金费","净额","首腿 bp"],
     selection.map(c=>[link("#"+c.number,()=>{$("cycle").value=c.number;summary()}),c.symbol,states[c.status],
+      c.rx_ioc.map(k=>triggers[k]||k).join("、")||"—",
       ...[c.entry_spread,c.exit_spread,c.other,c.rebate,c.fee,c.funding].map(v=>fmt(v,8)),text("b",fmt(c.net,8),colour(c.net)),fmt(c.bp,3)]),"没有成交周期，空仓不代表完成了配对。");
-  const ids=new Set(selection.flatMap(c=>c.fills.map(f=>f.opened_by)));
+  const ids=owned;
   const fills=selection.flatMap(c=>c.fills.map(f=>({...f,number:c.number}))).sort((a,b)=>a.time_ms-b.time_ms);
   table("fills",["决策","交易所时间","标的","场所","动作","方向","成交角色","数量","成交价","返佣","扣费"],fills.map(f=>[
     link("#"+f.opened_by,()=>{$("decision").value=f.opened_by;details();$("decision").scrollIntoView({block:"center"})}),
     time(f.time_ms*1000),f.symbol,V[f.venue],legs[f.leg],f.side>0?"买":"卖",f.liquidity||"待核",
     fmt(f.qty,8),fmt(f.price,8),fmt(f.rebate,8),fmt(f.charge,8)]),"没有交易所成交。");
-  const s=ledger.signals.filter(r=>$("cycle").value==="all"||ids.has(r.opened_by));
+  const s=actions;
   $("decision").replaceChildren();
   s.forEach(r=>choose("decision",r.decision,"#"+r.decision+"  "+V[r.venue]+"  "+r.symbol+"  "+action[r.action]+(ids.has(r.opened_by)?"  · 有成交":"")));
   if(fills.length)$("decision").value=fills[0].opened_by;
@@ -158,11 +185,20 @@ async function init(){
   if(!response.ok)throw new Error("no data");
   ledger=await response.json();
   if(ledger.schema!=="fair_cross_pairs")throw new Error("wrong file");
+  const intervals=[ledger,...(ledger.history||[])];
+  intervals.forEach((w,i)=>choose("interval",i,new Date(w.start_us/1000).toLocaleDateString("zh-CN",{timeZone:"Asia/Shanghai"})+"  "+time(w.start_us)+" · "+w.cycles.length+" 组"));
+  function openWindow(){
+  ledger=intervals[Number($("interval").value)];
+  $("cycle").replaceChildren();
+  choose("cycle","all","全部周期");
   const date=new Date(ledger.start_us/1000).toLocaleDateString("zh-CN",{timeZone:"Asia/Shanghai"});
   $("period").textContent=date+"   "+time(ledger.start_us)+" – "+time(ledger.end_us)+"   ·   北京时间   ·   封口快照";
   $("proof").textContent=ledger.flat_verified?"已核验三所空仓":"尚未核验空仓";
   $("proof").className=ledger.flat_verified?"ok":"";
   ledger.cycles.forEach(c=>choose("cycle",c.number,"#"+c.number+"  "+c.symbol+"  "+states[c.status]));
+  summary();
+  }
+  $("interval").onchange=openWindow;
   $("cycle").onchange=summary;$("decision").onchange=details;
   ["real","event"].forEach(id=>$(id).onclick=()=>{
     eventMode=id==="event";
@@ -171,6 +207,6 @@ async function init(){
     chart();
   });
   window.addEventListener("resize",chart);
-  summary();
+  openWindow();
 }
 init().catch(()=>{$("proof").textContent="未加载";$("alert").textContent="尚无可用的封口账本，或当前会话已失效。"});

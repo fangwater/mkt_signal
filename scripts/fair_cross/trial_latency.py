@@ -9,7 +9,7 @@ import sys
 from collections import Counter, defaultdict
 from pathlib import Path
 
-from attribution import VENUES, near, require, unpack
+from attribution import VENUES, near, require, unpack, verify_prior_gate
 
 
 def distribution(xs):
@@ -85,6 +85,7 @@ def pair(events):
 def analyze(records):
     groups = defaultdict(list)
     counts = Counter()
+    prior_gate = []
     final = run = None
     for r in records:
         require(final is None, "unexpected data after end")
@@ -103,9 +104,13 @@ def analyze(records):
                 groups[k["venue"], k["order"]].append(r)
         if kind in ("private", "response"):
             require("order" in r, "receipt has no order key")
+            if kind == "private" and r.get("prior_flat"):
+                prior_gate.append(r)
+                continue
             groups[r["venue"], r["order"]].append(r)
             counts[r["venue"], "private" if kind == "private" else "replies"] += 1
     require(final and final["trading"] and run in (None, final["run"]), "missing live summary")
+    verify_prior_gate(prior_gate, final)
     for op in ("place", "amend", "cancel", "private", "replies"):
         require([counts[v, op] for v in range(3)] == final["counts"][op], "count drift")
     rows, fills = [], defaultdict(list)

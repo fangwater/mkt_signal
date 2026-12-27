@@ -1,6 +1,6 @@
 # Exchange Public API Cache
 
-最后更新：2026-11-13 08:06 UTC（Spread Tardis 小时预热上线，移除其 REST NQ 兜底）
+最后更新为 2026-12-27 15:19 UTC，Fair Cross 盘前 Funding 快照使用官方公开接口。
 
 2026-11-12，Gate FR `pre_trade` 增加持仓缺失标记价的异步 REST 兜底，
 已随 `293f6352` 于 10:13 UTC 发布至 JP `gate_fr_arb01–04`，四盘仍关闭 `trade_signal`。

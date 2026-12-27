@@ -68,6 +68,20 @@ class Latency(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "no order key"):
             analyze([{"event":"private"}])
 
+    def test_historical_gate_does_not_pollute_private_times(self):
+        counts = {op: [0, 0, 0] for op in ("place", "amend", "cancel", "private", "replies")}
+        counts["prior_gate_reports"] = 1
+        end = dict(mode="trial", run=5, trading=True, complete=True, start=80_000_000,
+                   counts=counts, latency_us={})
+        old = dict(update(9_000_000), venue=1, order=8, prior_flat=True)
+        self.assertEqual(analyze([old, end])[0], [])
+        for row in (dict(old, cumulative=0.1), dict(old, venue=0),
+                    dict(old, venue_event_us=20_000_000)):
+            with self.assertRaisesRegex(ValueError, "invalid prior Gate"):
+                analyze([row, end])
+        with self.assertRaisesRegex(ValueError, "prior Gate count"):
+            analyze([end])
+
     def test_quantiles(self):
         self.assertEqual(distribution([]), {"n": 0})
         self.assertIsNone(distribution([0, 6])["p95"])

@@ -102,13 +102,7 @@ target/debug/fair_cross --replay src/bin/fair_cross/example.jsonl --symbol XAUUS
 
 两条演练命令应输出相同结果。[样例](../src/bin/fair_cross/example.jsonl) 使用合成价格和统一数量单位。Bitget、Gate 各买 5，分别对原单改价。两笔成交一起送达后，Binance 只挂一笔卖 10。成交后账户向量为 `[5,5,-10]`，净仓为 0。每次运行覆盖一个报价周期，结束时列出净仓和未终态订单数。不会自动伪造成交或平仓。
 
-[分批回报与对冲换所](../src/bin/fair_cross/flexible.jsonl) 用同一个入口运行。
-
-```bash
-target/debug/fair_cross --replay src/bin/fair_cross/flexible.jsonl --symbol XAUUSDT --budget 10
-```
-
-Bitget 先挂买 5，Gate 随后加入。Gate 先成交，Bitget 仍有优势，保留排位。Binance 反向卖 5，撤单过程中成交 2，收到终态后改由 Gate 卖余下的 3。Bitget 后来成交再补 5，最终仓位为 `[5,-3,-2]`。动作里的 `purpose` 区分 entry 和 hedge。
+[限时运行](../crates/fair_cross/TRIAL.md)使用 `FairCrossStrategy`。`fair_cross --replay` 的合成事件只用于检查文件结构和订单协议。路由行为以 [Strategy 四腿验收](../src/strategy/fair_cross_strategy/tests.rs) 与[实单核账](../crates/fair_cross/PAIR.md)为准。
 
 输入为按策略收到的先后次序排列的 JSONL。每行是一条事件，成交量使用订单累计值。文件提供方需要预先对齐三所价格、合约乘数、数量步长、最小金额和行情时钟。演练用 Binance STANDARD 的报文格式，所有数量按相同整数单位编码。
 

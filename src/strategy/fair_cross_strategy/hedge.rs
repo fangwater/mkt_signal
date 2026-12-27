@@ -5,6 +5,8 @@ use super::*;
 #[serde(rename_all = "snake_case")]
 pub enum HedgeTrigger {
     Passive,
+    PairEdge,
+    AccountWindow,
     NoExecutableIoc,
     AdverseFair,
     Giveback,
@@ -23,18 +25,63 @@ pub struct HedgeReview {
     pub binance_cross: Option<f64>,
     pub binance_taker_bp: f64,
     pub exit_edge_bp: Option<f64>,
+    pub pair_edge_bp: Option<f64>,
     pub buffer_bp: f64,
     pub giveback_bp: Option<f64>,
     pub max_giveback_bp: Option<f64>,
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct EntryBound {
+    venue: usize,
+    side: i8,
+    price: f64,
+    funding_bp: f64,
+}
+impl EntryBound {
+    pub(super) fn merge(
+        old: Option<Self>,
+        venue: usize,
+        side: i8,
+        price: f64,
+        funding_bp: f64,
+    ) -> Option<Self> {
+        if venue >= BINANCE || !price.is_finite() || price <= 0. {
+            return None;
+        }
+        let mut next = Self {
+            venue,
+            side,
+            price,
+            funding_bp,
+        };
+        if let Some(prev) = old {
+            if prev.venue != venue || prev.side != side {
+                return None;
+            }
+            next.funding_bp = funding_bp.max(prev.funding_bp);
+            next.price = if side > 0 {
+                price.max(prev.price)
+            } else {
+                price.min(prev.price)
+            };
+        }
+        Some(next)
+    }
+    // 卫星委托限价为保守成交边界。按同一方向的分所定价差折回中心价格。
+    fn edge(self, cross: f64, basis: f64, maker: f64, taker: f64) -> f64 {
+        f64::from(self.side) * 1e4 * (cross + basis - self.price) / self.price
+            - maker
+            - taker * cross / self.price
+            - self.funding_bp
+    }
+}
 impl HedgeReview {
     pub(super) fn emergency(self) -> bool {
         matches!(
             self.trigger,
             HedgeTrigger::PortfolioRisk
                 | HedgeTrigger::ResidualBudget
-                | HedgeTrigger::NoBook
                 | HedgeTrigger::NoFair
                 | HedgeTrigger::Stopped
         )
@@ -43,6 +90,7 @@ impl HedgeReview {
         match self.trigger {
             HedgeTrigger::Passive | HedgeTrigger::NoExecutableIoc => None,
             HedgeTrigger::AdverseFair => Some(Reason::FairReversed),
+            HedgeTrigger::PairEdge => Some(Reason::ProtectiveIoc),
             HedgeTrigger::NoBook => Some(Reason::FeedGap),
             HedgeTrigger::NoFair => Some(Reason::PriceUnavailable),
             _ => Some(Reason::RiskStop),
@@ -105,6 +153,8 @@ impl FairCrossStrategy {
     pub(super) fn review_exposure(&mut self, x: &mut Shared, net: i64) -> Option<HedgeReview> {
         if net == 0 {
             self.favorable_mid = None;
+            self.paired_cost = None;
+            self.lost_queue = false;
             if !(x.closing() && x.trial.is_some()) {
                 self.last_ioc = [None; 3];
             }
@@ -153,6 +203,23 @@ impl FairCrossStrategy {
                 }
             }
         }
+        let pair_edge = self.paired_cost.and_then(|e| {
+            if e.side != -side {
+                return None;
+            }
+            let anchor = self.quotes[BINANCE]?;
+            x.book.execution_top(self.asset, e.venue)?;
+            let local = self.quotes[e.venue]?;
+            let basis = local.fair(e.side) - anchor.fair(e.side);
+            Some(e.edge(cross?, basis, spec.contracts[e.venue].maker_fee_bp, fee))
+        });
+        if top.is_none()
+            && self.slots[BINANCE]
+                .as_ref()
+                .is_some_and(|o| o.role == Role::Hedge)
+        {
+            self.lost_queue = true;
+        }
         let trigger = if x.closing() {
             HedgeTrigger::Stopped
         } else if residual_breach {
@@ -163,6 +230,10 @@ impl FairCrossStrategy {
             HedgeTrigger::NoBook
         } else if fair.is_none() {
             HedgeTrigger::NoFair
+        } else if x.trial.is_some_and(|t| t.renewal_risk) {
+            HedgeTrigger::AccountWindow
+        } else if self.lost_queue && pair_edge.is_some_and(|p| p > buffer_bp) {
+            HedgeTrigger::PairEdge
         } else if giveback
             .zip(spec.max_giveback_bp)
             .is_some_and(|(g, cap)| g >= cap)
@@ -180,35 +251,51 @@ impl FairCrossStrategy {
             binance_cross: cross,
             binance_taker_bp: fee,
             exit_edge_bp: edge,
+            pair_edge_bp: pair_edge,
             buffer_bp,
             giveback_bp: giveback,
             max_giveback_bp: spec.max_giveback_bp,
         };
         // 纯经济信号没有可行的 IOC 路线时，不丢掉仍合规的 Maker 队列。
         // 交易权限、深度和原生步长必须能同时满足。硬风控仍优先撤回。
-        if trigger == HedgeTrigger::AdverseFair
-            && ![BINANCE].into_iter().any(|v| {
-                self.ioc_price(x, v, review).is_some_and(|(price, _)| {
-                    x.book.can_protect_after_cancels(Request {
-                        asset: self.asset,
-                        venue: v,
-                        side,
-                        purpose: Purpose::Protect,
-                        price,
-                        lots: net.unsigned_abs().min(u32::MAX as u64) as u32,
-                    }) && x.permitted(
-                        self.asset,
-                        v,
-                        Action::Place,
-                        Role::Protect,
-                        None,
-                        Reason::FairReversed.bit() | Reason::ProtectiveIoc.bit(),
-                    )
-                })
+        if matches!(
+            trigger,
+            HedgeTrigger::AdverseFair | HedgeTrigger::PairEdge | HedgeTrigger::AccountWindow
+        ) && !{
+            let v = BINANCE;
+            self.ioc_price(x, v, review).is_some_and(|(price, _)| {
+                x.book.can_protect_after_cancels(Request {
+                    asset: self.asset,
+                    venue: v,
+                    side,
+                    purpose: Purpose::Protect,
+                    price,
+                    lots: net.unsigned_abs().min(u32::MAX as u64) as u32,
+                }) && x.permitted(
+                    self.asset,
+                    v,
+                    Action::Place,
+                    Role::Protect,
+                    None,
+                    review.reason().unwrap().bit() | Reason::ProtectiveIoc.bit(),
+                )
             })
-        {
+        } {
             review.trigger = HedgeTrigger::NoExecutableIoc;
         }
         Some(review)
     }
+}
+
+#[test]
+fn gross_premium_is_not_a_capturable_edge() {
+    let sell = EntryBound::merge(None, 0, -1, 37.129, 0.).unwrap();
+    assert!(sell.edge(37.02, 0., -0.5, 0.88) > 28.);
+    assert!(sell.edge(37.02, 0.10983, -0.5, 0.88) < -0.5);
+    let buy = EntryBound::merge(None, 1, 1, 99.9, 0.).unwrap();
+    assert!(buy.edge(100., 0., 0., 1.) > 8.);
+    assert_eq!(
+        EntryBound::merge(Some(buy), 1, 1, 99.92, 0.).unwrap().price,
+        99.92
+    );
 }

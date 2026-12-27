@@ -154,6 +154,7 @@ struct Trial {
     live: bool,
     require_exit_grid: bool,
     draining: bool,
+    renewal_risk: bool,
     grid_rejections: [u64; 2],
     residual: ResidualStats,
 }
@@ -317,6 +318,7 @@ impl FairPortfolio {
             live: false,
             require_exit_grid: false,
             draining: false,
+            renewal_risk: false,
             grid_rejections: [0; 2],
             residual: ResidualStats::default(),
         });
@@ -366,6 +368,12 @@ impl FairPortfolio {
     pub fn drain_trial(&self) {
         if let Some(t) = self.0.borrow_mut().trial.as_mut() {
             t.draining = true;
+        }
+    }
+    /// 只用账户核验窗口决定风险优先级。不会开闸、延长有效期或释放预留。
+    pub fn trial_renewal_risk(&self, pending: bool) {
+        if let Some(t) = self.0.borrow_mut().trial.as_mut() {
+            t.renewal_risk = pending;
         }
     }
     pub fn refresh_flat_trial(&self, now: i64, frame: Frame) -> bool {
@@ -486,6 +494,8 @@ pub struct FairCrossStrategy {
     quotes: [Option<Quote>; 3],
     counter: u32,
     favorable_mid: Option<(i8, f64)>,
+    paired_cost: Option<hedge::EntryBound>,
+    lost_queue: bool,
     last_ioc: [Option<i64>; 3],
     last_decision: [Option<Decision>; 3],
     last_fill_key: Option<Key>,
@@ -501,6 +511,8 @@ impl FairCrossStrategy {
             quotes: [None; 3],
             counter: 0,
             favorable_mid: None,
+            paired_cost: None,
+            lost_queue: false,
             last_ioc: [None; 3],
             last_decision: [None; 3],
             last_fill_key: None,

@@ -4,6 +4,7 @@ import argparse
 import http.client
 import json
 import os
+import re
 import sys
 import time
 import tomllib
@@ -134,11 +135,46 @@ def verify(rows, now_us, start_us, portfolio):
     }
 
 
+def rx_active(rows, portfolio):
+    """RX position 接口可能保留零仓占位，实际交易所还要由合约名与账户共同核对。"""
+    check(isinstance(rows, list), "invalid RX position list")
+    seen = set()
+    active = []
+    for r in rows:
+        sym = r["sym"]
+        check(
+            str(r["portfolioId"]) == portfolio
+            and r.get("exchangeType", "BINANCE") == "BINANCE"
+            and re.fullmatch(r"BINANCE_PERP_[A-Z0-9]+_USDT", sym)
+            and sym not in seen
+            and r["positionSide"] in ("NONE", "NET")
+            and not r.get("tpslOrder"),
+            "RX position scope",
+        )
+        seen.add(sym)
+        if amount(r, "positionQty") != 0:
+            active.append(r)
+        else:
+            check(
+                all(
+                    amount(r, key) == 0
+                    for key in (
+                        "positionMM",
+                        "positionMargin",
+                        "positionValue",
+                        "unrealizedPNL",
+                    )
+                ),
+                "RX zero row has economic exposure",
+            )
+    return active
+
+
 def inventory(rows, plan, portfolio):
     """将单向合约数量转换成标的 1e-8 单位。独立 GET 不产生可交易数量。"""
     local = rows["bg_pos"]
     bg = local["list"] or []
-    gt, rx = rows["gt_pos"], rows["rx_pos"]
+    gt, rx = rows["gt_pos"], rx_active(rows["rx_pos"], portfolio)
     check(
         not local.get("cursor") and isinstance(gt, list) and isinstance(rx, list),
         "partial positions",
@@ -148,13 +184,6 @@ def inventory(rows, plan, portfolio):
     check(plan and len(bg) + len(gt) == len(rx) == 1, "unpaired or unowned positions")
     v = 0 if bg else 1
     r = rx[0]
-    check(
-        str(r["portfolioId"]) == portfolio
-        and r["positionSide"] in ("NONE", "NET")
-        and r["exchangeType"] == "BINANCE"
-        and not r.get("tpslOrder"),
-        "RX position scope",
-    )
     sym = r["sym"]
     found = [
         (i, a)
@@ -295,7 +324,7 @@ def verified_balances(rows, now_us, start_us, portfolio, plan=None):
             and amount(x, "maintainMargin") > 0
             and amount(x, "uniMMR") > 2
             if proof
-            else rows["rx_pos"] == []
+            else not rx_active(rows["rx_pos"], portfolio)
             and all(
                 amount(x, k) == 0
                 for k in ("positionValue", "maintainMargin", "perpMargin")

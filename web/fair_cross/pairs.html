@@ -8,16 +8,17 @@
 <span class="tag">成交核账</span><span id="proof" role="status">正在读取</span></div></header>
 <main class="wrap">
 <section class="head"><div><h1>跨所配对与库存</h1><p id="period">封口记录 · 北京时间</p></div>
-<label>查看周期<select id="cycle" aria-label="查看周期"><option value="all">全部周期</option></select></label></section>
+<label>交易窗口<select id="interval" aria-label="选择封口窗口"></select></label><label>查看周期<select id="cycle" aria-label="查看周期"><option value="all">全部周期</option></select></label></section>
 <div id="alert" role="alert"></div>
 <section class="kpis" id="kpis"></section>
+<section class="card" id="order-summary"><h2>委托与撤单</h2><p id="activity"></p><div id="causes"></div></section>
 <section class="card">
 <div class="head"><h2>逐笔库存 <small>U</small></h2><div class="switch"><button id="real" aria-pressed="true">按时间</button><button id="event" aria-pressed="false">按成交</button></div></div>
 <div id="legend"></div><div id="chart"></div><div id="cursor" aria-live="polite"></div>
 <p>每次私报或查单确认的新增成交量生成一个阶梯。多头为正，空头为负。每组按首腿成交均价折算，共同名义只用于比较敞口。</p>
 </section>
 <section class="card"><h2>周期收益 <small>U</small></h2><div class="scroll" id="pnl"></div>
-<p>净额按实际成交现金流加返佣、减扣费、加资金费计算。部分配对用分腿均价拆分，差额计入其他。收益率分母为建仓首腿名义。紧急退出与孤腿单列。</p></section>
+<p>自然四腿要求原卫星所出现反向信号，RX 采用 Maker 或费后边际达标的 IOC。含风险对冲的四腿、紧急退出与孤腿单列。净额按成交现金流加返佣、减扣费、加资金费计算。部分配对用分腿均价拆分，差额计入其他。收益率分母为建仓首腿名义。</p></section>
 <section class="card"><h2>成交明细</h2><div class="scroll" id="fills"></div><p>交易所时间按毫秒显示。相同订单的多笔成交共享初报决策号。点击决策号查看信号。</p></section>
 <section class="card"><div class="head"><h2>报单与撤单依据</h2><label>决策<select id="decision" aria-label="选择决策"></select></label></div>
 <div id="why"></div><div id="terms"></div>

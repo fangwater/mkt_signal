@@ -35,6 +35,16 @@ def require(ok, message):
         raise ValueError(message)
 
 
+def verify_prior_gate(rows, final):
+    """Gate 的历史回放独立计数，禁止用隔离标记隐藏本轮成交。"""
+    require(len(rows) == final["counts"].get("prior_gate_reports", 0),
+            "prior Gate count drift")
+    for r in rows:
+        require(r["venue"] == 1 and r["cumulative"] == 0
+                and 0 < r["venue_event_us"] < final["start"] - 60_000_000,
+                "invalid prior Gate evidence")
+
+
 def read_lines(path):
     with path.open(encoding="utf-8") as f:
         for line in f:

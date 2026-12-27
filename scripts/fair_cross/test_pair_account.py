@@ -1,7 +1,7 @@
 """Synthetic single-owner inventory attestations, with no network or credentials."""
 
 import unittest
-from shadow_account import inventory, verified_balances
+from shadow_account import inventory, verified_balances, rx_active
 
 
 def contract(unit):
@@ -81,6 +81,44 @@ class AccountProof(unittest.TestCase):
 
     def attest(self, plan=None):
         return verified_balances(self.balances, 30000100, 30000000, "test", plan)
+
+    def test_rx_zero_stub_requires_full_zero_proof(self):
+        row = dict(
+            portfolioId="test",
+            sym="BINANCE_PERP_SOXS_USDT",
+            positionSide="NONE",
+            positionQty="0",
+            positionMM="0",
+            positionMargin="0",
+            positionValue=0,
+            unrealizedPNL=0,
+            tpslOrder=[],
+        )
+        self.assertEqual(rx_active([row], "test"), [])
+        for k, v in [
+            ("positionQty", "0.1"),
+            ("positionMM", "0.01"),
+            ("positionMargin", 1),
+            ("positionValue", 1),
+            ("unrealizedPNL", "-1"),
+            ("positionSide", "LONG"),
+            ("portfolioId", "other"),
+            ("sym", "BYBIT_PERP_SOXS_USDT"),
+            ("tpslOrder", [{}]),
+        ]:
+            changed = {**row, k: v}
+            if k == "positionQty":
+                self.assertEqual(rx_active([changed], "test"), [changed])
+            else:
+                with self.assertRaises(ValueError):
+                    rx_active([changed], "test")
+        with self.assertRaises(ValueError):
+            rx_active([row, row], "test")
+        self.balances["rx_pos"][0].pop("exchangeType")
+        self.balances["rx_pos"].append(row)
+        self.assertEqual(
+            self.attest(self.plan)["pair"]["base_atoms"], [0, 2000000, -2000000]
+        )
 
     def test_unified_im_lag_can_never_authorize_flat(self):
         b = self.balances

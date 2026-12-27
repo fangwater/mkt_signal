@@ -648,6 +648,8 @@ impl Driver {
         if !self.halt {
             self.refresh(t, false)?;
         }
+        // 每 15 秒核账一次。留一个完整核验周期处理未配平风险，硬停开线不变。
+        self.risk.trial_renewal_risk(self.expiry - t <= 30_000_000);
         ensure!(self.risk.advance(t), "trial clock rollback");
         if let Some(i) = self.focus {
             let s = self

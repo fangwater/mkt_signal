@@ -95,8 +95,7 @@ impl Shared {
             meta.required_bp = floor + INVENTORY_SKEW_BP * u * u;
             // 第 j 个整数格的门槛按加仓前 j-1 格算，严格大于才给额度。
             let excess = (test.local_bp.min(test.hedge_bp) - floor).max(0.);
-            let target =
-                (f64::from(capacity) * (excess / INVENTORY_SKEW_BP).sqrt().min(1.)).ceil() as u64;
+            let target = inventory_target(capacity, excess);
             meta.signal_cap = target.saturating_sub(occupied) as u32;
         }
         test.buffer_bp = meta.required_bp;
@@ -106,4 +105,18 @@ impl Shared {
         }
         (test, meta)
     }
+}
+
+fn inventory_target(capacity: u32, excess_bp: f64) -> u64 {
+    // 接近整数时消除 sqrt 反解的浮点尾差。相等门槛不能多批一格。
+    let target = f64::from(capacity) * (excess_bp / INVENTORY_SKEW_BP).sqrt().min(1.);
+    (target - 8. * f64::EPSILON * target).ceil() as u64
+}
+
+#[test]
+fn exact_marginal_edge_does_not_grant_an_extra_lot() {
+    assert_eq!(inventory_target(40, 2.18 - (0.4 + 0.7)), 24);
+    assert_eq!(inventory_target(40, 2.180001 - (0.4 + 0.7)), 25);
+    assert_eq!(inventory_target(40, 0.), 0);
+    assert_eq!(inventory_target(40, 3.), 40);
 }
