@@ -2,7 +2,7 @@
 
 import unittest
 from attribution import KEY, unpack
-from pair_ledger import audit
+from pair_ledger import audit, settle
 from decimal import Decimal as D
 
 
@@ -117,6 +117,65 @@ def sample(hard=False, rx_ioc=None):
 
 
 class Audit(unittest.TestCase):
+    def test_cash_evidence_only_confirms_rx_on_its_own_account(self):
+        s, e, f = sample()
+        f[1]["rebate"] = "0.0001"
+        proof = dict(run=7, kind="verified_flat", started_us=8000000)
+        for mismatch in [False, True]:
+            data = audit(s, e, f)
+            self.assertIsNone(data["cycles"][0]["net"])
+            change = ["0.0202", "0", "-0.0079"]
+            if mismatch:
+                change = ["0.0201", "0", "-0.0078"]
+            statement = dict(run=7, before_us=1, after_us=7000000, delta_usdt=change)
+            settle(data, s, e, statement, proof)
+            self.assertEqual(data["cash_verified"], not mismatch)
+            self.assertEqual(data["cycles"][0]["net"] is None, mismatch)
+
+    def test_operator_exit_is_separate_from_the_strategy_seal(self):
+        s, e, f = sample()
+        e = e[:6] + e[-1:]
+        e[-1].update(
+            flat_local=False, complete=False, requires_query=True, filled_increments=2
+        )
+        e[-1]["counts"]["place"] = [1, 0, 1]
+        e[1]["terminal"] = e[4]["terminal"] = True
+        statement = dict(
+            run=7,
+            before_us=1,
+            after_us=7000000,
+            sent_us=5500000,
+            delta_usdt=["0.0201", "0", "-0.0080"],
+            fills=[dict(x, time_ms=6000, liquidity="taker", rebate="0") for x in f[2:]],
+        )
+        proof = dict(run=7, kind="verified_flat", started_us=8000000)
+        data = audit(s, e, f[:2])
+        settle(data, s, e, statement, proof)
+        self.assertTrue(
+            data["flat_verified"] and data["cash_verified"] and data["requires_query"]
+        )
+        self.assertFalse(data["flat_local"] or data["complete"])
+        cycle = data["cycles"][0]
+        self.assertEqual(cycle["status"], "operator_exit")
+        self.assertEqual(len(cycle["curve"]), 3)
+        self.assertIsNone(cycle["curve"][-1]["seq"])
+        self.assertEqual(D(cycle["net"]), D("0.0121"))
+        for field, wrong in (
+            ("qty", "0.41"),
+            ("qty", "0.39"),
+            ("side", 1),
+            ("time_ms", 5000),
+        ):
+            failed = dict(
+                statement,
+                fills=[{**statement["fills"][0], field: wrong}, statement["fills"][1]],
+            )
+            with self.assertRaises(ValueError):
+                settle(audit(s, e, f[:2]), s, e, failed, proof)
+        e[1]["terminal"] = False
+        with self.assertRaisesRegex(ValueError, "unresolved orders"):
+            settle(audit(s, e, f[:2]), s, e, statement, proof)
+
     def test_round_trip_and_split(self):
         s, e, f = sample()
         f[0]["qty"] = "0.1"

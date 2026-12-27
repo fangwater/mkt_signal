@@ -5,6 +5,7 @@ import csv
 import json
 from collections import Counter, defaultdict
 from decimal import Decimal as D
+from itertools import groupby
 from pathlib import Path
 from attribution import unpack, NAMES, REASONS, require, verify_prior_gate
 
@@ -391,6 +392,136 @@ def save(data, output):
             writer.writerows(rows)
 
 
+def settle(data, session, events, statement, proof):
+    """独立的 USDT 变动和停机后成交。封口时的未决标记、库存与交易计数不回写。"""
+    require(
+        statement["run"] == session["run"] == proof["run"]
+        and proof["kind"] == "verified_flat"
+        and statement["before_us"] < data["start_us"]
+        and statement["after_us"] > data["end_us"]
+        and proof["started_us"] >= data["end_us"],
+        "wrong settlement window",
+    )
+    rows = statement.get("fills", [])
+    if rows:
+        require(
+            not data["complete"]
+            and not data["flat_local"]
+            and data["cycles"]
+            and data["cycles"][-1]["status"] == "open"
+            and data["end_us"] < statement["sent_us"] < proof["started_us"],
+            "unexpected operator exit",
+        )
+        orders = {
+            (r["intent"]["key"]["venue"], r["intent"]["key"]["order"])
+            for r in events
+            if r.get("event") == "intent"
+            and r["intent"]["key"]["action"] == "place"
+            and r["delivered"]
+        }
+        terminal = {
+            (r["venue"], r["order"])
+            for r in events
+            if r.get("event") == "private" and r["terminal"] and not r.get("prior_flat")
+        }
+        require(
+            orders == terminal and len(orders) == sum(data["counts"]["place"]),
+            "unresolved orders at operator exit",
+        )
+        c = data["cycles"][-1]
+        pos = c["curve"][-1]["base_atoms"].copy()
+        # 同一毫秒的跨所成交没有可靠先后。合并成一条收尾库存点，逐笔价格和费用全部保留。
+        for ms, group in groupby(
+            sorted(rows, key=lambda f: f["time_ms"]), key=lambda f: f["time_ms"]
+        ):
+            require(
+                statement["sent_us"]
+                <= ms * 1000
+                < min(statement["after_us"], proof["started_us"]),
+                "operator execution outside snapshot",
+            )
+            for f in group:
+                v, side = f["venue"], f["side"]
+                size = D(f["qty"]) * UNIT
+                require(
+                    v in (0, 1, 2)
+                    and side in (-1, 1)
+                    and pos[v] * side < 0
+                    and size == int(size)
+                    and 0 < size <= abs(pos[v])
+                    and f["symbol"] == c["symbol"]
+                    and f["liquidity"] == "taker"
+                    and D(f["price"]) > 0
+                    and D(f["charge"]) >= 0
+                    and D(f["rebate"]) == 0,
+                    "invalid operator reduction",
+                )
+                pos[v] += side * int(size)
+                c["fills"].append(
+                    dict(
+                        venue=v,
+                        side=side,
+                        qty=f["qty"],
+                        price=f["price"],
+                        charge=f["charge"],
+                        rebate="0",
+                        symbol=f["symbol"],
+                        time_ms=ms,
+                        liquidity="taker",
+                        opened_by=None,
+                        role="operator",
+                        leg="emergency_reduce",
+                        trigger="operator_exit",
+                    )
+                )
+            c["curve"].append(
+                dict(
+                    seq=None,
+                    at=ms * 1000,
+                    base_atoms=pos.copy(),
+                    net_atoms=sum(pos),
+                    paired_atoms=min(
+                        abs(pos[2]), sum(abs(x) for x in pos[:2] if x * pos[2] < 0)
+                    ),
+                    decision=None,
+                    opened_by=None,
+                    venue=None,
+                    via_query=False,
+                )
+            )
+        require(not any(pos), "operator exit incomplete")
+        summarize(c, session["plan"]["assets"][c["asset"]], pos)
+        c["status"] = "operator_exit"
+        data["settled_us"] = c["end_us"]
+    else:
+        require(
+            data["flat_local"] and not data["requires_query"],
+            "unresolved strategy state",
+        )
+    changes = [D(x) for x in statement["delta_usdt"]]
+    require(
+        len(changes) == 3 and all(x.is_finite() for x in changes), "bad cash statement"
+    )
+    totals = [D(0)] * 3
+    for c in data["cycles"]:
+        for f in c["fills"]:
+            totals[f["venue"]] += cash(f) + D(f["rebate"]) - D(f["charge"])
+    # 只由 RX 自身逐笔合计和现金变化确认其返佣。分所差额留在账本，不跨所抵扣。
+    no_funding = all(c["funding"] == "0" for c in data["cycles"])
+    data["cash_gap"] = [str(a - b) for a, b in zip(changes, totals, strict=True)]
+    data["cash_verified"] = changes == totals and no_funding
+    if changes[2] == totals[2] and no_funding:
+        for c in data["cycles"]:
+            if D(c["pending_rx_rebate"]) > 0:
+                net = D(c["gross"]) + D(c["rebate"]) - D(c["fee"])
+                c.update(
+                    net=str(net),
+                    bp=float(net * 10000 / D(c["notional"])),
+                    pending_rx_rebate="0",
+                )
+    data["flat_verified"] = True
+
+
 def load_closed(directory):
     def read(name):
         return json.loads((directory / name).read_bytes())
@@ -402,6 +533,9 @@ def load_closed(directory):
     data = audit(session, rows, read("fills.json"))
     data["flat_verified"] = False
     proof = directory / "trial.after.json"
+    if (directory / "settlement.json").is_file():
+        settle(data, session, rows, read("settlement.json"), read("trial.after.json"))
+        return data
     if proof.is_file():
         end = read("trial.after.json")
         data["flat_verified"] = (
@@ -432,7 +566,8 @@ def main():
         stop = data["start_us"]
         for item in sorted(history, key=lambda x: x["start_us"], reverse=True):
             require(
-                item["flat_verified"] and item["end_us"] <= stop,
+                item["flat_verified"]
+                and item.get("settled_us", item["end_us"]) <= stop,
                 "unverified or overlapping prior window",
             )
             stop = item["start_us"]

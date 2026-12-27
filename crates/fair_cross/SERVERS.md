@@ -36,6 +36,10 @@ python3 scripts/fair_cross/pair_ledger.py "$CLOSED_TRIAL" "$EXPORT"
 python3 scripts/fair_cross/analysis_server.py --pairs "$EXPORT/pairs.json"
 ```
 
+独立核账可向私有封口目录提供 `settlement.json`。它包含同一次运行号 `run`、开始前与结束后独立签名读取的时间 `before_us`、`after_us`，以及按 Bitget、Gate、Binance RX 排列的 USDT 余额变动 `delta_usdt`。仅在无跨期资金费且 RX 逐笔净额与 RX 余额变动精确一致时，确认其成交记录中的返佣。各所差额独立显示，不能相抵。
+
+停机后若有人工 ReduceOnly 收尾，在同一私有文件中附 `sent_us` 和经签名查询、按人工订单号核过的 `fills`。每条只需 `venue, symbol, side, time_ms, qty, price, charge, rebate, liquidity`。账本核对原委托全部终态、逐笔只减仓、两所各自归零和末次签名账户核验。仅当实际成交数量全部匹配才接入曲线。相同毫秒的人工成交合成一个库存点，决策号留空，策略结束时的 `complete`、`flat_local`、`requires_query` 和原始日志保持不变。
+
 可重复指定 `--include "$CLOSED_HISTORY"` 将独立封口窗口加入页面。历史账本须已核空仓且与主窗口及彼此不重叠。交易窗口菜单切换明细，各次运行独立统计，CSV 只导出主窗口。点击撤单分类可跳到该类决策，再次点击切换样本。
 
 `CLOSED_TRIAL` 包含计划、封口日志、脱敏 `fills.json` 和最终核验。浏览器打开 `http://127.0.0.1:18742/pairs.html`。加上 `--journal` 或 `--export` 可在同一个只读服务查看订单演练与 Trade / Uniform。页面的「按时间」保留真实等待时长，「按成交」等距展开毫秒变化。箭头键可查看每笔确认时刻。周期表点击编号可单独核对一个标的，成交行点击决策号可检查信号门槛和 14 项价格贡献。点差、费用、资金费和返佣的计算见[现金流](PAIR.md)。

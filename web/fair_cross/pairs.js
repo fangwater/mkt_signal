@@ -2,7 +2,7 @@
 const $ = id => document.getElementById(id);
 const V = ["Bitget","Gate","Binance RX"];
 const colors = ["#66c5ff","#a69bff","#f5c46d","#57e4c1","#ff929b"];
-const states = {natural:"自然四腿",protected:"含风险对冲的四腿",emergency:"配平后强退",unpaired:"未完整配平",open:"持有中"};
+const states = {natural:"自然四腿",protected:"含风险对冲的四腿",emergency:"配平后强退",operator_exit:"停机后人工减仓",unpaired:"未完整配平",open:"持有中"};
 const triggers={pair_edge:"配对边际",adverse_fair:"定价逆向",giveback:"回吐保护",account_window:"账户核验临近失效",passive:"被动配对",no_book:"缺有效盘口",no_fair:"定价失效",stopped:"停止交易",portfolio_risk:"组合风险",residual_budget:"尾量超限",no_executable_ioc:"没有可执行 IOC"};
 const legs = {build:"卫星建仓",hedge_open:"RX 配对",unwind:"卫星反向",hedge_close:"RX 减仓",emergency_reduce:"紧急减仓"};
 const action = {place:"报单",amend:"改价",cancel:"撤单"};
@@ -64,7 +64,7 @@ function summary(){
   const kpis=$("kpis");kpis.replaceChildren();
   for(const [label,value,shade] of [
     ["建对 / 自然四腿 / 风险四腿",groups+" / "+n("natural")+" / "+n("protected")],
-    ["强退 / 未配平退出",n("emergency")+" / "+n("unpaired")],
+    ["强退 / 人工 / 未配平退出",n("emergency")+" / "+n("operator_exit")+" / "+n("unpaired")],
     ["实际净额 · U",fmt(total,8),colour(total)],
     ["峰值配对 · U",fmt(Math.max(0,...selection.map(c=>c.peak_pair)),3)],
     ["峰值净敞口 · U",fmt(Math.max(0,...selection.map(c=>c.peak_net)),3)]
@@ -97,6 +97,8 @@ function summary(){
   const risks=[];
   if(!ledger.complete)risks.push("窗口提前结束，已核对的成交保留在下表。");
   if(!ledger.flat_verified)risks.push("三所空仓状态待核对。");
+  if(ledger.settled_us)risks.push("策略结束时仍有库存，人工 ReduceOnly 于 "+time(ledger.settled_us)+" 完成，独立复核三所已清。");
+  if(ledger.cash_verified===false)risks.push("余额变化扣除成交现金流后"+ledger.cash_gap.map((v,i)=>" "+V[i]+" "+fmt(v,10)+" U").join("，")+"。");
   if(selection.some(c=>c.status==="open"))risks.push("存在未平仓位。");
   if(selection.some(c=>c.funding==null))risks.push("跨结算的资金费待核。");
   if(selection.some(c=>Number(c.pending_rx_rebate)>0))risks.push("RX 返佣为交易所报告值，入账待核。");
@@ -109,7 +111,7 @@ function summary(){
   const ids=owned;
   const fills=selection.flatMap(c=>c.fills.map(f=>({...f,number:c.number}))).sort((a,b)=>a.time_ms-b.time_ms);
   table("fills",["决策","交易所时间","标的","场所","动作","方向","成交角色","数量","成交价","返佣","扣费"],fills.map(f=>[
-    link("#"+f.opened_by,()=>{$("decision").value=f.opened_by;details();$("decision").scrollIntoView({block:"center"})}),
+    f.opened_by==null?"人工减仓":link("#"+f.opened_by,()=>{$("decision").value=f.opened_by;details();$("decision").scrollIntoView({block:"center"})}),
     time(f.time_ms*1000),f.symbol,V[f.venue],legs[f.leg],f.side>0?"买":"卖",f.liquidity||"待核",
     fmt(f.qty,8),fmt(f.price,8),fmt(f.rebate,8),fmt(f.charge,8)]),"没有交易所成交。");
   const s=actions;
@@ -151,7 +153,7 @@ function chart(){
     const index=Math.round(j/ticks*(points.length-1));
     const p=points[index];
     const t=eventMode?x(p,index):left+plotW*(.03+.94*j/ticks);
-    node("text",{x:t,y:height-12,fill:"#9bb1c8","font-size":11,"text-anchor":!j?"start":j===ticks?"end":"middle"},svg).textContent=eventMode?"#"+p.seq:time(begin+j*span/ticks);
+    node("text",{x:t,y:height-12,fill:"#9bb1c8","font-size":11,"text-anchor":!j?"start":j===ticks?"end":"middle"},svg).textContent=eventMode?(p.seq==null?"人工":"#"+p.seq):time(begin+j*span/ticks);
   }
   // 重合的净量、单腿、配对量用断续线和线宽区分。
   for(const j of [0,1,2,3,4]){
@@ -167,7 +169,7 @@ function chart(){
     index=i;
     const p=points[i];const px=x(p,i);
     line.setAttribute("x1",px);line.setAttribute("x2",px);
-    $("cursor").textContent=[time(p.at),"#"+p.seq+" "+p.name,...labels.map((v,j)=>v+" "+fmt(p.values[j],4))].join("  ·  ");
+    $("cursor").textContent=[time(p.at),(p.seq==null?"人工减仓":"#"+p.seq)+" "+p.name,...labels.map((v,j)=>v+" "+fmt(p.values[j],4))].join("  ·  ");
   };
   svg.addEventListener("pointermove",e=>{
     const q=e.clientX-svg.getBoundingClientRect().left;
@@ -193,7 +195,7 @@ async function init(){
   choose("cycle","all","全部周期");
   const date=new Date(ledger.start_us/1000).toLocaleDateString("zh-CN",{timeZone:"Asia/Shanghai"});
   $("period").textContent=date+"   "+time(ledger.start_us)+" – "+time(ledger.end_us)+"   ·   北京时间   ·   封口快照";
-  $("proof").textContent=ledger.flat_verified?"已核验三所空仓":"尚未核验空仓";
+  $("proof").textContent=ledger.flat_verified?"已核验三所空仓"+(ledger.cash_verified?" · 现金已核对":""):"尚未核验空仓";
   $("proof").className=ledger.flat_verified?"ok":"";
   ledger.cycles.forEach(c=>choose("cycle",c.number,"#"+c.number+"  "+c.symbol+"  "+states[c.status]));
   summary();

@@ -15,7 +15,7 @@
 <section class="card">
 <div class="head"><h2>逐笔库存 <small>U</small></h2><div class="switch"><button id="real" aria-pressed="true">按时间</button><button id="event" aria-pressed="false">按成交</button></div></div>
 <div id="legend"></div><div id="chart"></div><div id="cursor" aria-live="polite"></div>
-<p>每次私报或查单确认的新增成交量生成一个阶梯。多头为正，空头为负。每组按首腿成交均价折算，共同名义只用于比较敞口。</p>
+<p>私报或查单的新增成交量决定策略库存。人工减仓取交易所时间，同一毫秒的多笔成交合并成一个阶梯。多头为正，空头为负。每组按首腿成交均价折算，共同名义只用于比较敞口。</p>
 </section>
 <section class="card"><h2>周期收益 <small>U</small></h2><div class="scroll" id="pnl"></div>
 <p>自然四腿要求原卫星所出现反向信号，RX 采用 Maker 或费后边际达标的 IOC。含风险对冲的四腿、紧急退出与孤腿单列。净额按成交现金流加返佣、减扣费、加资金费计算。部分配对用分腿均价拆分，差额计入其他。收益率分母为建仓首腿名义。</p></section>

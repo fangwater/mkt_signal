@@ -212,6 +212,12 @@ def inventory(rows, plan, portfolio):
             "wrong Gate position",
         )
         qty = amount(gt[0], "size")
+    check(
+        amount(r, "positionMM") > 0
+        and amount(r, "positionMargin") > 0
+        and abs(amount(r, "positionValue")) > 0,
+        "RX live position lacks margin evidence",
+    )
     native = [D(0), D(0), amount(r, "positionQty")]
     native[v] = qty
     atoms = []
@@ -318,16 +324,22 @@ def verified_balances(rows, now_us, start_us, portfolio, plan=None):
     )
     check(
         amount(x, "debtMargin") == 0
-        and amount(x, "frozenMargin") == 0
         and (
-            abs(amount(x, "positionValue")) > 0
+            # RX 的总占用包含合约持仓保证金。仅认可同一快照中由合约完全解释的占用。
+            amount(x, "frozenMargin") == amount(x, "perpMargin") > 0
+            and abs(amount(x, "positionValue")) > 0
             and amount(x, "maintainMargin") > 0
             and amount(x, "uniMMR") > 2
             if proof
             else not rx_active(rows["rx_pos"], portfolio)
             and all(
                 amount(x, k) == 0
-                for k in ("positionValue", "maintainMargin", "perpMargin")
+                for k in (
+                    "positionValue",
+                    "maintainMargin",
+                    "perpMargin",
+                    "frozenMargin",
+                )
             )
         ),
         "RX exposure",

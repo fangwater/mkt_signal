@@ -1913,6 +1913,54 @@ fn finish_fill(x: &FairPortfolio, s: &mut FairCrossStrategy, order: Intent) {
 }
 
 #[test]
+fn rx_execution_before_order_terminal_credits_once_and_waits_for_final_state() {
+    for delay in [32, 10_001] {
+        let (x, mut s) = small_lots(1, 5., 4.9);
+        x.0.borrow_mut().ack_us = 10_000;
+        s.handle_quotes(T, book(T));
+        let a = x.pop().unwrap();
+        finish_fill(&x, &mut s, a);
+        let hedge = x.pop().unwrap();
+        let id = hedge.key.order as i64;
+        assert_eq!(hedge.key.venue as usize, BINANCE);
+        s.prepare_intent(&hedge).unwrap();
+        let q = x.order(id).unwrap().quantity;
+        s.apply_order_update(&update(&x, id, 0., OrderStatus::New));
+        let fill = update(&x, id, q, OrderStatus::PartiallyFilled);
+        s.apply_order_update(&fill);
+        assert_eq!(x.fill_seq(), 2);
+        assert_eq!(x.position_atoms(0).unwrap().iter().sum::<i64>(), 0);
+        assert!(x.has_working() && x.needs_reconciliation());
+        assert!(s.take_due_query().unwrap().is_none());
+        s.apply_order_update(&fill);
+        assert!(x.advance(T + delay));
+        s.handle_period_clock(T + delay);
+        assert!(x.pop().is_none());
+        assert_eq!(s.take_due_query().unwrap().is_some(), delay > 10_000);
+        let done = update(&x, id, q, OrderStatus::Filled);
+        s.apply_order_update(&done);
+        s.apply_order_update(&done);
+        assert_eq!(x.fill_seq(), 2);
+        assert!(!x.has_working() && !x.needs_reconciliation() && !x.locked());
+        assert!(x.pop().is_none());
+        x.drain_trial();
+        s.handle_quotes(T + delay + 1, book(T + delay + 1));
+        let exit = x.pop().unwrap();
+        assert_eq!(exit.pair.action, PairAction::EmergencyReduce);
+        assert!(exit.sizing.reduce_only);
+    }
+}
+
+#[test]
+fn satellite_partial_with_full_quantity_is_still_an_error() {
+    let (x, mut s, id, _) = start();
+    let q = x.order(id).unwrap().quantity;
+    s.apply_order_update(&update(&x, id, q, OrderStatus::PartiallyFilled));
+    assert!(x.needs_reconciliation() && x.locked());
+    assert_eq!(x.fill_seq(), 0);
+}
+
+#[test]
 fn maker_pair_cycle_for_both_satellites_and_both_directions() {
     for v in 0..2 {
         for side in [-1, 1] {

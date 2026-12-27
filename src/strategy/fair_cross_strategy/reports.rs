@@ -179,6 +179,10 @@ impl FairCrossStrategy {
         let filled = cumulative.round() as u32;
         let status = u.status();
         let done = status.is_finished();
+        // RapidX 的逐笔成交可先于订单终态送达。OrderStream 在两者之间将成交标为
+        // PARTIALLY_FILLED，即使累计量已满。只确认数量，保留订单归属到明确终态。
+        let rx_waiting_terminal =
+            v == BINANCE && status == OrderStatus::PartiallyFilled && filled == o.lots;
         let matches_symbol = if v == fair_cross::sizing::GATE {
             fair_cross::sizing::gate_symbol_matches(&self.symbol, u.symbol())
         } else {
@@ -197,7 +201,7 @@ impl FairCrossStrategy {
             || (cumulative - f64::from(filled)).abs() > 1e-6
             || filled % contract.step_lots() != 0
             || filled > o.lots
-            || (status == OrderStatus::Filled) != (filled == o.lots)
+            || (!rx_waiting_terminal && (status == OrderStatus::Filled) != (filled == o.lots))
             || (status == OrderStatus::New && filled > 0)
             || (status == OrderStatus::PartiallyFilled && filled == 0)
             || (!done && u.price() != o.link.price() && u.price() != o.desired)
@@ -215,7 +219,7 @@ impl FairCrossStrategy {
             || (o.stage == Stage::Amending && u.price() == o.link.price());
         let ack = if done {
             Ack::Done
-        } else if pending && !reconciled {
+        } else if rx_waiting_terminal || (pending && !reconciled) {
             Ack::Pending
         } else {
             Ack::Live(u.price())
@@ -246,6 +250,11 @@ impl FairCrossStrategy {
         }
         if ack != Ack::Pending && o.stage == Stage::Reconcile {
             x.unresolved -= 1;
+        }
+        if rx_waiting_terminal && o.stage != Stage::Reconcile {
+            o.stage = Stage::Reconcile;
+            o.next_query_us = x.now.saturating_add(x.ack_us);
+            x.unresolved += 1;
         }
         o.exchange_id = Some(u.order_id());
         o.filled = filled;

@@ -56,7 +56,7 @@ class AccountProof(unittest.TestCase):
                     accountStatus="NORMAL",
                     positionMode="NET",
                     debtMargin=0,
-                    frozenMargin=0,
+                    frozenMargin=10,
                     positionValue=20,
                     maintainMargin=1,
                     uniMMR=100,
@@ -73,6 +73,9 @@ class AccountProof(unittest.TestCase):
                     exchangeType="BINANCE",
                     sym="BINANCE_PERP_COPPER_USDT",
                     positionQty="-0.02",
+                    positionMargin=10,
+                    positionMM=1,
+                    positionValue=20,
                 )
             ],
             rx_orders=dict(totalSize=0, list=[], page=1),
@@ -174,6 +177,32 @@ class AccountProof(unittest.TestCase):
                     self.plan,
                     "test",
                 )
+
+    def test_only_an_exact_perp_hold_can_renew_a_pair(self):
+        account = self.balances["rx_account"][0]
+        pos = self.balances["rx_pos"][0]
+        amount = "4.903826205963176799333816"
+        account.update(perpMargin=amount, frozenMargin=amount)
+        pos.update(positionMargin="4.907379148466666666", positionMM="0.294442748908")
+        self.assertEqual(
+            self.attest(self.plan)["pair"]["base_atoms"], [0, 2000000, -2000000]
+        )
+        for bad in ("0", "-1", "4.903826205963176799333817"):
+            account["frozenMargin"] = bad
+            with self.assertRaisesRegex(ValueError, "RX exposure"):
+                self.attest(self.plan)
+        account["frozenMargin"] = amount
+        for field in ("positionMM", "positionMargin", "positionValue"):
+            original = pos[field]
+            pos[field] = "0"
+            with self.assertRaisesRegex(ValueError, "margin evidence"):
+                self.attest(self.plan)
+            pos[field] = original
+        for field in ("rx_orders", "rx_algo"):
+            self.balances[field]["totalSize"] = 1
+            with self.assertRaisesRegex(ValueError, field):
+                self.attest(self.plan)
+            self.balances[field]["totalSize"] = 0
 
     def test_no_renewal_with_outstanding_or_low_margin(self):
         for key in ("gt_orders", "bg_algo", "gt_algo"):
