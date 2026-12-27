@@ -66,8 +66,9 @@ async function main(){
     const upstream=(await once(viz.stderr,'data'))[0].toString().match(/127\.0\.0\.1:(\d+)/)[1];
     const web=path.join(temp,'www');
     fs.mkdirSync(web);
-    for(const name of ['accounts.html','style.css','accounts.js'])
+    for(const name of ['accounts.html','style.css','accounts.js','pairs.html','pairs.js','pairs.css'])
       fs.copyFileSync(path.join(repo,'web/fair_cross',name),path.join(web,name==='accounts.html'?'index.html':name));
+    fs.writeFileSync(path.join(web,'pairs.json'),JSON.stringify({schema:"fair_cross_pairs",start_us:1,end_us:2,complete:true,flat_verified:true,cycles:[],signals:[]}));
     const gateway=await port();
     const login=read('config/nginx_delist_access.conf').replaceAll('127.0.0.1:8787','127.0.0.1:'+mock.address().port);
     const rules=read('config/nginx/fair_cross.conf').replaceAll('127.0.0.1:18741','127.0.0.1:'+upstream).replaceAll('/var/www/fair_cross/',web+'/');
@@ -88,6 +89,11 @@ async function main(){
     assert.equal((await get('api/snapshot',{method:'POST',headers})).status,405);
     assert.equal((await get('run/accounts.json',{headers})).status,404);
     assert.equal((await get('index.html',{headers})).status,200);
+    for(const p of ['pairs.html','pairs.js','pairs.css','pairs.json']){
+      assert.notEqual((await get(p)).status,200);
+      assert.equal((await get(p,{headers})).status,200);
+    }
+    assert.equal((await get('trial.jsonl',{headers})).status,404);
     const handshake=(from,cookie)=>new Promise((resolve,reject)=>{
       const req=http.get(base+'ws/fair-cross',{headers:{origin:from,cookie,upgrade:'websocket',connection:'Upgrade',
         'sec-websocket-key':'AQIDBAUGBwgJCgsMDQ4PEA==','sec-websocket-version':'13'}},res=>{res.resume();resolve(res.statusCode)});

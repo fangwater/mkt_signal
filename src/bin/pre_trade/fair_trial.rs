@@ -262,6 +262,7 @@ struct Counters {
     queries: [u64; 3],
     confirmed_cancel_races: u64,
     pair_frames: u64,
+    prior_gate_reports: u64,
     paired_episodes: u64,
     completed_episodes: u64,
     errors: u64,
@@ -694,8 +695,18 @@ impl Driver {
             if k == Kind::OrderUpdate {
                 ensure!(self.risk.advance(at), "private clock rollback");
                 let old = self.risk.fill_seq();
-                let receipt = reports::apply_private(&self.risk, &mut self.mgr, b, at)?;
-                self.counts.private[v] += 1;
+                let receipt = reports::apply_private_since(
+                    &self.risk,
+                    &mut self.mgr,
+                    b,
+                    at,
+                    Some(self.start),
+                )?;
+                if receipt.prior_flat {
+                    self.counts.prior_gate_reports += 1;
+                } else {
+                    self.counts.private[v] += 1;
+                }
                 if old != self.risk.fill_seq() {
                     self.after = at;
                 }
@@ -811,10 +822,9 @@ fn load(args: &Args, tx: rtrb::Producer<Trace>) -> Result<(Driver, pricing::feed
     );
     for (i, (m, a)) in c.mapping.iter().zip(&c.plan.assets).enumerate() {
         ensure!(
-            !args.execute
-                || a.contracts
-                    .iter()
-                    .all(|k| !k.enabled || k.funding.is_some()),
+            a.contracts
+                .iter()
+                .all(|k| !k.enabled || k.funding.is_some()),
             "missing funding timestamp"
         );
         let id = m.id as usize;

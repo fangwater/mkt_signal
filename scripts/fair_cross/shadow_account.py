@@ -256,6 +256,15 @@ def verified_balances(rows, now_us, start_us, portfolio, plan=None):
         ),
         "Gate outstanding",
     )
+    if (
+        not proof
+        and amount(g, "unified_account_total_liab") == 0
+        and amount(g, "total_maintenance_margin") == 0
+        and amount(g, "total_initial_margin") > 0
+        and amount(m, "position_margin") == 0
+        and amount(m, "order_margin") == 0
+    ):
+        raise ValueError("Gate initial margin pending")
     check(
         amount(g, "unified_account_total_liab") == 0
         and all(

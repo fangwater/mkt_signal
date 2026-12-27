@@ -82,6 +82,17 @@ class AccountProof(unittest.TestCase):
     def attest(self, plan=None):
         return verified_balances(self.balances, 30000100, 30000000, "test", plan)
 
+    def test_unified_im_lag_can_never_authorize_flat(self):
+        b = self.balances
+        b["gt_pos"] = []
+        b["gt_mode"].update(position_margin=0, order_margin=0)
+        b["gt_account"].update(total_initial_margin=0.5, total_maintenance_margin=0)
+        with self.assertRaisesRegex(ValueError, "initial margin pending"):
+            self.attest()
+        b["gt_mode"]["order_margin"] = 0.5
+        with self.assertRaisesRegex(ValueError, "Gate exposure"):
+            self.attest()
+
     def test_cannot_boot_or_finish_with_positions(self):
         with self.assertRaises(ValueError):
             self.attest()

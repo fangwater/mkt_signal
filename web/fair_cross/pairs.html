@@ -1,0 +1,26 @@
+<!doctype html>
+<html lang="zh-CN"><head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>配对与库存 · FAIR CROSS</title>
+<link rel="stylesheet" href="./pairs.css"><script defer src="./pairs.js"></script></head>
+<body>
+<header><div class="wrap"><a id="back" href="./" aria-label="返回账户面板"><svg viewBox="0 0 30 28" aria-hidden="true"><path d="M2 6h5c6 0 8 16 14 16h5m-4-4 4 4-4 4M2 22h5c2.4 0 3.8-2.3 5-4.5M16 10.5C17.2 8.3 18.6 6 21 6h5m-4-4 4 4-4 4"/></svg>FAIR CROSS</a>
+<span class="tag">成交核账</span><span id="proof" role="status">正在读取</span></div></header>
+<main class="wrap">
+<section class="head"><div><h1>跨所配对与库存</h1><p id="period">封口记录 · 北京时间</p></div>
+<label>查看周期<select id="cycle" aria-label="查看周期"><option value="all">全部周期</option></select></label></section>
+<div id="alert" role="alert"></div>
+<section class="kpis" id="kpis"></section>
+<section class="card">
+<div class="head"><h2>逐笔库存 <small>U</small></h2><div class="switch"><button id="real" aria-pressed="true">按时间</button><button id="event" aria-pressed="false">按成交</button></div></div>
+<div id="legend"></div><div id="chart"></div><div id="cursor" aria-live="polite"></div>
+<p>每次私报或查单确认的新增成交量生成一个阶梯。多头为正，空头为负。每组按首腿成交均价折算，共同名义只用于比较敞口。</p>
+</section>
+<section class="card"><h2>周期收益 <small>U</small></h2><div class="scroll" id="pnl"></div>
+<p>净额按实际成交现金流加返佣、减扣费、加资金费计算。部分配对用分腿均价拆分，差额计入其他。收益率分母为建仓首腿名义。紧急退出与孤腿单列。</p></section>
+<section class="card"><h2>成交明细</h2><div class="scroll" id="fills"></div><p>交易所时间按毫秒显示。相同订单的多笔成交共享初报决策号。点击决策号查看信号。</p></section>
+<section class="card"><div class="head"><h2>报单与撤单依据</h2><label>决策<select id="decision" aria-label="选择决策"></select></label></div>
+<div id="why"></div><div id="terms"></div>
+<p>贡献为决策时各项输入乘权重，单位 bp，取限幅前数值。仅解释当时定价，不能把利润逐因子分摊。成交按初报关联，改单以决策明细为准。</p></section>
+<footer>独立离线分析 · 当前窗口的只读快照 · <a href="./pairs.json">核账数据</a></footer>
+</main></body></html>

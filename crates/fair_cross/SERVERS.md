@@ -23,17 +23,33 @@ flowchart LR
 
 两个服务都没有订阅交易 IPC。Rust 的 `watch`、文件读取和 JSON 只存在于独立的监控进程，离线配平与 Parquet 解析只在分析进程执行。无需修改或启动交易进程。两页均不引入外部字体、CDN 或统计脚本。
 
+## 配对归因与逐笔库存
+
+账户页点击「配对与库存」进入 `/cross/fair_cross/pairs.html`。该页只读已封口的 `pairs.json`，时间按北京时间显示。行情和交易进程不为页面构造图形，不引入同步锁。逐笔成交增量决定库存阶梯，账户 1 Hz 摘要只用于展示 NAV 与风控。
+
+1. [成交采集](../../scripts/fair_cross/trial_fills.py)在封口目录读取 `session.json`、`trial.jsonl` 和签名 GET 模块 `read.py`。只有显式 `--read-account` 才访问账户。凭证通过受控账户环境注入，原始订单号仅在核对进程内关联。Bitget 使用 `createdTime`，Gate 在最近成交内按实际时间筛选，RX 对照组合、标的及交易归属。分页不完整、重复成交或归属冲突会拒绝生成。
+2. [配对账本](../../scripts/fair_cross/pair_ledger.py)重新解码二进制键，校验决策与原始订单归属、库存序号、增量方向、共同单位与交易所逐单成交合计。新仓、反向、RX、强退分别验证场所和 ReduceOnly。`trial.after.json` 必须来自同次运行结束后的独立空仓核验。旧报告、委托 ACK 与重复累计回报均不生成成交。对账失败时不覆盖已发布账本。
+3. `pairs.csv` 给出分组成本收益，`inventory.csv` 保留确认时点与共同数量，`signals.csv` 关联初报和每次改撤。`pairs.json` 只含分析字段。网关不发布账户核验、原始日志、签名工具或交易标识。仅在离线环境用以下命令复算。
+
+```bash
+python3 scripts/fair_cross/pair_ledger.py "$CLOSED_TRIAL" "$EXPORT"
+python3 scripts/fair_cross/analysis_server.py --pairs "$EXPORT/pairs.json"
+```
+
+`CLOSED_TRIAL` 包含计划、封口日志、脱敏 `fills.json` 和最终核验。浏览器打开 `http://127.0.0.1:18742/pairs.html`。加上 `--journal` 或 `--export` 可在同一个只读服务查看订单演练与 Trade / Uniform。页面的「按时间」保留真实等待时长，「按成交」等距展开毫秒变化。箭头键可查看每笔确认时刻。周期表点击编号可单独核对一个标的，成交行点击决策号可检查信号门槛和 14 项价格贡献。点差、费用、资金费和返佣的计算见[现金流](PAIR.md)。
+
 ## jp-meta 的只读面板
 
 [策略架构](STRATEGY.md) · [动态数量](SIZING.md) · [账户订阅](../../src/bin/pre_trade/fair_observer.rs) · [推送检查](../viz_server/src/bin/fair_cross_viz/accounts.rs) · [环境脚本](../../scripts/fair_cross/service/)
 
 直接打开 [Fair Cross 三所账户](http://13.115.227.29:4191/cross/fair_cross/)。沿用 4191 网关的 Delist 登录。首次访问若跳到登录页，登录后重新打开上面的链接。无需 SSH 转发。网关使用 HTTP，仅通过可信网络访问。
 
-[网关配置](../../config/nginx/fair_cross.conf) 在现行 `crypto_proxy_4191.conf` 中紧随 `delist_access.conf` 引入。`/var/www/fair_cross/` 仅发布 `accounts.html`（作为 `index.html`）、`accounts.js` 和 `style.css`。账户文件保留在私有运行目录。页面、快照、健康检查与 WebSocket 握手均要求登录，握手另验浏览器同源。网关验证后不向 Viz 透传登录 Cookie。静态资源及 WebSocket 均采用相对路径。
+[网关配置](../../config/nginx/fair_cross.conf) 在现行 `crypto_proxy_4191.conf` 中紧随 `delist_access.conf` 引入。`/var/www/fair_cross/` 发布账户入口、`pairs.html`、对应 CSS 与 JS 和脱敏 `pairs.json`。账户文件保留在私有运行目录。页面、快照、健康检查与 WebSocket 握手均要求登录，握手另验浏览器同源。网关验证后不向 Viz 透传登录 Cookie。静态资源及 WebSocket 均采用相对路径。
 
 | 浏览器路径 | 上游 |
 |---|---|
 | `/cross/fair_cross/` | 已鉴权静态页面 |
+| `/cross/fair_cross/pairs.html` | 逐笔库存、真实成交和信号归因 |
 | `/cross/fair_cross/ws/fair-cross` | `127.0.0.1:18741/ws/fair-cross` |
 | `/cross/fair_cross/api/snapshot` | `127.0.0.1:18741/api/snapshot` |
 | `/cross/fair_cross/healthz` | `127.0.0.1:18741/healthz` |
@@ -52,7 +68,7 @@ flowchart LR
     G -->|/cross/fair_cross/| B[浏览器]
 ```
 
-`~/fair_cross` 下只有观察进程与可视化进程，各使用共享 CPU 0–5。`cross_tradfi` 的账户进程使用 CPU 38，交易引擎使用 CPU 37。自 2026-12-27 01:06 UTC 起，三所引擎允许接单。`observe` 仍强制只读，`trading=false` 描述此入口的权限。该字段不能用于判断引擎开关。`observe` 只打开现有 IPC，早于旧初始化入口分支，不触发启动撤单。环境脚本清理继承变量，只读取 RX 组合选择器。可视化服务不需要选择器、密钥或 IPC。两个进程都没有订单发送端。
+`~/fair_cross` 的常驻进程是观察进程与可视化进程，各使用共享 CPU 0–5。`cross_tradfi` 的账户进程使用 CPU 38，交易引擎使用 CPU 37。自 2026-12-27 01:06 UTC 起，三所引擎允许接单。`observe` 仍强制只读，`trading=false` 描述此入口的权限。该字段不能用于判断引擎开关。`observe` 只打开现有 IPC，早于旧初始化入口分支，不触发启动撤单。环境脚本清理继承变量，只读取 RX 组合选择器。可视化服务不需要选择器、密钥或 IPC。两个进程都没有订单发送端。
 
 ### 读面板
 

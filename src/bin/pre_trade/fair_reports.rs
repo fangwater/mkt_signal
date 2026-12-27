@@ -109,6 +109,7 @@ pub(super) fn encode(u: &dyn OrderUpdate) -> Result<Bytes> {
 #[derive(serde::Serialize)]
 pub(super) struct PrivateReceipt {
     pub terminal: bool,
+    pub prior_flat: bool,
     order: i64,
     venue_event_us: i64,
     // 限价不得替代成交价。完整费用、逐笔角色与拆单按三所成交记录独立复核。
@@ -125,6 +126,32 @@ pub(super) fn apply_private(
     frame: &[u8],
     observed_us: i64,
 ) -> Result<PrivateReceipt> {
+    apply_private_since(risk, mgr, frame, observed_us, None)
+}
+
+// 启动前必须有独立空仓核验，新窗的订单归属仍由 OrderManager 判定。
+// 仅允许已核空仓边界之前、无成交、不同策略的 Gate 旧事件进旁路统计。
+fn historical_gate(
+    start: Option<i64>,
+    ts: i64,
+    gate: bool,
+    different_owner: bool,
+    cumulative: f64,
+) -> bool {
+    gate && different_owner
+        && cumulative == 0.
+        && ts > 0
+        && start.is_some_and(|t| t > 60_000_000 && ts < t - 60_000_000)
+}
+
+pub(super) fn apply_private_since(
+    risk: &FairPortfolio,
+    mgr: &mut StrategyManager,
+    frame: &[u8],
+    observed_us: i64,
+    verified_start: Option<i64>,
+) -> Result<PrivateReceipt> {
+    let mut prior_flat = false;
     let (kind, scope, b) = split_basic_account_event(frame).context("bad account frame")?;
     ensure!(
         kind == Kind::OrderUpdate && frame.len() == BASIC_ACCOUNT_EVENT_HEADER_LEN + b.len(),
@@ -141,6 +168,16 @@ pub(super) fn apply_private(
             "wrong venue or inconsistent native order"
         );
         let Some(order) = risk.order(id) else {
+            if historical_gate(
+                verified_start,
+                u.event_time(),
+                scope == Scope::GateUnified,
+                id > 0 && !mgr.contains((id >> 32) as i32),
+                u.cumulative_filled_quantity(),
+            ) {
+                prior_flat = true;
+                return Ok(());
+            }
             ensure!(
                 risk.closed_private_matches(u),
                 "unowned or conflicting report"
@@ -179,6 +216,7 @@ pub(super) fn apply_private(
             deliver(&u)?;
             Ok(PrivateReceipt {
                 terminal: u.status().is_finished(),
+                prior_flat,
                 order: u.client_order_id(),
                 venue_event_us: u.event_time(),
                 reported_fill_price: (u.last_executed_price.is_finite()
@@ -248,4 +286,17 @@ pub(super) fn apply_transport(
         .context("missing trade owner")?;
     mkt_signal::pre_trade::response_reconcile::apply_trade_response_as_update(s, &response);
     Ok(())
+}
+
+#[test]
+fn gate_history_cannot_relax_current_unknown_or_filled_reports() {
+    let t = Some(120_000_000);
+    assert!(historical_gate(t, 59_999_999, true, true, 0.));
+    assert!(!historical_gate(None, 1, true, true, 0.));
+    assert!(!historical_gate(t, 60_000_000, true, true, 0.));
+    assert!(!historical_gate(t, 120_000_000, true, true, 0.));
+    assert!(!historical_gate(t, 1, false, true, 0.));
+    assert!(!historical_gate(t, 1, true, false, 0.));
+    assert!(!historical_gate(t, 1, true, true, 0.01));
+    assert!(!historical_gate(t, 1, true, true, f64::NAN));
 }

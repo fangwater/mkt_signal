@@ -34,7 +34,11 @@ def read_fills(folder, api):
             check(k["run"] == end["run"] and k["source"] == 3, "bad source")
             if k["action"] == "place":
                 orders[k["venue"], str(k["order"])] = k
-        elif r.get("event") == "private" and r.get("exchange_order"):
+        elif (
+            r.get("event") == "private"
+            and r.get("exchange_order")
+            and not r.get("prior_flat")
+        ):
             exchange[r["venue"], str(r["exchange_order"])] = str(r["order"])
 
     def get(v, path, kw):
@@ -135,9 +139,20 @@ def read_fills(folder, api):
         rows = get(
             "gate",
             "/api/v4/futures/usdt/my_trades",
-            {"from": str(lo // 1000), "to": str(hi // 1000 + 1), "limit": "100"},
+            {"limit": "100"},
         )
-        check(len(rows) < 100, "Gate pagination required")
+
+        # Gate 最近成交接口不按 from/to 筛选。用实际成交时间过滤，并核对是否覆盖整个窗口。
+        def traded_ms(r):
+            return int(
+                D(str(r.get("create_time_ms") or D(str(r["create_time"])) * 1000))
+            )
+
+        check(
+            len(rows) < 100 or min(map(traded_ms, rows)) < lo,
+            "Gate pagination required",
+        )
+        rows = [r for r in rows if lo <= traded_ms(r) <= hi]
         for r in rows:
             qty = D(str(r["size"]))
             fee = D(str(r["fee"]))
@@ -145,7 +160,7 @@ def read_fills(folder, api):
                 r["role"] in ("maker", "taker") and D(str(r.get("point_fee", 0))) == 0,
                 "unknown Gate fee or role",
             )
-            ms = int(D(str(r.get("create_time_ms") or D(str(r["create_time"])) * 1000)))
+            ms = traded_ms(r)
             push(
                 1,
                 str(r.get("text", "")).removeprefix("t-"),

@@ -66,13 +66,24 @@ class Ledger:
         return encode(dict(total=len(records), page=page, size=PAGE, rows=records[(page-1)*PAGE:page*PAGE]))
 
 
-def server(ledgers, port):
-    require(ledgers and len({v.meta["label"] for v in ledgers}) == len(ledgers), "missing or repeated run")
+def server(ledgers, port, pairs=None):
+    require((ledgers or pairs) and len({v.meta["label"] for v in ledgers}) == len(ledgers), "missing or repeated run")
     assets = {"/": ("text/html", (WEB/"analysis.html").read_bytes()),
               "/style.css": ("text/css", (WEB/"style.css").read_bytes()),
               "/analysis.js": ("text/javascript", (WEB/"analysis.js").read_bytes()),
               "/healthz": ("application/json", encode({"status": "ok", "ledgers": len(ledgers)})),
               "/api/runs": ("application/json", encode([v.meta for v in ledgers]))}
+
+    for ext, mime in [("html", "text/html"), ("css", "text/css"), ("js", "text/javascript")]:
+        name = "pairs." + ext
+        assets["/" + name] = (mime, (WEB / name).read_bytes())
+    if pairs:
+        data = json.loads(pairs.read_bytes())
+        require(data.get("schema") == "fair_cross_pairs" and isinstance(data["cycles"], list),
+                "expected a redacted pair_ledger export")
+        assets["/pairs.json"] = ("application/json", encode(data))
+        if not ledgers:
+            assets["/"] = assets["/pairs.html"]
 
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self):
@@ -115,13 +126,14 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--journal", type=Path, action="append", default=[])
     parser.add_argument("--export", type=Path, action="append", default=[])
+    parser.add_argument("--pairs", type=Path, help="pair_ledger.py 脱敏导出的 pairs.json")
     parser.add_argument("--port", type=int, default=18742)
     args = parser.parse_args()
-    if not args.journal and not args.export:
-        parser.error("give at least one --journal or --export")
+    if not args.journal and not args.export and not args.pairs:
+        parser.error("give --journal, --export or --pairs")
     ledgers = [Ledger(journal(p)) for p in args.journal]
     ledgers.extend(Ledger(export(p, f"Export {i+1}")) for i, p in enumerate(args.export))
-    with server(ledgers, args.port) as httpd:
+    with server(ledgers, args.port, args.pairs) as httpd:
         print(f"fair_cross analysis  http://127.0.0.1:{httpd.server_port}  ({len(ledgers)} ledgers)", flush=True)
         httpd.serve_forever()
 

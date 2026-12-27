@@ -93,6 +93,12 @@ $$
 
 `price_checks` 记录角色使用的价格检查位。`test.failed` 保留全套价格诊断值，`key.reasons` 才是本次真实决策的原因。例子中被动对冲只用本所余量，不能把未参与的穿价条件解释为撤单原因。演练中的 `risk_stop` 来自显式 Protect 事件，尚无真实账户 UniMMR 输入。
 
+### 实单如何从原因追到盈亏
+
+[配对账本与页面](SERVERS.md)将每条 `from_key` 和 `intent.key` 对齐。初报决策号 `opened_by` 串联改撤和成交，库存事件的 `decision` 指向可归属的生效版本。每条 `intent.pair` 留下三所仓位、容量、已占用格数、使用率、资金成本、最低边际和信号允许量。`risk_stop` 是控制位。盘口超过有效期、风控允许量下降和信号允许量低于挂单余量分别看 `limit`、`lots` 和 `signal_cap`，不把撤单控制位一概解释为账户接近强平。
+
+成交取交易所明细，私报与查询只推进累计水位。确认时点用于测量可感知的方向暴露，交易所时间用于核账。账本把跨所自然平仓、已配平后紧急退出、未配平退出、在持库存分开。跨资金费结算或 RX 存在未确认返佣时，保留分项并将净额留空。
+
 ### 常驻策略的对冲归因
 
 `pre_trade --fair-cross replay` 在挂价检查之外，还单独记录 [净仓复核](STRATEGY.md) 的 `intent.hedge_review`。例如净多时 `local_bp` 很高，仍可能因为 `exit_edge_bp` 触发 `adverse_fair` 而撤回卖出对冲。该原因使用 `fair_reversed` 位，和首腿的同名原因通过 `role`、`trigger` 区分。回吐上限、组合风控与显式停开均使用 `risk_stop` 位，明细分别为 `giveback`、`portfolio_risk` 和 `stopped`。保护性报单同时带 `protective_ioc` 位。单龄不触发任何退出位。
@@ -162,7 +168,7 @@ $$
 | 48–55 | 生效版本 u32、asset u16、primary u8、source u8 |
 | 56–63 | 全部命中位 reasons u32、盘前参数标识 revision u32 |
 
-`source` 为 1 表示行情探针，2 表示纸面演练。venue 从 0 到 2 依次是 Bitget、Gate、Binance。方向为正一买、负一卖。每次启动分配唯一的非零 run，参数改变时另开运行并更新 revision。目录必须新建。资产号、各位定义及列序以目录内的 `manifest.json` 为准。
+`source` 为 1 表示行情探针，2 表示纸面演练，3 表示限时实单。venue 从 0 到 2 依次是 Bitget、Gate、Binance。方向为正一买、负一卖。每次启动分配唯一的非零 run，参数改变时另开运行并更新 revision。目录必须新建。资产号、各位定义及列序以目录内的 `manifest.json` 为准。
 
 - `opened_by` 永远指向初报。改单记录申请前的生效版本，`version_by` 是该版本的来源决策。演练中 Accepted 不改版本，确认新价后才切换。撤单请求不覆盖原始决策。行情探针无回报，假设虚拟改价立即生效。
 - `previous_pass` 与 `previous_pass_seq` 是上次通过时的数值与行情序号。探针按 Binance 闭合起点复核，L1 变化只增量更新队列。不会为每次留单写一条日志。多条件以最低有效位为主因，各角色未使用的价格条件不会写入原因。
