@@ -187,6 +187,14 @@ pub struct Engine {
     journal: Option<Journal>,
 }
 impl Engine {
+    /// 全部在线标的从同一个定价配置构建。仅在冷端写入本次试跑回执。
+    pub fn basis_min_periods(&self) -> Option<u8> {
+        self.targets
+            .iter()
+            .flatten()
+            .next()
+            .map(|t| t.pricing.basis_min_periods())
+    }
     pub(super) fn new(
         day: i64,
         table: SymbolTable,
@@ -316,7 +324,7 @@ impl Engine {
             if let Some(t) = &self.targets[id] {
                 let a = &self.table.assets[id];
                 let out = serde_json::json!({"summary":a.asset,"asset":id,"peers":a.peers,"decisions":t.decisions,
-                    "online":t.pricing.is_online(),"eligible":t.eligible,"unclosed_bn_ms":t.pending.is_some(),"models":t.pricing.stats(),
+                    "online":t.pricing.is_online(),"basis_min_periods":t.pricing.basis_min_periods(),"eligible":t.eligible,"unclosed_bn_ms":t.pending.is_some(),"models":t.pricing.stats(),
                     "streams":{"bn":self.streams[0],"cross":self.streams[1],"sip":self.streams[2]},
                     "output_lost":lost,"us_loaded":self.us.is_some()});
                 writeln!(w, "{out}")?;

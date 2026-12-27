@@ -1839,3 +1839,45 @@ fn residual_partial_sell_on_gate_uses_rx_bid_and_buy_hedge() {
     );
     assert_eq!(h.price, 100.);
 }
+
+#[test]
+fn late_bitget_cancel_missing_requires_matching_prior_full_fill_and_cancel() {
+    use crate::pre_trade::trade_eng_channel::decode_trade_response;
+    use order_common::TradeRequestType as K;
+    use symbol_utils::Exchange;
+    let (x, mut s) = small_lots(1, 5., 4.9);
+    let id = first_small(&x, &mut s);
+    let packet = |kind: K, code: i32, ex_id: i64| {
+        let mut data = [0; 64];
+        data[..4].copy_from_slice(&(kind as u32).to_le_bytes());
+        data[4..12].copy_from_slice(&id.to_le_bytes());
+        data[12..16].copy_from_slice(&(Exchange::Bitget as u32).to_le_bytes());
+        data[16..18].copy_from_slice(&200_u16.to_le_bytes());
+        data[18..22].copy_from_slice(&code.to_le_bytes());
+        data[22..30].copy_from_slice(&ex_id.to_le_bytes());
+        decode_trade_response(&data, false)
+    };
+    let late = packet(K::BitgetCancelUMOrder, 25204, 101);
+    assert!(!x.confirmed_cancel_race(0, &late));
+    s.apply_order_update(&update(&x, id, 0., OrderStatus::New));
+    let mut bad = book(T + 1);
+    bad[0].as_mut().unwrap().buy = 99.;
+    s.handle_quotes(T + 1, bad);
+    assert_eq!(x.pop().unwrap().key.action, Action::Cancel);
+    assert!(!x.confirmed_cancel_race(0, &late));
+    let qty = x.order(id).unwrap().quantity;
+    s.apply_order_update(&update(&x, id, qty, OrderStatus::Filled));
+    assert!(x.confirmed_cancel_race(0, &late));
+    assert!(!x.confirmed_cancel_race(1, &late));
+    assert!(!x.confirmed_cancel_race(0, &packet(K::BitgetNewUMOrder, 25204, 101)));
+    assert!(!x.confirmed_cancel_race(0, &packet(K::BitgetCancelUMOrder, 25204, 102)));
+    assert!(!x.confirmed_cancel_race(0, &packet(K::BitgetCancelUMOrder, 25205, 101)));
+    assert_eq!(x.fill_seq(), 1);
+    assert_eq!(x.pop().unwrap().key.role, Role::Hedge);
+    assert!(x.pop().is_none());
+    let (y, mut other) = small_lots(1, 5., 4.9);
+    let oid = first_small(&y, &mut other);
+    assert_eq!(id, oid);
+    other.apply_order_update(&update(&y, oid, qty, OrderStatus::Filled));
+    assert!(!y.confirmed_cancel_race(0, &late));
+}

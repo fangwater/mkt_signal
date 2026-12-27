@@ -117,7 +117,7 @@ impl Leg {
     }
     fn reset(&mut self) {
         self.book = None;
-        self.bars = Minutes::default();
+        self.bars.reset();
         self.fast = Fast::default();
         self.last = None;
         self.overlay.reset();
@@ -225,10 +225,30 @@ pub struct Pricing {
 impl Pricing {
     /// 当天从空矩阵学习，不读盘前五日文件，不跳过分钟 Basis、成交和截面检查。
     pub fn online(s: Setup<'_>) -> Result<Self> {
+        Self::online_with_basis_min_periods(s, basis::DEFAULT_MIN_PERIODS)
+    }
+    /// 只改变卫星所 Slow Basis 的启动门槛。保留 15 分钟窗口、Spot 和定价标签检查。
+    pub fn online_with_basis_min_periods(s: Setup<'_>, min_periods: u8) -> Result<Self> {
+        ensure!(
+            (1..=15).contains(&min_periods),
+            "basis_min_periods must be in 1..=15"
+        );
         let mut p = Self::new(s, None, None)?;
+        for leg in p.legs.iter_mut().flatten() {
+            leg.bars = Minutes::new(min_periods);
+        }
         p.fair_price = Some(FairPrice::online()?);
         p.online = true;
         Ok(p)
+    }
+    pub fn basis_min_periods(&self) -> u8 {
+        self.legs
+            .iter()
+            .flatten()
+            .next()
+            .expect("configured execution venue")
+            .bars
+            .min_periods()
     }
     pub fn is_online(&self) -> bool {
         self.online

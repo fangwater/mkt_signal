@@ -27,6 +27,13 @@ def prepare(day, symbols, fees, rules, run):
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--day", required=True)
+    p.add_argument(
+        "--basis-min-periods",
+        type=int,
+        choices=range(1, 16),
+        default=1,
+        help="测试首个有效配对分钟即可开始预热 Fast Basis。12 可复现常规门槛",
+    )
     for flag in ("symbols", "fees", "specs", "output"):
         p.add_argument("--" + flag, type=Path, required=True)
     a = p.parse_args()
@@ -46,6 +53,7 @@ def main():
         "day": a.day,
         "symbols": "symbols.json",
         "online": True,
+        "basis_min_periods": a.basis_min_periods,
         "targets": [{"asset": x["asset"]} for x in data["mapping"]],
     }
     for name, obj in (("session.json", data), ("online.json", config)):

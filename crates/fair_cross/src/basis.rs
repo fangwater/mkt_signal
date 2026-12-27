@@ -3,6 +3,7 @@ use crate::{Top, MAX_AGE};
 use serde::{Deserialize, Serialize};
 
 const MIN: i64 = 60_000_000;
+pub(crate) const DEFAULT_MIN_PERIODS: u8 = 12;
 pub(crate) const LEG_AGE: i64 = 1_500_000;
 
 #[derive(Deserialize, Clone, Copy, Debug)]
@@ -20,15 +21,36 @@ struct Bucket {
     turnover: f64,
     anchor: f64,
 }
-#[derive(Default)]
 pub(crate) struct Minutes {
+    min_periods: u8,
     samples: [(i64, f64); 15],
     last: i64,
     active: bool,
     cache: Option<(i64, Option<f64>)>,
     buckets: [Bucket; 2],
 }
+impl Default for Minutes {
+    fn default() -> Self {
+        Self::new(DEFAULT_MIN_PERIODS)
+    }
+}
 impl Minutes {
+    pub(crate) fn new(min_periods: u8) -> Self {
+        Self {
+            min_periods,
+            samples: [(0, 0.); 15],
+            last: 0,
+            active: false,
+            cache: None,
+            buckets: [Bucket::default(); 2],
+        }
+    }
+    pub(crate) fn reset(&mut self) {
+        *self = Self::new(self.min_periods);
+    }
+    pub(crate) fn min_periods(&self) -> u8 {
+        self.min_periods
+    }
     pub fn add(&mut self, now: i64, b: Bar) -> bool {
         if b.end_us <= self.last
             || b.end_us > now
@@ -127,7 +149,7 @@ impl Minutes {
                 n += 1;
             }
         }
-        let v = if n < 12 {
+        let v = if n < usize::from(self.min_periods) {
             None
         } else {
             x[..n].sort_unstable_by(f64::total_cmp);
@@ -220,6 +242,58 @@ pub(crate) fn spot(now: i64, bn: Top, q: Option<Top>, bars: &mut Minutes) -> Spo
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn fast_start_needs_a_closed_pair_and_still_uses_fifteen_minutes_after_reset() {
+        let mut m = Minutes::new(1);
+        let end = 100 * MIN;
+        let q = Top {
+            source_us: end - 10,
+            bid: 99.,
+            ask: 101.,
+            bid_size: 1.,
+            ask_size: 1.,
+        };
+        m.anchor(q);
+        m.trade(end - 5, 100.04, 1.);
+        assert!(m.slow(end + MAX_AGE - 1).is_none());
+        assert!((m.slow(end + MAX_AGE).unwrap() - 4.).abs() < 1e-8);
+        assert!(m.slow(end + MIN + MAX_AGE).is_none());
+        m.reset();
+        assert!(m.slow(end).is_none());
+        for i in 1..=16 {
+            let t = end + i * MIN;
+            assert!(m.add(
+                t,
+                Bar {
+                    end_us: t,
+                    close: 100. + i as f64 * 0.01,
+                    anchor: 100.,
+                    turnover: 1.
+                }
+            ));
+            let expected = if i < 16 { (i + 1) as f64 / 2. } else { 9. };
+            assert!((m.slow(t).unwrap() - expected).abs() < 1e-8);
+        }
+    }
+    #[test]
+    fn early_slow_basis_does_not_skip_continuous_fast_warmup() {
+        let mut f = Fast::default();
+        let t = 100 * MIN;
+        for sec in 0..=10 {
+            let now = t + sec * 1_000_000;
+            let q = Top {
+                source_us: now,
+                bid: 99.,
+                ask: 101.,
+                bid_size: 1.,
+                ask_size: 1.,
+            };
+            assert_eq!(
+                f.update(now, Some(1.), Some(q), Some(q)).is_some(),
+                sec == 10
+            );
+        }
+    }
     #[test]
     fn requires_twelve_distinct_closed_paired_minutes_and_drops_inactive() {
         let mut m = Minutes::default();

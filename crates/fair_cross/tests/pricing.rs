@@ -383,6 +383,13 @@ fn online_matches_intraday_and_treats_a_reset_as_a_new_warmup() {
     };
     let mut no_prior = Pricing::new(setup(), None, None).unwrap();
     let mut live = Pricing::online(setup()).unwrap();
+    assert_eq!(live.basis_min_periods(), 12);
+    for n in [0, 16] {
+        assert!(Pricing::online_with_basis_min_periods(setup(), n).is_err());
+    }
+    let mut quick = Pricing::online_with_basis_min_periods(setup(), 1).unwrap();
+    quick.reset();
+    assert_eq!(quick.basis_min_periods(), 1);
     let mut reference = IntradayShadow::new(DAY).unwrap();
     assert!(live.is_online() && !no_prior.is_online());
     let x = inputs(0.8);
@@ -390,6 +397,12 @@ fn online_matches_intraday_and_treats_a_reset_as_a_new_warmup() {
         let t = time() + i * 1000;
         let q = book(t, 100. + (i % 31) as f64 * 0.001);
         let v = live.binance(t, q, Ok(x), None).unwrap();
+        let early = quick.binance(t, q, Ok(x), None).unwrap();
+        assert_eq!(v.status, early.status);
+        assert_eq!(
+            v.fair_price_100ms.map(|z| z.fair),
+            early.fair_price_100ms.map(|z| z.fair)
+        );
         let u = no_prior.binance(t, q, Ok(x), None).unwrap();
         assert_eq!(u.status, "missing_prior");
         assert!(u.fair_price_100ms.is_none() && u.fair_price_16ms.is_none());

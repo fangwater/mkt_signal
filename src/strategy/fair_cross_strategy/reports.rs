@@ -41,6 +41,7 @@ pub(super) struct Terminal {
     side: Side,
     pub(super) quantity: f64,
     pub(super) filled: f64,
+    cancel_pending: bool,
 }
 
 impl FairPortfolio {
@@ -91,6 +92,24 @@ impl FairPortfolio {
         r.exchange() == venue as u32
             && types.iter().any(|t| *t as u32 == r.req_type())
             && r.order_id().is_none_or(|id| id == c.exchange_id)
+    }
+
+    /// 已发撤、全成终态先到、同一 Bitget 撤单返回订单不存在。不能靠拒撤本身推断成交。
+    pub fn confirmed_cancel_race(&self, venue: usize, r: &dyn TradeEngineResponse) -> bool {
+        if venue != fair_cross::sizing::BITGET
+            || r.req_type() != Kind::BitgetCancelUMOrder as u32
+            || r.exchange() != Exchange::Bitget as u32
+            || r.error_code() != 25204
+        {
+            return false;
+        }
+        self.closed(r.client_order_id()).is_some_and(|c| {
+            c.venue == venue
+                && c.cancel_pending
+                && c.filled > 0.
+                && c.filled == c.quantity
+                && r.order_id().is_none_or(|id| id == c.exchange_id)
+        })
     }
 }
 
@@ -201,6 +220,10 @@ impl FairCrossStrategy {
         } else {
             Ack::Live(u.price())
         };
+        let cancel_pending = o
+            .link
+            .pending_key()
+            .is_some_and(|k| k.action == Action::Cancel);
         let delta = filled > o.filled;
         let Ok(receipt) = o.link.report(ack, delta) else {
             x.broken = true;
@@ -254,6 +277,7 @@ impl FairCrossStrategy {
             }
             x.closed.push_back(Terminal {
                 id: o.id,
+                cancel_pending,
                 exchange_id: u.order_id(),
                 venue: v,
                 asset: self.asset,

@@ -224,6 +224,7 @@ struct Counters {
     private: [u64; 3],
     replies: [u64; 3],
     queries: [u64; 3],
+    confirmed_cancel_races: u64,
     errors: u64,
 }
 #[derive(Serialize)]
@@ -333,6 +334,7 @@ struct Driver {
     health: State,
     counts: Counters,
     latency: Latency,
+    first_priced_us: Option<i64>,
     start: i64,
     until: i64,
     expiry: i64,
@@ -389,7 +391,7 @@ impl Driver {
             self.until = t + i64::from(self.seconds) * 1_000_000;
             self.risk.bound_trial(self.until, TRIAL_MAX_ENTRY)?;
             self.risk.budget_residuals(true)?;
-            self.tx = Some([Tx::open(0)?, Tx::open(1)?, Tx::open(2)?]);
+            ensure!(self.tx.is_some(), "missing preallocated trial ports");
         }
         ensure!(
             self.risk.refresh_flat_trial(t, f),
@@ -482,6 +484,7 @@ impl Driver {
                 .flatten()
                 .any(|l| l.status == "ok" && l.fair_price.is_some());
         if ready {
+            self.first_priced_us.get_or_insert(t);
             self.counts.priced += 1;
             if self.start > 0 && !self.halt && t < self.until {
                 self.latency
@@ -614,8 +617,12 @@ impl Driver {
                     success: response.is_request_success(),
                 });
                 if !response.is_request_success() {
-                    self.stop();
-                    self.counts.errors += 1;
+                    if self.risk.confirmed_cancel_race(i, &response) {
+                        self.counts.confirmed_cancel_races += 1;
+                    } else {
+                        self.stop();
+                        self.counts.errors += 1;
+                    }
                 }
                 self.dispatch()?;
             }
@@ -728,6 +735,7 @@ fn load(args: &Args, tx: rtrb::Producer<Trace>) -> Result<(Driver, pricing::feed
         health: State::default(),
         counts: Counters::default(),
         latency: Latency::default(),
+        first_priced_us: None,
         start: 0,
         until: 0,
         expiry: 0,
@@ -749,6 +757,12 @@ pub(super) fn run(args: Args) -> Result<()> {
     let (feed, mut cold) = rtrb::RingBuffer::new(16);
     let (mut d, mut engine) = load(&args, tx)?;
     let mut p = Ports::open()?;
+    // IPC 创建和共享内存初始化只走冷端。首个已就绪价不能跨越端口创建过程。
+    let init = Instant::now();
+    if args.execute {
+        d.tx = Some([Tx::open(0)?, Tx::open(1)?, Tx::open(2)?]);
+    }
+    let tx_init_us = args.execute.then(|| init.elapsed().as_micros() as u64);
     let bn = ports::subscribe::<TfMsg>("tf_mkt/bn", 8192)?;
     let cross = ports::subscribe::<TfMsg>("tf_mkt/cross", 8192)?;
     let directory = args.directory.clone();
@@ -875,7 +889,7 @@ pub(super) fn run(args: Args) -> Result<()> {
         };
     let ended = now();
     let latency_us = std::mem::take(&mut d.latency).finish();
-    let result = serde_json::json!({"latency_us":latency_us,"mode":"trial","trading":args.execute,"max_entry":TRIAL_MAX_ENTRY,"run":d.run,"complete":complete,"start":d.start,"until":d.until,"ended":ended,"health":d.health,"counts":d.counts,"filled_increments":d.risk.fill_seq(),"final_reserved":d.risk.gross(),"flat_local":flat,"requires_query":d.risk.needs_reconciliation(),"residual_limit":TRIAL_RESIDUAL,"residual":d.risk.residual_stats(),"dry_verified":dry_verified});
+    let result = serde_json::json!({"pricing_begin_us":begin,"first_priced_us":d.first_priced_us,"tx_init_us":tx_init_us,"basis_min_periods":engine.basis_min_periods(),"latency_us":latency_us,"mode":"trial","trading":args.execute,"max_entry":TRIAL_MAX_ENTRY,"run":d.run,"complete":complete,"start":d.start,"until":d.until,"ended":ended,"health":d.health,"counts":d.counts,"filled_increments":d.risk.fill_seq(),"final_reserved":d.risk.gross(),"flat_local":flat,"requires_query":d.risk.needs_reconciliation(),"residual_limit":TRIAL_RESIDUAL,"residual":d.risk.residual_stats(),"dry_verified":dry_verified});
     drop(d);
     writer
         .join()

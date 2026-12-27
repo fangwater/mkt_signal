@@ -66,7 +66,7 @@ flowchart LR
 - [行情接入](../../src/bin/fair_cross/pricing/feed.rs) 维护每进程序号、每资产水位、可见性和预热。IPC 复用 `TfMsg` 内现成因子。原始文件回放调用 `tf_mkt::factors::Book`。两个入口共用 `Engine`。
 - [Pricing](src/pricing.rs) 一标的一实例。`Pricing::binance` 每个已闭合起点调用一次。`quote` 和 `trade` 只更新对应市场，`bar` 接受已闭合配对分钟。新增定价列需同步训练列序、模型校验和回放对照。保留 `COLUMNS` 的历史字段与顺序，按 `micro_trend` 和 `cross_section` 分组。
 - [fair_price](src/fair_price.rs) 以 Binance mid 为锚，将 `micro_trend` 的本合约信号与 `cross_section` 的相关合约信号一起拟合。当前分别有 12 列、2 列。主窗口 100 ms，独立对照 16 ms。显式设置 `"online": true` 可从当日空矩阵开始，两个窗口各自累积 256 条成熟标签后发布。也可以选择之前 5 个合格日的先验。两种路径互斥，Online Ridge 的半衰期均为 30 分钟。每次先预测，再用本次确认的标签更新固定尺寸矩阵。两段 u16 基准以 microprice 为锚，微观和截面各限幅 5 bp，独立输出。
-- [Basis](src/basis.rs) 每所取 15 个闭合分钟，至少 12 个有效，上一分钟须有实际成交和 Binance 分钟末 5 秒内的报价。自动收盘留 500 ms 接收余量。30 秒平滑使用上个可见价差，连续热身 10 秒，任一盘口超过 1.5 秒重新预热。仅当本所行情年龄至多 500 ms 才输出分所价格。Spot 按明确的 symbol 和 scale 换算，记录去 Basis 偏离和不可用原因，中心保持独立。
+- [Basis](src/basis.rs) 每所取 15 个闭合分钟，常规至少 12 个有效。卫星所 Online 可用 `basis_min_periods` 调整最低有效数，[限时测试](TRIAL.md)默认 1 个。两种模式均要求上一分钟须有实际成交和 Binance 分钟末 5 秒内的报价。自动收盘留 500 ms 接收余量。30 秒平滑使用上个可见价差，连续热身 10 秒，任一盘口超过 1.5 秒重新预热。仅当本所行情年龄至多 500 ms 才输出分所价格。Spot 按明确的 symbol 和 scale 换算，记录去 Basis 偏离和不可用原因，中心保持独立。
 - [Transmission](src/transmission.rs) 每所最多每 50 ms 取一起点。每个窗口的 bid、ask、mid 独立估计截距、Mean Reversion 和 Transmission。半衰期 5 分钟，至少 256 个有效样本，低波动和共线会继续等待。用自身后续行情验证，交叉盘口单列，无订单动作。
 - [美股截面](src/cross_section.rs) 读取预先计算的两个排名分组。只看严格早于决策及回看时刻的可见行情。先按映射正负方向汇总，再按 Maker 买卖方向签名。两侧假设在本所 L1 挂单，比较 16 列同名对照和 22 列完整模型。两段基准保留原有对照，校准层只使用完整模型与同名对照差值。未接入真实订单状态与风险审批。
 - [增量校准](src/overlay.rs) 将可用 Spot 残差、美股截面增量按当时可见来源组合、场所、方向分别校准到 100 ms。输出 `decision_fair`，按买、卖顺序。缺路或预热不足时可用 `fair_price`，两者都缺失则记录失效。模型启用和实际贡献分别看 `weights` 与 `spot_bp`、`us_bp`。
@@ -107,7 +107,7 @@ flowchart LR
 
 只检查实时行情时，使用发布进程的原始 `symbols.json` 和当日 UTC 日期，每个 `target` 只填 `asset`。原表中资产的顺序决定 IPC 编号，不能按交易范围删行或重排。定价目标与直接截面成分的原生代码仍须完整放入 16 字节。其余无关标的允许较长的代码，启动时逐所检查完整别名和 IPC 前 16 字节的唯一性，冲突时拒绝启动。此检查在加载时完成。
 
-只读运行可在独立目录执行 `fair_cross --pricing probe.json --ipc-seconds 180`。没有加载 `center` 且未选择 `online` 时，`missing_prior` 表示该时点的输入已经就绪，无法生成模型预测。没有预载配对分钟时，3 分钟只够检查行情和因子覆盖，无法满足 15 个闭合分钟内至少 12 个有效分钟的条件。两项都应独立核对。不能用此模式的零意图推断机会数量，面板的账户快照也不能授予下单权限。
+只读运行可在独立目录执行 `fair_cross --pricing probe.json --ipc-seconds 180`。没有加载 `center` 且未选择 `online` 时，`missing_prior` 表示该时点的输入已经就绪，无法生成模型预测。没有预载配对分钟时，3 分钟无法满足常规定价至少 12 个有效分钟的要求。配置 `"online": true, "basis_min_periods": 1` 可在同一窗口验证快速启动。两项都应独立核对。不能用此模式的零意图推断机会数量，面板的账户快照也不能授予下单权限。
 
 ### 行情时间戳
 

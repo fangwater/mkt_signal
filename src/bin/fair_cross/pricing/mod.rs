@@ -26,6 +26,7 @@ struct Config {
     us: Option<UsFiles>,
     #[serde(default)]
     online: bool,
+    basis_min_periods: Option<u8>,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -101,6 +102,10 @@ fn validate_symbols<'a>(
 
 pub fn load(path: &Path, replay: bool, now: i64) -> Result<Engine> {
     let config: Config = read(path)?;
+    ensure!(
+        config.online || config.basis_min_periods.is_none(),
+        "basis_min_periods requires online pricing"
+    );
     let root = path.parent().context("invalid pricing path")?;
     let day = midnight(&config.day)?;
     ensure!(
@@ -153,7 +158,10 @@ pub fn load(path: &Path, replay: bool, now: i64) -> Result<Engine> {
             .map(|p| read::<Baseline>(&root.join(p)))
             .transpose();
         let mut pricing = if config.online {
-            Pricing::online(setup())?
+            match config.basis_min_periods {
+                Some(n) => Pricing::online_with_basis_min_periods(setup(), n)?,
+                None => Pricing::online(setup())?,
+            }
         } else {
             match baseline.and_then(|b| Pricing::new(setup(), prior.as_ref(), b)) {
                 Ok(p) => p,
