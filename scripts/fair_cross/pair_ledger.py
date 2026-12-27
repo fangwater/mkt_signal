@@ -32,7 +32,9 @@ def signal(row, session):
     detail = None
     if k["action"] == "cancel" and k["reasons"] & 1:
         limit = a["sizing"]["limit"]
-        if limit == "stale_book":
+        if pair["action"] == "build" and pair.get("account_window"):
+            detail = "账户核验临近到期，撤回新增库存"
+        elif limit == "stale_book":
             detail = "盘口超过有效期"
         elif a["sizing"]["lots"] < a["remaining"]:
             detail = "风控可报量低于余量 · " + limit

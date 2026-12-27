@@ -154,7 +154,8 @@ struct Trial {
     live: bool,
     require_exit_grid: bool,
     draining: bool,
-    renewal_risk: bool,
+    // 只由成功采纳的独立账户快照推进。按每次决策的时钟检查，避免跨过边界再发首腿。
+    renew_at_us: i64,
     grid_rejections: [u64; 2],
     residual: ResidualStats,
 }
@@ -194,6 +195,9 @@ impl Shared {
     }
     fn closing(&self) -> bool {
         self.stopped || self.trial.is_some_and(|t| t.draining)
+    }
+    fn renewal_risk(&self) -> bool {
+        self.trial.is_some_and(|t| self.now >= t.renew_at_us)
     }
     fn locked(&self) -> bool {
         self.closing() || self.broken || self.unresolved > 0
@@ -318,7 +322,7 @@ impl FairPortfolio {
             live: false,
             require_exit_grid: false,
             draining: false,
-            renewal_risk: false,
+            renew_at_us: i64::MAX,
             grid_rejections: [0; 2],
             residual: ResidualStats::default(),
         });
@@ -370,12 +374,6 @@ impl FairPortfolio {
             t.draining = true;
         }
     }
-    /// 只用账户核验窗口决定风险优先级。不会开闸、延长有效期或释放预留。
-    pub fn trial_renewal_risk(&self, pending: bool) {
-        if let Some(t) = self.0.borrow_mut().trial.as_mut() {
-            t.renewal_risk = pending;
-        }
-    }
     pub fn refresh_flat_trial(&self, now: i64, frame: Frame) -> bool {
         let mut x = self.0.borrow_mut();
         if x.trial.is_none()
@@ -394,6 +392,7 @@ impl FairPortfolio {
         }
         if let Some(t) = x.trial.as_mut() {
             t.draining = false;
+            t.renew_at_us = frame.valid_until_us.saturating_sub(30_000_000);
         }
         !x.locked()
     }
@@ -439,7 +438,13 @@ impl FairPortfolio {
         {
             return false;
         }
-        !x.locked() && !x.book.hedge_risk_breached()
+        if x.locked() || x.book.hedge_risk_breached() {
+            return false;
+        }
+        if let Some(t) = x.trial.as_mut() {
+            t.renew_at_us = frame.valid_until_us.saturating_sub(30_000_000);
+        }
+        true
     }
     pub fn has_working(&self) -> bool {
         self.0.borrow().orders.active_orders().next().is_some()

@@ -41,7 +41,7 @@ pub(super) struct Terminal {
     side: Side,
     pub(super) quantity: f64,
     pub(super) filled: f64,
-    cancel_pending: bool,
+    cancel_resolved: bool,
 }
 
 impl FairPortfolio {
@@ -94,7 +94,7 @@ impl FairPortfolio {
             && r.order_id().is_none_or(|id| id == c.exchange_id)
     }
 
-    /// 已发撤、全成终态先到、同一 Bitget 撤单返回订单不存在。不能靠拒撤本身推断成交。
+    /// 已发撤且先收到同一订单的全成或撤成终态，才允许迟到的 Bitget 拒撤。不得据此推断成交。
     pub fn confirmed_cancel_race(&self, venue: usize, r: &dyn TradeEngineResponse) -> bool {
         if venue != fair_cross::sizing::BITGET
             || r.req_type() != Kind::BitgetCancelUMOrder as u32
@@ -105,9 +105,7 @@ impl FairPortfolio {
         }
         self.closed(r.client_order_id()).is_some_and(|c| {
             c.venue == venue
-                && c.cancel_pending
-                && c.filled > 0.
-                && c.filled == c.quantity
+                && c.cancel_resolved
                 && r.order_id().is_none_or(|id| id == c.exchange_id)
         })
     }
@@ -294,7 +292,8 @@ impl FairCrossStrategy {
             }
             x.closed.push_back(Terminal {
                 id: o.id,
-                cancel_pending,
+                cancel_resolved: cancel_pending
+                    && matches!(status, OrderStatus::Filled | OrderStatus::Canceled),
                 exchange_id: u.order_id(),
                 venue: v,
                 asset: self.asset,

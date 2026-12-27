@@ -24,6 +24,7 @@ pub struct PairDecision {
     pub funding_cost_bp: f64,
     pub required_bp: f64,
     pub signal_cap: u32,
+    pub account_window: bool,
 }
 
 impl Shared {
@@ -55,6 +56,7 @@ impl Shared {
             funding_cost_bp: 0.,
             required_bp: test.buffer_bp,
             signal_cap: 0,
+            account_window: self.renewal_risk(),
         };
         if v == BINANCE {
             meta.action = if reducing {
@@ -90,7 +92,7 @@ impl Shared {
             if positions[BINANCE] * i64::from(side) > 0 {
                 meta.signal_cap = positions[v].abs().min(positions[BINANCE].abs()) as u32;
             }
-        } else if !invalid && positions[BINANCE] * i64::from(side) <= 0 {
+        } else if !invalid && !meta.account_window && positions[BINANCE] * i64::from(side) <= 0 {
             let floor = base + meta.funding_cost_bp.max(0.);
             meta.required_bp = floor + INVENTORY_SKEW_BP * u * u;
             // 第 j 个整数格的门槛按加仓前 j-1 格算，严格大于才给额度。

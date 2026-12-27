@@ -2,7 +2,7 @@
 
 import unittest
 from attribution import KEY, unpack
-from pair_ledger import audit, settle
+from pair_ledger import audit, settle, signal
 from decimal import Decimal as D
 
 
@@ -117,6 +117,20 @@ def sample(hard=False, rx_ioc=None):
 
 
 class Audit(unittest.TestCase):
+    def test_account_expiry_is_not_misattributed_to_a_weak_signal(self):
+        session, rows, _ = sample()
+        row = rows[0]
+        a = row["intent"]
+        raw = KEY.pack(b"FCK\0", 3, 0, 1, 1, 7, 5, 11, 1, 1100000, 1, 0, 0, 3, 1, 1)
+        row["from_key"] = raw.hex()
+        a["key"] = unpack(raw)
+        a["remaining"] = 30
+        a["sizing"].update(lots=30, limit="none")
+        a["pair"].update(signal_cap=0, account_window=True)
+        self.assertIn("账户核验", signal(row, session)["risk_detail"])
+        a["pair"]["account_window"] = False
+        self.assertIn("信号允许量", signal(row, session)["risk_detail"])
+
     def test_cash_evidence_only_confirms_rx_on_its_own_account(self):
         s, e, f = sample()
         f[1]["rebate"] = "0.0001"

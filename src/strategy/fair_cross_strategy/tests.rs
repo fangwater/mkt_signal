@@ -1860,7 +1860,7 @@ fn residual_partial_sell_on_gate_uses_rx_bid_and_buy_hedge() {
 }
 
 #[test]
-fn late_bitget_cancel_missing_requires_matching_prior_full_fill_and_cancel() {
+fn late_bitget_cancel_missing_requires_prior_cancel_and_matching_fill_or_cancel_terminal() {
     use crate::pre_trade::trade_eng_channel::decode_trade_response;
     use order_common::TradeRequestType as K;
     use symbol_utils::Exchange;
@@ -1899,6 +1899,20 @@ fn late_bitget_cancel_missing_requires_matching_prior_full_fill_and_cancel() {
     assert_eq!(id, oid);
     other.apply_order_update(&update(&y, oid, qty, OrderStatus::Filled));
     assert!(!y.confirmed_cancel_race(0, &late));
+    for terminal in [OrderStatus::Canceled, OrderStatus::Expired] {
+        let (z, mut s) = small_lots(1, 5., 4.9);
+        assert_eq!(first_small(&z, &mut s), id);
+        s.apply_order_update(&update(&z, id, 0., OrderStatus::New));
+        s.handle_quotes(T + 1, bad);
+        assert_eq!(z.pop().unwrap().key.action, Action::Cancel);
+        s.apply_order_update(&update(&z, id, 0., terminal));
+        assert_eq!(
+            z.confirmed_cancel_race(0, &late),
+            terminal == OrderStatus::Canceled
+        );
+        assert_eq!(z.fill_seq(), 0);
+        assert!(z.pop().is_none() && !z.has_working() && z.gross() == 0.);
+    }
 }
 
 fn finish_fill(x: &FairPortfolio, s: &mut FairCrossStrategy, order: Intent) {
@@ -2096,6 +2110,80 @@ fn paired_renewal_requires_exact_units_and_no_working_orders() {
 }
 
 #[test]
+fn verified_account_deadline_closes_build_only_and_reopens_after_fresh_proof() {
+    let (x, mut s) = small_lots(1, 5., 4.9);
+    let row: serde_json::Value = serde_json::from_str(
+        include_str!("../../../scripts/fair_cross/sizing_tape.jsonl")
+            .lines()
+            .next()
+            .unwrap(),
+    )
+    .unwrap();
+    let mut f: Frame = serde_json::from_value(row["input"]["frame"].clone()).unwrap();
+    let flat = |f: &mut Frame, t, until| {
+        f.ts_us = t;
+        f.valid_until_us = until;
+        for a in &mut f.accounts {
+            a.ts_us = t;
+            a.reconciled_us = t;
+            a.maintenance = 0.;
+            a.zero_mm_verified = true;
+        }
+    };
+    flat(&mut f, T + 1, T + 30_000_003);
+    assert!(x.refresh_flat_trial(T + 1, f));
+    s.handle_quotes(T + 2, book(T + 2));
+    let entry = x.pop().unwrap();
+    assert_eq!(entry.pair.action, PairAction::Build);
+    assert!(!entry.pair.account_window);
+    let id = entry.key.order as i64;
+    s.apply_order_update(&update(&x, id, 0., OrderStatus::New));
+    s.handle_period_clock(T + 3);
+    let cancel = x.pop().unwrap();
+    assert_eq!(
+        (cancel.key.action, cancel.key.order),
+        (Action::Cancel, entry.key.order)
+    );
+    assert!(cancel.pair.account_window && cancel.pair.signal_cap == 0);
+    assert_ne!(cancel.key.reasons & Reason::RiskStop.bit(), 0);
+    s.apply_order_update(&update(&x, id, 0., OrderStatus::Canceled));
+    s.handle_quotes(T + 4, book(T + 4));
+    assert!(x.pop().is_none() && !x.locked());
+    flat(&mut f, T + 5, T + 60_000_005);
+    assert!(x.refresh_flat_trial(T + 5, f));
+    s.handle_quotes(T + 6, book(T + 6));
+    assert_eq!(x.pop().unwrap().pair.action, PairAction::Build);
+}
+
+#[test]
+fn renewal_window_keeps_the_original_satellite_reduce_only_path() {
+    let (x, mut s) = small_lots(1, 5., 4.9);
+    x.0.borrow_mut().trial.as_mut().unwrap().renew_at_us = T + 1;
+    s.handle_quotes(T, book(T));
+    finish_fill(&x, &mut s, x.pop().unwrap());
+    finish_fill(&x, &mut s, x.pop().unwrap());
+    let mut reverse = book(T + 1);
+    let l = reverse[0].as_mut().unwrap();
+    l.top.bid = 100.06;
+    l.top.ask = 100.08;
+    s.handle_quotes(T + 1, reverse);
+    let close = x.pop().unwrap();
+    assert_eq!(
+        (close.key.venue, close.pair.action),
+        (0, PairAction::Unwind)
+    );
+    assert!(
+        close.sizing.reduce_only && close.sizing.anchor_reduce_only && close.pair.account_window
+    );
+    finish_fill(&x, &mut s, close);
+    let rx = x.pop().unwrap();
+    assert_eq!((rx.key.venue, rx.pair.action), (2, PairAction::HedgeClose));
+    assert!(rx.sizing.reduce_only);
+    finish_fill(&x, &mut s, rx);
+    assert_eq!(x.position_atoms(0), Some([0; 3]));
+}
+
+#[test]
 fn a_lost_rx_book_does_not_send_an_ioc_to_the_satellite() {
     let (x, mut s) = small_lots(1, 5., 4.9);
     let id = first_small(&x, &mut s);
@@ -2111,7 +2199,7 @@ fn a_lost_rx_book_does_not_send_an_ioc_to_the_satellite() {
     assert_eq!(cancel.key.action, Action::Cancel);
     s.apply_order_update(&update(&x, h.key.order as i64, 0., OrderStatus::Canceled));
     assert!(x.pop().is_none());
-    x.trial_renewal_risk(true);
+    x.0.borrow_mut().trial.as_mut().unwrap().renew_at_us = T + 3;
     s.handle_quotes(T + 3, book(T + 3));
     let ioc = x.pop().unwrap();
     assert_eq!(

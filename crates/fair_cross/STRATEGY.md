@@ -15,11 +15,11 @@
 | 层 | Intra 源码 | Fair Cross 的处理 |
 |---|---|---|
 | 市场 | [ArbHedgeStrategy::is_intra](../../src/strategy/arb_hedge_strategy.rs) 判断同一所的不同市场 | 三所 USDT 合约。只按统一标的数量对账，不能直接相加不同市场的原生张数 |
-| 信号入口 | [SignalChannel](../../src/pre_trade/signal_channel.rs) 校验一个固定 `opening_venue` 和一个固定 `hedging_venue`，再做方向、限频、挂单上限等检查 | 使用与 MMOpen view 类似的类型化入口。`handle_price` 从现有 [Price](src/pricing.rs) 取得买卖两侧 FairPrice。旧双腿 `TradeSignal` 不触发三所交易 |
+| 信号入口 | [SignalChannel](../../src/pre_trade/signal_channel.rs) 校验一个固定 `opening_venue` 和一个固定 `hedging_venue`，再做方向、限频、挂单上限等检查 | 使用与 MMOpen view 类似的类型化入口。`handle_price` 从现有 [Price](src/pricing.rs) 取得买卖两侧 FairPrice。双腿 `TradeSignal` 不触发三所交易 |
 | 策略管理 | [StrategyManager](../../src/strategy/manager.rs) 按策略 ID 注册、维护 symbol 索引和周期队列 | 复用 `Strategy`、`insert`、`take`、`get` 和 `handle_period_clock`。新增强类型 `fair_cross_mut`，只在单写线程里投递信号 |
 | 首腿 | [ArbOpenStrategy](../../src/strategy/arb_open_strategy.rs) 每单一个实例，借助 [OpenStrategyCommon](../../src/strategy/open_strategy_common.rs) 管理生命周期 | 每标的常驻，两个卫星所各一个订单槽。共用 [OrderManager](../../crates/order_common/src/lib.rs) 维护实际订单字段与活单计数。每张单附一个 `Ticket` 和一个 `OrderLink` |
 | 对冲 | [ArbHedgeStrategy](../../src/strategy/arb_hedge_strategy.rs) 归集终态或配置允许的部分成交增量，用 [NetQtyQueue](../../src/strategy/net_qty_queue.rs) 和待对冲队列管理 | 同一策略直接从三所确认仓位计算剩余量。每个累计回报只入账一次，真实对冲单替换已有预留。无需再向同标的 `ArbHedgeStrategy` 移交成交 |
-| 风控 | [UniMMR 开仓限制](../../src/pre_trade/unimmr_open_lock.rs) 有自己的适用模式，[IntraTrailingBook](../../src/strategy/intra_trailing_stop.rs) 针对同所开仓批次 | 复用方向阻断和恢复语义。三所风险以 [Portfolio](src/sizing/book.rs) 统一试算。旧 FR/Intra 开关不会自动覆盖三所 |
+| 风控 | [UniMMR 开仓限制](../../src/pre_trade/unimmr_open_lock.rs) 有自己的适用模式，[IntraTrailingBook](../../src/strategy/intra_trailing_stop.rs) 针对同所开仓批次 | 复用方向阻断和恢复语义。三所风险以 [Portfolio](src/sizing/book.rs) 统一试算。FR/Intra 开关的作用域独立 |
 | 回报 | [MonitorChannel](../../src/pre_trade/monitor_channel.rs) 按客户端订单号高 32 位找策略，核验归属后调用回调 | 复用 `OrderUpdate`、`apply_live_order_query`、`apply_order_amendment_result` 和 `TradeEngineResponse`。普通成交明细不再次更新累计仓位 |
 | 交易与核账 | [TradeEngHub](../../src/pre_trade/trade_eng_channel.rs)、[QueryEngHub](../../src/pre_trade/query_eng_channel.rs)、[孤儿单](../../src/strategy/orphan_manager.rs)、PersistChannel | 复用报撤、改价和查单编码。演练只复核 WS 编码。限时实单直连已经存在的同一协议 IPC，单独写归因日志，尚未接入 Trade 和 Uniform 的持久化联结 |
 
@@ -30,11 +30,11 @@
 | 链路 | 边界 | 当前入口 |
 |---|---|---|
 | 市场 | `tf_mkt/bn`、`tf_mkt/cross` 和可选 `mkt_us_sip` 通过共享内存 IPC 进入 Pricing | `fair_cross --pricing` 可订阅公共行情 |
-| 定价 | `Price` 携带中心价和各所买卖两侧报价，`handle_price(&Price)` 与 `handle_quotes` 在单写线程共用 `refresh` | `FairCrossStrategy` 提供这个入口，旧的 `handle_signal(&TradeSignal)` 不产生三所订单。`pre_trade --fair-cross replay` 从文件送入 `handle_quotes`。单元测试另用 `Pricing::binance` 的实际输出驱动注册后的策略 |
+| 定价 | `Price` 携带中心价和各所买卖两侧报价，`handle_price(&Price)` 与 `handle_quotes` 在单写线程共用 `refresh` | `FairCrossStrategy` 提供这个入口，双腿入口 `handle_signal(&TradeSignal)` 不产生三所订单。`pre_trade --fair-cross replay` 从文件送入 `handle_quotes`。单元测试另用 `Pricing::binance` 的实际输出驱动注册后的策略 |
 | 账户 | `cross_account_monitor` 把账户、仓位和私报发到 `account_pubs/*`。RX 风险及恢复状态走 `AccountRisk` 和 `RapidXFinancial` 两类事件 | JP 上 `pre_trade --fair-cross observe` 订阅并生成 1 Hz 摘要，Viz 通过 WebSocket 发给浏览器 |
 | 执行 | 策略产出 `Intent`。限时实单把已审批的意图按 `TradeEngHub` 相同的二进制协议投递，通过 `order_reqs/*` 和 `order_resps/*` 与交易引擎通信 | 仅 `trial --execute` 能发布。私报或主动查单确认累计量，单独的请求 ACK 不计成交 |
 
-组合开仓许可由可核账的全量 `Frame` 和共享 `FairPortfolio` 决定。面板的 `rx_recovery`、单次 `AccountRisk` 和 Signal 都不能独立授权开仓。Gate 余额补查只经过 `query_reqs/gate` 和 `query_resps/gate`。
+配平或归零时，终态齐全后由日志线程唤醒签名核验。核验请求、成交与准许开仓分别记录。[账户时钟](TRIAL.md)只由验证通过的快照更新。组合开仓许可由可核账的全量 `Frame` 和共享 `FairPortfolio` 决定。面板的 `rx_recovery`、单次 `AccountRisk` 和 Signal 都不能独立授权开仓。面板的 Gate 余额补查只经过 `query_reqs/gate` 和 `query_resps/gate`。
 
 ### 风控究竟接在哪里
 
@@ -63,7 +63,7 @@
 ## 2　信号如何进入报单
 
 1. **定价**　取 Binance Futures 的 `fair_price_100ms`，分所优先用 `decision_fair`，无 Spot 或美股增量时使用该所已包含 Basis 的 `fair_price`。未预热或价格失效就撤回依赖该输入的活单。价格对象按标的投递，调用方必须保证映射正确。试跑采用空矩阵在线启动，持有完整的行情表序号到策略编号映射。
-2. **候选**　只考虑 Gate 或 Bitget 的本侧 L1。复用 [Test::evaluate](src/decision.rs)，要求 FairPrice 越过对侧、本所边际收益与报价对冲余量通过缓冲。两所方向冲突时首批选本地边际收益较高的方向，已有首腿时沿用它。同一张单内不反开。
+2. **候选**　只考虑 Gate 或 Bitget 的本侧 L1。复用 [Test::evaluate](src/decision.rs)，要求 FairPrice 越过对侧、本所边际收益与报价对冲余量通过缓冲。优先选符合条件的减仓方向，同类按两条腿费后余量的较小值减去门槛排序。账户核验剩余时间不超过 30 秒时，禁止新增并撤回增加库存的委托。
 3. **数量**　按[库存曲线](PAIR.md)计算 `signal_cap`，再 `preview` 和 `reserve`。对反向库存优先复核减仓条件。限时运行同时一组，已配平仅允许同一卫星所反向减仓。组合回放可测试两所同时占用。
 4. **队列与归因**　`QueueL1` 只追踪 BBO 队前量情景。丢档变为未知，不能触发虚构成交。`Intent` 带 `Test`、`Decision`、`QueueL1` 和 64 字节 `from_key`。低位主因与全部命中位并存。行情探针、回放和限时实单的 source 分别为 1、2、3。
 5. **成本口径**　[价格检查](src/decision.rs) 对两腿分别计费。`maker_buffer_bp` 控制本所与配对报价的余量，`ioc_buffer_bp` 控制经济退出。两者可按合约独立设置，研究初值均为 0.4 bp。已成交账单用来核实真实扣返。缓冲需要结合 Markout、到场滑点、未成交和实际配平结果校准，ACK 只能说明请求受理。
@@ -72,7 +72,7 @@
 
 [只读费率工具](../../scripts/fair_cross/account_fees.py) 在盘前用三个 GET 请求取得普通合约费率，匹配 `tf_mkt` 原生代码和计划所需的场所。Binance RX 取 PERP 的显式标的分组。Gateway 或钱包通用默认值不替代合约明细。工具将小数费率乘一万转为 bp，只保存合约代码、费率及快照时间。需在已授权的账户环境使用，凭据不进入参数文件。
 
-`pre_trade --fair-cross replay --fees <file>` 在加载时核对整批启用合约，缺失或错配就报错，不在热路径查询。只读演练允许把当前费率代入历史行情作对照，快照时效由盘前任务核验。省略 `--fees` 使用原计划，旧计划缺字段时保留 −0.5 / 1.75 bp 历史假设。独立 `fair_cross --replay` 和定价探针继续使用研究基线。不能把合约费率匹配等同于实盘原生代码和下单验证。
+`pre_trade --fair-cross replay --fees <file>` 在加载时核对整批启用合约，缺失或错配就报错，不在热路径查询。只读演练允许把当前费率代入历史行情作对照，快照时效由盘前任务核验。省略 `--fees` 使用原计划，回放计划缺字段时使用 −0.5 / 1.75 bp 假设。限时实盘必须加载当日有效费率。独立 `fair_cross --replay` 和定价探针继续使用研究基线。不能把合约费率匹配等同于实盘原生代码和下单验证。
 
 ### 报单、改单与撤单限频
 
@@ -91,7 +91,7 @@
 - 撤单独立计数。Bitget 和 Gate 各留 20% 的撤量给风险、断流、部分成交及对冲撤单。常规撤量用尽后阻止继续铺单。改单受限且已失档时尝试走独立撤单额度。撤单也被限制则旧单保持 Live，未成交量继续占用，下一次行情或周期回调重算。没有发送的撤单不会启动查单时钟。
 - RX 限频时保留仍合规的 Maker，经济信号无法在 RX 执行时禁止改用卫星所回转。全部报撤受硬限额约束。
 - 每次成功形成 `Intent` 后计一次，行情复核、被拒预检、重复 ACK 和成交回报不扣额度。`throttles` 每帧每所保留最近被拦截的尝试，包含动作、角色、订单、原因位、命中窗口、用量、上限和 `retry_us`。`throttled_total` 按 Bitget、Gate、Binance 排列，统计预检阻断次数。重试时间是当前约束最早释放时刻，恢复时仍要重新决策。
-- 计数范围限当前 `FairPortfolio`，未与其他进程或交易所服务器同步。交易引擎实际提交、传输重试、Query 和行情订阅另行计数。当前只接入本地策略与回放。
+- 计数范围限当前 `FairPortfolio`，未与其他进程或交易所服务器同步。交易引擎实际提交、传输重试、Query 和行情订阅另行计数。限时实盘按组合内全部标的合计。
 
 ### 仍需核对的工程参数
 
@@ -131,11 +131,11 @@ $$
 | 当前情况 | 对已有 Maker 的处理 | 对尚未覆盖净仓的处理 |
 |---|---|---|
 | RX 报价仍在 L1、余量通过且组合有额度 | 继续排队 | 只在 RX 补未覆盖量 |
-| 本侧一档变了 | 新档通过则申请改价。留在原档不追价的实验未开启 | 确认新价后切换版本，重新估算队列 |
+| 本侧一档变了 | 新档通过则申请改价 | 确认新价后切换版本，重新估算队列 |
 | 本所挂价失去优势，净仓方向仍安全 | 撤回不合格的 Maker | 重新找合格 Maker。没有合格报价就继续复核，不因一次失档强制吃单 |
 | Binance 方向恶化，且有可行的费后优势路线 | 发撤并保留全部在途量 | 撤成后重算。风险消失可重新挂 Maker，信号仍成立才在 RX 发限价 IOC |
 | RX 一档失效 | 撤无有效盘口的挂单，等待真实报价 | 恢复后按[分所正常定价差](PAIR.md)复核 `pair_edge` |
-| 核账有效期仅余 30 秒 | 仅有可执行 RX 路径时撤回 | 按未决终态决定 `account_window` 保护量 |
+| 核账有效期剩余 15 至 30 秒，含 30 秒、不含 15 秒 | 禁止新增库存，撤回新增首腿。RX 有可执行保护路径时撤冲突对冲单 | 按未决终态决定 `account_window` 保护量。配平后可按原卫星所反向信号减仓 |
 | 达到已配置回吐上限 | 撤冲突单 | RX 限价 IOC 配平 |
 | 账户或组合触线、停开退出、尾量超限、中心定价失效 | 撤回冲突挂单 | 仅有真实仓位的场所可 ReduceOnly 减险 |
 
@@ -181,7 +181,7 @@ $$
 | Gate UA | `poc` | `ioc` | `size` 按张，卖出为负，减仓带 `reduce_only=true` |
 | Binance RX PERP | `GTX` | `IOC` | `orderQty`，有对向本所仓位时才带 `reduceOnly=true` |
 
-IOC 使用显式合约限价标识，旧引擎无法将其识别为普通 Maker。JP 的交易引擎和限时入口均使用支持 IOC 的版本。仅覆盖上表三条路线。`fair_cross --replay` 是独立的单标的演练，保护动作仍为意图，编码核验使用 `pre_trade --fair-cross replay`。
+JP 的交易引擎和限时入口使用显式合约限价 IOC，仅覆盖上表三条路线。`fair_cross --replay` 是独立的单标的演练，保护动作仍为意图，编码核验使用 `pre_trade --fair-cross replay`。
 
 **查单**　[查询适配](../../src/strategy/fair_cross_strategy/query.rs) 复用现有 `QueryWatchdog` 的 6 秒复查间隔。发单、改单、撤单或 IOC 未决时先按 `ack_us` 生成首个查询包。`queries` 显示所、请求类型和客户端订单号。只有归属匹配的累计成交与有效状态能推进账本。查无记录、空包、旧累计和重复结果均不释放余额。
 

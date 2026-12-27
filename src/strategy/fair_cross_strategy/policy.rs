@@ -110,6 +110,10 @@ impl FairCrossStrategy {
         }
         let mut d = x.book.review(&o.ticket, p);
         let mut constraints = 0;
+        // 核验进入保护期时先撤所有新增库存的委托，保留反向减仓和必要对冲。
+        if o.pair.action == PairAction::Build && x.renewal_risk() {
+            constraints |= Reason::RiskStop.bit();
+        }
         let partial = o.filled > 0 && x.trial.is_some_and(|t| t.residual.budget > 0.);
         if o.filled > 0
             && o.role == Role::Entry
@@ -223,7 +227,10 @@ impl FairCrossStrategy {
             key,
             price: o.desired,
             remaining: left,
-            pair: decision.map(|t| t.1).unwrap_or(o.pair),
+            pair: decision.map(|t| t.1).unwrap_or(PairDecision {
+                account_window: x.renewal_risk(),
+                ..o.pair
+            }),
             sizing: d,
             test,
             queue: o.queue,
@@ -508,6 +515,7 @@ impl FairCrossStrategy {
                 funding_cost_bp: 0.,
                 required_bp: test.map_or(0., |t| t.buffer_bp),
                 signal_cap: r.lots,
+                account_window: x.renewal_risk(),
             }
         };
         let (d, ticket) = x.book.reserve(r);

@@ -230,7 +230,7 @@ impl FairCrossStrategy {
             HedgeTrigger::NoBook
         } else if fair.is_none() {
             HedgeTrigger::NoFair
-        } else if x.trial.is_some_and(|t| t.renewal_risk) {
+        } else if x.renewal_risk() {
             HedgeTrigger::AccountWindow
         } else if self.lost_queue && pair_edge.is_some_and(|p| p > buffer_bp) {
             HedgeTrigger::PairEdge

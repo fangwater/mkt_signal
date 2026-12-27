@@ -296,6 +296,10 @@ enum Trace {
         venue: usize,
         seq: u64,
     },
+    Renew {
+        at: i64,
+        seq: u64,
+    },
     Inventory {
         at: i64,
         seq: u64,
@@ -321,6 +325,27 @@ enum Trace {
         residual: ResidualStats,
     },
 }
+/// 净量归零时催促冷端核验。Gate 的账户刷新可能落后于成交，最多补两次；
+/// 即使所有请求都丢失，也不会改变核验截止时间、成交水位或仓位。
+#[derive(Default)]
+struct Renewal {
+    next_us: i64,
+    left: u8,
+}
+impl Renewal {
+    fn inventory(&mut self, at: i64, net_atoms: i64) {
+        self.next_us = at;
+        self.left = if net_atoms == 0 { 3 } else { 0 };
+    }
+    fn due(&mut self, at: i64, idle: bool) -> bool {
+        if self.left == 0 || at < self.next_us || !idle {
+            return false;
+        }
+        self.next_us = at.saturating_add(5_000_000);
+        self.left -= 1;
+        true
+    }
+}
 /// 自动停止文件与账户快照由冷线程轮询。订单归因序列化只在此处发生。
 fn journal(
     path: &Path,
@@ -332,6 +357,10 @@ fn journal(
     let mut last = 0;
     loop {
         while let Ok(ev) = input.pop() {
+            if matches!(ev, Trace::Renew { .. }) {
+                // 空文件只能唤醒只读进程，不能传递账户状态或交易授权。
+                fs::write(path.join("renew.request"), [])?;
+            }
             match ev {
                 Trace::Intent {
                     at,
@@ -392,6 +421,7 @@ struct Driver {
     expiry: i64,
     checked: i64,
     after: i64,
+    renewal: Renewal,
     focus: Option<usize>,
     halt: bool,
 }
@@ -441,6 +471,7 @@ impl Driver {
         };
         if let Some(p) = &a.pair {
             if self.start == 0
+                || self.risk.locked()
                 || self.focus != Some(p.asset)
                 || self.risk.position_atoms(p.asset) != Some(p.base_atoms)
             {
@@ -472,6 +503,7 @@ impl Driver {
         }
         self.checked = f.ts_us;
         self.expiry = f.valid_until_us;
+        self.renewal = Renewal::default();
         self.counts.frames += 1;
         Ok(())
     }
@@ -509,6 +541,7 @@ impl Driver {
             self.has_pair = false;
             self.counts.completed_episodes += 1;
         }
+        self.renewal.inventory(at, net_atoms);
         self.log(Trace::Inventory {
             at,
             seq: self.risk.fill_seq(),
@@ -647,9 +680,18 @@ impl Driver {
         }
         if !self.halt {
             self.refresh(t, false)?;
+            if self.renewal.left > 0
+                && self.renewal.due(
+                    t,
+                    !self.risk.has_working() && !self.risk.needs_reconciliation(),
+                )
+            {
+                self.log(Trace::Renew {
+                    at: t,
+                    seq: self.risk.fill_seq(),
+                });
+            }
         }
-        // 每 15 秒核账一次。留一个完整核验周期处理未配平风险，硬停开线不变。
-        self.risk.trial_renewal_risk(self.expiry - t <= 30_000_000);
         ensure!(self.risk.advance(t), "trial clock rollback");
         if let Some(i) = self.focus {
             let s = self
@@ -889,6 +931,7 @@ fn load(args: &Args, tx: rtrb::Producer<Trace>) -> Result<(Driver, pricing::feed
         expiry: 0,
         checked: 0,
         after: 0,
+        renewal: Renewal::default(),
         focus: None,
         halt: false,
     };
@@ -1056,6 +1099,24 @@ pub(super) fn run(args: Args) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn renew_only_after_balancing_and_order_terminal_with_bounded_retries() {
+        let mut w = Renewal::default();
+        assert!(!w.due(1, true));
+        w.inventory(10, -1);
+        assert!(!w.due(10, true));
+        w.inventory(20, 0);
+        assert!(!w.due(20, false));
+        assert!(w.due(53, true));
+        assert!(!w.due(5_000_052, true));
+        assert!(w.due(5_000_053, true));
+        assert!(w.due(10_000_053, true));
+        assert!(!w.due(15_000_053, true));
+        w.inventory(16_000_000, 0);
+        assert!(w.due(16_000_000, true));
+        w.inventory(16_000_010, 1);
+        assert!(!w.due(22_000_000, true));
+    }
     #[test]
     fn trial_start_requires_independent_flat_after_last_fill_and_both_channels() {
         let mut a = Attestation {
