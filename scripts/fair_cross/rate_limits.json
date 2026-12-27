@@ -1,0 +1,29 @@
+{
+  "bitget": {
+    "place": [10, 100, 600],
+    "amend": [10, 100, 600],
+    "cancel": [10, 100, 600],
+    "place_and_amend": [10, 100, 600],
+    "hedge_reserve": [2, 20, 120],
+    "ioc_reserve": [1, 10, 60],
+    "risk_cancel_reserve": [2, 20, 120]
+  },
+  "gate": {
+    "place": [100, 1000, 6000],
+    "amend": [100, 1000, 6000],
+    "cancel": [200, 2000, 12000],
+    "place_and_amend": [100, 1000, 6000],
+    "hedge_reserve": [20, 200, 1200],
+    "ioc_reserve": [10, 100, 600],
+    "risk_cancel_reserve": [40, 400, 2400]
+  },
+  "binance_rx": {
+    "place": [30, 300, 1200],
+    "amend": [10, 100, 300],
+    "cancel": [60, 600, 1200],
+    "place_and_amend": [40, 400, 1500],
+    "hedge_reserve": [0, 0, 0],
+    "ioc_reserve": [3, 30, 120],
+    "risk_cancel_reserve": [0, 0, 0]
+  }
+}

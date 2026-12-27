@@ -6,6 +6,16 @@ use super::basic_account_msg::BasicAccountEventType;
 pub const BITGET_MMR_VALID_FLOOR: f64 = 0.5;
 pub const BITGET_SAFE_MARGIN_RATIO: f64 = 99_999_999.0;
 
+/// Bitget UTA 统一保证金的初始保证金余量。只使用同一条原生消息的显式字段。
+/// 保留负余量。缺失时不使用总权益、钱包余额或默认的零初始保证金。
+#[inline]
+pub fn bitget_margin_headroom(effective: Option<f64>, initial: Option<f64>) -> f64 {
+    match (effective, initial) {
+        (Some(e), Some(i)) if i >= 0. && (e - i).is_finite() => e - i,
+        _ => f64::NAN,
+    }
+}
+
 /// Bitget may report a sub-dollar or zero MMR when there is no effective
 /// maintenance-margin requirement. Keep the risk value finite so a prior
 /// UniMMR force-close state can recover from a subsequent safe snapshot.
@@ -20,6 +30,22 @@ pub fn bitget_margin_ratio_from_mmr(adj_equity_usd: f64, mmr_usd: f64) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::{bitget_margin_ratio_from_mmr, BITGET_SAFE_MARGIN_RATIO};
+
+    #[test]
+    fn margin_requires_two_explicit_numbers() {
+        use super::bitget_margin_headroom as free;
+        assert_eq!(free(Some(50.), Some(0.)), 50.);
+        assert_eq!(free(Some(1.), Some(5.)), -4.);
+        for (a, b) in [
+            (None, Some(0.)),
+            (Some(45.), None),
+            (Some(f64::INFINITY), Some(1.)),
+            (Some(2.), Some(f64::NAN)),
+            (Some(5.), Some(-1.)),
+        ] {
+            assert!(free(a, b).is_nan());
+        }
+    }
 
     #[test]
     fn bitget_mmr_requires_more_than_half_a_dollar() {

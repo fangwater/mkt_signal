@@ -1496,6 +1496,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "fair_cross"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "chrono",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "fallible-iterator"
 version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2972,6 +2982,7 @@ dependencies = [
  "depth_pub",
  "env_logger",
  "factor_engine",
+ "fair_cross",
  "flate2",
  "futures",
  "futures-util",

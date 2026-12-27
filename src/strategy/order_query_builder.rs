@@ -16,6 +16,21 @@ pub fn build_order_query_request(
     request_query_id: i64,
     lookup_client_order_id: i64,
 ) -> Result<(String, bytes::Bytes), String> {
+    build_order_query_with_mode(order, request_query_id, lookup_client_order_id, || {
+        MonitorChannel::instance()
+            .order_manager()
+            .borrow()
+            .binance_is_standard()
+    })
+}
+
+// 独立的三所账本也复用 Intra 查单编码。只在 Binance 分支读取账户模式。
+pub(crate) fn build_order_query_with_mode(
+    order: &Order,
+    request_query_id: i64,
+    lookup_client_order_id: i64,
+    binance_standard: impl FnOnce() -> bool,
+) -> Result<(String, bytes::Bytes), String> {
     let exchange = order.venue.trade_engine_exchange().to_string();
     if order.venue.is_cqg() {
         let params =
@@ -30,33 +45,21 @@ pub fn build_order_query_request(
 
     let req_type = match order.venue {
         TradingVenue::BinanceMargin => {
-            if MonitorChannel::instance()
-                .order_manager()
-                .borrow()
-                .binance_is_standard()
-            {
+            if binance_standard() {
                 QueryRequestType::BinanceWsMarginQuery
             } else {
                 QueryRequestType::BinanceMarginQuery
             }
         }
         TradingVenue::BinanceFutures => {
-            if MonitorChannel::instance()
-                .order_manager()
-                .borrow()
-                .binance_is_standard()
-            {
+            if binance_standard() {
                 QueryRequestType::BinanceWsUMQuery
             } else {
                 QueryRequestType::BinanceUMQuery
             }
         }
         TradingVenue::BinanceCoinFutures => {
-            if MonitorChannel::instance()
-                .order_manager()
-                .borrow()
-                .binance_is_standard()
-            {
+            if binance_standard() {
                 QueryRequestType::BinanceCmQuery
             } else {
                 QueryRequestType::BinancePmCmQuery

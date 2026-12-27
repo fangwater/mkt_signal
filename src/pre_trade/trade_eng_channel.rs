@@ -39,8 +39,6 @@ thread_local! {
 }
 
 const TRADE_RESP_PAYLOAD: usize = 64;
-const TRADE_RESP_HEADER_LEN: usize = 22;
-const TRADE_RESP_TAIL_LEN: usize = 33;
 const TRADE_ENG_SUBSCRIBER_MAX_BUFFER_SIZE: usize = 256;
 const TRADE_REQ_PUBLISH_SLOW_WARN_US: i64 = 50_000;
 const OPEN_ORDER_SLOW_TRACE_US: i64 = 100;
@@ -723,7 +721,7 @@ impl std::error::Error for CqgDispatchUncertain {}
 // of non-delivery only for a channel with replay disabled. A send error
 // can occur after delivery and must retain its concrete type.
 fn check_order_delivery(exchange: &str, delivered: usize) -> Result<()> {
-    if matches!(exchange, "binance" | "okex") {
+    if matches!(exchange, "binance" | "okex" | "gate" | "bitget") {
         anyhow::ensure!(
             delivered > 0,
             "{exchange} trade engine did not receive order request"
@@ -750,7 +748,7 @@ impl TradeEngChannel {
             .publish_subscribe::<TradeRequestIpcPayload>()
             .subscriber_max_buffer_size(TRADE_ENG_SUBSCRIBER_MAX_BUFFER_SIZE)
             .open_or_create()?;
-        if matches!(exchange, "cqg" | "binance" | "okex") {
+        if matches!(exchange, "cqg" | "binance" | "okex" | "gate" | "bitget") {
             anyhow::ensure!(
                 req_service.static_config().history_size() == 0,
                 "{exchange} order requests must not be replayed to new subscribers"
@@ -812,6 +810,11 @@ impl TradeEngChannel {
         }
 
         if bytes.len() > TRADE_REQ_PAYLOAD {
+            anyhow::ensure!(
+                !matches!(self.exchange.as_str(), "binance" | "gate" | "bitget"),
+                "{} order exceeds IPC payload",
+                self.exchange,
+            );
             warn!(
                 "Order request truncated: len={} capacity={}",
                 bytes.len(),
@@ -927,15 +930,6 @@ impl TradeEngChannel {
                     received += 1;
                     let payload = sample.payload();
 
-                    if payload.len() < TRADE_RESP_HEADER_LEN {
-                        warn!(
-                            "Trade response too short: {} bytes (exchange={})",
-                            payload.len(),
-                            self.exchange
-                        );
-                        continue;
-                    }
-
                     if self
                         .hyperliquid_account_hash
                         .as_ref()
@@ -947,94 +941,15 @@ impl TradeEngChannel {
                         continue;
                     }
 
-                    let req_type =
-                        u32::from_le_bytes([payload[0], payload[1], payload[2], payload[3]]);
-                    let client_order_id = i64::from_le_bytes([
-                        payload[4],
-                        payload[5],
-                        payload[6],
-                        payload[7],
-                        payload[8],
-                        payload[9],
-                        payload[10],
-                        payload[11],
-                    ]);
-                    let exchange =
-                        u32::from_le_bytes([payload[12], payload[13], payload[14], payload[15]]);
-                    let status = u16::from_le_bytes([payload[16], payload[17]]);
-                    let error_code =
-                        i32::from_le_bytes([payload[18], payload[19], payload[20], payload[21]]);
-                    let mut order_id = 0i64;
-                    let mut order_status_u8 = 0u8;
-                    let mut order_update_time = 0i64;
-                    let mut executed_qty = 0.0f64;
-                    let mut response_price = 0.0f64;
-                    if payload.len() >= TRADE_RESP_HEADER_LEN + TRADE_RESP_TAIL_LEN {
-                        order_id = i64::from_le_bytes([
-                            payload[22],
-                            payload[23],
-                            payload[24],
-                            payload[25],
-                            payload[26],
-                            payload[27],
-                            payload[28],
-                            payload[29],
-                        ]);
-                        order_status_u8 = payload[30];
-                        if self.hyperliquid_account_hash.is_none() {
-                            order_update_time = i64::from_le_bytes([
-                                payload[31],
-                                payload[32],
-                                payload[33],
-                                payload[34],
-                                payload[35],
-                                payload[36],
-                                payload[37],
-                                payload[38],
-                            ]);
-                            executed_qty = f64::from_le_bytes([
-                                payload[39],
-                                payload[40],
-                                payload[41],
-                                payload[42],
-                                payload[43],
-                                payload[44],
-                                payload[45],
-                                payload[46],
-                            ]);
-                            response_price = f64::from_le_bytes([
-                                payload[47],
-                                payload[48],
-                                payload[49],
-                                payload[50],
-                                payload[51],
-                                payload[52],
-                                payload[53],
-                                payload[54],
-                            ]);
-                        }
-                    }
+                    let response =
+                        decode_trade_response(payload, self.hyperliquid_account_hash.is_some());
+                    let exchange = response.exchange();
                     if (self.exchange == "cqg" || exchange == Exchange::Cqg as u32)
                         && (self.exchange != "cqg" || exchange != Exchange::Cqg as u32)
                     {
                         warn!("drop mismatched CQG trade response");
                         continue;
                     }
-                    let response = TradeEngineResponseMessage::new_with_tail(
-                        status,
-                        req_type,
-                        exchange,
-                        client_order_id,
-                        error_code,
-                        order_id,
-                        order_status_u8,
-                        order_update_time,
-                        executed_qty,
-                        response_price,
-                    )
-                    .with_cqg_action_tail(payload)
-                    .with_restriction_hint_tail(payload);
-
                     responses.push(response);
                 }
                 Ok(None) => break,
@@ -1048,6 +963,42 @@ impl TradeEngChannel {
             }
         }
     }
+}
+
+/// 同一份 64 字节 Trade Engine IPC 在运行进程和离线演练中使用相同解码。
+/// Hyperliquid 的尾部是账户哈希，不是成交字段。
+pub fn decode_trade_response(
+    payload: &[u8; TRADE_RESP_PAYLOAD],
+    hyperliquid: bool,
+) -> TradeEngineResponseMessage {
+    let mut input = &payload[..];
+    use bytes::Buf;
+    let req_type = input.get_u32_le();
+    let client_order_id = input.get_i64_le();
+    let exchange = input.get_u32_le();
+    let status = input.get_u16_le();
+    let error_code = input.get_i32_le();
+    let order_id = input.get_i64_le();
+    let order_status_u8 = input.get_u8();
+    let (order_update_time, executed_qty, response_price) = if hyperliquid {
+        (0, 0., 0.)
+    } else {
+        (input.get_i64_le(), input.get_f64_le(), input.get_f64_le())
+    };
+    TradeEngineResponseMessage::new_with_tail(
+        status,
+        req_type,
+        exchange,
+        client_order_id,
+        error_code,
+        order_id,
+        order_status_u8,
+        order_update_time,
+        executed_qty,
+        response_price,
+    )
+    .with_cqg_action_tail(payload)
+    .with_restriction_hint_tail(payload)
 }
 
 fn sanitize_node_suffix(exchange: &str) -> String {
@@ -1314,13 +1265,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn zero_recipients_is_not_a_successful_binance_or_okx_dispatch() {
-        for exchange in ["binance", "okex"] {
+    fn zero_recipients_fail_without_replay_on_fair_cross_and_okx() {
+        for exchange in ["binance", "okex", "gate", "bitget"] {
             let err = check_order_delivery(exchange, 0).unwrap_err();
             assert!(!err.is::<iceoryx2::port::SendError>());
             assert!(check_order_delivery(exchange, 1).is_ok());
         }
-        assert!(check_order_delivery("gate", 0).is_ok());
+        assert!(check_order_delivery("bybit", 0).is_ok());
     }
 
     #[test]

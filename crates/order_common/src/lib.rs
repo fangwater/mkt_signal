@@ -1138,9 +1138,14 @@ impl OrderManager {
         // 持久化
     }
 
+    /// 在同一写线程上构造请求时借用订单，避免复制合约和订单元数据。
+    pub fn get_ref(&self, order_id: i64) -> Option<&Order> {
+        self.orders.get(&order_id)
+    }
+
     /// 根据订单ID获取订单
     pub fn get(&self, order_id: i64) -> Option<Order> {
-        self.orders.get(&order_id).cloned()
+        self.get_ref(order_id).cloned()
     }
 
     /// 获取订单数量乘数（venue qty -> base qty）

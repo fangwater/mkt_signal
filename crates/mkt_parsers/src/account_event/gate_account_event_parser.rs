@@ -664,7 +664,8 @@ impl GateAccountEventParser {
 
             // 解析 side: futures 没有直接的 side 字段，需要根据 size(contracts) 正负判断
             // size > 0 为 buy (做多), size < 0 为 sell (做空)
-            let Some(size) = parse_i64_str_or_num(order.get("size")) else {
+            let Some(size) = parse_f64_str_or_num(order.get("size")).filter(|n| n.is_finite())
+            else {
                 warn!(
                     "Gate: futures.orders missing/invalid size, dropping: {}",
                     order
@@ -672,16 +673,18 @@ impl GateAccountEventParser {
                 incomplete = true;
                 continue;
             };
-            if size == 0 {
+            if size == 0. {
                 warn!("Gate: futures.orders zero size, dropping: {}", order);
                 incomplete = true;
                 continue;
             }
-            let side: u8 = if size >= 0 { 1 } else { 2 }; // 1=Buy, 2=Sell
-            let quantity = size.abs() as f64; // contracts
+            let side: u8 = if size >= 0. { 1 } else { 2 }; // 1=Buy, 2=Sell
+            let quantity = size.abs(); // 保留 Gate 小数张，私报与 order.status 使用同一口径。
 
             // 解析 left (剩余未成交 contracts)
-            let Some(left) = parse_i64_str_or_num(order.get("left")) else {
+            let Some(left) = parse_f64_str_or_num(order.get("left"))
+                .filter(|n| n.is_finite() && n.abs() <= quantity)
+            else {
                 warn!(
                     "Gate: futures.orders missing/invalid left, dropping: {}",
                     order
@@ -689,7 +692,7 @@ impl GateAccountEventParser {
                 incomplete = true;
                 continue;
             };
-            let cumulative_filled_quantity = (size.abs() - left.abs()) as f64; // contracts
+            let cumulative_filled_quantity = quantity - left.abs(); // contracts
 
             // 解析 order_type: futures 默认是 limit
             // 可以通过 price 是否为 0 判断 market 单
@@ -716,7 +719,9 @@ impl GateAccountEventParser {
             };
 
             // 解析 event_time (兼容 string/number；兼容秒/ms)
-            let Some(event_time) = parse_timestamp_ms_or_seconds(order.get("update_time")) else {
+            let Some(event_time) = parse_timestamp_ms_or_seconds(order.get("update_time_ms"))
+                .or_else(|| parse_timestamp_ms_or_seconds(order.get("update_time")))
+            else {
                 warn!(
                     "Gate: futures.orders missing update_time, dropping: {}",
                     order
@@ -777,6 +782,12 @@ impl GateAccountEventParser {
                 continue;
             };
 
+            // Gate 的 _update 也可能只是改价。IOC 残量会撤回，不能将整单记为成交。
+            let (execution_type, order_status) = match (execution_type, order_status) {
+                (5, 2) if cumulative_filled_quantity == 0. => (1, 1),
+                (5, 3) if finish_as.eq_ignore_ascii_case("ioc") && left != 0. => (2, 4),
+                pair => pair,
+            };
             let last_executed_price =
                 select_gate_futures_price_by_finish_as(finish_as, fill_price, price);
             if execution_type == 5 && last_executed_price <= 0.0 {
@@ -1819,6 +1830,44 @@ mod tests {
         assert_eq!(msg.is_maker, 1);
         assert_eq!(msg.event_time, 1_776_921_360_550);
         assert!((msg.last_executed_price - 85.91).abs() < 1e-12);
+    }
+
+    #[test]
+    fn gate_futures_decimal_contracts_reprice_and_ioc_remainder() {
+        let parser = GateAccountEventParser::new();
+        let decode = |left: &str, finish: &str, live: bool| {
+            let sink = TestAccountEventSink::new();
+            let payload = serde_json::json!({"channel":"futures.orders","event":"update","result":[{
+                "contract":"SOXS_USDT","text":"t-1234","id":"662","size":"-0.3","left":left,
+                "price":"10","fill_price":if left=="-0.3" {"0"} else {"10"},
+                "status":if live {"open"} else {"finished"},"finish_as":finish,
+                "tif":if live {"poc"} else {"ioc"},"update_time_ms":1776921360550_i64
+            }]});
+            let report = parser.parse_with_report(Bytes::from(payload.to_string()), &sink);
+            if !report.complete {
+                return None;
+            }
+            let wrapped = sink.recv()?;
+            let (_, _, body) = split_basic_account_event(&wrapped)?;
+            GateBasicOrderMsg::from_bytes(body).ok()
+        };
+        for (left, finish, live, exec, state, filled) in [
+            ("-0.3", "_update", true, 1, 1, 0.),
+            ("-0.2", "_update", true, 5, 2, 0.1),
+            ("-0.3", "ioc", false, 2, 4, 0.),
+            ("-0.1", "ioc", false, 2, 4, 0.2),
+            ("0", "ioc", false, 5, 3, 0.3),
+        ] {
+            let m = decode(left, finish, live).unwrap();
+            assert_eq!(
+                (m.side, m.quantity, m.execution_type, m.order_status),
+                (2, 0.3, exec, state)
+            );
+            assert!((m.cumulative_filled_quantity - filled).abs() < 1e-12);
+        }
+        for left in ["NaN", "0.4", "Infinity", ""] {
+            assert!(decode(left, "ioc", false).is_none());
+        }
     }
 
     #[test]

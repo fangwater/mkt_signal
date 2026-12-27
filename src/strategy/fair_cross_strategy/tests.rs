@@ -1,0 +1,1597 @@
+use super::*;
+use crate::strategy::ws_order_update::WsOrderUpdate;
+use order_common::TimeInForce;
+
+const T: i64 = 1_780_000_000_000_000;
+fn book(t: i64) -> [Option<Quote>; 3] {
+    let q = |bid, fair| {
+        Some(Quote {
+            top: Top {
+                source_us: t,
+                bid,
+                ask: bid + 0.02,
+                bid_size: 3.,
+                ask_size: 3.,
+            },
+            buy: fair,
+            sell: fair,
+        })
+    };
+    [q(99.97, 100.), q(99.98, 100.01), q(100., 100.01)]
+}
+fn fixture() -> FairPortfolio {
+    fixture_plan(
+        serde_json::from_str(include_str!("../../../scripts/fair_cross/sizing_plan.json")).unwrap(),
+    )
+}
+fn fixture_plan(p: Plan) -> FairPortfolio {
+    let row: serde_json::Value = serde_json::from_str(
+        include_str!("../../../scripts/fair_cross/sizing_tape.jsonl")
+            .lines()
+            .next()
+            .unwrap(),
+    )
+    .unwrap();
+    let x = FairPortfolio::new(p, 9001, 1, 100_000).unwrap();
+    assert!(x.reconcile(
+        T,
+        serde_json::from_value(row["input"]["frame"].clone()).unwrap()
+    ));
+    x
+}
+fn update(x: &FairPortfolio, id: i64, filled: f64, status: OrderStatus) -> WsOrderUpdate {
+    let o = x.order(id).unwrap();
+    WsOrderUpdate::new(
+        T + 1,
+        o.symbol,
+        101,
+        id,
+        o.side,
+        o.order_type,
+        TimeInForce::GTX,
+        o.price,
+        o.quantity,
+        filled,
+        status,
+        o.venue,
+    )
+}
+fn start() -> (FairPortfolio, FairCrossStrategy, i64, i64) {
+    let x = fixture();
+    let mut s = FairCrossStrategy::new(8, 0, "XAUUSDT".into(), x.clone());
+    s.handle_quotes(T, book(T));
+    let a = x.pop().unwrap();
+    let b = x.pop().unwrap();
+    assert_eq!(x.lots_per_unit(0), Some(2));
+    assert_eq!(
+        (a.key.venue, b.key.venue, a.remaining, b.remaining),
+        (0, 1, 10, 10)
+    );
+    assert_eq!(
+        (a.sizing.base_atoms, b.sizing.base_atoms),
+        (50_000_000, 50_000_000)
+    );
+    let ids = [a.key.order as i64, b.key.order as i64];
+    for i in ids {
+        s.apply_order_update(&update(&x, i, 0., OrderStatus::New));
+    }
+    assert!(x.pop().is_none());
+    (x, s, ids[0], ids[1])
+}
+
+#[test]
+fn existing_registry_routes_by_high_bits_and_retains_ownership() {
+    let x = fixture();
+    let mut mgr = StrategyManager::new();
+    let sid = x.register_with(&mut mgr, 0, || 8).unwrap();
+    assert!(x.register_with(&mut mgr, 0, || 8).is_err());
+    assert!(x
+        .register_with(&mut StrategyManager::new(), 0, || 9)
+        .is_err());
+    let mut q = book(T);
+    q[0] = None;
+    mgr.fair_cross_mut(sid).unwrap().handle_quotes(T, q);
+    let first = x.pop().unwrap();
+    assert_eq!(first.remaining, 20);
+    let id = first.key.order as i64;
+    assert_eq!(x.order(id).unwrap().get_strategy_id(), sid);
+    let mut s = mgr.take((id >> 32) as i32).unwrap();
+    assert!(s.is_strategy_order(id));
+    s.apply_order_update(&update(&x, id, 20., OrderStatus::Filled));
+    mgr.insert(s);
+    let h = x.pop().unwrap();
+    assert_eq!((h.key.venue, h.key.role, h.remaining), (2, Role::Hedge, 20));
+    assert_eq!(x.positions(0), Some([0, 20, 0]));
+    assert!(x.order(id).is_none());
+    assert_eq!(
+        Key::decode(&h.key.encode()).unwrap().decision,
+        h.key.decision
+    );
+    assert!(mgr.has_symbol("XAUUSDT"));
+}
+
+#[test]
+fn partial_during_cancel_then_second_fill_never_doubles_the_hedge() {
+    let (x, mut s, a, b) = start();
+    let partial = update(&x, a, 0.2, OrderStatus::PartiallyFilled);
+    s.apply_order_update(&partial);
+    let c1 = x.pop().unwrap();
+    let c2 = x.pop().unwrap();
+    let h = x.pop().unwrap();
+    assert_eq!(
+        (c1.key.action, c2.key.action, h.key.role, h.remaining),
+        (Action::Cancel, Action::Cancel, Role::Hedge, 4)
+    );
+    s.apply_order_update(&partial);
+    assert!(x.pop().is_none());
+    s.apply_order_update(&update(&x, b, 6., OrderStatus::Canceled));
+    s.apply_order_update(&update(&x, a, 0.2, OrderStatus::Canceled));
+    assert_eq!(x.positions(0), Some([4, 6, 0]));
+    assert!(x.pop().is_none());
+    s.apply_order_update(&update(&x, h.key.order as i64, 0.2, OrderStatus::Filled));
+    let residual = x.pop().unwrap();
+    assert_eq!((residual.key.side, residual.remaining), (-1, 6));
+    s.apply_order_update(&update(
+        &x,
+        residual.key.order as i64,
+        0.3,
+        OrderStatus::Filled,
+    ));
+    assert_eq!(x.positions(0), Some([4, 6, -10]));
+    assert_eq!(x.fill_seq(), 4);
+    assert_eq!(s.active_orders().count(), 0);
+    assert!(!x.needs_reconciliation());
+    assert!(x.pop().is_none());
+}
+
+#[test]
+fn lost_cancel_requires_authoritative_query_and_keeps_the_reservation() {
+    let (x, mut s, a, b) = start();
+    x.stop();
+    s.handle_period_clock(T + 1);
+    for _ in 0..2 {
+        assert_eq!(x.pop().unwrap().key.action, Action::Cancel);
+    }
+    s.handle_period_clock(T + 100001);
+    assert!(x.needs_reconciliation());
+    assert_eq!(x.gross(), 202.);
+    for id in [a, b] {
+        s.apply_order_update(&update(&x, id, 0., OrderStatus::New));
+        assert!(x.needs_reconciliation());
+        assert!(s.apply_live_order_query(&update(&x, id, 0., OrderStatus::Canceled), false));
+    }
+    assert_eq!(x.gross(), 0.);
+    assert!(!x.needs_reconciliation());
+    assert!(x.locked());
+}
+
+#[test]
+fn amend_then_fill_does_not_guess_version_or_credit() {
+    let (x, mut s, a, _) = start();
+    let mut q = book(T + 1);
+    q[0].as_mut().unwrap().top.bid = 99.98;
+    s.handle_quotes(T + 1, q);
+    let amend = x.pop().unwrap();
+    assert_eq!(amend.key.action, Action::Amend);
+    let packet = s.prepare_intent(&amend).unwrap();
+    let msg = trade_engine::trade_request::TradeRequestMsg::parse(&packet.to_bytes()).unwrap();
+    let body = trade_engine::bitget_ws::build_order_payload(&msg, 1).unwrap();
+    assert!(body.contains("99.98"));
+    let mut stale = amend;
+    stale.key.version += 1;
+    assert!(s.prepare_intent(&stale).is_err());
+    s.apply_order_update(&update(&x, a, 0., OrderStatus::New));
+    assert_eq!(s.active_orders().next().unwrap().stage, Stage::Amending);
+    s.apply_order_update(&update(&x, a, 0.5, OrderStatus::Filled));
+    assert!(s.last_fill_key().is_none());
+    assert_eq!(x.positions(0), Some([10, 0, 0]));
+}
+
+#[test]
+fn adverse_fair_waits_for_cancel_terminal_before_protection() {
+    let (x, mut s, a, b) = start();
+    s.apply_order_update(&update(&x, a, 0.5, OrderStatus::Filled));
+    assert_eq!(x.pop().unwrap().key.action, Action::Cancel);
+    let h = x.pop().unwrap().key.order as i64;
+    s.apply_order_update(&update(&x, h, 0., OrderStatus::New));
+    let mut q = book(T + 1);
+    q[BINANCE].as_mut().unwrap().sell = 99.90;
+    s.handle_quotes(T + 1, q);
+    let c = x.pop().unwrap();
+    assert_eq!(
+        (c.key.action, c.key.primary),
+        (Action::Cancel, Reason::FairReversed)
+    );
+    assert_eq!(c.hedge_review.unwrap().trigger, HedgeTrigger::AdverseFair);
+    s.handle_period_clock(T + 2);
+    assert!(x.pop().is_none());
+    s.apply_order_update(&update(&x, b, 0., OrderStatus::Canceled));
+    s.apply_order_update(&update(&x, h, 0.2, OrderStatus::Canceled));
+    // 撤成后已有可用 BBO，立即按尚未覆盖的 0.3 出 IOC。
+    let ioc = x.pop().unwrap();
+    assert_eq!(ioc.key.primary, Reason::FairReversed);
+    assert_ne!(ioc.key.reasons & Reason::ProtectiveIoc.bit(), 0);
+    assert_eq!(Key::decode(&ioc.key.encode()), Some(ioc.key));
+    s.handle_quotes(T + 3, book(T + 3));
+    assert!(x.pop().is_none());
+    assert_eq!(
+        (ioc.key.role, ioc.remaining, ioc.key.side),
+        (Role::Protect, 6, -1)
+    );
+    assert!(ioc.queue.is_none());
+    let id = ioc.key.order as i64;
+    s.apply_order_update(&update(&x, id, 0., OrderStatus::New));
+    s.handle_period_clock(T + 100_002);
+    assert!(x.needs_reconciliation());
+    s.handle_quotes(T + 100_003, book(T + 100_003));
+    assert!(x.pop().is_none());
+    s.apply_order_update(&update(&x, id, 0.3, OrderStatus::Filled));
+    assert!(!x.needs_reconciliation());
+    assert_eq!(x.positions(0), Some([10, 0, -10]));
+}
+
+fn with_position(lots: i64, cap: Option<f64>) -> (FairPortfolio, FairCrossStrategy) {
+    let mut plan: Plan =
+        serde_json::from_str(include_str!("../../../scripts/fair_cross/sizing_plan.json")).unwrap();
+    plan.assets[0].initial_positions[1] = lots;
+    plan.assets[0].max_giveback_bp = cap;
+    let x = fixture_plan(plan);
+    let s = FairCrossStrategy::new(8, 0, "XAUUSDT".into(), x.clone());
+    (x, s)
+}
+
+#[test]
+fn live_maker_keeps_queue_as_long_as_the_quote_and_risk_hold() {
+    let (x, mut s) = with_position(2, None);
+    s.handle_quotes(T, book(T));
+    let h = x.pop().unwrap();
+    assert_eq!(h.key.role, Role::Hedge);
+    let id = h.key.order as i64;
+    s.apply_order_update(&update(&x, id, 0., OrderStatus::New));
+    for n in 1..=200 {
+        let t = T + 250_000 * n;
+        let mut q = book(t);
+        // 小幅向下，但不足以覆盖主动成交费用及缓冲。
+        q[BINANCE].as_mut().unwrap().sell = 99.99;
+        s.handle_quotes(t, q);
+        s.handle_period_clock(t + 1);
+        assert!(x.pop().is_none() && !x.needs_reconciliation());
+        let o = s.active_orders().next().unwrap();
+        assert_eq!((o.id, o.version, o.stage), (id, 1, Stage::Live));
+    }
+    s.apply_order_update(&update(&x, id, 0.2, OrderStatus::Filled));
+    assert_eq!(x.positions(0), Some([0, 4, -4]));
+    assert!(x.pop().is_none());
+}
+
+#[test]
+fn an_untradeable_ioc_does_not_destroy_a_healthy_queue() {
+    let (x, mut s) = with_position(2, None);
+    s.handle_quotes(T, book(T));
+    let h = x.pop().unwrap();
+    let id = h.key.order as i64;
+    s.apply_order_update(&update(&x, id, 0., OrderStatus::New));
+    let reserved = x.gross();
+    let mut q = book(T + 1);
+    let b = q[BINANCE].as_mut().unwrap();
+    b.sell = 99.90;
+    b.top.bid_size = 0.05;
+    s.handle_quotes(T + 1, q);
+    assert!(x.pop().is_none());
+    assert_eq!(s.active_orders().next().unwrap().id, id);
+    assert_eq!(x.gross(), reserved);
+    let b = q[BINANCE].as_mut().unwrap();
+    b.top.bid_size = 3.;
+    b.top.source_us += 1;
+    s.handle_quotes(T + 2, q);
+    assert_eq!(x.pop().unwrap().key.action, Action::Cancel);
+    assert_eq!(x.gross(), reserved);
+    // 到撤成时一档深度又消失，撤前试算不能沿用作真实报单额度。
+    let b = q[BINANCE].as_mut().unwrap();
+    b.top.bid_size = 0.05;
+    b.top.source_us += 1;
+    s.handle_quotes(T + 3, q);
+    s.apply_order_update(&update(&x, id, 0., OrderStatus::Canceled));
+    let new = x.pop().unwrap();
+    assert_eq!(new.key.role, Role::Hedge);
+    assert_eq!(
+        new.hedge_review.unwrap().trigger,
+        HedgeTrigger::NoExecutableIoc
+    );
+    assert_eq!(x.gross(), reserved);
+    assert!(x.pop().is_none());
+}
+
+#[test]
+fn reversed_during_cancel_rechecks_latest_price_and_resumes_passive() {
+    let (x, mut s) = with_position(2, None);
+    s.handle_quotes(T, book(T));
+    let h = x.pop().unwrap().key.order as i64;
+    s.apply_order_update(&update(&x, h, 0., OrderStatus::New));
+    let mut q = book(T + 1);
+    q[BINANCE].as_mut().unwrap().sell = 99.9;
+    s.handle_quotes(T + 1, q);
+    assert_eq!(x.pop().unwrap().key.action, Action::Cancel);
+    s.handle_quotes(T + 2, book(T + 2));
+    assert!(x.pop().is_none());
+    s.apply_order_update(&update(&x, h, 0.1, OrderStatus::Canceled));
+    let new = x.pop().unwrap();
+    assert_eq!((new.key.role, new.remaining), (Role::Hedge, 2));
+    assert_eq!(new.hedge_review.unwrap().trigger, HedgeTrigger::Passive);
+    assert!(x.pop().is_none());
+}
+
+#[test]
+fn short_uses_ask_including_cost_and_does_not_cross_a_dislocated_satellite() {
+    let (x, mut s) = with_position(-2, None);
+    let mut q = book(T);
+    // 卫星的卖一更低，但当地 FairPrice 更低，不能据此误选。
+    for v in 0..2 {
+        q[v].as_mut().unwrap().buy = 99.90;
+    }
+    q[BINANCE].as_mut().unwrap().buy = 100.04;
+    s.handle_quotes(T, q);
+    let h = x.pop().unwrap();
+    assert_eq!((h.key.role, h.key.side, h.key.venue), (Role::Hedge, 1, 2));
+    let id = h.key.order as i64;
+    s.apply_order_update(&update(&x, id, 0., OrderStatus::New));
+    q[BINANCE].as_mut().unwrap().buy = 100.05;
+    q[BINANCE].as_mut().unwrap().top.source_us += 1;
+    s.handle_quotes(T + 1, q);
+    let c = x.pop().unwrap();
+    let signal = c.hedge_review.unwrap();
+    assert_eq!(signal.trigger, HedgeTrigger::AdverseFair);
+    assert_eq!(signal.binance_cross, Some(100.02));
+    assert!(signal.exit_edge_bp.unwrap() > 1.);
+    s.apply_order_update(&update(&x, id, 0., OrderStatus::Canceled));
+    let ioc = x.pop().unwrap();
+    assert_eq!(
+        (ioc.key.role, ioc.key.venue, ioc.key.side, ioc.price),
+        (Role::Protect, 2, 1, 100.02)
+    );
+}
+
+#[test]
+fn giveback_is_directional_and_works_even_when_fair_tracks_mid() {
+    for sign in [1, -1] {
+        let (x, mut s) = with_position(sign * 2, Some(2.));
+        let mut q = book(T);
+        q[0] = None;
+        q[1] = None;
+        s.handle_quotes(T, q);
+        let id = x.pop().unwrap().key.order as i64;
+        s.apply_order_update(&update(&x, id, 0., OrderStatus::New));
+        let b = q[BINANCE].as_mut().unwrap();
+        let delta = -(sign as f64) * 0.03;
+        b.top.source_us += 1;
+        b.top.bid += delta;
+        b.top.ask += delta;
+        b.sell += delta;
+        b.buy += delta;
+        s.handle_quotes(T + 1, q);
+        let cancel = x.pop().unwrap();
+        assert_eq!(cancel.key.action, Action::Cancel);
+        let review = cancel.hedge_review.unwrap();
+        assert_eq!(review.trigger, HedgeTrigger::Giveback);
+        assert!(review.giveback_bp.unwrap() > 2.99 && review.exit_edge_bp.unwrap() < 0.);
+        s.apply_order_update(&update(&x, id, 0., OrderStatus::Canceled));
+        let exit = x.pop().unwrap();
+        assert_eq!(exit.key.role, Role::Protect);
+        assert_eq!(exit.key.side, -sign as i8);
+    }
+}
+
+#[test]
+fn stale_binance_cancels_hedge_without_inventing_an_exit_price() {
+    let (x, mut s) = with_position(2, None);
+    s.handle_quotes(T, book(T));
+    let id = x.pop().unwrap().key.order as i64;
+    s.apply_order_update(&update(&x, id, 0., OrderStatus::New));
+    s.handle_period_clock(T + 500_001);
+    let cancel = x.pop().unwrap();
+    assert_eq!(cancel.hedge_review.unwrap().trigger, HedgeTrigger::NoBook);
+    s.apply_order_update(&update(&x, id, 0., OrderStatus::Canceled));
+    assert!(x.pop().is_none());
+    assert_eq!(x.positions(0), Some([0, 4, 0]));
+}
+
+#[test]
+fn net_budget_overrun_takes_priority_over_passive_fair() {
+    let mut plan: Plan =
+        serde_json::from_str(include_str!("../../../scripts/fair_cross/sizing_plan.json")).unwrap();
+    plan.assets[0].initial_positions[1] = 2;
+    plan.limits.max_net_fraction = 0.01;
+    let x = fixture_plan(plan);
+    let mut s = FairCrossStrategy::new(8, 0, "XAUUSDT".into(), x.clone());
+    s.handle_quotes(T, book(T));
+    let i = x.pop().unwrap();
+    assert_eq!((i.key.role, i.key.side), (Role::Protect, -1));
+    assert_eq!(i.hedge_review.unwrap().trigger, HedgeTrigger::PortfolioRisk);
+}
+
+#[test]
+fn actual_price_adapter_uses_directional_overlay_and_retracts_when_cold() {
+    use fair_cross::{LegPrice, Prediction, Reference};
+    let x = fixture();
+    let mut s = FairCrossStrategy::new(8, 0, "XAUUSDT".into(), x.clone());
+    let q = book(T);
+    let leg = LegPrice {
+        status: "ok",
+        quote: Some(q[1].unwrap().top),
+        slow_bp: None,
+        basis_bp: Some(0.),
+        fair_price: Some(99.99),
+        baseline_fair: None,
+        us_buy: None,
+        us_sell: None,
+        decision_fair: Some([100.01, 99.99].map(|fair| Reference {
+            sources: 3,
+            labels: 256,
+            weights: Some([0.1, 0.2]),
+            spot_bp: 0.,
+            us_bp: 0.,
+            fair,
+        })),
+        transmission: None,
+    };
+    let mut p = Price {
+        decision_us: T,
+        bn: q[2].unwrap().top,
+        status: "ok",
+        inputs: None,
+        fair_price_100ms: Some(Prediction {
+            horizon_ms: 100,
+            fixed_bp: 0.,
+            online_bp: 0.,
+            fair: 100.01,
+            labels_used: 0,
+        }),
+        fair_price_16ms: None,
+        baseline: None,
+        spot: None,
+        us: None,
+        bitget: None,
+        gate: Some(leg),
+    };
+    s.handle_price(&p);
+    let first = x.pop().unwrap();
+    assert_eq!(
+        (first.key.venue, first.key.side, first.remaining),
+        (1, 1, 20)
+    );
+    assert_eq!(first.test.unwrap().fair, 100.01);
+    s.apply_order_update(&update(&x, first.key.order as i64, 0., OrderStatus::New));
+    p.status = "warming";
+    p.decision_us += 1;
+    s.handle_price(&p);
+    let cancel = x.pop().unwrap();
+    assert_eq!(cancel.key.action, Action::Cancel);
+    assert_ne!(cancel.key.reasons & Reason::FeedGap.bit(), 0);
+    assert_eq!(x.gross(), 202.);
+    assert!(s.prepare_intent(&cancel).is_ok());
+    // 撤单在途发生真实成交，模型仍未预热。有效 BBO 应继续用于限价 IOC。
+    s.apply_order_update(&update(
+        &x,
+        first.key.order as i64,
+        4.,
+        OrderStatus::Canceled,
+    ));
+    let exit = x.pop().unwrap();
+    assert_eq!(exit.hedge_review.unwrap().trigger, HedgeTrigger::NoFair);
+    assert_eq!(
+        (exit.key.venue, exit.key.role, exit.price),
+        (2, Role::Protect, 100.)
+    );
+    assert!(s.prepare_intent(&cancel).is_err());
+}
+
+#[test]
+fn short_entry_uses_binance_ask_depth_and_buy_permission() {
+    let x = fixture();
+    let mut s = FairCrossStrategy::new(8, 0, "XAUUSDT".into(), x.clone());
+    let mut q = book(T);
+    q[0] = None;
+    let gate = q[1].as_mut().unwrap();
+    gate.top.bid = 100.03;
+    gate.top.ask = 100.05;
+    gate.sell = 100.01;
+    let binance = q[2].as_mut().unwrap();
+    binance.top.ask_size = 0.8;
+    s.handle_quotes(T, q);
+    let first = x.pop().unwrap();
+    assert_eq!((first.key.side, first.remaining), (-1, 8));
+    s.apply_order_update(&update(&x, first.key.order as i64, 8., OrderStatus::Filled));
+    let hedge = x.pop().unwrap();
+    assert_eq!(
+        (hedge.key.venue, hedge.key.side, hedge.remaining),
+        (2, 1, 8)
+    );
+}
+
+#[test]
+fn fractional_native_fill_tracks_dust_and_never_rounds_up() {
+    let (x, mut s, bitget, gate) = start();
+    // Gate 每张为 0.05，Binance 和 Bitget 只能交易 0.1 的整数倍。
+    let one = update(&x, gate, 1., OrderStatus::PartiallyFilled);
+    s.apply_order_update(&one);
+    s.apply_order_update(&one);
+    assert_eq!(x.positions(0), Some([0, 1, 0]));
+    assert_eq!(x.fill_seq(), 1);
+    for _ in 0..2 {
+        assert_eq!(x.pop().unwrap().key.action, Action::Cancel);
+    }
+    assert!(x.pop().is_none());
+    s.apply_order_update(&update(&x, gate, 3., OrderStatus::Canceled));
+    let hedge = x.pop().unwrap();
+    assert_eq!(
+        (hedge.key.venue, hedge.remaining, hedge.sizing.native_atoms),
+        (2, 2, 10_000_000)
+    );
+    s.apply_order_update(&update(&x, bitget, 0., OrderStatus::Canceled));
+    s.apply_order_update(&update(
+        &x,
+        hedge.key.order as i64,
+        0.1,
+        OrderStatus::Filled,
+    ));
+    x.stop();
+    s.handle_period_clock(T + 10);
+    assert_eq!(x.positions(0), Some([0, 3, -2]));
+    assert!(!x.needs_reconciliation());
+    assert!(
+        x.pop().is_none(),
+        "insufficient for the configured minimum, never flip"
+    );
+    assert!(x.gross() > 0.);
+}
+
+#[test]
+fn ws_down_allows_only_confirmed_local_reduce_and_no_ioc_repeat() {
+    let (x, mut s, bitget, gate) = start();
+    assert!(x.set_ws_health(BINANCE, false));
+    s.handle_period_clock(T + 1);
+    for _ in 0..2 {
+        assert_eq!(x.pop().unwrap().key.action, Action::Cancel);
+    }
+    s.apply_order_update(&update(&x, gate, 4., OrderStatus::Canceled));
+    s.apply_order_update(&update(&x, bitget, 0., OrderStatus::Canceled));
+    let exit = x.pop().unwrap();
+    assert_eq!(
+        (exit.key.venue, exit.key.role, exit.key.side),
+        (1, Role::Protect, -1)
+    );
+    assert!(exit.sizing.reduce_only && exit.sizing.native_atoms == 400_000_000);
+    let id = exit.key.order as i64;
+    s.apply_order_update(&update(&x, id, 2., OrderStatus::Canceled));
+    s.handle_period_clock(T + 2);
+    assert!(x.pop().is_none(), "cannot reuse the same visible depth");
+    s.handle_quotes(T + 3, book(T + 3));
+    let rest = x.pop().unwrap();
+    assert!(rest.sizing.reduce_only && rest.sizing.native_atoms == 200_000_000);
+    s.apply_order_update(&update(&x, rest.key.order as i64, 2., OrderStatus::Filled));
+    assert_eq!(x.positions(0), Some([0, 0, 0]));
+    assert!(x.locked() && x.pop().is_none());
+}
+
+#[test]
+fn no_reduction_on_the_disconnected_venue_or_stale_book() {
+    for (down, at) in [(1, T + 1), (BINANCE, T + 500_001)] {
+        let (x, mut s, a, b) = start();
+        assert!(x.set_ws_health(down, false));
+        s.handle_period_clock(at);
+        for _ in 0..2 {
+            assert_eq!(x.pop().unwrap().key.action, Action::Cancel);
+        }
+        s.apply_order_update(&update(&x, a, 0., OrderStatus::Canceled));
+        s.apply_order_update(&update(&x, b, 2., OrderStatus::Canceled));
+        assert_eq!(x.positions(0), Some([0, 2, 0]));
+        assert!(x.pop().is_none());
+    }
+}
+
+#[test]
+fn real_query_codec_partial_create_then_cancel_and_filled_ioc() {
+    use crate::pre_trade::response_reconcile::apply_query_response_as_updates;
+    use order_common::QueryEngineResponseMessage;
+    use trade_engine::{
+        query_parsers::compact_order::CompactOrderQueryResp,
+        query_request::{QueryRequestMsg, QueryRequestType},
+    };
+    let (x, mut s, a, b) = start();
+    x.stop();
+    s.handle_period_clock(T + 1);
+    for _ in 0..2 {
+        assert_eq!(x.pop().unwrap().key.action, Action::Cancel);
+    }
+    s.handle_period_clock(T + 100_001);
+    let mut due = || {
+        let (_, bytes) = s.take_due_query().unwrap().unwrap();
+        QueryRequestMsg::parse(&bytes).unwrap()
+    };
+    let q1 = due();
+    let q2 = due();
+    assert_eq!(
+        (q1.req_type, q1.client_query_id),
+        (QueryRequestType::BitgetUMQuery, a)
+    );
+    assert_eq!(
+        (q2.req_type, q2.client_query_id),
+        (QueryRequestType::GateFuturesOrderQuery, b)
+    );
+    assert!(s.take_due_query().unwrap().is_none());
+    let missing =
+        QueryEngineResponseMessage::new(q1.req_type as u32, a, bytes::Bytes::from_static(b"N"));
+    assert!(!apply_query_response_as_updates(&mut s, &missing));
+    assert!(x.needs_reconciliation() && x.gross() > 0.);
+    let respond = |s: &mut FairCrossStrategy,
+                   q: &QueryRequestMsg,
+                   status: OrderExecutionStatus,
+                   qty: f64| {
+        let order = x.order(q.client_query_id).unwrap();
+        let fact = CompactOrderQueryResp {
+            executed_qty: qty,
+            order_id: 101,
+            status_u8: status.to_u8(),
+            update_time_ms: 0,
+            time_in_force_u8: TimeInForce::GTX.to_u8(),
+            response_price: order.price,
+            order_price: order.price,
+        };
+        apply_query_response_as_updates(
+            s,
+            &QueryEngineResponseMessage::new(q.req_type as u32, q.client_query_id, fact.to_bytes()),
+        )
+    };
+    assert!(respond(&mut s, &q1, OrderExecutionStatus::Cancelled, 0.));
+    assert!(respond(&mut s, &q2, OrderExecutionStatus::Create, 4.));
+    assert_eq!(x.fill_seq(), 1);
+    assert_eq!(x.pop().unwrap().key.action, Action::Cancel);
+    assert!(!respond(&mut s, &q2, OrderExecutionStatus::Create, 4.));
+    s.apply_order_update(&update(&x, b, 4., OrderStatus::Canceled));
+    let ioc = x.pop().unwrap();
+    assert_eq!(
+        (ioc.key.role, ioc.key.venue, ioc.sizing.native_atoms),
+        (Role::Protect, 2, 20_000_000)
+    );
+    s.handle_period_clock(T + 200_002);
+    let (_, bytes) = s.take_due_query().unwrap().unwrap();
+    let q3 = QueryRequestMsg::parse(&bytes).unwrap();
+    assert_eq!(q3.req_type, QueryRequestType::BinanceUMQuery);
+    assert!(respond(&mut s, &q3, OrderExecutionStatus::Filled, 0.2));
+    assert_eq!(x.positions(0), Some([0, 4, -4]));
+    assert_eq!(x.fill_seq(), 2);
+    assert!(!x.needs_reconciliation() && x.pop().is_none());
+}
+
+#[test]
+fn approved_orders_encode_correct_maker_ioc_and_reduce_only_on_each_venue() {
+    use runtime_common::exchange::Exchange;
+    use trade_engine::trade_request::{
+        BinanceNewOrderParamsRef, BitgetNewOrderParamsRef, GateNewOrderParamsRef,
+        PreparedTradeRequest, TradeRequestMsg, TradeRequestType as K,
+    };
+    use trade_engine::{bitget_ws, gate_ws, ltp_ws};
+    let verify = |s: &FairCrossStrategy, a: Intent, reducing: bool| {
+        let packet = s.prepare_intent(&a).unwrap();
+        let msg = TradeRequestMsg::parse(&packet.to_bytes()).unwrap();
+        let v = usize::from(a.key.venue);
+        let protect = a.key.role == Role::Protect;
+        assert_eq!(msg.limit_params().unwrap().1, protect);
+        let old_decoder_accepts = match v {
+            0 => BitgetNewOrderParamsRef::from_bytes(&msg.params).is_some(),
+            1 => GateNewOrderParamsRef::from_bytes(&msg.params).is_some(),
+            _ => BinanceNewOrderParamsRef::from_bytes(&msg.params).is_some(),
+        };
+        assert_eq!(old_decoder_accepts, !protect);
+        let raw = match v {
+            0 => bitget_ws::build_order_payload(&msg, 1),
+            1 => gate_ws::build_api_payload(&msg, 1),
+            _ => ltp_ws::build_order_payload(Exchange::Binance, &msg, 1),
+        }
+        .unwrap();
+        let body: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        let p = [
+            &body["args"][0],
+            &body["payload"]["req_param"],
+            &body["args"],
+        ][v];
+        let tif = if protect {
+            ["ioc", "ioc", "IOC"]
+        } else {
+            ["post_only", "poc", "GTX"]
+        };
+        assert_eq!(p[["timeInForce", "tif", "timeInForce"][v]], tif[v]);
+        assert_eq!(
+            [
+                p["reduceOnly"] == "YES",
+                p["reduce_only"] == true,
+                p["reduceOnly"] == "true"
+            ][v],
+            reducing
+        );
+        let decimal = |key: &str| p[key].as_str().unwrap().parse::<f64>().unwrap();
+        assert_eq!(decimal(["price", "price", "limitPrice"][v]), a.price);
+        assert_eq!(
+            decimal(["qty", "size", "orderQty"][v]).abs(),
+            a.sizing.native_atoms as f64 / ATOMS as f64
+        );
+        let mut wrong = a;
+        wrong.sizing.native_atoms += 1;
+        assert!(s.prepare_intent(&wrong).is_err());
+        if !protect {
+            let spot = PreparedTradeRequest::new(K::BitgetNewSpotOrder, 1, 7, msg.params);
+            assert!(spot.into_limit_ioc().is_none());
+        } else {
+            assert!(packet.into_limit_ioc().is_none());
+        }
+    };
+    // 普通 Maker、停开后的本所减仓、正常敞口的 Binance Maker 和限价保护。
+    for v in 0..2 {
+        let x = fixture();
+        let mut s = FairCrossStrategy::new(8, 0, "XAUUSDT".into(), x.clone());
+        let mut q = book(T);
+        q[1 - v] = None;
+        s.handle_quotes(T, q);
+        let entry = x.pop().unwrap();
+        verify(&s, entry, false);
+        let id = entry.key.order as i64;
+        s.apply_order_update(&update(&x, id, 0., OrderStatus::New));
+        assert!(s.prepare_intent(&entry).is_err());
+        x.set_ws_health(2, false);
+        s.handle_period_clock(T + 1);
+        let cancel = x.pop().unwrap();
+        assert!(s.prepare_intent(&cancel).is_ok());
+        s.apply_order_update(&update(&x, id, [0.2, 4.][v], OrderStatus::Canceled));
+        let exit = x.pop().unwrap();
+        assert_eq!((exit.key.venue as usize, exit.key.role), (v, Role::Protect));
+        verify(&s, exit, true);
+    }
+    let (x, mut s, a, b) = start();
+    s.apply_order_update(&update(&x, a, 0.5, OrderStatus::Filled));
+    let _cancel = x.pop().unwrap();
+    let hedge = x.pop().unwrap();
+    assert_eq!((hedge.key.venue, hedge.key.role), (2, Role::Hedge));
+    verify(&s, hedge, false);
+    let h = hedge.key.order as i64;
+    s.apply_order_update(&update(&x, h, 0., OrderStatus::New));
+    s.apply_order_update(&update(&x, b, 0., OrderStatus::Canceled));
+    x.stop();
+    s.handle_period_clock(T + 2);
+    let cancel = x.pop().unwrap();
+    let msg = TradeRequestMsg::parse(&s.prepare_intent(&cancel).unwrap().to_bytes()).unwrap();
+    assert!(ltp_ws::build_order_payload(Exchange::Binance, &msg, 1).is_ok());
+    s.apply_order_update(&update(&x, h, 0., OrderStatus::Canceled));
+    let exit = x.pop().unwrap();
+    assert_eq!((exit.key.venue, exit.key.role), (2, Role::Protect));
+    verify(&s, exit, false);
+    // 原盘口上 Binance 保护单未成交，仍能用 Gate 或 Bitget 全新的机会减险。
+    s.apply_order_update(&update(
+        &x,
+        exit.key.order as i64,
+        0.,
+        OrderStatus::Canceled,
+    ));
+    let other = x.pop().unwrap();
+    assert_ne!(other.key.venue, 2);
+    assert_eq!(other.key.role, Role::Protect);
+}
+
+#[test]
+fn same_venue_can_flatten_half_unit_when_its_contract_minimum_permits() {
+    let mut plan: Plan =
+        serde_json::from_str(include_str!("../../../scripts/fair_cross/sizing_plan.json")).unwrap();
+    let spec = &mut plan.assets[0];
+    spec.base_atoms_per_lot /= 2;
+    for c in &mut spec.contracts {
+        c.native_atoms_per_lot /= 2;
+    }
+    let x = fixture_plan(plan);
+    let mut s = FairCrossStrategy::new(8, 0, "XAUUSDT".into(), x.clone());
+    let mut quotes = book(T);
+    quotes[0] = None;
+    s.handle_quotes(T, quotes);
+    let open = x.pop().unwrap();
+    let id = open.key.order as i64;
+    assert_eq!(open.remaining % 2, 0);
+    s.apply_order_update(&update(&x, id, 1., OrderStatus::Canceled));
+    assert!(x.pop().is_none());
+    x.stop();
+    s.handle_period_clock(T + 2);
+    let exit = x.pop().unwrap();
+    assert_eq!(
+        (exit.key.venue, exit.remaining, exit.sizing.native_atoms),
+        (1, 1, ATOMS)
+    );
+    assert!(exit.sizing.reduce_only);
+    s.apply_order_update(&update(&x, exit.key.order as i64, 1., OrderStatus::Filled));
+    assert_eq!(x.positions(0), Some([0; 3]));
+    assert!(x.pop().is_none());
+}
+
+#[test]
+fn same_thread_pricing_to_registry_to_order_with_only_one_satellite() {
+    use fair_cross::{Bar, Inputs, Pricing, Prior, Setup, Venue, COLUMNS, FAIR_PRICE_MS};
+    // 两个窗口给相反的斜率，确保下单只取 100ms。数据、矩阵、价格全为合成。
+    let day = "2026-05-28";
+    let mut prior = Prior {
+        version: "direct14-decision-v1".into(),
+        status: "shadow".into(),
+        clock: "decision_to_source".into(),
+        day: day.into(),
+        symbol: "XAU".into(),
+        instrument: "XAUUSDT".into(),
+        peers: Default::default(),
+        history: (21..=25).map(|i| format!("2026-05-{i}")).collect(),
+        columns: COLUMNS.map(str::to_owned).into(),
+        primary_ms: 100,
+        horizons_ms: FAIR_PRICE_MS,
+        half_life_ms: 1_800_000,
+        start_ms: T / 1000,
+        stop_ms: T / 1000 + 60_000,
+        available_ms: T / 1000,
+        historical_fixture: true,
+        gram: std::array::from_fn(|i| std::array::from_fn(|j| if i == j { 1. } else { 0. })),
+        cross: [[0.; 2]; 14],
+    };
+    prior.cross[0] = [4.1, -4.1];
+    let x = fixture();
+    let mut mgr = StrategyManager::new();
+    let sid = x.register_with(&mut mgr, 0, || 8).unwrap();
+    let strategy = mgr.fair_cross_mut(sid).unwrap();
+    let mut pricing = Pricing::new(
+        Setup {
+            day,
+            asset: "XAU",
+            instrument: strategy.symbol().unwrap(),
+            peers: &prior.peers,
+            asset_id: 0,
+            gate: true,
+            bitget: false,
+            spot_scale: None,
+            replay: true,
+        },
+        Some(&prior),
+        None,
+    )
+    .unwrap();
+    for i in (0..12).rev() {
+        assert!(pricing.bar(
+            Venue::Gate,
+            T,
+            Bar {
+                end_us: (T / 60_000_000 - i) * 60_000_000,
+                close: 100.,
+                anchor: 100.,
+                turnover: 1.
+            }
+        ));
+    }
+    for i in 0..=200 {
+        let t = T + i * 50_000;
+        let top = book(t)[2].unwrap().top;
+        assert!(pricing.quote(Venue::Gate, t, top));
+        let mut x0 = [0.; 14];
+        if i == 200 {
+            x0[0] = 1.;
+        }
+        let p = pricing
+            .binance(t, top, Ok(Inputs::checked(&x0).unwrap()), None)
+            .unwrap();
+        strategy.handle_price(&p);
+        if i < 200 {
+            assert!(x.pop().is_none());
+        } else {
+            assert!(p.fair_price_16ms.unwrap().fair < top.bid);
+            assert!(p.fair_price_100ms.unwrap().fair > top.ask);
+            let order = x.pop().unwrap();
+            assert_eq!(
+                (order.key.venue, order.key.side, order.key.role),
+                (1, 1, Role::Entry)
+            );
+            assert_eq!(
+                order.test.unwrap().fair,
+                p.gate.unwrap().fair_price.unwrap()
+            );
+            assert!(strategy.prepare_intent(&order).is_ok());
+            assert!(x.pop().is_none());
+        }
+    }
+}
+
+#[test]
+fn per_venue_rate_limits_share_across_assets_and_never_reserve_a_blocked_entry() {
+    let mut plan: Plan =
+        serde_json::from_str(include_str!("../../../scripts/fair_cross/sizing_plan.json")).unwrap();
+    let mut other = plan.assets[0].clone();
+    other.symbol = "XAGUSDT".into();
+    plan.assets.push(other);
+    let x = fixture_plan(plan);
+    let mut limits = RateLimits::reference().unwrap();
+    limits.bitget.place = [1, 10, 60];
+    limits.bitget.hedge_reserve = [0; 3];
+    limits.bitget.ioc_reserve = [0; 3];
+    x.0.borrow_mut().rates = limits.build().unwrap();
+    let mut a = FairCrossStrategy::new(8, 0, "XAUUSDT".into(), x.clone());
+    let mut b = FairCrossStrategy::new(9, 1, "XAGUSDT".into(), x.clone());
+    let mut q = book(T);
+    q[1] = None;
+    a.handle_quotes(T, q);
+    let first = x.pop().unwrap();
+    assert_eq!(first.key.venue, 0);
+    a.apply_order_update(&update(&x, first.key.order as i64, 0., OrderStatus::New));
+    let before = x.gross();
+    b.handle_quotes(T + 1, q);
+    let (throttles, counts) = x.take_throttles();
+    assert_eq!(counts, [1, 0, 0]);
+    let event = throttles[0].unwrap();
+    assert_eq!(
+        (event.asset, event.bucket, event.hit.retry_us),
+        (1, Bucket::Place, T + 1_000_000)
+    );
+    assert_eq!(x.gross(), before);
+    assert_eq!(b.active_orders().count(), 0);
+    assert!(x.pop().is_none());
+    b.handle_quotes(T + 2, book(T + 2));
+    let gate = x.pop().unwrap();
+    assert_eq!(
+        (gate.key.venue, gate.key.decision, gate.key.order as u32),
+        (1, 2, 1)
+    );
+    assert!(x.pop().is_none());
+}
+
+#[test]
+fn deferred_cancel_stays_live_keeps_its_ticket_and_is_not_an_ack_timeout() {
+    let (x, mut s, a, b) = start();
+    let mut limits = RateLimits::reference().unwrap();
+    limits.bitget.cancel = [1, 10, 60];
+    limits.bitget.risk_cancel_reserve = [0; 3];
+    let mut rates = limits.build().unwrap();
+    rates[0].record(T - 750_000, Action::Cancel);
+    x.0.borrow_mut().rates = rates;
+    let before = x.gross();
+    x.stop();
+    s.handle_period_clock(T + 1);
+    let only = x.pop().unwrap();
+    assert_eq!(only.key.order, b as u64);
+    assert!(x.pop().is_none());
+    let t = x.take_throttles().0[0].unwrap();
+    assert_eq!(
+        (t.bucket, t.order, t.hit.retry_us),
+        (Bucket::Cancel, Some(a), T + 250_000)
+    );
+    assert_eq!(s.slots[0].as_ref().unwrap().stage, Stage::Live);
+    assert_eq!(x.gross(), before);
+    s.apply_order_update(&update(&x, b, 0., OrderStatus::Canceled));
+    s.handle_period_clock(T + 249_999);
+    assert!(!x.needs_reconciliation() && x.pop().is_none());
+    assert!(s.take_due_query().unwrap().is_none());
+    let held = x.gross();
+    s.handle_period_clock(T + 250_000);
+    let c = x.pop().unwrap();
+    assert_eq!((c.key.action, c.key.order), (Action::Cancel, a as u64));
+    assert_eq!(held, x.gross());
+    assert!(held > 0.);
+    s.handle_period_clock(T + 250_001);
+    assert!(x.pop().is_none());
+    s.apply_order_update(&update(&x, a, 0., OrderStatus::Canceled));
+    assert_eq!(x.gross(), 0.);
+}
+
+#[test]
+fn stale_deferred_cancel_is_not_replayed_after_recovery() {
+    let (x, mut s, _, _) = start();
+    let mut rates = RateLimits::reference().unwrap().build().unwrap();
+    for _ in 0..8 {
+        rates[0].record(T - 750_000, Action::Cancel);
+    }
+    x.0.borrow_mut().rates = rates;
+    let mut q = book(T + 1);
+    q[0].as_mut().unwrap().buy = 99.95;
+    s.handle_quotes(T + 1, q);
+    assert!(x.pop().is_none());
+    assert!(s.slots[0].as_ref().unwrap().rate_deferred);
+    s.handle_quotes(T + 2, book(T + 2));
+    assert!(!s.slots[0].as_ref().unwrap().rate_deferred);
+    s.handle_period_clock(T + 250_000);
+    assert!(!s.slots[0].as_ref().unwrap().rate_deferred && x.pop().is_none());
+}
+
+#[test]
+fn saturated_amend_uses_independent_cancel_when_market_moves() {
+    let (x, mut s, a, _) = start();
+    let mut limits = RateLimits::reference().unwrap();
+    limits.bitget.amend = [1, 2, 3];
+    let mut rates = limits.build().unwrap();
+    rates[0].record(T, Action::Amend);
+    x.0.borrow_mut().rates = rates;
+    let mut q = book(T + 1);
+    q[0].as_mut().unwrap().top.bid = 99.98;
+    s.handle_quotes(T + 1, q);
+    let c = x.pop().unwrap();
+    assert_eq!(
+        (c.key.action, c.key.order, c.key.version),
+        (Action::Cancel, a as u64, 1)
+    );
+    assert_eq!(x.take_throttles().0[0].unwrap().bucket, Bucket::Amend);
+    assert!(s.prepare_intent(&c).is_ok() && x.pop().is_none());
+}
+
+#[test]
+fn ioc_route_checks_before_cancel_and_rechecks_after_cancel() {
+    let (x, mut s) = with_position(2, None);
+    s.handle_quotes(T, book(T));
+    let id = x.pop().unwrap().key.order as i64;
+    s.apply_order_update(&update(&x, id, 0., OrderStatus::New));
+    let mut rates = RateLimits::reference().unwrap().build().unwrap();
+    for _ in 0..30 {
+        rates[2].record(T - 750_000, Action::Place);
+    }
+    x.0.borrow_mut().rates = rates;
+    let mut q = book(T + 1);
+    q[BINANCE].as_mut().unwrap().sell = 99.90;
+    s.handle_quotes(T + 1, q);
+    assert_eq!(x.take_throttles().0[BINANCE].unwrap().role, Role::Protect);
+    assert!(x.pop().is_none());
+    s.handle_period_clock(T + 250_000);
+    assert_eq!(x.pop().unwrap().key.action, Action::Cancel);
+    for _ in 0..30 {
+        x.0.borrow_mut().rates[2].record(T + 250_000, Action::Place);
+    }
+    s.apply_order_update(&update(&x, id, 0., OrderStatus::Canceled));
+    assert!(x.pop().is_none());
+    x.stop();
+    s.handle_period_clock(T + 250_001);
+    let ioc = x.pop().unwrap();
+    assert_eq!((ioc.key.role, ioc.key.venue), (Role::Protect, 1));
+    assert!(ioc.sizing.reduce_only);
+}
+
+#[test]
+fn role_reserves_do_not_bypass_the_hard_cap_or_cross_venues() {
+    let mut rates = RateLimits::reference().unwrap().build().unwrap();
+    for _ in 0..7 {
+        assert!(rates[0]
+            .blocked(T, Action::Place, Role::Entry, false)
+            .is_none());
+        rates[0].record(T, Action::Place);
+    }
+    assert!(rates[0]
+        .blocked(T, Action::Place, Role::Entry, false)
+        .is_some());
+    assert_eq!(
+        rates[0]
+            .blocked(T, Action::Amend, Role::Entry, false)
+            .unwrap()
+            .0,
+        Bucket::PlaceAndAmend
+    );
+    assert!(rates[1]
+        .blocked(T, Action::Place, Role::Entry, false)
+        .is_none());
+    for _ in 0..2 {
+        assert!(rates[0]
+            .blocked(T, Action::Place, Role::Hedge, true)
+            .is_none());
+        rates[0].record(T, Action::Place);
+    }
+    assert!(rates[0]
+        .blocked(T, Action::Place, Role::Hedge, true)
+        .is_some());
+    assert!(rates[0]
+        .blocked(T, Action::Place, Role::Protect, true)
+        .is_none());
+    rates[0].record(T, Action::Place);
+    assert!(rates[0]
+        .blocked(T, Action::Place, Role::Protect, true)
+        .is_some());
+    for _ in 0..8 {
+        rates[0].record(T, Action::Cancel);
+    }
+    assert!(rates[0]
+        .blocked(T, Action::Cancel, Role::Entry, false)
+        .is_some());
+    assert!(rates[0]
+        .blocked(T, Action::Cancel, Role::Entry, true)
+        .is_none());
+    for _ in 0..2 {
+        rates[0].record(T, Action::Cancel);
+    }
+    assert!(rates[0]
+        .blocked(T, Action::Cancel, Role::Hedge, true)
+        .is_some());
+}
+
+#[test]
+fn rolling_boundaries_retry_after_the_last_binding_window() {
+    use crate::pre_trade::open_order_rate_limiter::RequestWindow;
+    let mut w = RequestWindow::new([3, 4, 5]);
+    for t in [0, 100, 200] {
+        w.record(T + t);
+    }
+    assert_eq!(
+        w.blocked(T + 400, [2, 4, 5]).unwrap().retry_us,
+        T + 1_000_100
+    );
+    assert!(w.blocked(T + 999_999, [3, 4, 5]).is_some());
+    assert!(w.blocked(T + 1_000_000, [3, 4, 5]).is_none());
+    w.record(T + 1_000_000);
+    assert_eq!(w.blocked(T + 2_000_000, [3, 4, 5]).unwrap().window_s, 10);
+    assert!(w.blocked(T + 9_999_999, [3, 4, 5]).is_some());
+    assert!(w.blocked(T + 10_000_000, [3, 4, 5]).is_none());
+    w.record(T + 10_000_000);
+    assert_eq!(
+        w.blocked(T + 10_000_001, [3, 4, 5]).unwrap().retry_us,
+        T + 60_000_000
+    );
+    assert!(w.blocked(T + 59_999_999, [3, 4, 5]).is_some());
+    assert!(w.blocked(T + 60_000_000, [3, 4, 5]).is_none());
+}
+
+#[test]
+fn invalid_limits_cannot_disable_or_invert_protection() {
+    let mut c = RateLimits::reference().unwrap();
+    c.binance_rx.amend[2] = 301;
+    assert!(c.build().is_err());
+    c.binance_rx.amend[2] = 300;
+    c.gate.cancel[0] = 0;
+    assert!(c.build().is_err());
+    c.gate.cancel[0] = 200;
+    c.gate.hedge_reserve[0] = 100;
+    assert!(c.build().is_err());
+}
+
+#[test]
+fn gate_alias_keeps_one_order_identity_through_reprice_cancel_late_query() {
+    use crate::pre_trade::response_reconcile::apply_query_response_as_updates;
+    use order_common::QueryEngineResponseMessage;
+    use trade_engine::{
+        gate_ws,
+        query_parsers::gate_order_status::parse_gate_futures_order_status_json,
+        query_request::{QueryRequestMsg, QueryRequestType},
+        trade_request::{FuturesReprice, TradeRequestMsg},
+    };
+    for (canonical, native) in [
+        ("COPPERUSDT", "XCU_USDT"),
+        ("NATGASUSDT", "NG_USDT"),
+        ("XAUUSDT", "XAU_USDT"),
+    ] {
+        let mut p: Plan =
+            serde_json::from_str(include_str!("../../../scripts/fair_cross/sizing_plan.json"))
+                .unwrap();
+        p.assets[0].symbol = canonical.into();
+        let x = fixture_plan(p);
+        let mut s = FairCrossStrategy::new(8, 0, canonical.into(), x.clone());
+        let mut q = book(T);
+        q[0] = None;
+        s.handle_quotes(T, q);
+        let wire = |strategy: &FairCrossStrategy, intent: &Intent| {
+            let cmd = strategy.prepare_intent(intent).unwrap().to_bytes();
+            let msg = TradeRequestMsg::parse(&cmd).unwrap();
+            let b: serde_json::Value =
+                serde_json::from_str(&gate_ws::build_api_payload(&msg, 5001).unwrap()).unwrap();
+            assert_eq!(b["payload"]["req_id"], "5001");
+            if intent.key.action == Action::Amend {
+                assert_eq!(FuturesReprice::parse(&msg).unwrap().symbol, native);
+            }
+            b["payload"]["req_param"].clone()
+        };
+        let new = x.pop().unwrap();
+        let id = new.key.order as i64;
+        let p = wire(&s, &new);
+        assert_eq!(p["contract"], native);
+        assert_eq!(p["text"], format!("t-{id}"));
+        assert_eq!(s.symbol(), Some(canonical));
+        let report = |price| {
+            WsOrderUpdate::new(
+                T + 1,
+                native.into(),
+                101,
+                id,
+                Side::Buy,
+                OrderType::Limit,
+                TimeInForce::GTX,
+                price,
+                x.order(id).unwrap().quantity,
+                0.,
+                OrderStatus::New,
+                VENUES[1],
+            )
+        };
+        s.apply_order_update(&report(new.price));
+        let mut q = book(T + 2);
+        q[0] = None;
+        q[1].as_mut().unwrap().top.bid = 99.99;
+        s.handle_quotes(T + 2, q);
+        let amend = x.pop().unwrap();
+        assert_eq!(amend.key.action, Action::Amend);
+        let a = wire(&s, &amend);
+        assert_eq!(
+            (a["order_id"].as_str(), a["price"].as_str()),
+            (Some("101"), Some("99.99"))
+        );
+        s.apply_order_update(&report(amend.price));
+        assert_eq!(s.active_orders().next().unwrap().version, 2);
+        x.stop();
+        s.handle_period_clock(T + 3);
+        let cancel = x.pop().unwrap();
+        let c = wire(&s, &cancel);
+        assert_eq!(c["contract"], native);
+        assert_eq!(c["order_id"], "101");
+        s.handle_period_clock(T + 100_003);
+        let (venue, bytes) = s.take_due_query().unwrap().unwrap();
+        let query = QueryRequestMsg::parse(&bytes).unwrap();
+        assert_eq!(
+            (venue.as_str(), query.req_type, query.client_query_id),
+            ("gate", QueryRequestType::GateFuturesOrderQuery, id)
+        );
+        let raw = gate_ws::build_query_payload(&query, 431).unwrap();
+        let body: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(body["payload"]["req_id"], "431");
+        assert_eq!(body["payload"]["req_param"]["order_id"], "101");
+        let fact=parse_gate_futures_order_status_json(r#"{"result":{"id":101,"size":20,"left":"16","price":99.99,"finish_as":"cancelled","status":"finished","tif":"poc"}}"#).unwrap().to_bytes();
+        let response = QueryEngineResponseMessage::new(query.req_type as u32, id, fact);
+        let delayed = |n| {
+            WsOrderUpdate::new(
+                T + 100_004,
+                native.into(),
+                101,
+                id,
+                Side::Buy,
+                OrderType::Limit,
+                TimeInForce::GTX,
+                amend.price,
+                20.,
+                n,
+                OrderStatus::Canceled,
+                VENUES[1],
+            )
+        };
+        assert!(!x.closed_query_matches(&response));
+        assert!(apply_query_response_as_updates(&mut s, &response));
+        assert!(x.closed_query_matches(&response));
+        assert!(x.closed_private_matches(&delayed(4.)));
+        assert!(!x.closed_private_matches(&delayed(5.)));
+        assert!(!apply_query_response_as_updates(&mut s, &response));
+        assert_eq!(x.positions(0), Some([0, 4, 0]));
+        assert_eq!(x.fill_seq(), 1);
+        let ioc = x.pop().unwrap();
+        assert_eq!(
+            (ioc.key.role, ioc.key.venue, ioc.remaining),
+            (Role::Protect, 2, 4)
+        );
+        let msg = TradeRequestMsg::parse(&s.prepare_intent(&ioc).unwrap().to_bytes()).unwrap();
+        let body: serde_json::Value = serde_json::from_str(
+            &trade_engine::ltp_ws::build_order_payload(symbol_utils::Exchange::Binance, &msg, 3)
+                .unwrap(),
+        )
+        .unwrap();
+        let base = canonical.strip_suffix("USDT").unwrap();
+        assert_eq!(body["args"]["sym"], format!("BINANCE_PERP_{base}_USDT"));
+        assert_eq!(body["args"]["timeInForce"], "IOC");
+        assert!(x.pop().is_none());
+    }
+}
+
+#[test]
+fn wrong_gate_alias_or_ambiguous_roster_never_changes_positions() {
+    use fair_cross::sizing::{gate_canonical, gate_symbol_matches};
+    for (canonical, raw) in [("COPPERUSDT", "XCU_USDT"), ("NATGASUSDT", "NG_USDT")] {
+        assert_eq!(gate_canonical(raw), canonical);
+        assert_eq!(gate_canonical(&raw.replace('_', "")), canonical);
+        assert!(gate_symbol_matches(canonical, raw));
+        assert!(!gate_symbol_matches(canonical, canonical));
+        assert!(!gate_symbol_matches(canonical, &raw.replace('_', "__")));
+        let mut p: Plan =
+            serde_json::from_str(include_str!("../../../scripts/fair_cross/sizing_plan.json"))
+                .unwrap();
+        p.assets[0].symbol = canonical.into();
+        let mut alias = p.assets[0].clone();
+        alias.symbol = raw.replace('_', "");
+        p.assets.push(alias);
+        assert!(FairPortfolio::new(p, 908, 1, 100_000).is_err());
+    }
+}
+
+#[test]
+fn trade_ipc_ack_preserves_reservation_and_filters_requests_by_owner_venue_and_action() {
+    use crate::pre_trade::{
+        response_reconcile::apply_trade_response_as_update,
+        trade_eng_channel::decode_trade_response,
+    };
+    use order_common::TradeRequestType as K;
+    use symbol_utils::Exchange;
+    let x = fixture();
+    let mut s = FairCrossStrategy::new(9, 0, "XAUUSDT".into(), x.clone());
+    let mut q = book(T);
+    q[0] = None;
+    s.handle_quotes(T, q);
+    let id = x.pop().unwrap().key.order as i64;
+    let gross = x.gross();
+    let packet = |venue: Exchange, k: K, code: u16| {
+        let mut data = [0; 64];
+        data[..4].copy_from_slice(&(k as u32).to_le_bytes());
+        data[4..12].copy_from_slice(&id.to_le_bytes());
+        data[12..16].copy_from_slice(&(venue as u32).to_le_bytes());
+        data[16..18].copy_from_slice(&code.to_le_bytes());
+        data[22..30].copy_from_slice(&101_i64.to_le_bytes());
+        data[30] = OrderStatus::Filled.to_u8();
+        data[31..39].copy_from_slice(&(T / 1000).to_le_bytes());
+        data[39..47].copy_from_slice(&20_f64.to_le_bytes());
+        data[47..55].copy_from_slice(&99.98_f64.to_le_bytes());
+        let r = decode_trade_response(&data, false);
+        assert_eq!(r.executed_qty(), Some(20.));
+        assert_eq!(r.response_price(), Some(99.98));
+        r
+    };
+    for r in [
+        packet(Exchange::Gate, K::GateFuturesNewOrder, 200),
+        packet(Exchange::Bitget, K::GateFuturesNewOrder, 400),
+        packet(Exchange::Gate, K::GateFuturesCancelOrder, 400),
+    ] {
+        apply_trade_response_as_update(&mut s, &r);
+        assert!(!x.needs_reconciliation());
+        assert_eq!(x.fill_seq(), 0);
+        assert_eq!(x.gross(), gross);
+    }
+    let failed = packet(Exchange::Gate, K::GateFuturesNewOrder, 500);
+    for _ in 0..2 {
+        apply_trade_response_as_update(&mut s, &failed);
+    }
+    assert!(x.needs_reconciliation());
+    assert_eq!(x.gross(), gross);
+    assert!(s.take_due_query().unwrap().is_some());
+    assert!(s.take_due_query().unwrap().is_none());
+    s.apply_order_update(&update(&x, id, 0., OrderStatus::Canceled));
+    assert!(x.closed_transport_matches(&failed));
+    assert!(!x.closed_transport_matches(&packet(Exchange::Bitget, K::GateFuturesNewOrder, 200)));
+    assert!(!x.needs_reconciliation());
+    assert_eq!(x.gross(), 0.);
+}
+
+#[test]
+fn trial_limits_live_orders_allows_reentry_and_cancels_at_deadline() {
+    let x = fixture();
+    let mut s = FairCrossStrategy::new(8, 0, "XAUUSDT".into(), x.clone());
+    for bad in [0., -1., 45.01, f64::NAN] {
+        assert!(x.bound_trial(T + 15, bad).is_err());
+    }
+    assert!(x.bound_trial(T, 15.).is_err());
+    x.bound_trial(T + 15, 15.).unwrap();
+    assert!(x.bound_trial(T + 20, 15.).is_err());
+    for i in 0..3 {
+        let t = T + 3 * i;
+        s.handle_quotes(t, book(t));
+        let a = x.pop().unwrap();
+        assert_eq!(a.key.role, Role::Entry);
+        assert!(a.price * a.sizing.base_atoms as f64 / ATOMS as f64 <= 15.);
+        assert!(x.pop().is_none());
+        let id = a.key.order as i64;
+        s.apply_order_update(&update(&x, id, 0., OrderStatus::New));
+        s.handle_quotes(t + 1, book(t + 1));
+        assert!(x.pop().is_none());
+        if i < 2 {
+            s.handle_quotes(t + 2, [None; 3]);
+        } else {
+            s.handle_period_clock(T + 15);
+            assert!(x.locked());
+        }
+        let c = x.pop().unwrap();
+        assert_eq!((c.key.action, c.key.order), (Action::Cancel, a.key.order));
+        assert!(x.pop().is_none());
+        s.apply_order_update(&update(&x, id, 0., OrderStatus::Canceled));
+        assert_eq!(x.gross(), 0.);
+    }
+    s.handle_quotes(T + 17, book(T + 17));
+    assert!(x.pop().is_none() && !x.needs_reconciliation());
+}
+
+#[test]
+fn trial_blocks_adding_inventory_after_a_completed_hedge() {
+    let x = fixture();
+    x.bound_trial(T + 50_000, 15.).unwrap();
+    let mut s = FairCrossStrategy::new(8, 0, "XAUUSDT".into(), x.clone());
+    s.handle_quotes(T, book(T));
+    let a = x.pop().unwrap();
+    let id = a.key.order as i64;
+    let qty = x.order(id).unwrap().quantity;
+    s.apply_order_update(&update(&x, id, qty, OrderStatus::Filled));
+    let h = x.pop().unwrap();
+    assert_eq!((h.key.role, h.key.venue), (Role::Hedge, 2));
+    let id = h.key.order as i64;
+    let qty = x.order(id).unwrap().quantity;
+    s.apply_order_update(&update(&x, id, qty, OrderStatus::Filled));
+    assert_eq!(x.positions(0).unwrap().iter().sum::<i64>(), 0);
+    assert!(x.gross() > 0.);
+    s.handle_quotes(T + 1, book(T + 1));
+    assert!(x.pop().is_none());
+    let mut q = book(T + 2);
+    q[0].as_mut().unwrap().top = Top {
+        bid: 100.02,
+        ask: 100.04,
+        ..q[0].unwrap().top
+    };
+    q[0].as_mut().unwrap().sell = 100.;
+    q[0].as_mut().unwrap().buy = 100.;
+    s.handle_quotes(T + 2, q);
+    let close = x.pop().unwrap();
+    assert_eq!(close.key.side, -a.key.side);
+    assert!(close.sizing.reduce_only && close.sizing.anchor_reduce_only);
+}
+
+#[test]
+fn trial_exit_waits_for_each_reduce_only_ioc_before_the_next() {
+    let x = fixture();
+    x.bound_trial(T + 20, 15.).unwrap();
+    let mut s = FairCrossStrategy::new(8, 0, "XAUUSDT".into(), x.clone());
+    s.handle_quotes(T, book(T));
+    for role in [Role::Entry, Role::Hedge] {
+        let a = x.pop().unwrap();
+        assert_eq!(a.key.role, role);
+        let id = a.key.order as i64;
+        let q = x.order(id).unwrap().quantity;
+        s.apply_order_update(&update(&x, id, q, OrderStatus::Filled));
+    }
+    assert!(x.gross() > 0. && x.pop().is_none());
+    s.handle_period_clock(T + 20);
+    for v in [0, 2] {
+        let a = x.pop().unwrap();
+        assert_eq!(
+            (a.key.role, a.key.venue, a.key.primary),
+            (Role::Protect, v, Reason::RiskStop)
+        );
+        assert!(a.sizing.reduce_only);
+        let id = a.key.order as i64;
+        let q = x.order(id).unwrap().quantity;
+        s.handle_period_clock(T + 21 + i64::from(v));
+        assert!(x.pop().is_none());
+        s.apply_order_update(&update(&x, id, q, OrderStatus::Filled));
+    }
+    assert!(x.locked() && x.gross() == 0. && x.pop().is_none());
+    assert_eq!(x.positions(0), Some([0; 3]));
+}
+
+#[test]
+fn trial_uses_native_fill_steps_and_records_the_right_source() {
+    let x = fixture();
+    assert!(x.require_exit_grid(true).is_err());
+    x.bound_trial(T + 1000, 15.).unwrap();
+    x.require_exit_grid(true).unwrap();
+    assert!(x.require_exit_grid(false).is_err());
+    let mut s = FairCrossStrategy::new(8, 0, "XAUUSDT".into(), x.clone());
+    s.handle_quotes(T, book(T));
+    let a = x.pop().unwrap();
+    assert_eq!((a.key.source, a.key.venue), (3, 0));
+    assert_eq!(Key::decode(&a.key.encode()), Some(a.key));
+    let k = x.0.borrow();
+    let mut spec = k.book.spec(0).unwrap().clone();
+    assert!(spec.can_exit_each_fill(0, 99., 100.));
+    assert!(!spec.can_exit_each_fill(1, 99., 100.));
+    spec.contracts[BINANCE].min_notional = 10.;
+    assert!(!spec.can_exit_each_fill(0, 99., 99.99));
+    assert!(!spec.can_exit_each_fill(0, 99., f64::NAN));
+    assert!(spec.can_exit_each_fill(0, 99., 100.));
+}
+
+#[test]
+fn trial_normal_signal_sizes_on_the_grid_and_cancels_over_cap_reprice() {
+    let x = fixture();
+    x.bound_trial(T + 1000, 45.).unwrap();
+    x.require_exit_grid(true).unwrap();
+    let mut s = FairCrossStrategy::new(8, 0, "XAUUSDT".into(), x.clone());
+    s.handle_quotes(T, book(T));
+    let a = x.pop().unwrap();
+    let qty = a.sizing.base_atoms as f64 / ATOMS as f64;
+    assert_eq!((a.key.venue, qty), (0, 0.4));
+    assert!(qty * a.price < 45. && (qty + 0.1) * a.price > 45.);
+    assert!(x.pop().is_none());
+    let id = a.key.order as i64;
+    s.apply_order_update(&update(&x, id, 0., OrderStatus::New));
+    let mut books = book(T + 1);
+    for q in books.iter_mut().flatten() {
+        q.top.bid += 13.;
+        q.top.ask += 13.;
+        q.buy += 13.;
+        q.sell += 13.;
+    }
+    assert!(books[0].unwrap().top.bid * qty > 45.);
+    s.handle_quotes(T + 1, books);
+    let cancel = x.pop().unwrap();
+    assert_eq!(
+        (cancel.key.action, cancel.key.order),
+        (Action::Cancel, a.key.order)
+    );
+    assert_ne!(cancel.key.reasons & Reason::RiskStop.bit(), 0);
+    assert!(x.pop().is_none());
+}
+
+#[test]
+fn trial_ledger_requires_flat_to_rearm_and_never_reopens_after_stop() {
+    let x = fixture();
+    let row: serde_json::Value = serde_json::from_str(
+        include_str!("../../../scripts/fair_cross/sizing_tape.jsonl")
+            .lines()
+            .next()
+            .unwrap(),
+    )
+    .unwrap();
+    let mut f: Frame = serde_json::from_value(row["input"]["frame"].clone()).unwrap();
+    let mut s = FairCrossStrategy::new(8, 0, "XAUUSDT".into(), x.clone());
+    x.bound_trial(T + 200, 15.).unwrap();
+    x.require_exit_grid(true).unwrap();
+    s.handle_quotes(T, book(T));
+    let a = x.pop().unwrap();
+    let id = a.key.order as i64;
+    s.apply_order_update(&update(&x, id, 0., OrderStatus::New));
+    x.drain_trial();
+    assert!(x.locked());
+    assert!(!x.refresh_flat_trial(T + 1, f));
+    s.handle_period_clock(T + 1);
+    let cancel = x.pop().unwrap();
+    assert_eq!(cancel.key.action, Action::Cancel);
+    assert!(x.has_working());
+    s.apply_order_update(&update(&x, id, 0., OrderStatus::Canceled));
+    assert!(!x.has_working());
+    s.handle_quotes(T + 2, book(T + 2));
+    assert!(x.pop().is_none());
+    f.ts_us = T + 3;
+    for a in &mut f.accounts {
+        a.ts_us = f.ts_us;
+        a.reconciled_us = f.ts_us;
+    }
+    // 合成风险快照含在用 MM，不能直接充当已核验空仓。
+    assert!(!x.refresh_flat_trial(T + 3, f));
+    for a in &mut f.accounts {
+        a.maintenance = 0.;
+        a.zero_mm_verified = true;
+    }
+    f.transfer_pending = true;
+    assert!(!x.refresh_flat_trial(T + 3, f));
+    f.transfer_pending = false;
+    assert!(x.refresh_flat_trial(T + 3, f));
+    assert!(!x.locked());
+    x.stop();
+    assert!(!x.refresh_flat_trial(T + 4, f));
+    s.handle_quotes(T + 4, book(T + 4));
+    assert!(x.locked() && x.pop().is_none());
+}
+
+#[test]
+fn trial_cancel_fill_waits_for_hedge_terminal_and_protects_only_real_quantity() {
+    let x = fixture();
+    x.bound_trial(T + 40, 15.).unwrap();
+    x.require_exit_grid(true).unwrap();
+    let mut s = FairCrossStrategy::new(8, 0, "XAUUSDT".into(), x.clone());
+    s.handle_quotes(T, book(T));
+    let a = x.pop().unwrap();
+    let id = a.key.order as i64;
+    s.apply_order_update(&update(&x, id, 0., OrderStatus::New));
+    let mut q = book(T + 1);
+    q[0].as_mut().unwrap().buy = 99.98;
+    s.handle_quotes(T + 1, q);
+    assert_eq!(x.pop().unwrap().key.action, Action::Cancel);
+    let filled = x.order(id).unwrap().quantity;
+    s.apply_order_update(&update(&x, id, filled, OrderStatus::Filled));
+    let h = x.pop().unwrap();
+    let hid = h.key.order as i64;
+    assert_eq!(
+        (h.key.role, h.key.venue, h.remaining),
+        (Role::Hedge, 2, a.remaining)
+    );
+    s.apply_order_update(&update(&x, hid, 0., OrderStatus::New));
+    s.handle_period_clock(T + 40);
+    let c = x.pop().unwrap();
+    assert_eq!((c.key.action, c.key.order), (Action::Cancel, h.key.order));
+    assert!(x.pop().is_none());
+    s.apply_order_update(&update(&x, hid, 0., OrderStatus::Canceled));
+    let ioc = x.pop().unwrap();
+    assert_eq!(
+        (ioc.key.role, ioc.key.venue, ioc.remaining),
+        (Role::Protect, 0, a.remaining)
+    );
+    assert!(ioc.sizing.reduce_only);
+    let rid = ioc.key.order as i64;
+    s.apply_order_update(&update(&x, rid, filled, OrderStatus::Filled));
+    assert_eq!(x.positions(0), Some([0; 3]));
+    assert!(x.gross() == 0. && x.pop().is_none() && !x.has_working() && !x.needs_reconciliation());
+}

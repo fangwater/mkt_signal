@@ -97,6 +97,76 @@ impl RollingRateWindow {
     }
 }
 
+/// Fair Cross 复用 Intra 的 10 秒和分钟滑窗，并独立跟踪 1 秒突发。
+/// 调用者独占实例。初始化按硬上限预分配，检查与记账都不依赖全局桶。
+pub(crate) struct RequestWindow {
+    longer: RollingRateWindow,
+    second: VecDeque<i64>,
+}
+
+#[derive(Clone, Copy, Debug, serde::Serialize)]
+pub struct WindowHit {
+    pub window_s: u8,
+    pub count: usize,
+    pub limit: usize,
+    pub retry_us: i64,
+}
+
+impl RequestWindow {
+    pub(crate) fn new([sec, ten, min]: [usize; 3]) -> Self {
+        Self {
+            longer: RollingRateWindow {
+                orders_10s: VecDeque::with_capacity(ten),
+                orders_1m: VecDeque::with_capacity(min),
+                last_seen_us: 0,
+            },
+            second: VecDeque::with_capacity(sec),
+        }
+    }
+    fn prune(&mut self, now: i64) {
+        self.longer.prune(now);
+        while self
+            .second
+            .front()
+            .is_some_and(|t| self.longer.last_seen_us.saturating_sub(*t) >= 1_000_000)
+        {
+            self.second.pop_front();
+        }
+    }
+    pub(crate) fn blocked(&mut self, now: i64, caps: [usize; 3]) -> Option<WindowHit> {
+        self.prune(now);
+        let mut hit: Option<WindowHit> = None;
+        for ((history, seconds), cap) in [
+            (&self.second, 1u8),
+            (&self.longer.orders_10s, 10),
+            (&self.longer.orders_1m, 60),
+        ]
+        .into_iter()
+        .zip(caps)
+        {
+            let count = history.len();
+            if count >= cap {
+                // 预留可能使已用数大于普通请求上限，需等到足够多的旧请求出窗。
+                let retry_us = history[count - cap].saturating_add(i64::from(seconds) * 1_000_000);
+                if hit.is_none_or(|v| retry_us > v.retry_us) {
+                    hit = Some(WindowHit {
+                        window_s: seconds,
+                        count,
+                        limit: cap,
+                        retry_us,
+                    });
+                }
+            }
+        }
+        hit
+    }
+    pub(crate) fn record(&mut self, now: i64) {
+        self.prune(now);
+        self.second.push_back(self.longer.last_seen_us);
+        self.longer.record(now);
+    }
+}
+
 #[derive(Default)]
 struct OrderRateState {
     open_orders: RollingRateWindow,

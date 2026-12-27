@@ -1,0 +1,303 @@
+:root{color-scheme:dark;--bg:#0a111b;--panel:#111d2b;--line:#243548;--text:#eaf0f6;--muted:#95a9be;--mint:#53dfc1;--red:#ff8b8e;--gold:#f8c170}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--text);font:14px/1.55 "Inter","Noto Sans CJK SC","PingFang SC",system-ui,sans-serif;font-variant-numeric:tabular-nums}
+.wrap{width:min(1176px,94%);margin:auto}
+header{background:#0d1724;border-bottom:1px solid var(--line);margin-bottom:24px}
+.bar,.brand,.tools,.between,.val,.links,nav,form{display:flex;align-items:center;gap:12px}
+.bar,.between{justify-content:space-between}
+.bar{min-height:68px;flex-wrap:wrap}
+.brand{font-size:19px;letter-spacing:.15px;font-weight:650}
+.brand svg{fill:var(--mint);width:30px;height:30px}
+.brand span{font-size:15px;color:#b6c8db;line-height:1.25;font-weight:500;border-left:1px solid #34495d;padding-left:16px;margin-left:6px}
+.small,small,footer{color:var(--muted);font-size:12px}
+h2{font-size:16px;font-weight:600;margin:0}
+h2 small{font-weight:500;margin-left:5px;letter-spacing:1.1px}
+h3{font-size:13px;margin:22px 0 8px;border-top:1px solid var(--line);padding-top:16px}
+p{line-height:1.8;margin:8px 0 14px;overflow-wrap:anywhere}
+strong,b{font-weight:600}
+.panel{border:1px solid var(--line);background:var(--panel);padding:21px 24px;border-radius:12px;min-width:0}
+.pill{white-space:nowrap;font-size:12px;display:inline-block;padding:3px 10px;color:#b8c8da;background:#1c2d40;border-radius:6px;font-weight:500}
+.ok{background:#113b38;color:var(--mint)}
+.warn{background:#3b3021;color:var(--gold)}
+.bad{background:#44272e;color:var(--red)}
+.green{color:var(--mint)}
+.red,#error{color:var(--red)}
+.amber{color:var(--gold)}
+.muted{color:var(--muted)}
+footer{padding:20px 0 38px;line-height:1.9}
+.topgrid,.workspace{display:grid;grid-template-columns:1.6fr 1fr;gap:16px}
+.val{align-items:baseline;margin-top:5px}
+.val strong,.summary b{font-family:ui-monospace,"Liberation Mono",monospace}
+.val strong{font-size:40px;letter-spacing:-1.6px}
+.val span{font-size:16px}
+#chart{min-height:146px;margin-bottom:2px}
+#chart svg{height:146px;width:100%;display:block}
+#chart text{font-size:11px;fill:var(--muted)}
+.gridline{stroke:#304158;stroke-dasharray:4 4;fill:none}
+.curve{stroke:var(--mint);stroke-width:2;stroke-linejoin:round;fill:none}
+circle{fill:var(--mint)}
+.cursor{fill:#0f2129;stroke:var(--mint);stroke-width:3}
+.risk{display:flex;flex-direction:column;justify-content:space-between}
+.risk p{margin:10px 0 26px;color:#c5d3e1;min-height:25px}
+#usage{font-size:21px}
+.meter{height:7px;margin:8px 0;border-radius:5px;background:#26394a;overflow:hidden}
+#bar{height:100%;border-radius:5px}
+.delta{padding-top:17px;border-top:1px solid var(--line);margin-top:20px}
+#net{font-size:18px}
+.venues,.movement{margin-top:16px}
+.venues{padding-bottom:8px}
+.acct{display:grid;align-items:center;grid-template-columns:1.25fr 1fr 1fr 1.5fr 1.5fr 1.55fr;gap:14px;text-align:right;border-top:1px solid var(--line);padding:13px 0}
+.acct strong{font-size:16px}
+.acct small{display:block}
+.acct:first-child{border:none;font-size:12px;color:var(--muted);padding:18px 0 9px}
+.acct>:first-child{text-align:left}
+.acct [data-label]{color:var(--muted)}
+.acct b{color:var(--text);font-size:15px}
+.acct .amber b{color:var(--gold)}
+.acct .red b{color:var(--red)}
+#flow{white-space:pre-wrap;color:#c0cfdf;margin-top:12px}
+.summary{display:grid;grid-template-columns:repeat(4,1fr);gap:16px}
+.summary>div:not(:first-child){border-left:1px solid var(--line);padding-left:24px}
+.summary b{display:block;font-size:25px;margin-top:4px}
+#note{margin:13px 3px 18px}
+.workspace{align-items:start;grid-template-columns:1.32fr 1fr}
+button,select,input{font:inherit;font-size:13px;cursor:pointer;color:var(--text);background:#18283a;border:1px solid #304258;padding:6px 11px;border-radius:6px}
+button:hover:not(:disabled),select:hover{background:#23394d}
+button:disabled{opacity:.4;cursor:default}
+:focus-visible{outline:2px solid var(--mint);outline-offset:2px}
+input{min-width:86px;cursor:text;width:90px;flex:1}
+.list{padding:0;overflow:hidden}
+nav{gap:18px;border-bottom:1px solid var(--line);padding:0 18px;flex-wrap:wrap}
+nav button,nav button:hover:not(:disabled){background:none;color:#b8cbdf;border:0;border-bottom:2px solid transparent;border-radius:0;padding:15px 0;white-space:nowrap}
+nav button[aria-pressed=true]{color:var(--mint);border-color:var(--mint)}
+nav small{margin-left:3px}
+form{gap:7px;padding:14px 16px;flex-wrap:wrap}
+form select{max-width:170px}
+form button[type=button]{background:none;border-color:transparent;color:var(--muted)}
+.record{border:0;border-top:1px solid var(--line);border-left:3px solid transparent;width:100%;border-radius:0;background:none;display:grid;text-align:left;grid-template-columns:1fr 2.3fr 1fr;gap:13px;align-items:start;padding:14px 17px 14px 14px}
+.record.active{background:#132f38;border-left-color:var(--mint)}
+.record>span,.item>span{min-width:0;overflow-wrap:anywhere}
+.record small,.record b{display:block}
+.record small,.record .green,.record .red{font-size:12px}
+.record b{margin-bottom:3px}
+.record>span:last-child{text-align:right}
+#detail{scroll-margin-top:12px;font-size:13px}
+#detail .between{flex-wrap:wrap;gap:4px}
+#detail .item{margin:6px 0}
+.links{flex-wrap:wrap;gap:7px;margin:15px 0}
+.links button{padding:4px 9px;font-size:12px}
+.empty,.pagination{padding:15px 17px}
+.pagination{border-top:1px solid var(--line)}
+.scroll{overflow:auto}
+table{font-size:12px;width:100%;text-align:right;border-collapse:collapse;white-space:nowrap}
+th,td{font-weight:400;padding:7px 3px;border-top:1px solid var(--line)}
+th,summary{color:var(--muted)}
+td:first-child,th:first-child{text-align:left}
+details{margin-top:20px}
+summary{cursor:pointer}
+code{display:block;overflow-wrap:anywhere;font-size:12px;color:var(--muted);margin-top:8px}
+@media(max-width:920px){
+  .topgrid{grid-template-columns:1.15fr 1fr}
+  .workspace{grid-template-columns:1fr}
+  .panel:not(.list){padding:17px}
+  .summary>div:not(:first-child){padding-left:14px}
+  .acct{gap:8px;font-size:12px}
+  .acct b{font-size:13px}
+  #records{max-height:430px;overflow:auto}
+}
+@media(max-width:740px){
+  header{margin-bottom:14px}
+  .wrap{width:93%}
+  .bar{align-items:flex-start;flex-direction:column;gap:10px;padding:13px 0}
+  .tools{width:100%;justify-content:space-between}
+  .topgrid{grid-template-columns:1fr}
+  .summary{grid-template-columns:1fr 1fr;font-size:12px}
+  .summary>div:nth-child(3){padding-left:0;border:none}
+  .summary b{font-size:21px}
+  .val strong{font-size:34px}
+  .acct{grid-template-columns:1fr 1fr;text-align:left;gap:12px}
+  .acct.head{display:none}
+  #accounts{margin-top:14px}
+  .acct:first-child+.acct{padding-top:12px}
+  .acct div:last-child{grid-area:1/2;text-align:right}
+  .acct [data-label]::before{content:attr(data-label);display:block;font-size:11px}
+  .risk p{margin-bottom:12px}
+  .record{grid-template-columns:1fr 1.7fr 1.1fr;gap:8px;padding:10px;font-size:12px}
+  .record small{font-size:11px}
+  nav{gap:0;justify-content:space-between;padding:0 10px}
+  nav button,nav button:hover:not(:disabled){font-size:12px;padding:12px 0}
+  nav small{font-size:10px;margin:0}
+  form{padding:10px}
+  form select{font-size:12px;padding:6px}
+  .between{gap:6px}
+  .small{font-size:11px}
+  .pill{font-size:11px;padding:4px 8px}
+}
+/* Dedicated account view. Palette and density match Intra and Cross Pre-Trade. */
+.fair-accounts {
+  --bg:#0d1117; --panel:#161b22; --line:#30363d; --text:#e6edf3;
+  --muted:#96a1ae; --blue:#58a6ff; --up:#56d364; --down:#ff7b72; --warn:#e3b341;
+  color:var(--text); background:var(--bg); min-height:100vh;
+  font:13px/1.5 "Segoe UI","PingFang SC","Microsoft YaHei","Noto Sans CJK SC",sans-serif;
+  font-variant-numeric:tabular-nums;
+}
+.fair-accounts :is(header,h1,.stream,.actions,.section-line,.filters,.venue-heading,.source,.venue-equity,.chart-label,.tabs,.status,h2) {
+  display:flex; align-items:center; gap:10px;
+}
+.fair-accounts header {background:var(--panel); margin:0; padding:12px 20px; gap:20px; flex-wrap:wrap}
+.fair-accounts h1 {font-size:18px; margin:0; font-weight:680; letter-spacing:.2px; gap:8px}
+.fair-accounts h1 svg {width:24px; height:24px; color:var(--blue); margin-right:2px}
+.fair-accounts h1 span {font-weight:500; color:#b4bfcb}
+.fair-accounts .stream,.fair-accounts .caption,.fair-accounts .strategy {font-size:12px; color:var(--muted)}
+.fair-accounts .status {border:1px solid var(--line);padding:3px 10px;border-radius:18px; gap:7px;color:#c9d1d9}
+.fair-accounts .status::before,.fair-accounts .age::before {
+  content:""; display:inline-block; width:7px; height:7px; border-radius:50%; background:var(--warn);
+}
+.fair-accounts [data-status="on"]::before {background:var(--up)}
+.fair-accounts [data-status="off"]::before {background:var(--down)}
+.fair-accounts .actions {gap:8px}
+.fair-accounts .strategy {margin-left:auto}
+.fair-accounts :is(button,select,input) {
+  color:var(--text); background:transparent; padding:5px 11px; font:inherit;
+  font-size:12px; border:1px solid var(--line); border-radius:7px; min-height:30px;
+}
+.fair-accounts :is(select,input) {background:var(--bg)}
+.fair-accounts button:hover:not(:disabled),.fair-accounts select:hover {background:#21262d;border-color:#59636e}
+.fair-accounts button[aria-pressed=true] {color:var(--blue); background:#1a3048; border-color:#335880}
+.fair-accounts :focus-visible {outline-color:var(--blue)}
+.fair-accounts main {display:grid; gap:14px; padding:16px 18px 24px;grid-template-columns:minmax(0,1fr)}
+.fair-accounts section {
+  padding:15px 17px; border:1px solid var(--line); border-radius:12px;
+  background:var(--panel); box-shadow:0 4px 12px #0002; min-width:0;
+}
+.fair-accounts .section-line {justify-content:space-between; flex-wrap:wrap}
+.fair-accounts h2 {font-size:15px;gap:9px}
+.fair-accounts .count {font-size:12px;font-weight:500;background:#252c36;color:#bdc8d5;border-radius:5px;padding:1px 7px}
+.fair-accounts .overview {display:grid;grid-template-columns:minmax(425px, .92fr) minmax(0,1.45fr); align-items:center;padding:16px 20px}
+.fair-accounts .metrics {display:grid;grid-template-columns:1fr 1fr}
+.fair-accounts .metrics>div {display:flex; flex-direction:column; align-items:flex-start; gap:5px; min-width:0}
+.fair-accounts .metrics span {font-size:13px;color:#b6c2d0}
+.fair-accounts .metrics small {margin-left:4px}
+.fair-accounts .metrics .metric-sub {color:var(--muted); font-size:12px}
+.fair-accounts .metric-sub b {margin-left:6px; font-weight:500; color:#c9d1d9}
+.fair-accounts .metrics strong {font:600 clamp(25px,2.3vw,38px)/1.45 "Segoe UI",Arial,sans-serif;letter-spacing:-.5px}
+.fair-accounts #nav {color:var(--blue)}
+.fair-accounts .positive {color:var(--up) !important}
+.fair-accounts .negative {color:var(--down) !important}
+.fair-accounts .caution {color:var(--warn) !important}
+.fair-accounts .trend {min-width:0;border-left:1px solid var(--line);padding-left:20px}
+.fair-accounts .chart-label {font-weight:600}
+.fair-accounts .chart-label small {font-weight:400;font-size:11px}
+.fair-accounts .tabs {gap:2px;border:1px solid var(--line);border-radius:7px;padding:2px;background:var(--bg)}
+.fair-accounts .tabs button {min-height:23px; border:0; border-radius:4px;padding:2px 10px; color:#abb7c4}
+.fair-accounts .tabs button[aria-pressed=true] {background:#21344a;color:#79c0ff}
+.fair-accounts .plot {height:100px;position:relative; margin-top:6px}
+.fair-accounts canvas {width:100%; height:100%;display:block;touch-action:pan-y}
+.fair-accounts #plot-empty:not([hidden]) {position:absolute;inset:0;display:grid;place-items:center;color:var(--muted);font-size:12px;pointer-events:none}
+.fair-accounts #accounts {display:grid; grid-template-columns:repeat(3,minmax(0,1fr));gap:14px;margin:12px 0 0}
+.fair-accounts article {
+  padding:13px 16px; border-radius:10px; border:1px solid var(--line);
+  background:linear-gradient(170deg,#172927,#101a2b 90%); min-width:0;
+}
+.fair-accounts article[data-venue=Binance] {background:linear-gradient(170deg,#1a2d43,#0b1220 95%)}
+.fair-accounts h3 {font-size:16px; border:0; padding:0; margin:0; letter-spacing:.2px}
+.fair-accounts .role,.fair-accounts .age,.fair-accounts .source {color:#a6b4c4;font-size:12px}
+.fair-accounts .role {color:#83c9b0}
+.fair-accounts article[data-venue=Binance] .role {color:#87bcf5}
+.fair-accounts .age {margin-left:auto;white-space:nowrap}
+.fair-accounts .age::before {margin-right:6px;vertical-align:1px}
+.fair-accounts .venue-equity {justify-content:space-between;align-items:baseline; margin:6px 0}
+.fair-accounts .venue-equity strong {font:600 24px/1.4 "Segoe UI",Arial,sans-serif}
+.fair-accounts .allocation {height:4px;border-radius:6px;background:#303b49;overflow:hidden}
+.fair-accounts progress {appearance:none;display:block;width:100%;height:4px;border:0;background:transparent;--fill:#50bc9a}
+.fair-accounts article[data-venue=Binance] progress {--fill:var(--blue)}
+.fair-accounts progress::-webkit-progress-bar {background:transparent}
+.fair-accounts progress::-webkit-progress-value {background:var(--fill)}
+.fair-accounts progress::-moz-progress-bar {background:var(--fill)}
+.fair-accounts dl {display:grid; grid-template-columns:1.2fr 1fr .88fr; gap:8px; margin:12px 0}
+.fair-accounts dl div {min-width:0}
+.fair-accounts dl div:not(:first-child) {border-left:1px solid #8b949e35;padding-left:13px}
+.fair-accounts :is(dt,dd) {margin:0}
+.fair-accounts dt {font-size:12px;color:#a5b3c4}
+.fair-accounts dd {font-size:15px; font-weight:600; margin-top:2px;overflow-wrap:anywhere}
+.fair-accounts .source {justify-content:space-between;border-top:1px solid #8b949e35;padding-top:8px;font-size:11px}
+.fair-accounts .warning-line {border-top:1px solid var(--line); color:var(--warn);padding-top:10px;margin-top:12px;font-size:12px}
+.fair-accounts .warning-line::before {content:"!";display:inline-grid;place-items:center; vertical-align:1px; width:14px;height:14px;line-height:1;border-radius:50%;border:1px solid currentColor;margin-right:7px;font-size:11px;font-weight:700}
+.fair-accounts .filters {gap:8px}
+.fair-accounts .filters label {display:flex; align-items:center; gap:6px; font-size:12px; color:#b6c2d0; cursor:pointer;white-space:nowrap; margin-right:6px}
+.fair-accounts input[type=search] {width:186px;flex:auto}
+.fair-accounts input[type=checkbox] {min-width:0;width:14px;height:14px;min-height:0;flex:none; margin:0;accent-color:var(--blue);cursor:pointer}
+.fair-accounts .table-box {max-height:315px;overflow:auto; margin-top:11px; border:1px solid var(--line);border-radius:9px; background:var(--bg)}
+.fair-accounts table {border-collapse:separate;border-spacing:0;font-size:13px}
+.fair-accounts :is(th,td) {padding:8px 14px;border:0;border-bottom:1px solid #262d37}
+.fair-accounts th {font-size:12px; position:sticky; top:0; background:#111820; color:#a5b2c2;z-index:1}
+.fair-accounts :is(td,th):nth-child(-n+2) {text-align:left}
+.fair-accounts tr:last-child td {border-bottom:0}
+.fair-accounts tbody tr:hover {background:#182330}
+.fair-accounts td.blank {text-align:center; color:var(--muted);padding:17px; font-size:12px}
+.fair-accounts .order-id {font:12px ui-monospace,Consolas,monospace;color:#b4bfcb}
+.fair-accounts footer {display:flex;justify-content:space-between;gap:5px 20px;flex-wrap:wrap;padding:0 2px; font-size:12px;line-height:1.75}
+.fair-accounts details {margin:0}
+.fair-accounts summary {color:var(--blue)}
+@media(max-width:1040px) {
+  .fair-accounts .overview {grid-template-columns:minmax(340px, .85fr) minmax(0,1fr)}
+  .fair-accounts #accounts {gap:9px}
+  .fair-accounts article {padding:12px}
+  .fair-accounts .venue-heading {gap:7px}
+  .fair-accounts dl div:not(:first-child) {padding-left:7px}
+  .fair-accounts dd {font-size:13px}
+  .fair-accounts .source {font-size:10px}
+}
+@media(max-width:850px) {
+  .fair-accounts main {padding:12px;gap:12px}
+  .fair-accounts header {padding:12px 14px;gap:10px}
+  .fair-accounts .strategy {font-size:11px}
+  .fair-accounts .overview {grid-template-columns:1fr;gap:14px}
+  .fair-accounts .trend {border-left:0;border-top:1px solid var(--line);padding:10px 0 0}
+  .fair-accounts #accounts {grid-template-columns:1fr}
+  .fair-accounts article {display:grid;grid-template-columns:1fr 1.35fr;column-gap:18px}
+  .fair-accounts .source {grid-column:1/-1;margin-top:8px}
+  .fair-accounts dl {grid-column:2;grid-row:1/4;align-self:center;margin:0}
+  .fair-accounts dd {font-size:14px}
+  .fair-accounts .source {font-size:11px}
+}
+@media(max-width:620px) {
+  .fair-accounts main {padding:9px;gap:9px}
+  .fair-accounts header {gap:9px;justify-content:space-between}
+  .fair-accounts h1 {font-size:15px;gap:6px}
+  .fair-accounts h1 svg {width:20px;height:20px}
+  .fair-accounts .actions {gap:6px;margin:0}
+  .fair-accounts .stream {order:3; gap:8px}
+  .fair-accounts .strategy {order:4; margin-left:auto}
+  .fair-accounts .table-box {max-height:400px}
+  .fair-accounts .table-box thead {display:none}
+  .fair-accounts :is(table,tbody) {display:block}
+  .fair-accounts tbody tr {display:grid;grid-template-columns:1fr 1fr;gap:4px 14px;padding:10px 12px}
+  .fair-accounts tbody tr+tr {border-top:1px solid var(--line)}
+  .fair-accounts .table-box td {padding:0;border:0;text-align:left;overflow-wrap:anywhere;white-space:normal;min-width:0}
+  .fair-accounts .table-box td:nth-child(even) {text-align:right}
+  .fair-accounts .table-box td:nth-child(-n+2) {font-weight:600;font-size:13px}
+  .fair-accounts .table-box td:nth-child(n+3)::before {content:attr(data-field);font:11px/1.7 "Segoe UI",sans-serif;display:block;color:var(--muted)}
+  .fair-accounts #orders .order-id {font-size:11px}
+  .fair-accounts .table-box td.blank {grid-column:1/-1;text-align:center;font-weight:400;font-size:12px;padding:6px 0}
+  .fair-accounts :is(section,section.overview) {padding:12px}
+  .fair-accounts .metrics {gap:12px}
+  .fair-accounts .metrics strong {font-size:clamp(20px,6.1vw,27px)}
+  .fair-accounts .metric-sub b {margin-left:3px}
+  .fair-accounts .metrics .metric-sub {font-size:11px}
+  .fair-accounts .tabs button {padding:2px 7px}
+  .fair-accounts .chart-label {gap:6px}
+  .fair-accounts article {display:block}
+  .fair-accounts dl {margin:9px 0}
+  .fair-accounts .venue-equity strong {font-size:21px}
+  .fair-accounts .filters {gap:5px;width:100%;flex-wrap:wrap}
+  .fair-accounts .filters label {margin:0}
+  .fair-accounts :is(select,input[type=search]) {padding:4px 6px}
+  .fair-accounts input[type=search] {width:115px;min-width:103px}
+  .fair-accounts .section-line {gap:8px}
+  .fair-accounts .table-box {margin-top:9px}
+  .fair-accounts table {font-size:12px}
+  .fair-accounts :is(th,td) {padding:8px 10px}
+  .fair-accounts .caption {font-size:11px}
+  .fair-accounts .age {font-size:11px}
+}

@@ -37,7 +37,7 @@ PM spot 的净余额加上同批发布的借贷金额，构成统一 gross walle
 | `maintenance_margin_usd` | `accountMaintMargin` | `mmr` | `abs(b) / (R / 100)` | `mmr` | `totalMaintenanceMargin` |
 | `initial_margin_usd` | `accountInitialMargin` | `imr` | `abs(b) / (r / 100)` | `imr` | `totalInitialMargin` |
 | `margin_ratio` | `uniMMR` | `mgnRatio` 直接用 | `R / 100` | `effEquity / mmr` | `1 / accountMMRate`，缺失回退 `totalMarginBalance / totalMaintenanceMargin` |
-| `available_margin_usd` | 未提供（NaN） | 未提供（NaN） | `unified.assets.a`，直接使用 `total_available_margin` | 未提供（NaN） | 未提供（NaN） |
+| `available_margin_usd` | 未提供（NaN） | 未提供（NaN） | `unified.assets.a`，直接使用 `total_available_margin` | 同帧 `effEquity - imr`，缺项为 NaN | 未提供（NaN） |
 
 `available_margin_usd` 是当前 `BasicAccountRiskMsg` 固定宽度 IPC 格式的一部分，
 在 `notional_usd` 后传输。所有 producer/consumer 使用同一份当前格式；发布时
@@ -50,7 +50,7 @@ PM spot 的净余额加上同批发布的借贷金额，构成统一 gross walle
 | Binance | REST `/papi/v1/account`，5 秒轮询 | `BinanceUnified` | `src/trade_engine/query_parsers/binance_pm_account_risk.rs` |
 | OKX | WS `account` 顶层字段 | `OkexUnified` | `src/parser/okex_account_event_parser.rs` |
 | Gate | WS `unified.assets` | `GateUnified` | `src/parser/gate_account_event_parser.rs` |
-| Bitget | WS `account` 顶层字段 | `BitgetUnified` | `src/parser/bitget_account_event_parser.rs` |
+| Bitget | WS `account` 与 REST `/api/v3/account/assets` | `BitgetUnified` | [WS](../crates/mkt_parsers/src/account_event/bitget_account_event_parser.rs) · [REST](../crates/trade_engine/src/query_parsers/bitget_account_balance_snapshot.rs) |
 | Bybit | WS `wallet` 顶层字段 | `BybitUnified` | `src/parser/bybit_account_event_parser.rs` |
 
 ## 口径说明
@@ -63,5 +63,6 @@ PM spot 的净余额加上同批发布的借贷金额，构成统一 gross walle
   USDT 门槛更新开仓状态；只有快照时间晚于对应保证金拒单，才提前清除账户和
   币种的保证金错误锁。其他拒单锁保持各自规则。REST 在启动以及 WS 数据失效时
   补查，用交易所 `refresh_time` 与 WS 排序，避免旧响应覆盖新状态。
+- Bitget 的可用保证金采用与 Intra 一致的账户估计，保留负余量。必须同时收到有效的 `effEquity` 和 `imr`，不能用钱包余额、总权益或默认的零初始保证金补缺。该值不能代替分合约的最大可开量。
 - Bitget 不直接信任 `mgnRatio` 字段，而是用 `effEquity / mmr` 计算统一口径。
 - Bybit 优先使用 `accountMMRate` 反推统一口径；缺失时用 `totalMarginBalance / totalMaintenanceMargin` 回退。

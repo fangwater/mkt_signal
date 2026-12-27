@@ -16,6 +16,18 @@ IPC 的服务名和消息格式与单交易所版本相同，pre-trade 和 persi
 - SIGTERM / Ctrl-C 正常退出。**引擎退出不会撤掉挂单。**
 - 实现：`crates/runtime_common/src/hot_core.rs`、`src/bin/cross/`。
 
+## JP 的当前状态
+
+2026-12-27 04:35 UTC，Binance RX 只做 USDT 永续，`cross_account_monitor` 和 `cross_trade_engine` 使用相同的无借贷配置。`loan/info` 返回 `406019`，原来的借贷恢复一直缺少 `LoanInfo`。现已显式设置 `RAPIDX_EXEC_DISABLE_LOAN=1` 和 `RAPIDX_BINANCE_CASH_BUSINESS_TYPE=SPOT`。后者只控制现金路由，未启用现货交易。Gate、Bitget 不受影响。
+
+- RX 仍需完成 `Assets`、`Positions`、`Accounts` 三类全量恢复。资产清单必须非空，每个币种必须明确报告零负债。若缺证据、出现债务或断线，风控需重新恢复。只有 `NORMAL` 的 Binance `Accounts` 会映射原生 `availableMargin`。
+- `AccountRisk` 与 `RapidXFinancial` 通过 `account_pubs/*` 交给 `pre_trade --fair-cross observe`。面板每秒展示一次，`rx_recovery=true` 只说明新鲜风险字段可用。定价信号由 `handle_price(&Price)` 在策略线程处理，未通过旧双腿 `TradeSignal` 报单。详见 [Signal 和 IPC](../crates/fair_cross/STRATEGY.md#signal-和-ipc-分别在哪里)。
+- 更新了监听和观察程序。交易引擎沿用现有二进制，加载新配置后仍允许接收 IPC 委托。04:40 UTC 核验三所零仓、无普通单和条件单。此次没有发送交易请求。
+
+2026-12-27 01:06 UTC，`jp-meta-elvpn` 的 `~/cross_tradfi` 已将 `TRADE_ENGINE_READ_ONLY` 切到 `0`。先按交易所原生口径核清三所合约仓位、普通单和条件单，再仅通过环境脚本重启 `cross_trade_engine`。三所交易连接登录成功，独立核验引擎运行值为 0。账户监听未重启。早先的人工减仓走交易所接口，这次没有通过引擎发送测试单。
+
+引擎可接受 IPC 委托。Fair Cross 自动报价和策略报单尚未接通。`~/fair_cross` 的账户观察仍强制只读，Gate 账户权益停更时可使用既有 Query 服务补查。旁路的 `trading=false` 不表示引擎的开关值。详见[面板与部署边界](../crates/fair_cross/SERVERS.md)。
+
 ## 配置
 
 - 工作目录必须有 `trade_engine.toml`，`local_ips` 至少两个。
@@ -40,7 +52,7 @@ scripts/stop.sh  [cross_account_monitor|cross_trade_engine]
 
 monitor 默认不打印逐条账户事件，需要时设 `RUST_LOG=info,account_event=info`。
 
-## 验证情况
+## 历史验证记录
 
 `cargo test --release -p trade_engine --test cross_engine --test cross_engine_rapidx -- --nocapture`：四家同核对本机模拟服务器，每家 200 单；Binance 原生和走 RapidX 各跑一遍。
 

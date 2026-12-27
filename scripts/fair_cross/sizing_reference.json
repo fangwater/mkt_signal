@@ -1,0 +1,25 @@
+{
+  "balances": [2000, 2000, 2000],
+  "limits": {
+    "capital": 6000,
+    "leverage": 3,
+    "entry_buffer": 0.01,
+    "slice_fraction": 0.25,
+    "entry_fraction": 0.01,
+    "max_net_fraction": 0.05,
+    "basis_loss_fraction": 0.0025,
+    "exit_loss_fraction": 0.0015,
+    "depth_fraction": 0.5,
+    "book_ttl_us": 500000,
+    "reconcile_ttl_us": 60000000
+  },
+  "symbol_gross_fraction": 0.1,
+  "synthetic_contract": {
+    "min_notional": 5,
+    "im_rate": 0.20,
+    "mm_rate": 0.05,
+    "loss_rate": 0.001,
+    "basis_stress_bp": 25,
+    "exit_cost_bp": 10
+  }
+}

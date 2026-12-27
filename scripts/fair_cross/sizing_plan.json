@@ -1,0 +1,83 @@
+{
+  "limits": {
+    "capital": 1000.0,
+    "leverage": 3.0,
+    "entry_buffer": 0.01,
+    "depth_fraction": 0.5,
+    "max_net_fraction": 0.25,
+    "slice_fraction": 1.0,
+    "entry_fraction": 0.25,
+    "basis_loss_fraction": 0.01,
+    "exit_loss_fraction": 0.01,
+    "book_ttl_us": 500000,
+    "reconcile_ttl_us": 60000000
+  },
+  "assets": [
+    {
+      "symbol": "XAUUSDT",
+      "base_atoms_per_lot": 10000000,
+      "base_quantity": 1.0,
+      "unit_cap_lots": 100,
+      "reference_gross": 3000.0,
+      "mark_floor": 101.0,
+      "max_gross_fraction": 1.0,
+      "valid_from_us": 1780000000000000,
+      "valid_until_us": 1780000060000000,
+      "initial_positions": [
+        0,
+        0,
+        0
+      ],
+      "contracts": [
+        {
+          "enabled": true,
+          "native_atoms_per_lot": 10000000,
+          "native_step_atoms": 10000000,
+          "min_lots": 1,
+          "max_order_lots": 100,
+          "max_inventory_lots": 200,
+          "min_notional": 1.0,
+          "im_rate": 0.2,
+          "mm_rate": 0.05,
+          "loss_rate": 0.001,
+          "basis_stress_bp": 25.0,
+          "exit_cost_bp": 10.0,
+          "buy_open": true,
+          "sell_open": true
+        },
+        {
+          "enabled": true,
+          "native_atoms_per_lot": 200000000,
+          "native_step_atoms": 100000000,
+          "min_lots": 1,
+          "max_order_lots": 100,
+          "max_inventory_lots": 200,
+          "min_notional": 1.0,
+          "im_rate": 0.2,
+          "mm_rate": 0.05,
+          "loss_rate": 0.001,
+          "basis_stress_bp": 25.0,
+          "exit_cost_bp": 10.0,
+          "buy_open": true,
+          "sell_open": true
+        },
+        {
+          "enabled": true,
+          "native_atoms_per_lot": 10000000,
+          "native_step_atoms": 10000000,
+          "min_lots": 1,
+          "max_order_lots": 100,
+          "max_inventory_lots": 200,
+          "min_notional": 1.0,
+          "im_rate": 0.2,
+          "mm_rate": 0.05,
+          "loss_rate": 0.001,
+          "basis_stress_bp": 25.0,
+          "exit_cost_bp": 10.0,
+          "buy_open": true,
+          "sell_open": true
+        }
+      ]
+    }
+  ]
+}

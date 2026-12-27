@@ -2,6 +2,10 @@
 
 本文档给出当前代码实现对应的 `from_key` 总览。逐字段拆分规则已过时并删除，以代码为准。
 
+## fair_cross 离线决策
+
+[逐单归因协议](../crates/fair_cross/ATTRIBUTION.md) 使用独立的 64 字节小端决策键。决策原始字节写入 `from_key.bin`，JSON 使用可逆的 `fck:` 十六进制。离线账户演练另用项目的 `UniformOrderRef` 保存核对过的成交，`uniform.bin` 原样携带生效报价的键。撤单与留价各有自己的决策号，不覆盖成交所属版本。未接入线上发布或生产存储。下文 UTF-8 约定继续用于原有策略。
+
 ## 重要说明
 
 - `from_key` 与 `signal` **不是一一对应**。

@@ -1,6 +1,22 @@
 # 隔离核心分配登记(jp-meta-elvpn / sg)
 
-最后更新于 2026-12-25 15:38 UTC。**部署、迁移、下线任何绑核进程时，请同步更新本表。**
+最后更新于 2026-12-27 04:35 UTC。**部署、迁移、下线任何绑核进程时，请同步更新本表。**
+
+2026-12-27 04:35 UTC，JP 的 `cross_tradfi` 刷新 RX 无借贷配置，`cross_trade_engine` 与
+`cross_account_monitor` 的热线程分别留在 CPU 37 和 38。Gate、Bitget 仍共用这两个进程。
+更新后的 `fair_cross_state` 和 `fair_cross_viz` 继续使用共享 CPU 0–5，未新增绑核或启动自动报价。
+
+2026-12-27 01:06 UTC，`cross_trade_engine` 按环境脚本单独重启，CPU 37 接单开关已开放。
+`cross_account_monitor` 仍在 CPU 38。01:19 UTC 更新 `fair_cross_state`、`fair_cross_viz` 和 4191 页面，
+两个旁路继续使用共享 CPU 0–5。未启动自动报价，未改变其他环境绑核。
+
+2026-12-27 00:53 UTC，JP 的 Fair Cross 页面接入已有 4191 网关 `/cross/fair_cross/`。
+只平滑重载 Nginx，无新进程绑核，账户、执行、观察和面板服务均未重启。
+
+2026-12-27 00:16 UTC，JP 在 `~/fair_cross` 启动独立只读服务。`fair_cross_state`
+运行 `pre_trade --fair-cross observe`，`fair_cross_viz` 监听本机 18741，两者均限于共享 CPU 0–5。
+沿用 `cross_tradfi` 的账户发布服务，无新增隔离核心。账户发布者仍在 38，交易引擎仍在 37，
+两个原进程均保持只读且未重启。启停仅走 `~/fair_cross/scripts/`，见[账户面板](../crates/fair_cross/SERVERS.md)。
 
 2026-12-25 15:38 UTC，JP 新增 `cta-top6`（PID 1306278，CPU 19），目录 `~/cta-top6`，经目录内
 `scripts/cta_top6_process.sh start --execute` 启动，绑核取自 `env.sh` 的 `CTA_TOP6_CPUS`。读取 Kafka `binance-futures`，
@@ -2598,8 +2614,8 @@ CPU 布局:`0-5` housekeeping(OS、SSH、PM2、系统服务),`6-47` 隔离
 | 34 | spread_pbs bybit-both bookticker | 现货/永续 BBO |
 | 35 | crypto_nav_manager | PID 39425，含 MM83777 统计。原 binance-intra-arb02 已下线。 |
 | 36 | Manager 冷信号清理 | 定时任务 |
-| 37 | cross_trade_engine | 2026-12-24 部署，Gate + Bitget，**只读模式**；持续轮询，占用恒为 100%；见 `docs/cross_tradfi.md` |
-| 38 | cross_account_monitor | 2026-12-24 部署，Gate + Bitget；持续轮询，占用恒为 100% |
+| 37 | cross_trade_engine | 2026-12-24 部署，2026-12-27 Binance（RX）、Gate、Bitget **允许接单**；持续轮询，占用恒为 100%；见 `docs/cross_tradfi.md` |
+| 38 | cross_account_monitor | 2026-12-24 部署，2026-12-27 核验 Binance（RX）、Gate、Bitget；持续轮询，占用恒为 100% |
 | 39 | paced_cdf_pbs ×2 | binance-futures PID 877405、okex-futures PID 877457，2026-12-24 08:09 UTC 启动 |
 | 40–41 | persist_manager RX01 / RX03 | PID 1200516 / 1202831 |
 | 42 | tf_mkt_bn | TradFi 行情：Binance 合约 + 现货，含基础因子；持续轮询，占用恒为 100%；见 `docs/tf_mkt.md` |

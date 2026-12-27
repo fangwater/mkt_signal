@@ -56,21 +56,21 @@ fn parse_i64_str(v: &str) -> i64 {
     v.trim().parse::<i64>().unwrap_or(0)
 }
 
-fn parse_i32_str(v: &str) -> i32 {
-    v.trim().parse::<i32>().unwrap_or(0)
-}
-
-fn status_to_u8(state: &str) -> u8 {
-    match state.to_ascii_lowercase().as_str() {
-        "new" | "init" | "live" => OrderExecutionStatus::Create.to_u8(),
-        "partially_filled" | "partially-filled" | "partial-fill" => {
-            OrderExecutionStatus::Create.to_u8()
+fn status_to_u8(state: &str, filled: f64) -> Option<u8> {
+    let status = match state.to_ascii_lowercase().as_str() {
+        "new" | "init" | "live" => OrderExecutionStatus::Create,
+        "partially_filled" | "partially-filled" | "partial-fill" | "partiallyfilled"
+            if filled > 0.0 =>
+        {
+            OrderExecutionStatus::Create
         }
-        "filled" | "full-fill" => OrderExecutionStatus::Filled.to_u8(),
-        "cancelled" | "canceled" => OrderExecutionStatus::Cancelled.to_u8(),
-        "rejected" | "expired" => OrderExecutionStatus::Rejected.to_u8(),
-        _ => OrderExecutionStatus::Create.to_u8(),
-    }
+        "filled" | "full-fill" if filled > 0.0 => OrderExecutionStatus::Filled,
+        "cancelled" | "canceled" => OrderExecutionStatus::Cancelled,
+        "expired" if filled > 0.0 => OrderExecutionStatus::Cancelled,
+        "rejected" | "expired" if filled == 0.0 => OrderExecutionStatus::Rejected,
+        _ => return None,
+    };
+    Some(status.to_u8())
 }
 
 fn tif_to_u8(raw: &str) -> u8 {
@@ -102,7 +102,14 @@ pub fn parse_bitget_order_query_json(json: &str) -> BitgetOrderQueryParseResult 
         }
     };
 
-    let code = parse_i32_str(&outer.code);
+    let malformed = || BitgetOrderQueryParseResult::Error {
+        kind: BitgetOrderQueryParseErrorKind::Other,
+        code: 0,
+        msg: "invalid Bitget order response".to_string(),
+    };
+    let Ok(code) = outer.code.trim().parse::<i32>() else {
+        return malformed();
+    };
     if code != 0 {
         let kind = match code {
             43001 | 45057 => BitgetOrderQueryParseErrorKind::OrderNotFound,
@@ -123,13 +130,58 @@ pub fn parse_bitget_order_query_json(json: &str) -> BitgetOrderQueryParseResult 
         };
     };
 
+    // A missing cumulative quantity must never be interpreted as an unfilled cancellation.
+    let Ok(executed_qty) = item.cum_exec_qty.trim().parse::<f64>() else {
+        return malformed();
+    };
+    let order_id = parse_i64_str(&item.order_id);
+    if !executed_qty.is_finite() || executed_qty < 0.0 || order_id <= 0 {
+        return malformed();
+    }
+    let Some(status_u8) = status_to_u8(&item.order_status, executed_qty) else {
+        return malformed();
+    };
     BitgetOrderQueryParseResult::Success(BinanceUmOrderQueryResp {
-        executed_qty: parse_f64_str(&item.cum_exec_qty),
-        order_id: parse_i64_str(&item.order_id),
-        status_u8: status_to_u8(&item.order_status),
+        executed_qty,
+        order_id,
+        status_u8,
         update_time_ms: parse_i64_str(&item.updated_time),
         time_in_force_u8: tif_to_u8(&item.time_in_force),
         response_price: response_price(&item),
         order_price: parse_f64_str(&item.price),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bitget_query_requires_valid_identity_cumulative_and_status() {
+        let good = r#"{"code":"00000","data":{"orderId":"13","orderStatus":"expired","cumExecQty":"0.75","timeInForce":"ioc"}}"#;
+        let BitgetOrderQueryParseResult::Success(resp) = parse_bitget_order_query_json(good) else {
+            panic!()
+        };
+        assert_eq!(resp.executed_qty, 0.75);
+        assert_eq!(resp.status_u8, OrderExecutionStatus::Cancelled.to_u8());
+        for bad in [
+            good.replace("0.75", "NaN"),
+            good.replace("0.75", "-0.1"),
+            good.replace("13", "0"),
+            good.replace("cumExecQty", "missing"),
+            good.replace("expired", "unknown"),
+            good.replace("00000", ""),
+        ] {
+            assert!(
+                matches!(
+                    parse_bitget_order_query_json(&bad),
+                    BitgetOrderQueryParseResult::Error {
+                        kind: BitgetOrderQueryParseErrorKind::Other,
+                        ..
+                    }
+                ),
+                "{bad}"
+            );
+        }
+    }
 }

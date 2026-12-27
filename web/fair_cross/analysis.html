@@ -1,0 +1,39 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <title>订单归因 · fair_cross</title>
+  <link rel="stylesheet" href="/style.css">
+  <script defer src="/analysis.js"></script>
+</head>
+<body>
+<header><div class="wrap bar">
+  <div class="brand"><svg viewBox="0 0 32 32" aria-hidden="true"><path d="M2 25 14 5h6L8 25zm11 0L25 5h6L19 25zm11 0 4-7 4 7z"/></svg>fair_cross<span>订单归因</span></div>
+  <div class="tools"><span class="pill warn" id="mode">离线 · 只读</span><select id="run" aria-label="选择账本"></select></div>
+</div></header>
+<main class="wrap">
+  <section class="panel summary" id="metrics"></section>
+  <div id="note" class="small"></div>
+  <div class="workspace">
+    <section class="panel list">
+      <nav id="tabs" aria-label="记录类型"></nav>
+      <form id="filters">
+        <select id="symbol" aria-label="标的"></select>
+        <select id="venue" aria-label="交易所"></select>
+        <select id="action" aria-label="动作"></select>
+        <input id="order" inputmode="numeric" placeholder="订单号" aria-label="订单号">
+        <button>查找</button>
+        <button type="button" id="clear">清空</button>
+      </form>
+      <div id="records"></div>
+      <div class="between pagination"><span class="small" id="count"></span>
+        <div><button id="prev">上一页</button> <button id="next">下一页</button></div>
+      </div>
+    </section>
+    <aside class="panel" id="detail" aria-live="polite">选择一条记录</aside>
+  </div>
+  <footer>只读分析 · 各账本独立计算。因子贡献以 bp 展示，配平净额以账本计价单位展示。撤单在途表示收到回报时撤单尚未确认，不能据此推断撤单避损。</footer>
+</main>
+</body></html>

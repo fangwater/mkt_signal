@@ -10,7 +10,9 @@ use crate::msg::basic_account_msg::{
     BasicBalanceMsg, BasicBorrowInterestMsg, BasicPositionMsg, BasicTradeLiteMsg,
     BasicUmUnrealizedMsg,
 };
-use crate::msg::bitget_account_msg::{bitget_margin_ratio_from_mmr, BitgetBasicOrderMsg};
+use crate::msg::bitget_account_msg::{
+    bitget_margin_headroom, bitget_margin_ratio_from_mmr, BitgetBasicOrderMsg,
+};
 use bytes::Bytes;
 use log::{debug, warn};
 use serde_json::{Map, Value};
@@ -77,23 +79,25 @@ impl BitgetAccountEventParser {
             if has_risk_fields {
                 let actual_equity_usd =
                     lazy_json::get_f64(&account, &["totalEquity", "accountEquity"]).unwrap_or(0.0);
-                let adj_equity_usd =
-                    lazy_json::get_f64(&account, &["effEquity"]).unwrap_or(actual_equity_usd);
+                let effective = lazy_json::get_f64(&account, &["effEquity"]);
+                let initial = lazy_json::get_f64(&account, &["imr"]);
+                let adj_equity_usd = effective.unwrap_or(actual_equity_usd);
                 let maintenance_margin_usd = lazy_json::get_f64(&account, &["mmr"]).unwrap_or(0.0);
                 let margin_ratio =
                     bitget_margin_ratio_from_mmr(adj_equity_usd, maintenance_margin_usd);
-                let msg = BasicAccountRiskMsg::create(
+                let mut msg = BasicAccountRiskMsg::create(
                     timestamp,
                     adj_equity_usd,
                     actual_equity_usd,
                     maintenance_margin_usd,
-                    lazy_json::get_f64(&account, &["imr"]).unwrap_or(0.0),
+                    initial.unwrap_or(0.0),
                     margin_ratio,
                     lazy_json::get_f64(&account, &["totalLiabilities"])
                         .unwrap_or(0.0)
                         .abs(),
                     lazy_json::get_f64(&account, &["notionalUsd"]).unwrap_or(0.0),
                 );
+                msg.available_margin_usd = bitget_margin_headroom(effective, initial);
                 let event = BasicAccountEventMsg::create(
                     BasicAccountEventType::AccountRisk,
                     BasicAccountScope::BitgetUnified,
@@ -344,7 +348,8 @@ impl BitgetAccountEventParser {
             let avg_price = parse_f64_str_or_num(order_obj.get("avgPrice"))
                 .or_else(|| parse_f64_str_or_num(order_obj.get("fillPx")))
                 .or_else(|| parse_f64_str_or_num(order_obj.get("fillPrice")));
-            let price = if execution_type == 5 {
+            // 部分成交仍可能有活单。保留实际委托限价，成交均价单列为 last_executed_price。
+            let price = if execution_type == 5 && (order_type != 1 || order_price <= 0.0) {
                 avg_price.unwrap_or(order_price)
             } else {
                 order_price
@@ -356,8 +361,17 @@ impl BitgetAccountEventParser {
                 .unwrap_or(0.0);
             let cumulative_filled_quantity = parse_f64_str_or_num(order_obj.get("cumExecQty"))
                 .or_else(|| parse_f64_str_or_num(order_obj.get("accFillSz")))
-                .or_else(|| parse_f64_str_or_num(order_obj.get("filledBaseVolume")))
-                .unwrap_or(0.0);
+                .or_else(|| parse_f64_str_or_num(order_obj.get("filledBaseVolume")));
+            // 不能把缺失累计量的撤成当成零成交，保护保留订单并触发查单。
+            if order_type == 1
+                && order_status != 1
+                && cumulative_filled_quantity
+                    .is_none_or(|n| !n.is_finite() || n < 0. || n > quantity)
+            {
+                warn!("Bitget: invalid cumulative quantity, order_id={order_id}");
+                continue;
+            }
+            let cumulative_filled_quantity = cumulative_filled_quantity.unwrap_or(0.0);
             let last_executed_price = if execution_type == 5 {
                 avg_price.unwrap_or(order_price)
             } else {
@@ -1128,9 +1142,33 @@ mod tests {
         assert!((risk.actual_equity_usd - 100_123.45).abs() < 1e-9);
         assert!((risk.maintenance_margin_usd - 1_500.0).abs() < 1e-9);
         assert!((risk.initial_margin_usd - 8_000.0).abs() < 1e-9);
+        assert_eq!(risk.available_margin_usd, 91_876.50);
         assert!((risk.margin_ratio - (99_876.50 / 1_500.0)).abs() < 1e-12);
         assert!((risk.borrowed_usd - 100.0).abs() < 1e-12);
         assert!((risk.notional_usd - 300_000.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn missing_risk_amounts_do_not_combine_across_account_updates() {
+        let parser = BitgetAccountEventParser::new();
+        let sink = TestAccountEventSink::new();
+        let msg = Bytes::from_static(
+            br#"{"arg":{"channel":"account","instType":"UTA"},"data":[
+          {"ts":"1","totalEquity":"100","effEquity":"98"},
+          {"ts":"2","totalEquity":"100","imr":"4"},
+          {"ts":"3","effEquity":"90","imr":"0"},
+          {"ts":"4","effEquity":"90","imr":"100"}
+        ]}"#,
+        );
+        assert_eq!(parser.parse(msg, &sink), 4);
+        for expected in [None, None, Some(90.), Some(-10.)] {
+            let raw = sink.recv().unwrap();
+            let (_, _, p) = split_basic_account_event(&raw).unwrap();
+            let free = BasicAccountRiskMsg::from_bytes(p)
+                .unwrap()
+                .available_margin_usd;
+            assert_eq!(free.is_finite().then_some(free), expected);
+        }
     }
 
     #[test]
@@ -1262,6 +1300,28 @@ mod tests {
         assert!((msg.price - 83131.5).abs() < 1e-9);
         assert!((msg.last_executed_price - 83131.5).abs() < 1e-9);
         assert!((msg.last_executed_price - 83131.5).abs() < 1e-9);
+    }
+
+    #[test]
+    fn bitget_limit_uses_resting_price_and_requires_cumulative_on_cancel() {
+        let parser = BitgetAccountEventParser::new();
+        let sink = TestAccountEventSink::new();
+        let mut msg = serde_json::json!({"arg":{"instType":"UTA","topic":"order"},"data":[{
+            "category":"USDT-FUTURES","symbol":"BTCUSDT","orderId":"998877","clientOid":"123456",
+            "price":"64000","qty":"2","orderType":"limit","side":"sell","avgPrice":"64100",
+            "orderStatus":"partially_filled","cumExecQty":"1","updatedTime":"1710000000123"
+        }]});
+        assert_eq!(parser.parse(Bytes::from(msg.to_string()), &sink), 1);
+        let order = sink.recv().unwrap();
+        let (_, scope, body) = split_basic_account_event(&order).unwrap();
+        let mut u = BitgetBasicOrderMsg::from_bytes(body).unwrap();
+        assert_eq!((u.price, u.last_executed_price), (64000., 64100.));
+        let key = super::bitget_order_dedup_key(scope, &u);
+        u.price += 1.;
+        assert_ne!(super::bitget_order_dedup_key(scope, &u), key);
+        msg["data"][0]["orderStatus"] = serde_json::json!("cancelled");
+        msg["data"][0].as_object_mut().unwrap().remove("cumExecQty");
+        assert_eq!(parser.parse(Bytes::from(msg.to_string()), &sink), 0);
     }
 
     #[test]

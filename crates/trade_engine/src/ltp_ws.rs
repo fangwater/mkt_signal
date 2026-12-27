@@ -482,10 +482,13 @@ pub fn build_order_payload(
         | TradeRequestType::BinanceLtpNewSpotOrder
         | TradeRequestType::BinanceWsNewUMOrder
         | TradeRequestType::BinanceWsNewMarginOrder => {
-            let params = BinanceNewOrderParamsRef::from_bytes(&msg.params)
+            let (raw, ioc) = msg
+                .limit_params()
+                .ok_or_else(|| anyhow!("invalid RapidX TIF"))?;
+            let params = BinanceNewOrderParamsRef::from_bytes(raw)
                 .ok_or_else(|| anyhow!("decode binance new order params failed"))?;
             open_action(&mut out, transport_id, "place_order");
-            write_binance_order(&mut out, msg, &params)?;
+            write_binance_order(&mut out, msg, &params, ioc)?;
         }
         TradeRequestType::BinanceCancelUMOrder
         | TradeRequestType::BinanceCancelMarginOrder
@@ -615,7 +618,16 @@ fn write_binance_order(
     out: &mut String,
     msg: &TradeRequestMsg,
     params: &BinanceNewOrderParamsRef<'_>,
+    ioc: bool,
 ) -> Result<()> {
+    if ioc
+        && ![params.price_qv, params.quantity_qv].iter().all(|q| {
+            let v = q.get_val();
+            v.is_finite() && v > 0.
+        })
+    {
+        return Err(anyhow!("RapidX IOC requires limit price and quantity"));
+    }
     let business = match msg.req_type {
         TradeRequestType::BinanceLtpNewSpotOrder | TradeRequestType::BinanceWsNewMarginOrder => {
             "SPOT"
@@ -649,7 +661,17 @@ fn write_binance_order(
     if params.order_type.is_limit() {
         decimal_field(out, "limitPrice", &params.price_qv);
         let post_only = business == "PERP" || params.ws_margin_limit_maker;
-        field(out, "timeInForce", if post_only { "GTX" } else { "GTC" });
+        field(
+            out,
+            "timeInForce",
+            if ioc {
+                "IOC"
+            } else if post_only {
+                "GTX"
+            } else {
+                "GTC"
+            },
+        );
     }
     if params.reduce_only {
         field(out, "reduceOnly", "true");

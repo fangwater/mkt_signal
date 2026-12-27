@@ -223,7 +223,31 @@ pub struct TradeRequestMsg {
     pub ipc_recv: Option<Instant>,
 }
 
+// 可选的合约限价 IOC 前缀。首字节 0 不属于合法 Side，旧引擎无法误读成 PostOnly。
+// 原有请求的布局与解析完全保留。仅下面三个永续合约入口接受此扩展。
+const LIMIT_IOC: [u8; 2] = [0, 1];
+fn supports_limit_ioc(kind: TradeRequestType) -> bool {
+    matches!(
+        kind,
+        TradeRequestType::BinanceNewUMOrder
+            | TradeRequestType::GateFuturesNewOrder
+            | TradeRequestType::BitgetNewUMOrder
+    )
+}
 impl TradeRequestMsg {
+    pub fn limit_params(&self) -> Option<(&[u8], bool)> {
+        let raw = self.params.as_slice();
+        match raw.strip_prefix(&LIMIT_IOC) {
+            Some(inner)
+                if supports_limit_ioc(self.req_type)
+                    && inner.get(1) == Some(&OrderType::Limit.to_u8()) =>
+            {
+                Some((inner, true))
+            }
+            Some(_) => None,
+            None => Some((raw, false)),
+        }
+    }
     pub fn create(
         req_type: TradeRequestType,
         create_time: i64,
@@ -290,6 +314,29 @@ pub struct PreparedTradeRequest {
 }
 
 impl PreparedTradeRequest {
+    /// 只有保护单显式选择此编码。普通限价单的原生字节不变。
+    pub fn into_limit_ioc(self) -> Option<Self> {
+        let raw = self.params_slice();
+        if !supports_limit_ioc(self.req_type)
+            || Side::from_u8(*raw.first()?).is_none()
+            || raw.get(1) != Some(&OrderType::Limit.to_u8())
+        {
+            return None;
+        }
+        Self::with_params(
+            self.req_type,
+            self.create_time,
+            self.client_order_id,
+            raw.len() + LIMIT_IOC.len(),
+            |dst| {
+                let (prefix, params) = dst.split_at_mut(LIMIT_IOC.len());
+                prefix.copy_from_slice(&LIMIT_IOC);
+                params.copy_from_slice(raw);
+                Some(())
+            },
+        )
+    }
+
     pub fn new(
         req_type: TradeRequestType,
         create_time: i64,

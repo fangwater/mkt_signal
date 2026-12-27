@@ -44,6 +44,7 @@ pub struct GateUserDataConnection {
     /// ping 频道名称 (unified.ping / futures.ping / spot.ping)
     ping_channel: String,
     raw_handler: Option<RawAccountMessageHandler>,
+    order_health: Option<fn(bool)>,
 }
 
 impl GateUserDataConnection {
@@ -63,7 +64,12 @@ impl GateUserDataConnection {
             restart_count: 0,
             ping_channel,
             raw_handler: None,
+            order_health: None,
         }
+    }
+
+    pub fn set_order_health_handler(&mut self, handler: fn(bool)) {
+        self.order_health = Some(handler);
     }
 
     pub fn set_raw_handler(&mut self, handler: RawAccountMessageHandler) {
@@ -131,10 +137,20 @@ impl GateUserDataConnection {
         None
     }
 
+    // 只在握手阶段调用。账户余额和持仓频道的 ACK 不可替代合约订单订阅。
+    fn futures_order_confirmed(text: &str) -> bool {
+        serde_json::from_str::<serde_json::Value>(text).is_ok_and(|v| {
+            v["channel"] == "futures.orders"
+                && v["event"] == "subscribe"
+                && v["result"]["status"] == "success"
+                && v["error"].is_null()
+        })
+    }
+
     /// 检查是否为错误消息
     fn is_error_message(text: &str) -> Option<String> {
         if let Ok(json) = serde_json::from_str::<serde_json::Value>(text) {
-            if let Some(error) = json.get("error") {
+            if let Some(error) = json.get("error").filter(|value| !value.is_null()) {
                 let code = error.get("code").and_then(|v| v.as_i64()).unwrap_or(0);
                 let msg = error
                     .get("message")
@@ -150,6 +166,8 @@ impl GateUserDataConnection {
 #[async_trait]
 impl MktConnectionRunner for GateUserDataConnection {
     async fn run_connection(&mut self) -> anyhow::Result<()> {
+        let mut order_session = crate::order_stream_health::OrderSession::new(self.order_health);
+        let mut order_confirmed = false;
         let mut state = ConnectionState::Subscribing;
         let mut ping_timer = Instant::now() + Duration::from_secs(25);
         let mut waiting_pong = false;
@@ -188,9 +206,8 @@ impl MktConnectionRunner for GateUserDataConnection {
                 // 处理 ping 定时器
                 _ = time::sleep_until(ping_timer) => {
                     if state != ConnectionState::Running {
-                        // 还在握手阶段，跳过 ping
-                        ping_timer = Instant::now() + Duration::from_secs(25);
-                        continue;
+                        warn!("Gate: subscription timeout");
+                        break;
                     }
 
                     if waiting_pong {
@@ -227,8 +244,8 @@ impl MktConnectionRunner for GateUserDataConnection {
                                     // 检查错误
                                     if let Some(err_msg) = Self::is_error_message(&text) {
                                         error!("Gate: Received error: {}", err_msg);
-                                        if state == ConnectionState::Subscribing {
-                                            error!("Gate: Subscribe failed, will retry...");
+                                        if state == ConnectionState::Subscribing || self.order_health.is_some() {
+                                            error!("Gate: subscription error, will retry...");
                                             break;
                                         }
                                         continue;
@@ -239,16 +256,19 @@ impl MktConnectionRunner for GateUserDataConnection {
                                             // 等待订阅响应
                                             if let Some(success) = Self::is_subscribe_response(&text) {
                                                 if success {
+                                                    order_confirmed |= Self::futures_order_confirmed(&text);
                                                     pending_subscriptions = pending_subscriptions.saturating_sub(1);
                                                     info!("Gate: Subscribe successful, remaining: {}", pending_subscriptions);
 
                                                     if pending_subscriptions == 0 {
                                                         info!("Gate: All subscriptions complete, entering running state");
+                                                        if order_confirmed { order_session.subscribed(); }
                                                         state = ConnectionState::Running;
                                                         ping_timer = Instant::now() + Duration::from_secs(25);
                                                     }
                                                 } else {
                                                     warn!("Gate: Subscribe failed: {}", text);
+                                                    break;
                                                 }
                                             } else {
                                                 // 可能已经开始收到数据了
@@ -408,6 +428,26 @@ impl MktConnectionHandler for GateUserDataConnection {
                     time::sleep(Duration::from_secs(5)).await;
                 }
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod order_stream_tests {
+    use super::GateUserDataConnection as Connection;
+
+    #[test]
+    fn order_stream_gate_requires_a_successful_futures_order_subscription() {
+        let ack = r#"{"channel":"futures.orders","event":"subscribe","result":{"status":"success"},"error":null}"#;
+        assert!(Connection::futures_order_confirmed(ack));
+        assert!(Connection::is_error_message(ack).is_none());
+        for bad in [
+            ack.replace("orders", "positions"),
+            ack.replace("success", "failure"),
+            ack.replace("subscribe", "unsubscribe"),
+            ack.replace("null", r#"{"code":4}"#),
+        ] {
+            assert!(!Connection::futures_order_confirmed(&bad));
         }
     }
 }

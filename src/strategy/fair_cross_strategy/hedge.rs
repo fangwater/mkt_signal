@@ -1,0 +1,177 @@
+//! 方向敞口的退出信号。滚动价格只作用于本次决策，完全不读取订单年龄。
+use super::*;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HedgeTrigger {
+    Passive,
+    NoExecutableIoc,
+    AdverseFair,
+    Giveback,
+    PortfolioRisk,
+    Stopped,
+    NoBook,
+    NoFair,
+}
+
+#[derive(Debug, Clone, Copy, Serialize)]
+pub struct HedgeReview {
+    pub side: i8,
+    pub trigger: HedgeTrigger,
+    pub binance_fair: Option<f64>,
+    pub binance_cross: Option<f64>,
+    pub binance_taker_bp: f64,
+    pub exit_edge_bp: Option<f64>,
+    pub buffer_bp: f64,
+    pub giveback_bp: Option<f64>,
+    pub max_giveback_bp: Option<f64>,
+}
+
+impl HedgeReview {
+    pub(super) fn reason(self) -> Option<Reason> {
+        match self.trigger {
+            HedgeTrigger::Passive | HedgeTrigger::NoExecutableIoc => None,
+            HedgeTrigger::AdverseFair => Some(Reason::FairReversed),
+            HedgeTrigger::NoBook => Some(Reason::FeedGap),
+            HedgeTrigger::NoFair => Some(Reason::PriceUnavailable),
+            _ => Some(Reason::RiskStop),
+        }
+    }
+
+    /// 信号退出必须在实际目标所也有费后优势。硬风控不以盈利为前提。
+    pub(super) fn accepts(
+        self,
+        quote: Option<Quote>,
+        price: f64,
+        fee: f64,
+        buffer_bp: f64,
+    ) -> bool {
+        if self.trigger != HedgeTrigger::AdverseFair {
+            return true;
+        }
+        quote.is_some_and(|q| exit_edge(self.side, q.fair(self.side), price, fee) > buffer_bp)
+    }
+}
+
+impl Quote {
+    fn fair(self, side: i8) -> f64 {
+        if side == 1 {
+            self.buy
+        } else {
+            self.sell
+        }
+    }
+}
+
+pub(super) fn net_price(side: i8, price: f64, fee_bp: f64) -> f64 {
+    price * (1. + f64::from(side) * fee_bp * 1e-4)
+}
+
+fn exit_edge(side: i8, fair: f64, price: f64, fee_bp: f64) -> f64 {
+    f64::from(side) * 1e4 * (fair - net_price(side, price, fee_bp)) / fair
+}
+
+impl FairCrossStrategy {
+    /// 发撤前试算和终态后选路使用同一份对手价、费率和源时间规则。
+    pub(super) fn ioc_price(
+        &self,
+        x: &Shared,
+        v: usize,
+        review: HedgeReview,
+    ) -> Option<(f64, f64)> {
+        let top = x.book.execution_top(self.asset, v)?;
+        if self.last_ioc[v].is_some_and(|ts| top.source_us <= ts) {
+            return None;
+        }
+        let price = if review.side == 1 { top.ask } else { top.bid };
+        let contract = &x.book.spec(self.asset)?.contracts[v];
+        let fee = contract.taker_fee_bp;
+        review
+            .accepts(self.quotes[v], price, fee, contract.ioc_buffer_bp)
+            .then(|| (price, net_price(review.side, price, fee)))
+    }
+
+    pub(super) fn review_exposure(&mut self, x: &mut Shared, net: i64) -> Option<HedgeReview> {
+        if net == 0 {
+            self.favorable_mid = None;
+            if !(x.closing() && x.trial.is_some()) {
+                self.last_ioc = [None; 3];
+            }
+            return None;
+        }
+        let side = -net.signum() as i8;
+        let spec = x.book.spec(self.asset).expect("registered asset");
+        let fee = spec.contracts[BINANCE].taker_fee_bp;
+        let buffer_bp = spec.contracts[BINANCE].ioc_buffer_bp;
+        let top = x.book.execution_top(self.asset, BINANCE);
+        let fair = top.and(self.quotes[BINANCE]).map(|q| q.fair(side));
+        let cross = top.map(|b| if side == 1 { b.ask } else { b.bid });
+        let edge = fair.zip(cross).map(|(f, p)| exit_edge(side, f, p, fee));
+        // 同方向加减仓、改价和撤成均不重置有利极值。归零或翻向后重新起算。
+        let giveback = top.map(|b| {
+            let mid = (b.ask + b.bid) * 0.5;
+            let best = match self.favorable_mid {
+                Some((-1, m)) if side == -1 => m.max(mid),
+                Some((1, m)) if side == 1 => m.min(mid),
+                _ => mid,
+            };
+            self.favorable_mid = Some((side, best));
+            1e4 * f64::from(side) * (mid - best) / mid
+        });
+        let trigger = if x.closing() {
+            HedgeTrigger::Stopped
+        } else if x.book.hedge_risk_breached() {
+            HedgeTrigger::PortfolioRisk
+        } else if top.is_none() {
+            HedgeTrigger::NoBook
+        } else if fair.is_none() {
+            HedgeTrigger::NoFair
+        } else if giveback
+            .zip(spec.max_giveback_bp)
+            .is_some_and(|(g, cap)| g >= cap)
+        {
+            HedgeTrigger::Giveback
+        } else if edge.is_some_and(|v| v > buffer_bp) {
+            HedgeTrigger::AdverseFair
+        } else {
+            HedgeTrigger::Passive
+        };
+        let mut review = HedgeReview {
+            side,
+            trigger,
+            binance_fair: fair,
+            binance_cross: cross,
+            binance_taker_bp: fee,
+            exit_edge_bp: edge,
+            buffer_bp,
+            giveback_bp: giveback,
+            max_giveback_bp: spec.max_giveback_bp,
+        };
+        // 纯经济信号没有可行的 IOC 路线时，不丢掉仍合规的 Maker 队列。
+        // 交易权限、深度和原生步长必须能同时满足。硬风控仍优先撤回。
+        if trigger == HedgeTrigger::AdverseFair
+            && ![BINANCE, 0, 1].into_iter().any(|v| {
+                self.ioc_price(x, v, review).is_some_and(|(price, _)| {
+                    x.book.can_protect_after_cancels(Request {
+                        asset: self.asset,
+                        venue: v,
+                        side,
+                        purpose: Purpose::Protect,
+                        price,
+                        lots: net.unsigned_abs().min(u32::MAX as u64) as u32,
+                    }) && x.permitted(
+                        self.asset,
+                        v,
+                        Action::Place,
+                        Role::Protect,
+                        None,
+                        Reason::FairReversed.bit() | Reason::ProtectiveIoc.bit(),
+                    )
+                })
+            })
+        {
+            review.trigger = HedgeTrigger::NoExecutableIoc;
+        }
+        Some(review)
+    }
+}

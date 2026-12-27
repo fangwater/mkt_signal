@@ -895,6 +895,14 @@ impl StrategyManager {
         self.strategies.get_mut(&id)?.as_any_mut().downcast_mut()
     }
 
+    /// 仅在单写者内投递已计算的价格和组合状态。禁止在持有注册表时发布 IPC。
+    pub fn fair_cross_mut(
+        &mut self,
+        id: i32,
+    ) -> Option<&mut super::fair_cross_strategy::FairCrossStrategy> {
+        self.strategies.get_mut(&id)?.as_any_mut().downcast_mut()
+    }
+
     /// 获取只读引用（用于快照）
     pub fn get(&self, id: i32) -> Option<&dyn Strategy> {
         self.strategies.get(&id).map(|b| b.as_ref())

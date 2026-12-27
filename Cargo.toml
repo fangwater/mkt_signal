@@ -13,6 +13,7 @@ members = [
     "crates/account_monitor_common",
     "crates/depth_pub",
     "crates/factor_engine",
+    "crates/fair_cross",
     "crates/fr_monitor",
     "crates/inpos_engine",
     "crates/ipc_common",
@@ -428,6 +429,7 @@ symbol_utils = { path = "crates/symbol_utils" }
 ipc_common = { path = "crates/ipc_common" }
 depth_pub_common = { package = "depth_pub", path = "crates/depth_pub" }
 factor_engine = { path = "crates/factor_engine" }
+fair_cross = { path = "crates/fair_cross" }
 mkt_parsers = { path = "crates/mkt_parsers" }
 rolling_common = { path = "crates/rolling_common" }
 period_pbs = { path = "crates/period_pbs" }

@@ -68,7 +68,9 @@ impl PortfolioFinancialSnapshot {
                 .parse::<BigDecimal>()
                 .is_ok_and(|value| value.is_zero())
         };
-        self.total_loan_value.as_deref().is_none_or(is_zero)
+        // An empty asset list cannot prove that the portfolio has no debt.
+        !self.assets.is_empty()
+            && self.total_loan_value.as_deref().is_none_or(is_zero)
             && self
                 .raw_account
                 .as_ref()
@@ -459,6 +461,22 @@ mod tests {
 
     fn snapshot() -> PortfolioFinancialSnapshot {
         PortfolioFinancialSnapshot::new("p".into(), "BINANCE".into()).unwrap()
+    }
+
+    #[test]
+    fn zero_debt_needs_nonempty_complete_asset_evidence() {
+        let mut state = snapshot();
+        assert!(!state.has_zero_debt());
+        let rows = serde_json::json!({"channel":"Assets","data":[
+            {"portfolioId":"p","exchangeType":"BINANCE","coin":"USDT","debt":"0"},
+            {"portfolioId":"p","exchangeType":"BINANCE","coin":"BTC","debt":"0.000000000000000001"}
+        ]});
+        state.apply_account(&rows, true, 1).unwrap();
+        assert!(!state.has_zero_debt());
+        state
+            .apply_account(&serde_json::json!({"channel":"Assets","data":[]}), true, 2)
+            .unwrap();
+        assert!(!state.has_zero_debt());
     }
 
     #[test]

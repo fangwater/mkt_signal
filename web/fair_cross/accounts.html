@@ -1,0 +1,118 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>FAIR CROSS Pre-Trade</title>
+  <link rel="stylesheet" href="./style.css">
+  <script defer src="./accounts.js"></script>
+</head>
+<body class="fair-accounts">
+<header>
+  <h1>
+    <svg viewBox="0 0 28 28" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+      <path d="M2 6h5c6 0 8 16 14 16h5m-4-4 4 4-4 4M2 22h5c2.4 0 3.8-2.3 5-4.5M16 10.5C17.2 8.3 18.6 6 21 6h5m-4-4 4 4-4 4"/>
+    </svg>
+    FAIR CROSS <span>Pre-Trade</span>
+  </h1>
+  <div class="stream"><span class="status" id="feed" role="status">连接中</span><time id="clock">—</time></div>
+  <span class="strategy" title="本页只监控账户。交易引擎是否接受委托由独立开关控制。">自动报单未接入</span>
+  <div class="actions">
+    <button id="pause" type="button" aria-pressed="false">暂停刷新</button>
+    <button id="connect" type="button" title="重新连接 WebSocket">重连</button>
+  </div>
+</header>
+<main>
+  <section class="overview" aria-label="组合净值与权益">
+    <div class="metrics">
+      <div class="big-number">
+        <span>组合净值 <small>NAV</small></span>
+        <strong id="nav">—</strong>
+        <span class="metric-sub">较参考本金 <b id="change">—</b></span>
+      </div>
+      <div class="balance">
+        <span>总权益 <small>≈ USD</small></span>
+        <strong id="equity">—</strong>
+        <span class="metric-sub">参考本金 <b id="reference">—</b></span>
+      </div>
+    </div>
+    <div class="trend">
+      <div class="section-line">
+        <div class="chart-label">净值走势 <small id="rangeInfo">本次连接</small></div>
+        <div class="tabs" id="period" role="group" aria-label="净值显示范围">
+          <button aria-pressed="true" data-value="5">5 分</button><button aria-pressed="false" data-value="15">15 分</button><button aria-pressed="false" data-value="60">1 小时</button>
+        </div>
+      </div>
+      <div class="plot">
+        <canvas id="curve" role="img" aria-label="本次连接收到的三所组合净值曲线"></canvas>
+        <span id="plot-empty">等待完整净值</span>
+      </div>
+    </div>
+  </section>
+
+  <section class="risk-board" aria-labelledby="risk-title">
+    <div class="section-line">
+      <h2 id="risk-title">账户风险 <span class="count" id="coverage">—</span></h2>
+      <span class="caption" id="quality">等待账户快照</span>
+    </div>
+    <div id="accounts"></div>
+    <div class="warning-line" id="warning" hidden role="status"></div>
+  </section>
+  <template id="venue">
+    <article>
+      <div class="venue-heading"><h3></h3><span class="role"></span><span class="age"></span></div>
+      <div class="venue-equity"><strong></strong><small></small></div>
+      <div class="allocation"><progress max="1" value="0" aria-label="占组合权益比例"></progress></div>
+      <dl>
+        <div><dt>可用保证金</dt><dd></dd></div>
+        <div><dt>维持保证金</dt><dd></dd></div>
+        <div><dt>覆盖倍数</dt><dd></dd></div>
+      </dl>
+      <div class="source"><span></span><time></time></div>
+    </article>
+  </template>
+
+  <section class="activity" aria-labelledby="pos-title">
+    <div class="section-line">
+      <h2 id="pos-title">持仓更新 <span id="pc" class="count">—</span></h2>
+      <div class="filters">
+        <label><input type="checkbox" id="hide-zero" checked>隐藏零仓</label>
+        <select id="venue-filter" aria-label="筛选持仓与委托的交易所">
+          <option value="">全部交易所</option><option>Gate</option><option>Bitget</option><option>Binance</option>
+        </select>
+        <input type="search" placeholder="筛选合约或订单号" id="filter-input" aria-label="筛选持仓与委托的合约或订单号" maxlength="64" autocomplete="off">
+      </div>
+    </div>
+    <div class="table-box">
+      <table aria-label="最新持仓更新">
+        <thead><tr><th>交易所</th><th>合约</th><th>方向</th><th>数量</th><th>交易所时间 · UTC</th><th>本机接收 · UTC</th></tr></thead>
+        <tbody id="positions"></tbody>
+      </table>
+    </div>
+  </section>
+  <section class="activity" aria-labelledby="orders-title">
+    <div class="section-line">
+      <h2 id="orders-title">委托回报 <span id="oc" class="count">—</span></h2>
+      <div class="tabs" id="order-filter" role="group" aria-label="委托状态">
+        <button aria-pressed="true" data-value="all">全部</button><button aria-pressed="false" data-value="working">存续中</button><button aria-pressed="false" data-value="filled">有成交</button><button aria-pressed="false" data-value="done">已结束</button>
+      </div>
+    </div>
+    <div class="table-box">
+      <table aria-label="最近委托回报">
+        <thead><tr><th>交易所</th><th>合约</th><th>方向</th><th>委托价</th><th>已成交 / 委托量</th><th>状态</th><th>更新时间 · UTC</th><th>订单号</th></tr></thead>
+        <tbody id="orders"></tbody>
+      </table>
+    </div>
+  </section>
+  <footer>
+    <span id="footnote">持仓和委托只显示账户流内最近收到的记录，未做全量对账。</span>
+    <details>
+      <summary>数据口径</summary>
+      <p>净值为三所权益合计除以参考本金。按 1 USDT 约合 1 USD 汇总，未扣除入金、出金和在途划转影响。曲线只保存本次浏览收到的有效样本，缺数时断开。任一所权益超过 60 秒未更新，组合净值和总权益留空。</p>
+      <p>覆盖倍数来自各所保证金字段，维持保证金为零或数据缺失时不显示倍数。RX 财务权益仅供展示。筛选条件同时应用于持仓与委托，不改变组合指标。数量采用账户流原单位，时间为 UTC。本机接收时间包含周期核对和重发。记录可能来自其他来源，空表不能证明空仓或无挂单。</p>
+      <p>此面板不收发交易指令。自动报单接入状态和执行引擎接单权限分别管理。暂停仅冻结画面，数据异常或断连会清空显示。</p>
+    </details>
+  </footer>
+</main>
+</body>
+</html>

@@ -34,8 +34,12 @@ Binance RapidX Exec deployments can run with borrowing disabled by setting
 `RAPIDX_EXEC_DISABLE_LOAN=1` and `RAPIDX_BINANCE_CASH_BUSINESS_TYPE=SPOT`
 in the same environment. The monitor skips `loan/info` and `loan/maxLoan`,
 and requires complete account and asset snapshots with zero reported debt
-before publishing valid risk. Position and statement recovery are
-still required. `exec-pre-trade` skips RapidX automatic repayment and the
+before publishing valid risk. The asset list must be nonempty and every coin
+must report zero `debt`. A loan API denial never activates this mode automatically.
+The futures-only `cross_tradfi` deployment uses the same two flags on both
+processes. Its Binance instrument route remains `PERP`. Position recovery is
+mandatory. Statement recovery is independent.
+`exec-pre-trade` skips RapidX automatic repayment and the
 trade engine rejects new `MARGIN` orders before dispatch. The default keeps
 loan checks and the existing cash route.
 
@@ -182,8 +186,12 @@ readiness. Starting Exec is a separate live action and does not start
 - Account REST refresh and the one-time trade-gap read run separately from the
   private WS receive loop. Full account snapshots have a 20-second deadline;
   private heartbeats are not blocked by REST pagination.
-- Reported account risk stays gated until fresh Assets, Positions, Accounts,
-  LoanInfo and LoanCapacity have completed. Fact recovery does not hold it. Abnormal
+- Account risk requires complete Assets, Positions and Accounts. The default
+  borrowing mode also requires LoanInfo and LoanCapacity. The explicit
+  no-borrowing configuration requires verified zero debt instead. For Binance
+  Accounts in NORMAL status, the native `availableMargin` field populates
+  `BasicAccountRiskMsg.available_margin_usd`. A missing value remains unknown.
+  Fact recovery does not hold account risk. Abnormal
   or unknown account/loan status cannot reopen the gate. This is a monitor-side
   recovery gate, not an atomic consumer-acknowledged account snapshot contract.
 
@@ -195,8 +203,9 @@ portfolio/exchange, `published_ms`, recovery readiness, the independent Accounts
 observation timestamp, frozen margin (decimal string or null), the statement
 pending count and its recovery checkpoint. Manager consumes it in memory.
 Periodic emission never refreshes an older Accounts observation. Disconnect
-publishes invalid risk and `recovery_ready=false`. Other consumers ignore this
-financial event. Loan status and portfolio borrowing capacity still use the
+publishes invalid risk and `recovery_ready=false`. The Fair Cross observer
+checks this event alongside a fresh, complete AccountRisk message. In borrowing
+mode, loan status and portfolio borrowing capacity use the
 read-only bound `rapidxLoan/loan/info` and `rapidxLoan/loan/maxLoan` endpoints;
 they do not grant strategy borrowing permissions.
 

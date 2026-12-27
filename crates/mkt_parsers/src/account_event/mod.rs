@@ -184,6 +184,7 @@ pub fn gate_order_dedup_key(account_scope: BasicAccountScope, msg: &GateBasicOrd
             msg.event_time as u64,
             msg.order_status as u64,
             msg.cumulative_filled_quantity.to_bits(),
+            msg.price.to_bits(),
         ]),
     )
 }
@@ -199,6 +200,7 @@ pub fn bitget_order_dedup_key(account_scope: BasicAccountScope, msg: &BitgetBasi
             msg.event_time as u64,
             msg.order_status as u64,
             msg.cumulative_filled_quantity.to_bits(),
+            msg.price.to_bits(),
         ]),
     )
 }

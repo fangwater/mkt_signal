@@ -17,6 +17,7 @@
 use account_common::gate_auth::{GateCredentials, GatePrivateWsUrls};
 use account_monitor_common::gate_rest::fetch_borrow_interest;
 use account_monitor_common::gate_user_stream::{GateUserDataConnection, SubscribeChannel};
+use account_monitor_common::order_stream_health::{OrderHealthPublisher, OrderVenue, HEARTBEAT};
 use account_monitor_common::pm_forwarder::PmForwarder;
 use anyhow::Result;
 use bytes::Bytes;
@@ -47,6 +48,7 @@ fn should_log_gate_ws_text(msg: &str) -> bool {
 
 struct DirectAccountForwarder {
     forwarder: PmForwarder,
+    order_health: OrderHealthPublisher,
     deduper: AccountEventDeduper,
 }
 
@@ -92,6 +94,7 @@ fn init_direct_forwarder(exchange: &str) -> Result<()> {
     DIRECT_FORWARDER.with(|cell| cell.borrow_mut().take());
     let state = DirectAccountForwarder {
         forwarder: PmForwarder::new(exchange)?,
+        order_health: OrderHealthPublisher::new(OrderVenue::Gate)?,
         deduper: AccountEventDeduper::new(8192),
     };
     DIRECT_FORWARDER.with(|cell| {
@@ -102,6 +105,14 @@ fn init_direct_forwarder(exchange: &str) -> Result<()> {
 
 fn forward_account_event(msg: Bytes) -> bool {
     DirectAccountEventSink.emit(msg)
+}
+
+fn update_order_health(f: impl FnOnce(&mut OrderHealthPublisher)) {
+    DIRECT_FORWARDER.with(|cell| {
+        if let Some(state) = cell.borrow_mut().as_mut() {
+            f(&mut state.order_health);
+        }
+    });
 }
 
 fn log_forwarder_stats() {
@@ -164,6 +175,8 @@ pub async fn run(mut shutdown_rx: watch::Receiver<bool>, futures_only: bool) -> 
 
     // 创建 PM 转发器 (account_pubs/gate/pm)
     init_direct_forwarder("gate")?;
+    let mut orders_tick = tokio::time::interval(HEARTBEAT);
+    orders_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut stats = tokio::time::interval(Duration::from_secs(30));
     let mut interest_poll =
         spawn_gate_borrow_interest_poll(credentials.clone(), shutdown_rx.clone());
@@ -238,6 +251,7 @@ pub async fn run(mut shutdown_rx: watch::Receiver<bool>, futures_only: bool) -> 
         tokio::select! {
             biased;
             _ = shutdown_rx.changed() => { break; }
+            _ = orders_tick.tick() => update_order_health(|p| p.heartbeat()),
             _ = stats.tick() => {
                 log_forwarder_stats();
             }
@@ -373,6 +387,7 @@ pub async fn run(mut shutdown_rx: watch::Receiver<bool>, futures_only: bool) -> 
         }
     }
 
+    update_order_health(OrderHealthPublisher::disconnect);
     info!("Gate account monitor shutdown complete");
     Ok(())
 }
@@ -579,6 +594,15 @@ fn spawn_gate_stream_path(
                 session_max,
             );
 
+            match name {
+                "futures-primary" => {
+                    runner.set_order_health_handler(|up| update_order_health(|p| p.set(false, up)))
+                }
+                "futures-secondary" => {
+                    runner.set_order_health_handler(|up| update_order_health(|p| p.set(true, up)))
+                }
+                _ => {}
+            }
             let parser = GateAccountEventParser::new();
             let handler_name = name;
             let handler_local_ip = local_ip.clone();
@@ -833,6 +857,7 @@ impl AccountEventDeduper {
             msg.event_time as u64,
             msg.order_status as u64,
             msg.cumulative_filled_quantity.to_bits(),
+            msg.price.to_bits(),
         ])
     }
 

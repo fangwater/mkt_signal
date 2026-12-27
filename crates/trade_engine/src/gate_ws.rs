@@ -142,13 +142,24 @@ fn build_api_payload_with_window(
             );
         }
         TradeRequestType::GateFuturesNewOrder => {
-            let params = GateNewOrderParamsRef::from_bytes(&msg.params).ok_or_else(|| {
+            let (raw, ioc) = msg
+                .limit_params()
+                .ok_or_else(|| anyhow!("invalid Gate TIF"))?;
+            let params = GateNewOrderParamsRef::from_bytes(raw).ok_or_else(|| {
                 anyhow!(
                     "Gate futures WS new order requires typed params, req_type={:?}",
                     msg.req_type
                 )
             })?;
-            push_gate_futures_new_req_param(&mut out, &params, msg.client_order_id);
+            if ioc
+                && ![params.price_qv, params.quantity_qv].iter().all(|q| {
+                    let v = q.get_val();
+                    v.is_finite() && v > 0.
+                })
+            {
+                return Err(anyhow!("Gate IOC requires limit price and quantity"));
+            }
+            push_gate_futures_new_req_param(&mut out, &params, msg.client_order_id, ioc);
             expiry = order_expiry::for_order(
                 expiry_window_ms,
                 msg.create_time,
@@ -246,6 +257,7 @@ fn push_gate_futures_new_req_param(
     out: &mut String,
     params: &GateNewOrderParamsRef<'_>,
     client_order_id: i64,
+    ioc: bool,
 ) {
     let mut first = true;
     push_i64_prefixed_text_field(out, "text", "t-", client_order_id, &mut first);
@@ -260,7 +272,7 @@ fn push_gate_futures_new_req_param(
     );
     if params.order_type.is_limit() {
         push_qv_json_field(out, "price", params.price_qv, &mut first);
-        push_json_field(out, "tif", "poc", &mut first);
+        push_json_field(out, "tif", if ioc { "ioc" } else { "poc" }, &mut first);
     } else {
         push_json_field(out, "price", "0", &mut first);
         push_json_field(out, "tif", "ioc", &mut first);

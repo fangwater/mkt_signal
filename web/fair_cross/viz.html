@@ -1,0 +1,46 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <title>组合监控 · fair_cross</title>
+  <link rel="stylesheet" href="/style.css">
+  <script defer src="/viz.js"></script>
+</head>
+<body>
+<header><div class="wrap bar">
+  <div class="brand"><svg viewBox="0 0 32 32" aria-hidden="true"><path d="M2 25 14 5h6L8 25zm11 0L25 5h6L19 25zm11 0 4-7 4 7z"/></svg>fair_cross<span>组合监控</span></div>
+  <div class="tools"><span class="pill" id="mode">只读</span><span class="small" id="clock">连接中</span></div>
+</div></header>
+<main class="wrap">
+  <div id="error" role="alert" class="panel">等待三所快照</div>
+  <div id="content" hidden>
+    <div class="topgrid">
+      <section class="panel nav">
+        <div class="between"><h2>组合净值 <small>NAV</small></h2><span class="small" id="range"></span></div>
+        <div class="val"><strong id="nav"></strong><span id="ret"></span></div>
+        <div id="chart"></div>
+        <div class="between small"><span>初始净值 1.0000</span><span id="navnote"></span></div>
+      </section>
+      <section class="panel risk">
+        <div class="between"><h2>联合风控</h2><span class="pill" id="state"></span></div>
+        <p id="why"></p>
+        <div class="between"><span class="muted">Gross 额度占用</span><strong id="usage"></strong></div>
+        <div class="meter"><div id="bar"></div></div>
+        <div class="between small"><span id="gross"></span><span id="cap"></span></div>
+        <div class="between delta"><span class="muted">分标的净敞口合计</span><b id="net"></b></div>
+      </section>
+    </div>
+    <section class="panel venues">
+      <div class="between"><h2>交易所压力</h2><span class="small">当前值 / 限开线</span></div>
+      <div id="accounts"></div>
+    </section>
+    <section class="panel movement">
+      <div class="between"><h2>内部划转</h2><span id="phase" class="pill"></span></div>
+      <div id="flow"></div>
+    </section>
+  </div>
+  <footer>压力覆盖率已统一为倍数，数值越低风险越高。金额与敞口按初始本金归一，Gross 包括挂单预占。面板只读，无交易权限。</footer>
+</main>
+</body></html>

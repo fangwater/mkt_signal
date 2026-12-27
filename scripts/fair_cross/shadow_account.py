@@ -1,0 +1,292 @@
+"""JP Fair Cross 的只读空仓核验。只接受内置的 GET，输出不含凭证和账户标识。"""
+
+import argparse
+import http.client
+import json
+import os
+import sys
+import time
+import tomllib
+from decimal import Decimal as D
+from pathlib import Path
+from urllib.parse import urlencode
+
+HOSTS = {"bg": "api.bitget.com", "rx": "api.liquiditytech.com", "gate": "api.gateio.ws"}
+
+
+def get(key):
+    v, path, *options = ENDPOINTS[key]
+    params = options[0] if options else {}
+    public = len(options) > 1 and options[1]
+    params = params or {}
+    q = urlencode(sorted(params.items()))
+    url = path + ("?" + q if q else "")
+    e = os.environ
+    if public:
+        headers = {}
+    elif v == "gate":
+        ts = str(int(time.time()))
+        headers = {
+            "KEY": e["GATE_API_KEY"],
+            "Timestamp": ts,
+            "SIGN": gate_sign("GET", path, q, "", e["GATE_API_SECRET"], ts),
+        }
+    elif v == "bg":
+        ts = str(time.time_ns() // 1_000_000)
+        headers = {
+            "ACCESS-KEY": e["BITGET_API_KEY"],
+            "ACCESS-PASSPHRASE": e["BITGET_API_PASSPHRASE"],
+            "ACCESS-TIMESTAMP": ts,
+            "ACCESS-SIGN": bitget_sign(e["BITGET_API_SECRET"], ts, "GET", url, ""),
+        }
+    else:
+        headers = signed_headers(e["LTP_API_KEY"], e["LTP_API_SECRET"], params)
+    if v == "gate":
+        headers["X-Gate-Size-Decimal"] = "1"
+    ip = (
+        tomllib.loads(Path("trade_engine.toml").read_text())["local_ips"][0]
+        if v == "rx"
+        else None
+    )
+    conn = http.client.HTTPSConnection(
+        HOSTS[v], timeout=6, source_address=(ip, 0) if ip else None
+    )
+    try:
+        conn.request(
+            "GET",
+            url,
+            headers={
+                **headers,
+                "Accept": "application/json",
+                "Content-Type": "application/json",
+            },
+        )
+        response = conn.getresponse()
+        data = json.loads(response.read(), parse_float=D)
+        if (
+            response.status != 200
+            or (v == "bg" and data.get("code") != "00000")
+            or (v == "rx" and data.get("code") != 200000)
+        ):
+            raise RuntimeError(f"{v} {path} HTTP {response.status}")
+        return data if v == "gate" else data["data"]
+    finally:
+        conn.close()
+
+
+category = {"category": "USDT-FUTURES"}
+ENDPOINTS = {
+    "bg_mode": ("bg", "/api/v3/account/settings"),
+    "bg_account": ("bg", "/api/v3/account/assets"),
+    "bg_pos": ("bg", "/api/v3/position/current-position", category),
+    "bg_orders": ("bg", "/api/v3/trade/unfilled-orders", {**category, "limit": "100"}),
+    "bg_algo": ("bg", "/api/v3/trade/unfilled-strategy-orders", category),
+    "gt_mode": ("gate", "/api/v4/futures/usdt/accounts"),
+    "gt_account": ("gate", "/api/v4/unified/accounts", {"currency": "USDT"}),
+    "gt_pos": ("gate", "/api/v4/futures/usdt/positions", {"holding": "true"}),
+    "gt_orders": ("gate", "/api/v4/futures/usdt/orders", {"status": "open"}),
+    "gt_algo": ("gate", "/api/v4/futures/usdt/price_orders", {"status": "open"}),
+    "rx_account": ("rx", "/api/v1/trading/account"),
+    "rx_pos": ("rx", "/api/v1/trading/position", {"exchange": "BINANCE"}),
+    "rx_orders": (
+        "rx",
+        "/api/v1/trading/orders",
+        {"exchange": "BINANCE", "page": "1", "pageSize": "1000"},
+    ),
+    "rx_algo": (
+        "rx",
+        "/api/v1/algo/openOrders",
+        {"exchange": "BINANCE", "page": "1", "pageSize": "1000"},
+    ),
+    "gt_contracts": ("gate", "/api/v4/futures/usdt/contracts", {}, True),
+    "bg_contracts": ("bg", "/api/v3/market/instruments", category, True),
+    "rx_contracts": ("rx", "/api/v1/trading/sym/info"),
+}
+
+
+def check(ok, msg):
+    if not ok:
+        raise ValueError(msg)
+
+
+def amount(row, field):
+    value = D(str(row[field]))
+    check(value.is_finite(), "invalid " + field)
+    return value
+
+
+def verify(rows, now_us, start_us, portfolio):
+    return {
+        "kind": "flat_shadow",
+        **verified_balances(rows, now_us, start_us, portfolio),
+    }
+
+
+def verified_balances(rows, now_us, start_us, portfolio):
+    """仅支持本期专用空仓建账。缺少证据必须拒绝，不能将未知仓位初始化为零。"""
+    check(0 <= now_us - start_us <= 15_000_000, "snapshot too slow")
+    m, b = rows["bg_mode"], rows["bg_account"]
+    check(
+        m["accountMode"] == "unified" and m["holdMode"] == "one_way_mode",
+        "wrong Bitget mode",
+    )
+    for key in ("bg_pos", "bg_orders"):
+        # UTA 空仓返回 list:null，未结委托返回 list:[]。
+        r = rows[key]
+        check(
+            (r["list"] == [] or (key == "bg_pos" and r["list"] is None))
+            and not r.get("cursor"),
+            key,
+        )
+    check(rows["bg_algo"] == [], "Bitget strategy orders")
+    check(
+        all(amount(b, k) == 0 for k in ("imr", "mmr", "positionValue")),
+        "Bitget exposure",
+    )
+    check(
+        bool(b["assets"])
+        and all(
+            amount(a, "debt") == 0
+            and amount(a, "locked") == 0
+            and amount(a, "loan") == 0
+            for a in b["assets"]
+        ),
+        "Bitget debt or locked",
+    )
+    m, g = rows["gt_mode"], rows["gt_account"]
+    check(
+        m["position_mode"] == "single"
+        and m["in_dual_mode"] is False
+        and g["mode"] in ("multi_currency", "portfolio")
+        and g["locked"] is False,
+        "Gate mode or lock",
+    )
+    check(0 <= now_us // 1000 - int(g["refresh_time"]) <= 15_000, "old Gate snapshot")
+    check(
+        all(rows[k] == [] for k in ("gt_pos", "gt_orders", "gt_algo")),
+        "Gate outstanding",
+    )
+    check(
+        all(
+            amount(g, k) == 0
+            for k in (
+                "total_initial_margin",
+                "total_maintenance_margin",
+                "unified_account_total_liab",
+            )
+        ),
+        "Gate exposure",
+    )
+    candidates = [a for a in rows["rx_account"] if a["exchangeType"] == "BINANCE"]
+    check(
+        len(candidates) == 1 and str(candidates[0]["portfolioId"]) == portfolio,
+        "RX scope",
+    )
+    x = candidates[0]
+    check(
+        x["accountStatus"] == "NORMAL" and x["positionMode"] == "NET",
+        "RX status or mode",
+    )
+    check(
+        rows["rx_pos"] == []
+        and all(
+            amount(x, k) == 0
+            for k in (
+                "positionValue",
+                "maintainMargin",
+                "debtMargin",
+                "frozenMargin",
+                "perpMargin",
+            )
+        ),
+        "RX exposure",
+    )
+    for k in ("rx_orders", "rx_algo"):
+        r = rows[k]
+        check(r["totalSize"] == 0 and r["list"] == [] and r["page"] == 1, k)
+    levels = [
+        (
+            amount(b, "accountEquity"),
+            amount(b, "effEquity"),
+            amount(b, "effEquity") - amount(b, "imr"),
+        ),
+        (
+            amount(g, "unified_account_total_equity"),
+            amount(g, "total_margin_balance"),
+            amount(g, "total_available_margin"),
+        ),
+        (amount(x, "equity"), amount(x, "validMargin"), amount(x, "availableMargin")),
+    ]
+    check(all(min(values) > 0 for values in levels), "no margin")
+    # 这里只证明 GET 时的空仓和余额，WS 健康、时限及本地成交水位仍需独立核对。
+    return {
+        "observed_us": now_us,
+        "started_us": start_us,
+        "gate_refresh_us": int(g["refresh_time"]) * 1000,
+        "accounts": [
+            {
+                "venue": v,
+                "equity": float(e),
+                "collateral": float(c),
+                "available": float(a),
+            }
+            for v, (e, c, a) in zip(
+                ("bitget", "gate", "binance_rx"), levels, strict=True
+            )
+        ],
+    }
+
+
+def specs(read):
+    fields = {
+        "gt_contracts": "name status in_delisting enable_decimal is_pre_market order_size_min order_size_step order_size_max quanto_multiplier order_price_round mark_price maintenance_rate",
+        "bg_contracts": "symbol status category minOrderQty minOrderAmount maxOrderQty priceMultiplier quantityMultiplier",
+        "rx_contracts": "sym state originalSymbol lotSize tickSize contractSize minNotional minSize maxLimitSize",
+    }
+    result = {}
+    for key, names in fields.items():
+        raw = read(key)
+        if key == "rx_contracts":
+            raw = [
+                r
+                for name, r in raw.items()
+                if name.startswith("BINANCE_PERP_") and name == r["sym"]
+            ]
+        result[key] = [{n: r.get(n) for n in names.split()} for r in raw]
+    return dict(observed_us=time.time_ns() // 1000, **result)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--read-account", action="store_true")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--specs", action="store_true")
+    mode.add_argument("--attest-run", type=int)
+    args = parser.parse_args()
+    if not args.read_account:
+        print("dry-run, no network requests")
+        return
+    global bitget_sign, gate_sign, signed_headers
+    if "bitget_sign" not in globals():
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+        from flatten_bitget_pm import bitget_sign
+        from flatten_gate_pm import gate_sign
+        from neutralize_rapidx_binance import signed_headers
+    if args.specs:
+        result = specs(get)
+    else:
+        start = time.time_ns() // 1000
+        rows = {k: get(k) for k in ENDPOINTS if not k.endswith("_contracts")}
+        balances = verified_balances(
+            rows, time.time_ns() // 1000, start, os.environ["LTP_PORTFOLIO_ID"]
+        )
+        if args.attest_run is None:
+            result = dict(kind="flat_shadow", **balances)
+        else:
+            check(args.attest_run > 0, "invalid trial identifier")
+            result = dict(kind="verified_flat", run=args.attest_run, **balances)
+    print(json.dumps(result, allow_nan=False, default=str))
+
+
+if __name__ == "__main__":
+    main()

@@ -1,6 +1,19 @@
 # jp-meta-elvpn IP 绑定
 
-最后更新于 2026-12-24 10:20 UTC。**分配、改写 `trade_engine.toml local_ips`、新开或下线任何用独立 source IP 的环境时，请同步更新本文件。**
+最后更新于 2026-12-27 04:35 UTC。**分配、改写 `trade_engine.toml local_ips`、新开或下线任何用独立 source IP 的环境时，请同步更新本文件。**
+
+2026-12-27 04:35 UTC，`cross_tradfi` 的两只服务仅对 Binance RX 启用无借贷配置。
+账户风险经原有 IPC 进入 Fair Cross 观察进程，面板沿用 4191 网关。
+`local_ips`、源 IP、ENI 和 EIP 均未变，未新增公网端口或常驻账户连接。
+
+2026-12-27 01:06 UTC，`cross_tradfi` 的 Binance（RX）、Gate 和 Bitget 交易引擎已允许接单。
+01:19 UTC 更新 Fair Cross 面板，Gate 权益补查复用已有引擎的 Query 通道。
+`trade_engine.toml`、`local_ips`、ENI、EIP 和 4191 入口均未变，未新增公网监听或独立账户连接。
+
+2026-12-27 00:16 UTC，JP 新增 `~/fair_cross` 只读账户观察和监控面板。
+仅消费本机 `cross_tradfi` 账户 IPC，`fair_cross_viz` 仅监听 `127.0.0.1:18741`，00:53 UTC 已通过 4191 网关 `/cross/fair_cross/` 提供直接访问。
+页面、快照及 WebSocket 握手使用既有 Delist 登录，未新增公网端口。
+没有新增 ENI、EIP、交易所连接或 `local_ips` 槽，原账户和交易引擎的出站源地址不变。
 
 2026-12-24，新部署 `~/cross_tradfi`（`cross_account_monitor`、`cross_trade_engine`，Gate + Bitget，只读模式）。
 `local_ips = ["172.31.46.92", "172.31.46.93"]`，账户流、交易连接和账户 REST 都从这两个地址出口。

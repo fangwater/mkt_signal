@@ -18,6 +18,7 @@ pub mod cta_top6;
 pub mod cta_us_stocks;
 pub mod depth_pub;
 pub mod factor_pub;
+pub mod fair_runtime;
 pub mod fr_signal_dashboard;
 pub mod market_maker;
 pub mod mkt_pub;

@@ -2,7 +2,7 @@ use bytes::Bytes;
 use mkt_parsers::msg::basic_account_msg::{
     BasicAccountRiskMsg, BasicBalanceMsg, BasicBorrowInterestMsg,
 };
-use mkt_parsers::msg::bitget_account_msg::bitget_margin_ratio_from_mmr;
+use mkt_parsers::msg::bitget_account_msg::{bitget_margin_headroom, bitget_margin_ratio_from_mmr};
 use serde::Deserialize;
 
 #[derive(Debug, Deserialize)]
@@ -105,23 +105,24 @@ pub fn parse_bitget_account_balance_snapshot(json: &str) -> Option<Vec<Bytes>> {
             .or_else(|| parse_f64(&data.account_equity))
             .or_else(|| parse_f64(&data.usdt_equity))
             .unwrap_or(0.0);
-        let adj_equity_usd = parse_f64(&data.eff_equity).unwrap_or(actual_equity_usd);
+        let effective = parse_f64(&data.eff_equity);
+        let initial = parse_f64(&data.imr);
+        let adj_equity_usd = effective.unwrap_or(actual_equity_usd);
         let maintenance_margin_usd = parse_f64(&data.mmr).unwrap_or(0.0);
-        let initial_margin_usd = parse_f64(&data.imr).unwrap_or(0.0);
+        let initial_margin_usd = initial.unwrap_or(0.0);
         let margin_ratio = bitget_margin_ratio_from_mmr(adj_equity_usd, maintenance_margin_usd);
-        out.push(
-            BasicAccountRiskMsg::create(
-                ts,
-                adj_equity_usd,
-                actual_equity_usd,
-                maintenance_margin_usd,
-                initial_margin_usd,
-                margin_ratio,
-                parse_f64(&data.total_liabilities).unwrap_or(0.0).abs(),
-                parse_f64(&data.notional_usd).unwrap_or(0.0),
-            )
-            .to_bytes(),
+        let mut risk = BasicAccountRiskMsg::create(
+            ts,
+            adj_equity_usd,
+            actual_equity_usd,
+            maintenance_margin_usd,
+            initial_margin_usd,
+            margin_ratio,
+            parse_f64(&data.total_liabilities).unwrap_or(0.0).abs(),
+            parse_f64(&data.notional_usd).unwrap_or(0.0),
         );
+        risk.available_margin_usd = bitget_margin_headroom(effective, initial);
+        out.push(risk.to_bytes());
     }
 
     for row in data.assets {
@@ -217,6 +218,15 @@ mod tests {
         assert!((risk.maintenance_margin_usd - 186.3).abs() < 1e-12);
         assert!((risk.initial_margin_usd - 385.88).abs() < 1e-12);
         assert!(risk.margin_ratio > 500.0);
+        assert_eq!(risk.available_margin_usd, 96513.01171034 - 385.88);
+        for missing in ["effEquity", "imr"] {
+            let raw = json.replace(missing, "removed");
+            let frames = parse_bitget_account_balance_snapshot(&raw).unwrap();
+            assert!(BasicAccountRiskMsg::from_bytes(&frames[0])
+                .unwrap()
+                .available_margin_usd
+                .is_nan());
+        }
     }
 
     #[test]

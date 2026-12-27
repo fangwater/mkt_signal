@@ -199,6 +199,14 @@ pub fn apply_trade_response_as_update(
     strategy: &mut dyn Strategy,
     response: &dyn TradeEngineResponse,
 ) -> bool {
+    // Fair Cross 与 Intra 不共用订单表，不能从 MonitorChannel 借另一策略的订单补齐 ACK。
+    if let Some(fair) = strategy
+        .as_any_mut()
+        .downcast_mut::<crate::strategy::fair_cross_strategy::FairCrossStrategy>()
+    {
+        fair.apply_trade_engine_response(response);
+        return true;
+    }
     if !response.is_request_success()
         || !WsOrderUpdate::supports_trade_response_req_type(response.req_type())
     {
@@ -268,6 +276,12 @@ pub fn apply_query_response_as_updates(
         return false;
     }
 
+    if let Some(fair) = strategy
+        .as_any_mut()
+        .downcast_mut::<crate::strategy::fair_cross_strategy::FairCrossStrategy>()
+    {
+        return fair.apply_query_response(response);
+    }
     let body = response.body_bytes().as_ref();
     let actual_len = body
         .iter()

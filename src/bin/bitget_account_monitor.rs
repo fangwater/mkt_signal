@@ -13,6 +13,7 @@ use account_common::bitget_auth::{
     BitgetPrivateWsUrls,
 };
 use account_monitor_common::bitget_user_stream::BitgetUserDataConnection;
+use account_monitor_common::order_stream_health::{OrderHealthPublisher, OrderVenue, HEARTBEAT};
 use account_monitor_common::pm_forwarder::PmForwarder;
 use anyhow::Result;
 use bytes::Bytes;
@@ -39,6 +40,7 @@ use trade_engine::query_parsers::bitget_positions_snapshot::parse_bitget_positio
 
 struct DirectAccountForwarder {
     forwarder: PmForwarder,
+    order_health: OrderHealthPublisher,
     deduper: AccountEventDeduper,
     exec_venue: Option<order_common::TradingVenue>,
 }
@@ -94,6 +96,7 @@ fn init_direct_forwarder(
     DIRECT_FORWARDER.with(|cell| cell.borrow_mut().take());
     let state = DirectAccountForwarder {
         forwarder: PmForwarder::new(exchange)?,
+        order_health: OrderHealthPublisher::new(OrderVenue::Bitget)?,
         deduper: AccountEventDeduper::new(8192),
         exec_venue,
     };
@@ -105,6 +108,14 @@ fn init_direct_forwarder(
 
 fn forward_account_event(msg: Bytes) -> bool {
     DirectAccountEventSink.emit(msg)
+}
+
+fn update_order_health(f: impl FnOnce(&mut OrderHealthPublisher)) {
+    DIRECT_FORWARDER.with(|cell| {
+        if let Some(state) = cell.borrow_mut().as_mut() {
+            f(&mut state.order_health);
+        }
+    });
 }
 
 fn log_forwarder_stats() {
@@ -168,6 +179,8 @@ pub async fn run(
     subscribe_messages.extend(build_orders_subscribe_message());
 
     init_direct_forwarder("bitget", exec_venue)?;
+    let mut orders_tick = tokio::time::interval(HEARTBEAT);
+    orders_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut stats = tokio::time::interval(Duration::from_secs(30));
     let mut balance_poll = spawn_bitget_balance_poll(
         credentials.clone(),
@@ -206,6 +219,7 @@ pub async fn run(
         tokio::select! {
             biased;
             _ = shutdown_rx.changed() => { break; }
+            _ = orders_tick.tick() => update_order_health(|p| p.heartbeat()),
             _ = stats.tick() => {
                 log_forwarder_stats();
             }
@@ -273,6 +287,7 @@ pub async fn run(
         }
     }
 
+    update_order_health(OrderHealthPublisher::disconnect);
     info!("Bitget account monitor shutdown complete");
     Ok(())
 }
@@ -601,6 +616,15 @@ fn spawn_bitget_stream_path(
                 subscribe_messages.clone(),
                 session_max,
             );
+            match name {
+                "primary" => {
+                    runner.set_order_health_handler(|up| update_order_health(|p| p.set(false, up)))
+                }
+                "secondary" => {
+                    runner.set_order_health_handler(|up| update_order_health(|p| p.set(true, up)))
+                }
+                _ => {}
+            }
             let parser = BitgetAccountEventParser::new();
             let handler_name = name;
             let handler_local_ip = local_ip.clone();
@@ -903,6 +927,7 @@ impl AccountEventDeduper {
             msg.event_time as u64,
             msg.order_status as u64,
             msg.cumulative_filled_quantity.to_bits(),
+            msg.price.to_bits(),
         ])
     }
 

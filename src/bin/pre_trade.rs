@@ -676,7 +676,16 @@ async fn cancel_all_orders_on_startup(
     Ok(())
 }
 
+#[path = "pre_trade/fair_cross.rs"]
+mod fair_dispatch;
+
 fn main() -> Result<()> {
+    // 独立入口须早于 FR 初始化、启动撤单及账户访问。不可从目录名推断。
+    if env!("CARGO_BIN_NAME") == "pre_trade"
+        && std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--fair-cross"))
+    {
+        return fair_dispatch::run();
+    }
     // Formatting stays on the caller; stderr writes run on the async-log thread.
     let _log = async_log::init_default("info")?;
 

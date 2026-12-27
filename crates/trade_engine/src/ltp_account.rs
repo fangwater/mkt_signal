@@ -432,7 +432,7 @@ pub fn account_events(value: &Value, portfolio_id: &str, exchange: &str) -> Resu
                 } else {
                     reported_ratio
                 };
-                let risk = BasicAccountRiskMsg::create(
+                let mut risk = BasicAccountRiskMsg::create(
                     ts,
                     adj.unwrap_or(f64::NAN),
                     actual.unwrap_or(f64::NAN),
@@ -448,6 +448,15 @@ pub fn account_events(value: &Value, portfolio_id: &str, exchange: &str) -> Resu
                         .unwrap_or(f64::NAN),
                     optional_decimal(row, "positionValue").unwrap_or(f64::NAN),
                 );
+                // RX Accounts reports opening headroom in USD. Never infer it
+                // from wallet balances, collateral or a MarginCall delta.
+                if exchange == "BINANCE"
+                    && channel == "Accounts"
+                    && account_status == Some("NORMAL")
+                {
+                    risk.available_margin_usd =
+                        optional_decimal(row, "availableMargin").unwrap_or(f64::NAN);
+                }
                 out.push(wrap(
                     BasicAccountEventType::AccountRisk,
                     scope,
@@ -698,6 +707,42 @@ mod tests {
     }
 
     #[test]
+    fn binance_headroom_requires_a_normal_accounts_record_and_reported_amount() {
+        let mut msg = serde_json::json!({"channel":"Accounts","data":{"portfolioId":"123",
+            "exchangeType":"BINANCE","updateAt":"1700000000000","uniMMR":"3.0",
+            "equity":"100","validMargin":"90","maintainMargin":"30",
+            "accountStatus":"NORMAL","availableMargin":"72.5"}});
+        let read = |value: &serde_json::Value| {
+            let events = account_events(value, "123", "BINANCE").unwrap();
+            let (_, _, body) = split_basic_account_event(&events[0]).unwrap();
+            BasicAccountRiskMsg::from_bytes(body).unwrap()
+        };
+        let r = read(&msg);
+        assert_eq!(
+            (
+                r.available_margin_usd,
+                r.maintenance_margin_usd,
+                r.margin_ratio
+            ),
+            (72.5, 30., 3.)
+        );
+        for (s, n) in [("0", 0.), ("-2.75", -2.75)] {
+            msg["data"]["availableMargin"] = s.into();
+            assert_eq!(read(&msg).available_margin_usd, n);
+        }
+        for s in ["NaN", "garbage", "inf", ""] {
+            msg["data"]["availableMargin"] = s.into();
+            assert!(read(&msg).available_margin_usd.is_nan());
+        }
+        msg["data"]["availableMargin"] = "11".into();
+        msg["data"]["accountStatus"] = "MARGIN_CALL".into();
+        assert!(read(&msg).available_margin_usd.is_nan());
+        msg["data"]["accountStatus"] = "NORMAL".into();
+        msg["channel"] = "MarginCall".into();
+        assert!(read(&msg).available_margin_usd.is_nan());
+    }
+
+    #[test]
     fn ltp_risk_uses_reported_ratio_and_does_not_invent_initial_margin() {
         let payload = r#"{"channel":"Accounts","data":{"portfolioId":"123","exchangeType":"BINANCE","updateAt":"1700000000000","uniMMR":"999999","equity":"100","validMargin":"90","maintainMargin":"0","accountStatus":"NORMAL"}}"#;
         let events = parse_account_push(payload, "123", "BINANCE").unwrap();
@@ -705,6 +750,7 @@ mod tests {
         let risk = BasicAccountRiskMsg::from_bytes(data).unwrap();
         assert_eq!(risk.margin_ratio, 999999.0);
         assert!(risk.initial_margin_usd.is_nan());
+        assert!(risk.available_margin_usd.is_nan());
         assert!(risk.borrowed_usd.is_nan());
         assert!(parse_account_push(payload, "999", "BINANCE").is_err());
     }

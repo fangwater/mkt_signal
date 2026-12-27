@@ -62,13 +62,16 @@ fn build_order_payload_with_window(
         | TradeRequestType::BitgetNewUMOrder
         | TradeRequestType::BitgetNewSpotOrder
         | TradeRequestType::BitgetNewCoinFuturesOrder => {
-            let params = BitgetNewOrderParamsRef::from_bytes(&msg.params).ok_or_else(|| {
+            let (raw, ioc) = msg
+                .limit_params()
+                .ok_or_else(|| anyhow!("invalid Bitget TIF"))?;
+            let params = BitgetNewOrderParamsRef::from_bytes(raw).ok_or_else(|| {
                 anyhow!(
                     "Bitget WS new order requires typed params, req_type={:?}",
                     req_type
                 )
             })?;
-            push_bitget_new_order_arg(&mut out, &params, msg.client_order_id, req_type)?;
+            push_bitget_new_order_arg(&mut out, &params, msg.client_order_id, req_type, ioc)?;
             expiry = order_expiry::for_order(
                 expiry_window_ms,
                 msg.create_time,
@@ -141,7 +144,16 @@ fn push_bitget_new_order_arg(
     params: &BitgetNewOrderParamsRef<'_>,
     client_order_id: i64,
     req_type: TradeRequestType,
+    ioc: bool,
 ) -> Result<()> {
+    if ioc
+        && ![params.price_qv, params.quantity_qv].iter().all(|q| {
+            let v = q.get_val();
+            v.is_finite() && v > 0.
+        })
+    {
+        return Err(anyhow!("Bitget IOC requires limit price and quantity"));
+    }
     // Spot market buys use quote notional. Reducing buys keep the ledger's
     // base quantity by crossing the supplied fresh ask as a limit IOC.
     let reducing_spot_buy = req_type == TradeRequestType::BitgetNewSpotOrder
@@ -175,7 +187,7 @@ fn push_bitget_new_order_arg(
         push_json_field(
             out,
             "timeInForce",
-            if reducing_spot_buy {
+            if reducing_spot_buy || ioc {
                 "ioc"
             } else {
                 "post_only"

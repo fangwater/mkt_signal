@@ -1,0 +1,182 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1600" height="1730" viewBox="0 0 1600 1730" role="img" aria-labelledby="title desc">
+<title id="title">Intra 与 Fair Cross 策略架构</title>
+<desc id="desc">左列是 Intra 的固定双腿，右列是卫星所 Maker、Binance 预留和三所联合风控。实盘路由用虚线。</desc>
+<style>text{font-family:"Inter","Noto Sans CJK SC","Microsoft YaHei",sans-serif}.node:hover rect{stroke-width:3}</style>
+<defs><marker id="a285AA9" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6.4" markerHeight="6.4" orient="auto-start-reverse"><path d="M0 0L10 5L0 10Z" fill="#285AA9"/></marker></defs>
+<defs><marker id="a007769" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6.4" markerHeight="6.4" orient="auto-start-reverse"><path d="M0 0L10 5L0 10Z" fill="#007769"/></marker></defs>
+<defs><marker id="a9B4C09" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6.4" markerHeight="6.4" orient="auto-start-reverse"><path d="M0 0L10 5L0 10Z" fill="#9B4C09"/></marker></defs>
+<defs><marker id="a465D70" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6.4" markerHeight="6.4" orient="auto-start-reverse"><path d="M0 0L10 5L0 10Z" fill="#465D70"/></marker></defs>
+<rect x="0" y="0" width="1600" height="1730" rx="0" fill="#F4F7FA" stroke="none" stroke-width="1.6" stroke-dasharray="none"/>
+<rect x="0" y="0" width="1600" height="150" rx="0" fill="#10283F" stroke="none" stroke-width="1.6" stroke-dasharray="none"/>
+<text x="51" y="40" font-size="17" fill="#91D6D0" font-weight="700" text-anchor="start">MKT SIGNAL     /     PRE-TRADE     /     STRATEGY</text>
+<text x="48" y="94" font-size="42" fill="#FFFFFF" font-weight="700" text-anchor="start">从 Intra 到 Fair Cross</text>
+<text x="50" y="128" font-size="20" fill="#DAE7F1" font-weight="400" text-anchor="start">同一套策略管理与订单回报机制，两个卫星所共享一份对冲和资金预算。</text>
+<rect x="955" y="73" width="16" height="16" rx="4" fill="#285AA9" stroke="#285AA9" stroke-width="1.6" stroke-dasharray="none"/>
+<text x="979" y="88" font-size="16" fill="white" font-weight="600" text-anchor="start">沿用框架</text>
+<rect x="1106" y="73" width="16" height="16" rx="4" fill="#007769" stroke="#007769" stroke-width="1.6" stroke-dasharray="none"/>
+<text x="1130" y="88" font-size="16" fill="white" font-weight="600" text-anchor="start">Fair Cross</text>
+<rect x="1257" y="73" width="16" height="16" rx="4" fill="#9B4C09" stroke="#9B4C09" stroke-width="1.6" stroke-dasharray="none"/>
+<text x="1281" y="88" font-size="16" fill="white" font-weight="600" text-anchor="start">风险约束</text>
+<rect x="1408" y="73" width="16" height="16" rx="4" fill="#10283F" stroke="#FFF" stroke-width="1.6" stroke-dasharray="3 2"/>
+<text x="1432" y="88" font-size="16" fill="white" font-weight="600" text-anchor="start">待接实盘</text>
+<rect x="35" y="176" width="528" height="1388" rx="13" fill="#EBF1FA" stroke="none" stroke-width="1.6" stroke-dasharray="none"/>
+<rect x="584" y="176" width="980" height="1388" rx="13" fill="#E5F3F0" stroke="none" stroke-width="1.6" stroke-dasharray="none"/>
+<text x="54" y="215" font-size="25" fill="#285AA9" font-weight="700" text-anchor="start">A   /   Intra  现行路径</text>
+<text x="611" y="215" font-size="25" fill="#007769" font-weight="700" text-anchor="start">B   /   Fair Cross  目标路径</text>
+<text x="1519" y="214" font-size="17" fill="#007769" font-weight="600" text-anchor="end">Gate + Bitget   →   Binance RX</text>
+<g class="node">
+<rect x="54" y="242" width="490" height="102" rx="12" fill="#FFFFFF" stroke="#285AA9" stroke-width="1.6" stroke-dasharray="none"/>
+<text x="72" y="272" font-size="20" fill="#285AA9" font-weight="700" text-anchor="start">01   trade_signal  ·  固定双腿</text>
+<text x="72" y="301" font-size="17" fill="#142F46" font-weight="400" text-anchor="start">同一交易所的不同交易市场</text>
+<text x="72" y="327" font-size="17" fill="#142F46" font-weight="400" text-anchor="start">ArbOpen  /  ArbCancel  /  ArbClose</text>
+</g>
+<g class="node">
+<rect x="612" y="242" width="446" height="102" rx="12" fill="#FFFFFF" stroke="#007769" stroke-width="1.6" stroke-dasharray="none"/>
+<text x="630" y="272" font-size="20" fill="#007769" font-weight="700" text-anchor="start">01   Pricing  ·  定价与入场</text>
+<text x="630" y="301" font-size="17" fill="#142F46" font-weight="400" text-anchor="start">Binance Futures + Spot + Cross Section</text>
+<text x="630" y="327" font-size="17" fill="#142F46" font-weight="400" text-anchor="start">按所叠加 Basis，计算双向 FairPrice</text>
+</g>
+<g class="node">
+<rect x="1083" y="242" width="437" height="102" rx="12" fill="#FFF4E5" stroke="#9B4C09" stroke-width="1.6" stroke-dasharray="none"/>
+<text x="1101" y="272" font-size="20" fill="#9B4C09" font-weight="700" text-anchor="start">Account  ·  账户与在途订单</text>
+<text x="1101" y="301" font-size="17" fill="#142F46" font-weight="400" text-anchor="start">Gate UA   /   Bitget UTA   /   Binance PM</text>
+<text x="1101" y="327" font-size="17" fill="#142F46" font-weight="400" text-anchor="start">WS 健康、风险观测、定期核账分开判断</text>
+</g>
+<g class="node">
+<rect x="54" y="382" width="490" height="126" rx="12" fill="#FFFFFF" stroke="#285AA9" stroke-width="1.6" stroke-dasharray="none"/>
+<text x="72" y="412" font-size="20" fill="#285AA9" font-weight="700" text-anchor="start">02   SignalChannel</text>
+<text x="72" y="441" font-size="17" fill="#142F46" font-weight="400" text-anchor="start">校验 open_venue 与 hedge_venue</text>
+<text x="72" y="467" font-size="17" fill="#142F46" font-weight="400" text-anchor="start">风险门槛、Pending Limit、开仓限频</text>
+<text x="72" y="493" font-size="17" fill="#142F46" font-weight="400" text-anchor="start">先确保同标的 ArbHedgeStrategy 存在</text>
+</g>
+<g class="node">
+<rect x="612" y="382" width="908" height="126" rx="12" fill="#EAF1FE" stroke="#285AA9" stroke-width="1.6" stroke-dasharray="none"/>
+<text x="630" y="412" font-size="20" fill="#285AA9" font-weight="700" text-anchor="start">02   pre_trade   /   StrategyManager   →   FairCrossStrategy  ×  每个标的</text>
+<text x="630" y="441" font-size="17" fill="#142F46" font-weight="400" text-anchor="start">沿用 Strategy 注册、订单 ID 路由、私报与查单回调、Period Clock。</text>
+<text x="630" y="467" font-size="17" fill="#142F46" font-weight="400" text-anchor="start">Gate 和 Bitget 分别计算 Maker 优势，通过资格检查后合并同方向候选。</text>
+<text x="630" y="493" font-size="17" fill="#142F46" font-weight="400" text-anchor="start">断流立即停开，重连须新核验。私有 WS 健康时不因账户静默撤单。</text>
+</g>
+<g class="node">
+<rect x="54" y="546" width="490" height="144" rx="12" fill="#FFFFFF" stroke="#285AA9" stroke-width="1.6" stroke-dasharray="none"/>
+<text x="72" y="576" font-size="20" fill="#285AA9" font-weight="700" text-anchor="start">03   ArbOpenStrategy  ×  每张首腿</text>
+<text x="72" y="605" font-size="17" fill="#142F46" font-weight="400" text-anchor="start">OpenStrategyCommon 管理首腿</text>
+<text x="72" y="631" font-size="17" fill="#142F46" font-weight="400" text-anchor="start">新单、撤单、超时、查单与孤儿单移交</text>
+<text x="72" y="657" font-size="17" fill="#142F46" font-weight="400" text-anchor="start">开仓数量受固定交易对的约束</text>
+</g>
+<g class="node">
+<rect x="612" y="546" width="908" height="144" rx="12" fill="#FFF4E5" stroke="#9B4C09" stroke-width="1.6" stroke-dasharray="none"/>
+<text x="630" y="576" font-size="20" fill="#9B4C09" font-weight="700" text-anchor="start">03   Portfolio   /   发单前同时审批首腿与 Binance 预留</text>
+<text x="630" y="605" font-size="17" fill="#142F46" font-weight="400" text-anchor="start">组合    本金、Gross、净敞口、单标的库存、Basis 与退出成本。</text>
+<text x="630" y="631" font-size="17" fill="#142F46" font-weight="400" text-anchor="start">分所    开仓方向、禁止反开、杠杆、可用 IM、压力后 MM 覆盖率。</text>
+<text x="630" y="657" font-size="17" fill="#142F46" font-weight="400" text-anchor="start">执行    按所检查原生步长、L1 承接与 1 / 10 / 60 秒报改撤额度。</text>
+</g>
+<g class="node">
+<rect x="54" y="730" width="490" height="100" rx="12" fill="#FFFFFF" stroke="#285AA9" stroke-width="1.6" stroke-dasharray="none"/>
+<text x="72" y="760" font-size="20" fill="#285AA9" font-weight="700" text-anchor="start">04   OrderManager + TradeEngHub</text>
+<text x="72" y="789" font-size="17" fill="#142F46" font-weight="400" text-anchor="start">按 venue 编码报单和撤单</text>
+<text x="72" y="815" font-size="17" fill="#142F46" font-weight="400" text-anchor="start">请求发出后等待引擎与私报</text>
+</g>
+<g class="node">
+<rect x="612" y="730" width="439" height="100" rx="12" fill="#FFFFFF" stroke="#007769" stroke-width="1.6" stroke-dasharray="none"/>
+<text x="630" y="760" font-size="20" fill="#007769" font-weight="700" text-anchor="start">04   Gate   /   Maker 首腿</text>
+<text x="630" y="789" font-size="17" fill="#142F46" font-weight="400" text-anchor="start">独立报价、单独队列、独立订单号</text>
+<text x="630" y="815" font-size="17" fill="#142F46" font-weight="400" text-anchor="start">买挂预留 Binance bid，卖挂预留 ask</text>
+</g>
+<g class="node">
+<rect x="1081" y="730" width="439" height="100" rx="12" fill="#FFFFFF" stroke="#007769" stroke-width="1.6" stroke-dasharray="none"/>
+<text x="1099" y="760" font-size="20" fill="#007769" font-weight="700" text-anchor="start">04   Bitget   /   Maker 首腿</text>
+<text x="1099" y="789" font-size="17" fill="#142F46" font-weight="400" text-anchor="start">独立报价、单独队列、独立订单号</text>
+<text x="1099" y="815" font-size="17" fill="#142F46" font-weight="400" text-anchor="start">买挂预留 Binance bid，卖挂预留 ask</text>
+</g>
+<g class="node">
+<rect x="54" y="873" width="490" height="131" rx="12" fill="#FFFFFF" stroke="#285AA9" stroke-width="1.6" stroke-dasharray="none"/>
+<text x="72" y="903" font-size="20" fill="#285AA9" font-weight="700" text-anchor="start">05   MonitorChannel  /  QueryEngHub</text>
+<text x="72" y="932" font-size="17" fill="#142F46" font-weight="400" text-anchor="start">按 client_order_id 路由到 Strategy</text>
+<text x="72" y="958" font-size="17" fill="#142F46" font-weight="400" text-anchor="start">累计量去重、价格版本、终态核对</text>
+<text x="72" y="984" font-size="17" fill="#142F46" font-weight="400" text-anchor="start">Trade 与 Uniform 由持久化链路记录</text>
+</g>
+<g class="node">
+<rect x="612" y="873" width="908" height="131" rx="12" fill="#EAF1FE" stroke="#285AA9" stroke-width="1.6" stroke-dasharray="none"/>
+<text x="630" y="903" font-size="20" fill="#285AA9" font-weight="700" text-anchor="start">05   OrderManager + OrderLink   /   报单、改单、撤单与回报</text>
+<text x="630" y="932" font-size="17" fill="#142F46" font-weight="400" text-anchor="start">每次盘口、风控或定时复核都可要求撤回。ACK 不切换改价版本，发撤不释放预留。</text>
+<text x="630" y="958" font-size="17" fill="#142F46" font-weight="400" text-anchor="start">累计成交只处理新增量。撤单在途成交归到生效报价，TradeLite 不重复增加仓位。</text>
+<text x="630" y="984" font-size="17" fill="#142F46" font-weight="400" text-anchor="start">超时按订单号查单。查无记录仍保留额度，只有终态才释放余量。</text>
+</g>
+<g class="node">
+<rect x="54" y="1044" width="490" height="132" rx="12" fill="#FFFFFF" stroke="#285AA9" stroke-width="1.6" stroke-dasharray="none"/>
+<text x="72" y="1074" font-size="20" fill="#285AA9" font-weight="700" text-anchor="start">06   ArbHedgeStrategy  ×  每个标的</text>
+<text x="72" y="1103" font-size="17" fill="#142F46" font-weight="400" text-anchor="start">record_open_order_terminal</text>
+<text x="72" y="1129" font-size="17" fill="#142F46" font-weight="400" text-anchor="start">NetQtyQueue 与待对冲队列归集敞口</text>
+<text x="72" y="1155" font-size="17" fill="#142F46" font-weight="400" text-anchor="start">按配置支持分笔触发与 IntraTrailingBook</text>
+</g>
+<g class="node">
+<rect x="612" y="1044" width="908" height="132" rx="12" fill="#FFF4E5" stroke="#9B4C09" stroke-width="1.6" stroke-dasharray="none"/>
+<text x="630" y="1074" font-size="20" fill="#9B4C09" font-weight="700" text-anchor="start">06   净敞口控制   /   只有已确认的成交才能触发新对冲</text>
+<text x="630" y="1103" font-size="17" fill="#142F46" font-weight="400" text-anchor="start">同标的三所带符号库存求和，再减去已有反向活单和撤单在途余量。</text>
+<text x="630" y="1129" font-size="17" fill="#142F46" font-weight="400" text-anchor="start">滚动 100 ms 定价评估方向，复核回吐与组合预算。挂单没有寿命上限。</text>
+<text x="630" y="1155" font-size="17" fill="#142F46" font-weight="400" text-anchor="start">部分成交按原生步长入账。对冲量向下取整，尾量留在净仓。</text>
+</g>
+<g class="node">
+<rect x="54" y="1216" width="490" height="120" rx="12" fill="#FFFFFF" stroke="#285AA9" stroke-width="1.6" stroke-dasharray="none"/>
+<text x="72" y="1246" font-size="20" fill="#285AA9" font-weight="700" text-anchor="start">07   固定 hedge_venue</text>
+<text x="72" y="1275" font-size="17" fill="#142F46" font-weight="400" text-anchor="start">按策略选择 Maker 或 Taker</text>
+<text x="72" y="1301" font-size="17" fill="#142F46" font-weight="400" text-anchor="start">风控触发时撤回或降仓</text>
+<text x="72" y="1327" font-size="17" fill="#142F46" font-weight="400" text-anchor="start">查询未决订单后处理残余风险</text>
+</g>
+<g class="node">
+<rect x="612" y="1216" width="439" height="120" rx="12" fill="#FFFFFF" stroke="#007769" stroke-width="1.6" stroke-dasharray="none"/>
+<text x="630" y="1246" font-size="20" fill="#007769" font-weight="700" text-anchor="start">Maker Hedge   /   优先 Binance</text>
+<text x="630" y="1275" font-size="17" fill="#142F46" font-weight="400" text-anchor="start">报价有效且有优势，保留原队列</text>
+<text x="630" y="1301" font-size="17" fill="#142F46" font-weight="400" text-anchor="start">一档移动重新定价，失去优势撤回</text>
+<text x="630" y="1327" font-size="17" fill="#142F46" font-weight="400" text-anchor="start">卫星所候选仍需单独过风控</text>
+</g>
+<g class="node">
+<rect x="1081" y="1216" width="439" height="120" rx="12" fill="#FFFFFF" stroke="#007769" stroke-width="1.6" stroke-dasharray="none"/>
+<text x="1099" y="1246" font-size="20" fill="#007769" font-weight="700" text-anchor="start">Taker 保护   /   限价 IOC</text>
+<text x="1099" y="1275" font-size="17" fill="#142F46" font-weight="400" text-anchor="start">有可行退出优势或风险触发，先发撤</text>
+<text x="1099" y="1301" font-size="17" fill="#142F46" font-weight="400" text-anchor="start">终态后重算信号与剩余敞口</text>
+<text x="1099" y="1327" font-size="17" fill="#142F46" font-weight="400" text-anchor="start">按权限、深度与费后价格择所</text>
+</g>
+<g class="node">
+<rect x="54" y="1379" width="490" height="140" rx="12" fill="#FFFFFF" stroke="#285AA9" stroke-width="1.6" stroke-dasharray="none"/>
+<text x="72" y="1409" font-size="20" fill="#285AA9" font-weight="700" text-anchor="start">08   交易与反馈</text>
+<text x="72" y="1438" font-size="17" fill="#142F46" font-weight="400" text-anchor="start">TradeEngHub  /  QueryEngHub</text>
+<text x="72" y="1464" font-size="17" fill="#142F46" font-weight="400" text-anchor="start">订单结果、账户私报回到 Strategy</text>
+<text x="72" y="1490" font-size="17" fill="#142F46" font-weight="400" text-anchor="start">PersistChannel → Trade + Uniform</text>
+</g>
+<g class="node">
+<rect x="612" y="1379" width="908" height="140" rx="12" fill="#F8FAFC" stroke="#465D70" stroke-width="1.6" stroke-dasharray="7 5"/>
+<text x="630" y="1409" font-size="20" fill="#465D70" font-weight="700" text-anchor="start">08   实盘适配边界   /   引擎已允许接单，策略尚未自动报单</text>
+<text x="630" y="1438" font-size="17" fill="#142F46" font-weight="400" text-anchor="start">本地已核对三所 Maker、限价 IOC 和查单编码。成交回报回到第 05 层。</text>
+<text x="630" y="1464" font-size="17" fill="#142F46" font-weight="400" text-anchor="start">待核验当日合约规格、实际私报与交易所限频计数。</text>
+<text x="630" y="1490" font-size="17" fill="#142F46" font-weight="400" text-anchor="start">待接 TradeEngHub、QueryEngHub、MonitorChannel 与 PersistChannel。</text>
+</g>
+<path d="M299 344L299 382" stroke="#285AA9" fill="none" stroke-width="2.3" stroke-linejoin="round" stroke-dasharray="none" marker-end="url(#a285AA9)"/>
+<path d="M299 508L299 546" stroke="#285AA9" fill="none" stroke-width="2.3" stroke-linejoin="round" stroke-dasharray="none" marker-end="url(#a285AA9)"/>
+<path d="M299 690L299 730" stroke="#285AA9" fill="none" stroke-width="2.3" stroke-linejoin="round" stroke-dasharray="none" marker-end="url(#a285AA9)"/>
+<path d="M299 830L299 873" stroke="#285AA9" fill="none" stroke-width="2.3" stroke-linejoin="round" stroke-dasharray="none" marker-end="url(#a285AA9)"/>
+<path d="M299 1004L299 1044" stroke="#285AA9" fill="none" stroke-width="2.3" stroke-linejoin="round" stroke-dasharray="none" marker-end="url(#a285AA9)"/>
+<path d="M299 1176L299 1216" stroke="#285AA9" fill="none" stroke-width="2.3" stroke-linejoin="round" stroke-dasharray="none" marker-end="url(#a285AA9)"/>
+<path d="M299 1336L299 1379" stroke="#285AA9" fill="none" stroke-width="2.3" stroke-linejoin="round" stroke-dasharray="none" marker-end="url(#a285AA9)"/>
+<path d="M838 344L838 382" stroke="#007769" fill="none" stroke-width="2.3" stroke-linejoin="round" stroke-dasharray="none" marker-end="url(#a007769)"/>
+<path d="M1303 344L1303 382" stroke="#9B4C09" fill="none" stroke-width="2.3" stroke-linejoin="round" stroke-dasharray="none" marker-end="url(#a9B4C09)"/>
+<path d="M1070 508L1070 546" stroke="#9B4C09" fill="none" stroke-width="2.3" stroke-linejoin="round" stroke-dasharray="none" marker-end="url(#a9B4C09)"/>
+<path d="M1070 690L1070 710L831 710L831 730" stroke="#007769" fill="none" stroke-width="2.3" stroke-linejoin="round" stroke-dasharray="none" marker-end="url(#a007769)"/>
+<path d="M1070 690L1070 710L1300 710L1300 730" stroke="#007769" fill="none" stroke-width="2.3" stroke-linejoin="round" stroke-dasharray="none" marker-end="url(#a007769)"/>
+<path d="M831 830L831 851L1070 851L1070 873" stroke="#007769" fill="none" stroke-width="2.3" stroke-linejoin="round" stroke-dasharray="none" marker-end="none"/>
+<path d="M1300 830L1300 851L1070 851L1070 873" stroke="#007769" fill="none" stroke-width="2.3" stroke-linejoin="round" stroke-dasharray="none" marker-end="none"/>
+<path d="M1070 851L1070 873" stroke="#007769" fill="none" stroke-width="2.3" stroke-linejoin="round" stroke-dasharray="none" marker-end="url(#a007769)"/>
+<path d="M1070 1004L1070 1044" stroke="#9B4C09" fill="none" stroke-width="2.3" stroke-linejoin="round" stroke-dasharray="none" marker-end="url(#a9B4C09)"/>
+<path d="M1070 1176L1070 1196L831 1196L831 1216" stroke="#007769" fill="none" stroke-width="2.3" stroke-linejoin="round" stroke-dasharray="none" marker-end="url(#a007769)"/>
+<path d="M1070 1176L1070 1196L1300 1196L1300 1216" stroke="#007769" fill="none" stroke-width="2.3" stroke-linejoin="round" stroke-dasharray="none" marker-end="url(#a007769)"/>
+<path d="M831 1336L831 1379" stroke="#465D70" fill="none" stroke-width="2.3" stroke-linejoin="round" stroke-dasharray="7 5" marker-end="url(#a465D70)"/>
+<path d="M1300 1336L1300 1379" stroke="#465D70" fill="none" stroke-width="2.3" stroke-linejoin="round" stroke-dasharray="7 5" marker-end="url(#a465D70)"/>
+<path d="M1520 1467L1542 1467L1542 938L1520 938" stroke="#465D70" fill="none" stroke-width="2.3" stroke-linejoin="round" stroke-dasharray="7 5" marker-end="url(#a465D70)"/>
+<path d="M612 936L596 936L596 613L612 613" stroke="#9B4C09" fill="none" stroke-width="2.3" stroke-linejoin="round" stroke-dasharray="none" marker-end="url(#a9B4C09)"/>
+<rect x="35" y="1582" width="1529" height="116" rx="13" fill="#10283F" stroke="none" stroke-width="1.6" stroke-dasharray="none"/>
+<text x="56" y="1618" font-size="21" fill="#91D6D0" font-weight="700" text-anchor="start">旁路输出    /    单向，只读</text>
+<text x="56" y="1651" font-size="19" fill="white" font-weight="600" text-anchor="start">账户推送与 Gate 权益补查   →   fair_cross_viz   →   WebSocket   →   净值、分所持仓、订单状态</text>
+<text x="56" y="1680" font-size="17" fill="#DBEAF5" font-weight="400" text-anchor="start">逐笔归因   →   from_key + 订单版本 + Trade / Uniform   →   analysis-server。浏览器断线或落盘变慢不能反向阻塞策略。</text>
+<path d="M299 1519L299 1569L821 1569L821 1582" stroke="#285AA9" fill="none" stroke-width="2.3" stroke-linejoin="round" stroke-dasharray="none" marker-end="url(#a285AA9)"/>
+<path d="M1070 1519L1070 1582" stroke="#465D70" fill="none" stroke-width="2.3" stroke-linejoin="round" stroke-dasharray="7 5" marker-end="url(#a465D70)"/>
+</svg>

@@ -1,4 +1,5 @@
 //! The default mode never starts exchange clients or reads account credentials.
+use mkt_signal::fair_runtime::{audit, pricing};
 mod binance_account_monitor;
 mod bitget_account_monitor;
 mod gate_account_monitor;
@@ -30,6 +31,26 @@ use trade_engine::TradeEngine;
 #[derive(Parser)]
 #[command(about = "Three-venue TradFi fair-value arbitrage. Offline by default.")]
 struct Args {
+    /// New directory for binary decision keys and immutable shadow snapshots.
+    #[arg(long, requires = "run_id", conflicts_with = "observe")]
+    audit_dir: Option<PathBuf>,
+    /// Must identify one strategy instance and run, including restarts.
+    #[arg(long,requires="audit_dir",value_parser=clap::value_parser!(u64).range(1..))]
+    run_id: Option<u64>,
+    /// Immutable parameter release number within the run.
+    #[arg(long,requires="audit_dir",value_parser=clap::value_parser!(u32).range(1..))]
+    revision: Option<u32>,
+    /// Offline comparison only. Keep an old entry when only chasing the touch fails hedge economics.
+    #[arg(long,requires="audit_dir",conflicts_with_all=["observe","ipc_seconds"])]
+    retain_original: bool,
+    /// Public market pricing only. Select a JSONL tape or existing local IPC publishers.
+    #[arg(long, conflicts_with_all = ["observe", "replay"], requires = "price_source")]
+    pricing: Option<PathBuf>,
+    #[arg(long, group = "price_source", requires = "pricing")]
+    events: Option<PathBuf>,
+    /// Observe existing public IPC for this many seconds. No account clients.
+    #[arg(long, group = "price_source", requires = "pricing", value_parser = clap::value_parser!(u64).range(1..=86400))]
+    ipc_seconds: Option<u64>,
     /// Connect account monitors and order-query engines. All trading requests are rejected.
     #[arg(long, conflicts_with = "replay")]
     observe: bool,
@@ -38,8 +59,12 @@ struct Args {
     replay: Option<PathBuf>,
     #[arg(long, requires = "replay", default_value = "XAUUSDT")]
     symbol: String,
-    #[arg(long, requires = "replay", default_value_t = 10)]
-    budget: u32,
+    /// Fixed-lot fixture only. Defaults to 10 when no risk plan is selected.
+    #[arg(long, requires = "replay", conflicts_with = "sizing")]
+    budget: Option<u32>,
+    /// Replay timestamped snapshots and orders against a cold risk plan. No account clients.
+    #[arg(long, requires = "replay")]
+    sizing: Option<PathBuf>,
 }
 
 struct Config {
@@ -187,12 +212,37 @@ impl Config {
     }
 }
 
-#[tokio::main(flavor = "current_thread")]
-async fn main() -> Result<()> {
+fn main() -> Result<()> {
     let args = Args::parse();
-    if !args.observe {
-        return paper::replay(args.replay, args.symbol, args.budget);
+    let audit = args.audit_dir.clone().zip(args.run_id).map(|(path, run)| {
+        (
+            path,
+            audit::Identity {
+                run,
+                policy: fair_cross::decision::Policy {
+                    retain_original: args.retain_original,
+                },
+                revision: args.revision.unwrap_or(1),
+            },
+        )
+    });
+    if let Some(path) = args.pricing {
+        return pricing::run(&path, args.events, args.ipc_seconds, audit);
     }
+    if !args.observe {
+        return paper::replay(
+            args.replay,
+            args.symbol,
+            args.budget.unwrap_or(10),
+            audit,
+            args.sizing,
+        );
+    }
+    observe()
+}
+
+#[tokio::main(flavor = "current_thread")]
+async fn observe() -> Result<()> {
     let _log = async_log::init_default("info")?;
     let config = Arc::new(Config::load().await?);
     let mut term = signal(SignalKind::terminate())?;
@@ -208,4 +258,31 @@ async fn main() -> Result<()> {
         },
     )
     .await
+}
+
+#[cfg(test)]
+mod pricing_cli {
+    use super::Args;
+    use clap::Parser;
+    #[test]
+    fn price_source_is_required_and_cannot_start_account_monitor() {
+        for opt in [
+            vec!["--pricing", "c"],
+            vec!["--audit-dir", "x"],
+            vec!["--audit-dir", "x", "--run-id", "0"],
+            vec!["--observe", "--audit-dir", "x", "--run-id", "1"],
+            vec!["--revision", "1"],
+            vec!["--events", "e"],
+            vec!["--pricing", "c", "--ipc-seconds", "0"],
+            vec!["--pricing", "c", "--events", "e", "--observe"],
+            vec!["--pricing", "c", "--events", "e", "--replay", "r"],
+            vec!["--pricing", "c", "--events", "e", "--ipc-seconds", "1"],
+        ] {
+            assert!(Args::try_parse_from(std::iter::once("fair_cross").chain(opt)).is_err());
+        }
+        assert!(
+            Args::try_parse_from(["fair_cross", "--pricing", "c", "--ipc-seconds", "30"]).is_ok()
+        );
+        assert!(Args::try_parse_from(["fair_cross"]).is_ok());
+    }
 }

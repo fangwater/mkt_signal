@@ -3,7 +3,7 @@
 use super::supervisor::VENUES;
 use anyhow::{ensure, Context, Result};
 use mkt_signal::pre_trade::order_manager::{
-    BinanceAccountMode, Order, OrderType, PreTradeOrderRequestExt, Side,
+    BinanceAccountMode, Order, OrderQuantizedValue, OrderType, PreTradeOrderRequestExt, Side,
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -17,8 +17,16 @@ use trade_engine::trade_request::TradeRequestMsg;
 
 const DEMO: &str = include_str!("example.jsonl");
 const BN: usize = 2;
-const BUFFER_BP: f64 = 0.4;
-const MAKER_BP: f64 = -0.5;
+use fair_cross::decision::{LiveReview, Outcome, Reason, Role, Test, BUFFER_BP, MAKER_BP};
+#[path = "paper_account.rs"]
+mod paper_account;
+#[path = "paper_audit.rs"]
+mod paper_audit;
+use paper_audit::Trace;
+#[path = "paper_size.rs"]
+mod paper_size;
+use fair_cross::sizing::{Purpose, ATOMS};
+use paper_size::{Allocation, Control, Timed};
 
 #[derive(Clone, Copy, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -26,6 +34,11 @@ struct Quote {
     bid: f64,
     ask: f64,
     fair: f64,
+    source_us: Option<i64>,
+    bid_size: Option<f64>,
+    ask_size: Option<f64>,
+    #[serde(skip)]
+    sell_fair: Option<f64>,
 }
 impl Quote {
     fn px(self, s: i64) -> f64 {
@@ -35,20 +48,32 @@ impl Quote {
             self.ask
         }
     }
+    fn fair_for(self, s: i64) -> f64 {
+        if s < 0 {
+            self.sell_fair.unwrap_or(self.fair)
+        } else {
+            self.fair
+        }
+    }
     fn edge(self, s: i64) -> f64 {
-        s as f64 * 1e4 * (self.fair - self.px(s)) / self.fair - MAKER_BP
+        let fair = self.fair_for(s);
+        s as f64 * 1e4 * (fair - self.px(s)) / fair - MAKER_BP
+    }
+    fn test(self, s: i64, anchor: Self) -> Test {
+        Test::evaluate(
+            s as i8,
+            self.fair_for(s),
+            self.px(s),
+            self.px(-s),
+            anchor.px(-s),
+        )
     }
     fn eligible(self, s: i64, anchor: Self) -> bool {
-        let px = self.px(s);
-        let hedge = anchor.px(-s);
-        // Require the venue's fair to clear its opposite touch, not just its midpoint.
-        s as f64 * (self.fair - self.px(-s)) > self.fair * 8. * f64::EPSILON
-            && self.edge(s) > BUFFER_BP
-            && s as f64 * 1e4 * (hedge - px) / px - MAKER_BP * (1. + hedge / px) > BUFFER_BP
+        self.test(s, anchor).allowed()
     }
 }
 
-#[derive(Deserialize, PartialEq)]
+#[derive(Clone, Copy, Deserialize, PartialEq)]
 #[serde(rename_all = "snake_case")]
 enum State {
     Accepted,
@@ -73,7 +98,20 @@ enum Event {
         gate: Quote,
         binance: Quote,
     },
+    /// 有模型证据的原始 --pricing 行。价格由该行派生，调用方不能另给 fair。
+    PricedBook {
+        row: Box<Value>,
+    },
+    Risk {
+        frame: Box<fair_cross::sizing::Frame>,
+    },
+    Ws {
+        venue: usize,
+        healthy: bool,
+    },
+    Clock,
     Report(Update),
+    Account(paper_account::Frame),
     Batch {
         reports: Vec<Update>,
     },
@@ -88,12 +126,6 @@ enum Pending {
     Cancel,
     Done,
 }
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Purpose {
-    Entry,
-    Hedge,
-    Protect,
-}
 struct Resting {
     v: usize,
     s: i64,
@@ -103,6 +135,7 @@ struct Resting {
     exchange_id: i64,
     state: Pending,
     purpose: Purpose,
+    allocation: Option<Allocation>,
 }
 impl Resting {
     fn left(&self) -> i64 {
@@ -128,19 +161,28 @@ impl Resting {
             "entry"
         };
         let side = if self.s == 1 { Side::Buy } else { Side::Sell };
+        let sized = self.allocation.as_ref().map(|a| a.original);
+        let native = sized.map_or(self.qty as f64, |d| d.native_atoms as f64 / ATOMS as f64);
         let mut order = Order::new(
             VENUES[self.v],
             id as i64,
             OrderType::Limit,
             symbol.to_owned(),
             side,
-            self.qty as f64,
+            native,
             self.price,
-            false,
+            sized.is_some_and(|d| d.reduce_only),
             1.,
-            Some(BinanceAccountMode::Standard),
+            Some(if sized.is_some() {
+                BinanceAccountMode::Unified
+            } else {
+                BinanceAccountMode::Standard
+            }),
             true,
         );
+        if let Some(d) = sized {
+            order.set_quantity_qv(OrderQuantizedValue::new(d.native_atoms, -8, 1));
+        }
         if self.exchange_id > 0 {
             order.set_exchange_order_id(self.exchange_id);
         }
@@ -158,10 +200,11 @@ impl Resting {
         let request = TradeRequestMsg::parse(&bytes.map_err(anyhow::Error::msg)?)
             .context("bad order encoding")?;
         ensure!(request.client_order_id == id as i64, "order ID mismatch");
-        Ok(
-            json!({"action":action,"purpose":purpose,"id":id,"venue":VENUES[self.v].trade_engine_exchange(),"signed_qty":self.s*self.left(),
-            "price":self.price,"request":format!("{:?}",request.req_type)}),
-        )
+        self.check_wire(&request)?;
+        let mut out = json!({"action":action,"purpose":purpose,"id":id,"venue":VENUES[self.v].trade_engine_exchange(),"signed_qty":self.s*self.left(),
+            "price":self.price,"request":format!("{:?}",request.req_type)});
+        self.describe(&mut out);
+        Ok(out)
     }
 }
 
@@ -174,6 +217,8 @@ struct Cycle {
     positions: [i64; 3],
     book: Option<[Quote; 3]>,
     stopping: bool,
+    trace: Option<Trace>,
+    risk: Option<Control>,
 }
 impl Cycle {
     fn net(&self) -> i64 {
@@ -191,6 +236,13 @@ impl Cycle {
             }
         }
         ensure!(committed <= net.abs(), "excess hedge reservation");
+        if let Some(c) = &self.risk {
+            ensure!(
+                c.book.positions(0) == Some(self.positions),
+                "portfolio positions diverged"
+            );
+            return Ok(());
+        }
         for s in [-1, 1] {
             let open: i64 = self
                 .orders
@@ -220,6 +272,12 @@ impl Cycle {
                 }
             }
         }
+        if let Some(control) = &mut self.risk {
+            candidates.retain(|&(v, s, q)| {
+                let d = control.test(Control::request(v, s, Purpose::Entry, q.px(s), u32::MAX));
+                d.lots > 0
+            });
+        }
         // In a conflict keep just the larger local edge. Same-direction quotes
         // retain their venue order, so neither has to wait for the other.
         if side.is_none() {
@@ -228,21 +286,57 @@ impl Cycle {
                 .max_by(|a, b| a.2.edge(a.1).total_cmp(&b.2.edge(b.1)))
                 .map(|c| c.1);
         }
-        for (v, s, q) in candidates {
-            if side != Some(s) {
-                continue;
-            }
+        candidates.retain(|&(_, s, _)| side == Some(s));
+        if self.risk.is_some() {
+            candidates.sort_unstable_by(|a, b| b.2.edge(b.1).total_cmp(&a.2.edge(a.1)));
+        }
+        let split = candidates.len() > 1;
+        for (index, (v, s, q)) in candidates.into_iter().enumerate() {
+            let allocation = if let Some(control) = &mut self.risk {
+                let mut r = Control::request(v, s, Purpose::Entry, q.px(s), u32::MAX);
+                let d = control.book.preview(r);
+                self.budget = i64::from(d.unit_lots);
+                if split && index == 0 {
+                    let shared = d.slice_lots.min(d.depth_left).min(d.entry_cap_lots);
+                    let half = if d.limited_at == Some(v) {
+                        shared
+                    } else {
+                        d.lots
+                    }
+                    .div_ceil(2);
+                    let probe = control
+                        .book
+                        .preview(fair_cross::sizing::Request { lots: half, ..r });
+                    if probe.lots > 0 {
+                        r.lots = half;
+                    }
+                }
+                let Some(approval) = control.commit(r) else {
+                    continue;
+                };
+                Some(approval)
+            } else {
+                None
+            };
             let o = Resting {
                 v,
                 s,
-                qty: self.budget / 2,
+                qty: allocation
+                    .as_ref()
+                    .map_or(self.budget / 2, |a| i64::from(a.original.lots)),
+                allocation,
                 filled: 0,
                 price: q.px(s),
                 exchange_id: 0,
                 state: Pending::New,
                 purpose: Purpose::Entry,
             };
-            actions.push(o.request(self.orders.len() + 1, &self.symbol)?);
+            let mut a = o.request(self.orders.len() + 1, &self.symbol)?;
+            let state = (self.net(), self.budget);
+            if let Some(t) = &mut self.trace {
+                t.action(&o, book, state, Reason::EntryEdge.bit(), None, &mut a)?;
+            }
+            actions.push(a);
             self.orders.push(o);
         }
         Ok(())
@@ -258,7 +352,7 @@ impl Cycle {
     }
     // The demo has precomputed venue fairs but no trained fill or queue model.
     // Compare net maker edges and use the anchor as a deterministic tie-break.
-    fn passive_route(&self, book: &[Quote; 3], s: i64) -> Option<usize> {
+    fn passive_route(&mut self, book: &[Quote; 3], s: i64, n: u32) -> Option<usize> {
         let mut best = None;
         let mut edge = BUFFER_BP;
         for v in [BN, 0, 1] {
@@ -266,14 +360,20 @@ impl Cycle {
             if self.crosses(v, s, q.px(s)) {
                 continue;
             }
-            if q.edge(s) > edge {
+            if q.edge(s) > edge
+                && self.risk.as_mut().is_none_or(|c| {
+                    c.test(Control::request(v, s, Purpose::Hedge, q.px(s), n))
+                        .lots
+                        > 0
+                })
+            {
                 best = Some(v);
                 edge = q.edge(s);
             }
         }
         best
     }
-    fn apply(&mut self, update: Update) -> Result<()> {
+    fn apply(&mut self, update: Update, meta: Option<paper_account::Meta>) -> Result<()> {
         let Update {
             id,
             filled,
@@ -290,6 +390,13 @@ impl Cycle {
             filled >= o.filled && filled <= o.qty,
             "invalid cumulative fill"
         );
+        if let Some(exchange_id) = exchange_id {
+            ensure!(
+                exchange_id > 0 && (o.exchange_id == 0 || o.exchange_id == exchange_id),
+                "mismatched exchange id"
+            );
+            o.exchange_id = exchange_id;
+        }
         if o.state == Pending::Done {
             ensure!(
                 filled == o.filled,
@@ -297,17 +404,22 @@ impl Cycle {
             );
             return Ok(());
         }
-        self.positions[o.v] += o.s * (filled - o.filled);
+        let delta = filled - o.filled;
+        if let Some(c) = &mut self.risk {
+            let a = o.allocation.as_mut().context("missing ticket")?;
+            ensure!(
+                c.book
+                    .report(&mut a.ticket, update.filled, state == State::Done),
+                "invalid reservation update"
+            );
+        }
+        let was = o.state;
+        self.positions[o.v] += o.s * delta;
         o.filled = filled;
         if o.qty == filled || state == State::Done {
             o.state = Pending::Done;
         } else if state == State::Live || state == State::Reconciled {
-            let exchange_id = exchange_id.context("live report needs exchange_id")?;
-            ensure!(
-                exchange_id > 0 && (o.exchange_id == 0 || o.exchange_id == exchange_id),
-                "mismatched exchange id"
-            );
-            o.exchange_id = exchange_id;
+            exchange_id.context("live report needs exchange_id")?;
             let actual = price.context("live report needs price")?;
             ensure!(actual > 0. && actual.is_finite(), "invalid order price");
             if state == State::Reconciled || (o.state != Pending::Cancel && actual == o.price) {
@@ -315,12 +427,35 @@ impl Cycle {
                 o.state = Pending::Live;
             }
         }
+        if let Some(t) = &mut self.trace {
+            t.report(&update, o, delta, was, meta)?;
+        }
         Ok(())
     }
     fn step(&mut self, event: Event) -> Result<Vec<Value>> {
         let mut actions = Vec::new();
-        let fresh = matches!(event, Event::Book { .. });
+        let fresh = matches!(event, Event::Book { .. } | Event::PricedBook { .. });
+        if let Some(t) = &mut self.trace {
+            t.advance(fresh);
+        }
         match event {
+            Event::Risk { frame } => {
+                let c = self
+                    .risk
+                    .as_mut()
+                    .context("risk snapshot requires --sizing")?;
+                let valid = c.book.reconcile(*frame);
+                c.checks.push(json!({"stage":"account","reconciled":valid}));
+            }
+            Event::Ws { venue, healthy } => {
+                let c = self.risk.as_mut().context("ws requires --sizing")?;
+                ensure!(c.book.set_ws_health(venue, healthy), "invalid WS venue");
+                c.checks
+                    .push(json!({"stage":"ws","venue":venue,"healthy":healthy}));
+            }
+            Event::Clock => {
+                ensure!(self.risk.is_some(), "clock requires --sizing");
+            }
             Event::Book {
                 bitget,
                 gate,
@@ -337,12 +472,42 @@ impl Cycle {
                 );
                 self.book = Some(book);
             }
+            Event::PricedBook { row } => {
+                if let Some(c) = &self.risk {
+                    ensure!(
+                        row["price"]["decision_us"]
+                            .as_i64()
+                            .is_some_and(|t| t <= c.now),
+                        "pricing not yet visible"
+                    );
+                }
+                let trace = self
+                    .trace
+                    .as_mut()
+                    .context("priced_book requires --audit-dir")?;
+                self.book = Some(trace.priced(&row, &self.symbol)?);
+            }
             Event::Protect => self.stopping = true,
-            Event::Report(update) => self.apply(update)?,
+            Event::Report(update) => self.apply(update, None)?,
+            Event::Account(frame) => {
+                let trace = self
+                    .trace
+                    .as_mut()
+                    .context("account frames need --audit-dir")?;
+                if let Some(c) = &self.risk {
+                    ensure!(frame.recv_us <= c.now, "account not yet visible");
+                }
+                let spec = self.risk.as_ref().and_then(|c| c.book.spec(0));
+                let Some((report, meta)) = trace.account(frame, &self.orders, spec)? else {
+                    // 成交明细既不改变仓位，也不触发报撤。
+                    return Ok(actions);
+                };
+                self.apply(report, Some(meta))?;
+            }
             Event::Batch { reports } => {
                 ensure!(!reports.is_empty(), "empty report batch");
                 for report in reports {
-                    self.apply(report)?;
+                    self.apply(report, None)?;
                 }
             }
         }
@@ -350,6 +515,12 @@ impl Cycle {
         let Some(book) = self.book else {
             return Ok(actions);
         };
+        if let Some(c) = &mut self.risk {
+            if fresh {
+                c.book.update_book(0, book.map(Quote::top));
+            }
+            self.budget = i64::from(c.book.unit_lots(0));
+        }
         let net = self.net();
         let entry_filled = self
             .orders
@@ -364,23 +535,72 @@ impl Cycle {
                 continue;
             }
             let quote = book[o.v];
-            let keep = if o.purpose == Purpose::Hedge {
-                net * o.s < 0 && quote.edge(o.s) > BUFFER_BP
+            let test = quote.test(o.s, book[BN]);
+            let mut constraints = 0;
+            let role = if o.purpose == Purpose::Hedge {
+                if net * o.s >= 0 {
+                    constraints |= Reason::ExposureCovered.bit()
+                }
+                Role::Hedge
             } else {
-                let can_retain = !entry_filled || (o.filled == 0 && o.price == quote.px(o.s));
-                can_retain && quote.eligible(o.s, book[BN])
+                if o.filled > 0 {
+                    constraints |= Reason::PartialFill.bit()
+                } else if entry_filled && o.price != quote.px(o.s) {
+                    constraints |= Reason::OtherFilledOffTouch.bit()
+                }
+                Role::Entry
             };
-            let cancel = self.stopping || !keep || self.crosses(o.v, o.s, quote.px(o.s));
-            let o = &mut self.orders[index];
-            if cancel {
-                o.state = Pending::Cancel;
-            } else if fresh && o.price != quote.px(o.s) {
-                o.state = Pending::Amend;
-                o.price = quote.px(o.s);
-            } else {
-                continue;
+            if self.stopping {
+                constraints |= Reason::RiskStop.bit()
             }
-            actions.push(o.request(index + 1, &self.symbol)?);
+            if self.crosses(o.v, o.s, quote.px(o.s)) {
+                constraints |= Reason::SelfCross.bit()
+            }
+            let old = o.price;
+            let state = (net, self.budget);
+            let policy = self.trace.as_ref().map(|t| t.policy()).unwrap_or_default();
+            let o = &mut self.orders[index];
+            if let Some(c) = &mut self.risk {
+                let price = if fresh { quote.px(o.s) } else { o.price };
+                if !c.review(o, price)? {
+                    constraints |= Reason::RiskStop.bit();
+                }
+            }
+            let reasons = match policy.review(LiveReview {
+                side: o.s as i8,
+                role,
+                price: old,
+                candidate: test,
+                constraints,
+                may_amend: fresh,
+            }) {
+                Outcome::Keep => {
+                    if let Some(t) = &mut self.trace {
+                        t.pass(index, test);
+                    }
+                    continue;
+                }
+                Outcome::Retain(at_rest) => {
+                    if let Some(t) = &mut self.trace {
+                        t.retain(index, o, &book, state, at_rest)?;
+                    }
+                    continue;
+                }
+                Outcome::Cancel(bits) => {
+                    o.state = Pending::Cancel;
+                    bits
+                }
+                Outcome::Amend => {
+                    o.state = Pending::Amend;
+                    o.price = quote.px(o.s);
+                    Reason::TouchChanged.bit()
+                }
+            };
+            let mut a = o.request(index + 1, &self.symbol)?;
+            if let Some(t) = &mut self.trace {
+                t.action(o, &book, (net, self.budget), reasons, Some(old), &mut a)?;
+            }
+            actions.push(a);
         }
         if net != 0 {
             let s = -net.signum();
@@ -394,12 +614,33 @@ impl Cycle {
             ensure!(qty >= 0, "hedge reserved twice");
             if self.stopping && fresh && self.orders.iter().all(|o| o.left() == 0) {
                 // Limit IOC intent only. No fallback to a live unrestricted market order.
-                let v = (0..3)
+                let n = u32::try_from(qty)?;
+                let Some(v) = (0..3)
+                    .filter(|&v| {
+                        self.risk.as_mut().is_none_or(|c| {
+                            c.test(Control::request(v, s, Purpose::Protect, book[v].px(-s), n))
+                                .lots
+                                > 0
+                        })
+                    })
                     .min_by(|&a, &b| {
                         (s as f64 * book[a].px(-s)).total_cmp(&(s as f64 * book[b].px(-s)))
                     })
-                    .unwrap();
+                else {
+                    return Ok(actions);
+                };
                 let price = book[v].px(-s);
+                let allocation = self
+                    .risk
+                    .as_mut()
+                    .map(|c| {
+                        c.commit(Control::request(v, s, Purpose::Protect, price, n))
+                            .context("protection changed")
+                    })
+                    .transpose()?;
+                let qty = allocation
+                    .as_ref()
+                    .map_or(qty, |a| i64::from(a.original.lots));
                 self.orders.push(Resting {
                     v,
                     s,
@@ -409,24 +650,60 @@ impl Cycle {
                     exchange_id: 0,
                     state: Pending::New,
                     purpose: Purpose::Protect,
+                    allocation,
                 });
-                actions.push(json!({"action":"protect_ioc","venue":VENUES[v].trade_engine_exchange(),"id":self.orders.len(),"price":price,"signed_qty":qty*s}));
+                let mut a = json!({"action":"protect_ioc","venue":VENUES[v].trade_engine_exchange(),"id":self.orders.len(),"price":price,"signed_qty":qty*s});
+                self.orders.last().context("missing IOC")?.describe(&mut a);
+                if let Some(t) = &mut self.trace {
+                    t.action(
+                        self.orders.last().context("missing IOC")?,
+                        &book,
+                        (net, self.budget),
+                        Reason::ProtectiveIoc.bit(),
+                        None,
+                        &mut a,
+                    )?;
+                }
+                actions.push(a);
             } else if !self.stopping && qty > 0 {
-                let Some(v) = self.passive_route(&book, s) else {
+                let n = u32::try_from(qty)?;
+                let Some(v) = self.passive_route(&book, s, n) else {
                     self.check()?;
                     return Ok(actions);
                 };
+                let allocation = self
+                    .risk
+                    .as_mut()
+                    .map(|c| {
+                        c.commit(Control::request(v, s, Purpose::Hedge, book[v].px(s), n))
+                            .context("hedge changed")
+                    })
+                    .transpose()?;
                 let o = Resting {
                     v,
                     s,
-                    qty,
+                    qty: allocation
+                        .as_ref()
+                        .map_or(qty, |a| i64::from(a.original.lots)),
+                    allocation,
                     filled: 0,
                     price: book[v].px(s),
                     exchange_id: 0,
                     state: Pending::New,
                     purpose: Purpose::Hedge,
                 };
-                actions.push(o.request(self.orders.len() + 1, &self.symbol)?);
+                let mut a = o.request(self.orders.len() + 1, &self.symbol)?;
+                if let Some(t) = &mut self.trace {
+                    t.action(
+                        &o,
+                        &book,
+                        (net, self.budget),
+                        Reason::PassiveHedge.bit(),
+                        None,
+                        &mut a,
+                    )?;
+                }
+                actions.push(a);
                 self.orders.push(o);
             }
         }
@@ -435,37 +712,87 @@ impl Cycle {
     }
 }
 
-fn run(reader: impl BufRead, symbol: String, budget: u32) -> Result<Cycle> {
+fn run(
+    reader: impl BufRead,
+    symbol: String,
+    budget: u32,
+    audit: Option<(PathBuf, super::audit::Identity)>,
+    sizing: Option<PathBuf>,
+) -> Result<Cycle> {
     ensure!(
         budget >= 2 && symbol.ends_with("USDT") && symbol.len() > 4,
         "expected USDT symbol and at least two common lots"
     );
+    let risk = sizing
+        .as_deref()
+        .map(|p| Control::load(p, &symbol))
+        .transpose()?;
+    let positions = risk
+        .as_ref()
+        .and_then(|c| c.book.positions(0))
+        .unwrap_or_default();
     let mut cycle = Cycle {
+        risk,
+        trace: audit
+            .map(|(path, id)| Trace::new(path, id, symbol.clone()))
+            .transpose()?,
         symbol,
         budget: i64::from(budget),
         orders: Vec::new(),
-        positions: [0; 3],
+        positions,
         book: None,
         stopping: false,
     };
     for (n, line) in reader.lines().enumerate() {
-        let event = serde_json::from_str(&line?).with_context(|| format!("event {}", n + 1))?;
+        let line = line?;
+        let event = if let Some(c) = &mut cycle.risk {
+            let row: Timed =
+                serde_json::from_str(&line).with_context(|| format!("timed event {}", n + 1))?;
+            ensure!(
+                c.book.advance(row.now_us),
+                "clock rollback at event {}",
+                n + 1
+            );
+            c.checks.clear();
+            c.now = row.now_us;
+            row.input
+        } else {
+            serde_json::from_str(&line).with_context(|| format!("event {}", n + 1))?
+        };
         let actions = cycle
             .step(event)
             .with_context(|| format!("event {}", n + 1))?;
-        println!(
-            "{}",
-            json!({"event":n+1,"actions":actions,"net":cycle.net(),"positions":cycle.positions})
-        );
+        let mut out =
+            json!({"event":n+1,"actions":actions,"net":cycle.net(),"positions":cycle.positions});
+        if let Some(c) = &cycle.risk {
+            out["risk"] = json!({"checks":c.checks,"gross":c.book.gross(),"fill_seq":c.book.fill_seq(),
+                "balances":c.book.balances(),"now_us":c.now});
+        }
+        println!("{out}");
     }
     ensure!(cycle.book.is_some(), "empty replay");
+    if let Some(t) = cycle.trace.take() {
+        t.finish()?
+    }
     Ok(cycle)
 }
 
-pub fn replay(file: Option<PathBuf>, symbol: String, budget: u32) -> Result<()> {
+pub fn replay(
+    file: Option<PathBuf>,
+    symbol: String,
+    budget: u32,
+    audit: Option<(PathBuf, super::audit::Identity)>,
+    sizing: Option<PathBuf>,
+) -> Result<()> {
     let cycle = match file {
-        Some(path) => run(BufReader::new(File::open(path)?), symbol, budget)?,
-        None => run(Cursor::new(DEMO), "XAUUSDT".to_owned(), 10)?,
+        Some(path) => run(
+            BufReader::new(File::open(path)?),
+            symbol,
+            budget,
+            audit,
+            sizing,
+        )?,
+        None => run(Cursor::new(DEMO), "XAUUSDT".to_owned(), 10, audit, None)?,
     };
     println!(
         "{}",
@@ -479,6 +806,8 @@ mod tests {
     use super::*;
     fn cycle() -> Cycle {
         Cycle {
+            trace: None,
+            risk: None,
             symbol: "XAUUSDT".into(),
             budget: 11,
             orders: Vec::new(),
@@ -624,6 +953,7 @@ mod tests {
             exchange_id: 0,
             state: Pending::New,
             purpose: Purpose::Entry,
+            allocation: None,
         };
         assert!(bad.request(1, "XAUUSDT").is_err());
         c.orders.push(bad);
@@ -666,16 +996,28 @@ mod tests {
     fn avoid_normal_spread_and_mirror_the_short_side() {
         let mut c = cycle();
         let binance = Quote {
+            sell_fair: None,
+            source_us: None,
+            bid_size: None,
+            ask_size: None,
             bid: 100.,
             ask: 100.02,
             fair: 100.01,
         };
         let high = Quote {
+            sell_fair: None,
+            source_us: None,
+            bid_size: None,
+            ask_size: None,
             bid: 100.02,
             ask: 100.04,
             fair: 100.01,
         };
         let low = Quote {
+            sell_fair: None,
+            source_us: None,
+            bid_size: None,
+            ask_size: None,
             bid: 99.98,
             ask: 100.,
             fair: 100.01,

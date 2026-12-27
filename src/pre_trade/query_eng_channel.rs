@@ -406,6 +406,18 @@ struct QueryEngChannel {
     cqg_queries: RefCell<FastHashMap<i64, (i64, i64)>>,
 }
 
+fn query_delivery_required(exchange: &str) -> bool {
+    matches!(exchange, "binance" | "gate" | "bitget")
+}
+
+fn check_query_delivery(exchange: &str, delivered: usize) -> Result<()> {
+    anyhow::ensure!(
+        !query_delivery_required(exchange) || delivered > 0,
+        "{exchange} trade engine did not receive query request"
+    );
+    Ok(())
+}
+
 impl QueryEngChannel {
     fn new(exchange: &str) -> Result<Self> {
         let query_req_service = build_service_name(&format!("query_reqs/{}", exchange));
@@ -424,6 +436,12 @@ impl QueryEngChannel {
             .subscriber_max_buffer_size(QUERY_SUBSCRIBER_MAX_BUFFER_SIZE)
             .open_or_create()?;
 
+        if query_delivery_required(exchange) {
+            anyhow::ensure!(
+                req_service.static_config().history_size() == 0,
+                "{exchange} query requests must not be replayed to new subscribers"
+            );
+        }
         let query_req_publisher = req_service.publisher_builder().create()?;
         info!(
             "QueryEngHub: query request publisher created on '{}' (exchange={})",
@@ -469,6 +487,11 @@ impl QueryEngChannel {
         }
 
         if bytes.len() > QUERY_REQ_PAYLOAD {
+            anyhow::ensure!(
+                !query_delivery_required(&self.exchange),
+                "{} query exceeds IPC payload",
+                self.exchange,
+            );
             warn!(
                 "Query request truncated: len={} capacity={}",
                 bytes.len(),
@@ -483,6 +506,7 @@ impl QueryEngChannel {
         let sample = self.query_req_publisher.loan_uninit()?;
         let sample = sample.write_payload(buf);
         let delivered = sample.send()?;
+        check_query_delivery(&self.exchange, delivered)?;
         if cqg {
             anyhow::ensure!(delivered != 0, "CQG query engine is not subscribed");
             if let Some((query_id, order_id)) = cqg_query {
@@ -1496,6 +1520,15 @@ mod tests {
     use std::cell::RefCell;
     use std::rc::Rc;
     use trade_engine::query_request::{HyperliquidQueryParams, QueryRequestType};
+
+    #[test]
+    fn zero_recipients_fail_for_fair_cross_queries() {
+        for exchange in ["binance", "bitget", "gate"] {
+            assert!(super::check_query_delivery(exchange, 0).is_err());
+            assert!(super::check_query_delivery(exchange, 1).is_ok());
+        }
+        assert!(super::check_query_delivery("bybit", 0).is_ok());
+    }
 
     #[test]
     fn hyperliquid_query_responses_require_the_current_account_identity() {

@@ -188,24 +188,38 @@ pub fn parse_gate_futures_order_status_json(json: &str) -> Option<CompactOrderQu
         parse_i64_value(result.get("id")).or_else(|| parse_i64_value(result.get("order_id")))?;
     // Gate futures query: size/left 口径均为 contracts。
     // 这里保持 executed_qty 为 contracts；策略层再统一通过 qty_to_base 转换为 base qty。
-    let size = parse_f64_value(result.get("size")).unwrap_or(0.0);
-    let left = parse_f64_value(result.get("left")).unwrap_or(0.0);
-    let executed_qty = (size.abs() - left.abs()).max(0.0);
+    let size = parse_f64_value(result.get("size"))?.abs();
+    let left = parse_f64_value(result.get("left"))?.abs();
+    // 缺数量或余量的响应不能把在途单变成零成交撤成或全部成交。
+    if !size.is_finite() || !left.is_finite() || size == 0. || left > size {
+        return None;
+    }
+    let executed_qty = size - left;
 
     let status = result.get("status").and_then(|v| v.as_str()).unwrap_or("");
     let finish_as = result
         .get("finish_as")
         .and_then(|v| v.as_str())
         .unwrap_or("");
-    let status_u8 = map_gate_status(
-        status,
-        finish_as,
-        executed_qty,
-        Some(left.abs()),
-        Some(size.abs()),
-    );
+    let status_u8 = match status.trim().to_ascii_lowercase().as_str() {
+        "open" | "new" => OrderExecutionStatus::Create,
+        "rejected" | "failed" if executed_qty == 0. => OrderExecutionStatus::Rejected,
+        "finished" | "closed" | "cancelled" | "canceled" => {
+            if left == 0. {
+                OrderExecutionStatus::Filled
+            } else if finish_as.eq_ignore_ascii_case("filled") {
+                return None;
+            } else {
+                // 包括 finish_as=ioc 的未成交与部分成交终态。
+                OrderExecutionStatus::Cancelled
+            }
+        }
+        _ => return None,
+    }
+    .to_u8();
 
-    let update_time_ms = parse_i64_ms(result.get("update_time"))
+    let update_time_ms = parse_i64_ms(result.get("update_time_ms"))
+        .or_else(|| parse_i64_ms(result.get("update_time")))
         .or_else(|| parse_i64_ms(result.get("finish_time")))
         .or_else(|| parse_i64_ms(result.get("create_time")))
         .unwrap_or(0);
@@ -233,6 +247,28 @@ pub fn parse_gate_futures_order_status_json(json: &str) -> Option<CompactOrderQu
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gate_futures_query_does_not_invent_ioc_fills_or_missing_quantities() {
+        for (left, filled, state) in [
+            ("-0.3", 0., OrderExecutionStatus::Cancelled),
+            ("-0.1", 0.2, OrderExecutionStatus::Cancelled),
+            ("0", 0.3, OrderExecutionStatus::Filled),
+        ] {
+            let row = serde_json::json!({"result":{"id":"222","size":"-0.3","left":left,"status":"finished","finish_as":"ioc","tif":"ioc"}});
+            let fact = parse_gate_futures_order_status_json(&row.to_string()).unwrap();
+            assert_eq!(fact.status_u8, state.to_u8());
+            assert!((fact.executed_qty - filled).abs() < 1e-12);
+        }
+        for left in [
+            serde_json::Value::Null,
+            serde_json::json!("-0.31"),
+            serde_json::json!("NaN"),
+        ] {
+            let row = serde_json::json!({"result":{"id":"222","size":"-0.3","left":left,"status":"finished","finish_as":"ioc"}});
+            assert!(parse_gate_futures_order_status_json(&row.to_string()).is_none());
+        }
+    }
 
     #[test]
     fn gate_spot_order_status_uses_filled_amount_not_quote_total() {

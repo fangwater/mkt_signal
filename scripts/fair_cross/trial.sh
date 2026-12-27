@@ -1,0 +1,67 @@
+#!/usr/bin/env bash
+# 安装在 ~/fair_cross/scripts/ 下。前台限时运行，只有 --execute 允许订单发送。
+set -euo pipefail
+umask 077
+if [[ ${FAIR_TRIAL_ENV:-} != clean ]]; then
+    exec /usr/bin/env -i HOME="$HOME" USER="$(id -un)" PATH=/usr/local/bin:/usr/bin:/bin \
+        FAIR_TRIAL_ENV=clean /usr/bin/bash "$0" "$@"
+fi
+cd "$(dirname "$0")/.."
+source ./env.sh
+[[ $# -eq 1 || $# -eq 2 ]] || exit 2
+[[ $1 =~ ^run/trial\.[[:alnum:]]{8}$ ]] || exit 2
+d="$PWD/$1"
+[[ -O $d && ! -L $d && -x $d/pre_trade ]] || exit 2
+mode=${2:---dry-run}
+case "$mode" in
+    --dry-run) label=check; args=(--seconds 12); readonly_flag=1 ;;
+    --execute) label=trial; args=(--seconds 900 --execute); readonly_flag=0 ;;
+    *) exit 2 ;;
+esac
+(cd "$d" && sha256sum -c SHA256SUMS >/dev/null)
+cmp -s "$d/symbols.json" "$HOME/tf_mkt/config/symbols.json"
+(cd "$HOME/cross_tradfi" && sha256sum -c SHA256SUMS >/dev/null)
+run=$(cat "$d/run.id")
+[[ "$run" =~ ^[1-9][0-9]{14,18}$ ]] || exit 2
+export IPC_NAMESPACE=cross_tradfi TRADE_ENGINE_EXEC_BACKEND_MAP=binance=rapidx
+selector=$(cd "$HOME/cross_tradfi"; source ./account.env >/dev/null 2>&1; printf '%s' "$LTP_PORTFOLIO_ID")
+[[ "$selector" =~ ^[0-9]{1,64}$ ]] || exit 2
+export LTP_PORTFOLIO_ID="$selector"
+export TRADE_ENGINE_READ_ONLY="$readonly_flag"
+attest() (
+    set -eu
+    cd "$HOME/cross_tradfi"
+    set -a
+    source ./account.env >/dev/null 2>&1
+    set +a
+    python3 -I -B "$d/read.py" --read-account --attest-run "$run" > "$d/flat.tmp" || exit 1
+    mv "$d/flat.tmp" "$d/flat.json"
+)
+[[ ! -e $d/STOP && ! -e $d/consumed ]] || exit 2
+if [[ $mode == --execute ]];then
+    [[ -f $d/check.passed ]]
+    (cd "$HOME/cross_tradfi";source ./env.sh >/dev/null 2>&1; [[ $TRADE_ENGINE_READ_ONLY == 0 && $IPC_NAMESPACE == cross_tradfi ]])
+    mkdir "$d/consumed"
+fi
+attest 2>"$d/$label.before.err"
+cp "$d/flat.json" "$d/$label.before.json"
+# 仅签名 GET 进程读取凭证。策略进程只得到 portfolio selector。
+taskset -c "$SIDE_CPUS" "$d/pre_trade" --fair-cross trial --directory "$d" "${args[@]}" > "$d/$label.jsonl" 2>"$d/$label.log" &
+worker=$!
+trap 'touch "$d/STOP"' INT TERM HUP
+i=0
+while kill -0 "$worker" 2>/dev/null;do
+    sleep 1 || true
+    ((++i))
+    if (( i%15==0 )) && kill -0 "$worker" 2>/dev/null;then
+        if ! (set -e;attest) 2>>"$d/$label.refresh.err";then echo "fresh flat check unavailable" >> "$d/$label.refresh.err";fi
+    fi
+done
+rc=0
+wait "$worker" || rc=$?
+# 只确认已经为空，不做额外撤单、清仓、改模式或转账。
+attest 2>"$d/$label.after.err"
+cp "$d/flat.json" "$d/$label.after.json"
+[[ $rc == 0 ]] || exit "$rc"
+if [[ $mode == --dry-run ]];then touch "$d/check.passed";fi
+echo "$label finished; independent flat check passed"

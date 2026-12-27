@@ -32,6 +32,7 @@ pub struct BitgetUserDataConnection {
     session_max: Option<Duration>,
     restart_count: u32,
     raw_handler: Option<RawAccountMessageHandler>,
+    order_health: Option<fn(bool)>,
 }
 
 const BITGET_PRIVATE_PING_INTERVAL: Duration = Duration::from_secs(25);
@@ -57,7 +58,12 @@ impl BitgetUserDataConnection {
             session_max,
             restart_count: 0,
             raw_handler: None,
+            order_health: None,
         }
+    }
+
+    pub fn set_order_health_handler(&mut self, handler: fn(bool)) {
+        self.order_health = Some(handler);
     }
 
     pub fn set_raw_handler(&mut self, handler: RawAccountMessageHandler) {
@@ -96,6 +102,15 @@ impl BitgetUserDataConnection {
         None
     }
 
+    fn uta_order_confirmed(text: &str) -> bool {
+        serde_json::from_str::<serde_json::Value>(text).is_ok_and(|v| {
+            v["event"] == "subscribe"
+                && v["arg"]["topic"] == "order"
+                && v["arg"]["instType"] == "UTA"
+                && (v.get("code").is_none() || Self::ws_code_is_success(v.get("code")))
+        })
+    }
+
     fn is_pong_response(text: &str) -> bool {
         text == "pong"
     }
@@ -104,6 +119,8 @@ impl BitgetUserDataConnection {
 #[async_trait]
 impl MktConnectionRunner for BitgetUserDataConnection {
     async fn run_connection(&mut self) -> anyhow::Result<()> {
+        let mut order_session = crate::order_stream_health::OrderSession::new(self.order_health);
+        let mut order_confirmed = false;
         let mut state = ConnectionState::LoggingIn;
         let mut ping_timer = Instant::now() + BITGET_PRIVATE_PING_INTERVAL;
         let mut waiting_pong = false;
@@ -129,8 +146,8 @@ impl MktConnectionRunner for BitgetUserDataConnection {
                 }
                 _ = time::sleep_until(ping_timer) => {
                     if state != ConnectionState::Running {
-                        ping_timer = Instant::now() + BITGET_PRIVATE_PING_INTERVAL;
-                        continue;
+                        warn!("Bitget: login or subscription timeout");
+                        break;
                     }
 
                     if waiting_pong {
@@ -179,8 +196,10 @@ impl MktConnectionRunner for BitgetUserDataConnection {
                                             if let Some(resp) = Self::parse_subscribe_response(&text) {
                                                 match resp {
                                                     SubscribeResponse::Ack | SubscribeResponse::Success => {
+                                                        order_confirmed |= Self::uta_order_confirmed(&text);
                                                         pending_subscriptions = pending_subscriptions.saturating_sub(1);
                                                         if pending_subscriptions == 0 {
+                                                            if order_confirmed { order_session.subscribed(); }
                                                             state = ConnectionState::Running;
                                                             ping_timer = Instant::now() + BITGET_PRIVATE_PING_INTERVAL;
                                                             info!("Bitget: all subscriptions complete");
@@ -188,6 +207,7 @@ impl MktConnectionRunner for BitgetUserDataConnection {
                                                     }
                                                     SubscribeResponse::Failure => {
                                                         warn!("Bitget: subscribe failed: {}", text);
+                                                        break;
                                                     }
                                                 }
                                             }
@@ -302,6 +322,20 @@ impl MktConnectionHandler for BitgetUserDataConnection {
 #[cfg(test)]
 mod tests {
     use super::{BitgetUserDataConnection, SubscribeResponse};
+
+    #[test]
+    fn order_stream_bitget_requires_a_successful_uta_order_subscription() {
+        let ack = r#"{"event":"subscribe","arg":{"instType":"UTA","topic":"order"}}"#;
+        assert!(BitgetUserDataConnection::uta_order_confirmed(ack));
+        for bad in [
+            ack.replace("order", "position"),
+            ack.replace("UTA", "SPOT"),
+            ack.replace("subscribe", "unsubscribe"),
+            ack.replacen("{", r#"{"code":"30001","#, 1),
+        ] {
+            assert!(!BitgetUserDataConnection::uta_order_confirmed(&bad));
+        }
+    }
 
     #[test]
     fn treats_subscribe_ack_without_code_as_non_failure() {

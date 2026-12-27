@@ -1331,7 +1331,7 @@ fn decode_internal_open_terminate_order_meta(
 ) -> Option<InternalOpenTerminateOrderMeta> {
     match msg.req_type {
         TradeRequestType::BinanceNewUMOrder | TradeRequestType::BinanceWsNewUMOrder => {
-            let params = BinanceNewOrderParams::from_bytes(&msg.params)?;
+            let params = BinanceNewOrderParams::from_bytes(msg.limit_params()?.0)?;
             Some(InternalOpenTerminateOrderMeta {
                 symbol: params.symbol,
                 dir: params.side.as_str(),
@@ -1369,7 +1369,7 @@ fn decode_internal_open_terminate_order_meta(
             })
         }
         TradeRequestType::GateFuturesNewOrder => {
-            let params = GateNewOrderParams::from_bytes(&msg.params)?;
+            let params = GateNewOrderParams::from_bytes(msg.limit_params()?.0)?;
             Some(InternalOpenTerminateOrderMeta {
                 symbol: params.symbol,
                 dir: params.side.as_str(),
@@ -1405,7 +1405,7 @@ fn decode_internal_open_terminate_order_meta(
             })
         }
         TradeRequestType::BitgetNewUMOrder => {
-            let params = BitgetNewOrderParams::from_bytes(&msg.params)?;
+            let params = BitgetNewOrderParams::from_bytes(msg.limit_params()?.0)?;
             Some(InternalOpenTerminateOrderMeta {
                 symbol: params.symbol,
                 dir: params.side.as_str(),
