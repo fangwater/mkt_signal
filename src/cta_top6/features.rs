@@ -1,7 +1,8 @@
-//! Top6 factor formulas. Names and definitions follow `config/cta_top6`.
+//! Per-symbol formulas shared by Top6 and S41.
 use super::bars::{Bar, EPS};
 use super::stats::{
-    canonical, column_scale, cross_product, eigen_symmetric, shrink, standardize, zscore_fill0,
+    canonical, column_scale, cross_product, eigen_symmetric, rolling_mean, shrink, standardize,
+    zscore_fill0,
 };
 use anyhow::{bail, Result};
 use std::collections::HashMap;
@@ -60,8 +61,11 @@ fn book_feature(b: &Bar, id: u32) -> Option<f64> {
         9 => asymmetry(|s| side(s).s1 / churn(b, s)),
         12 => asymmetry(|s| side(s).s4 / churn(b, s)),
         13 => book_feature(b, 12)? - book_feature(b, 9)?,
-        16 => {
-            let [x, y] = [0, 1].map(|s| tau(s) * (side(s).gt50 + 1.0));
+        15 | 16 => {
+            let [x, y] = [0, 1].map(|s| {
+                let stock = if id == 15 { side(s).s2 } else { side(s).gt50 };
+                tau(s) * (stock + 1.0)
+            });
             (x - y) / (x + y + EPS)
         }
         17 => asymmetry(|s| tau(s) / (side(s).i100 + 1e-3)),
@@ -167,6 +171,7 @@ pub struct Features<'a> {
     bars_per_day: usize,
     days: Vec<Range<usize>>,
     gates: HashMap<(&'static str, usize), Vec<f64>>,
+    spectrum: Option<Vec<f64>>,
 }
 
 impl<'a> Features<'a> {
@@ -176,6 +181,7 @@ impl<'a> Features<'a> {
             bars_per_day: 1440 / minutes,
             days: day_ranges(bars),
             gates: HashMap::new(),
+            spectrum: None,
         }
     }
 
@@ -214,6 +220,62 @@ impl<'a> Features<'a> {
                 return Ok(product(&self.book(13)?, &z, tanh));
             }
             "M15_08_L20_CCA1_30d" => return Ok(self.daily(|b, s| b.side[s].l20.to_vec()).0),
+            "G04_MultiInfo_L20_VEL"
+            | "VEL_P16_L20_SpecEntropy_Asym"
+            | "V3_17_Gate_HL_x_VEL_P16" => {
+                if self.spectrum.is_none() {
+                    let bid = self.book_pca(0, true);
+                    let ask = self.book_pca(1, true);
+                    self.spectrum = Some(bid.iter().zip(ask).map(|(b, a)| b - a).collect());
+                }
+                let p16 = self.spectrum.as_deref().unwrap();
+                let vel = if name == "G04_MultiInfo_L20_VEL" {
+                    velocity(
+                        &p16.iter()
+                            .map(|x| (-0.5 * x).clamp(-5.0, 5.0))
+                            .collect::<Vec<_>>(),
+                    )
+                } else {
+                    velocity(p16)
+                };
+                if name == "V3_17_Gate_HL_x_VEL_P16" {
+                    return Ok(product(&vel, &zscore_fill0(&self.book(44)?, 336), tanh));
+                }
+                return Ok(vel);
+            }
+            "R10_5m_L20_ReconErr2_Asym" => {
+                return Ok(self
+                    .book_pca(0, false)
+                    .into_iter()
+                    .zip(self.book_pca(1, false))
+                    .map(|(bid, ask)| ln_div(bid, ask))
+                    .collect());
+            }
+            "DT01_TradeHL_All_Asym" => return Ok(self.ratio("trade_all")),
+            "DT02_TradeHL_gt50_Asym" => return Ok(self.ratio("trade_gt50")),
+            "DT03_TradeHL_Large_gt50_Asym" => return Ok(self.ratio("trade_large")),
+            "DT08_Intra1m_TradeHL_Med_Asym" => {
+                return Ok(self
+                    .bars
+                    .iter()
+                    .map(|b| b.trade_hl_med.clamp(-5.0, 5.0))
+                    .collect());
+            }
+            "DT26_TradeVol_Per_DeepStock" => {
+                return Ok(self.bars.iter().map(|b| activity(b, "total")).collect());
+            }
+            "DT5_09_Asym_SweepFrac_Asym" => {
+                return Ok(self
+                    .bars
+                    .iter()
+                    .map(|b| {
+                        let [bid, ask] = &b.side;
+                        ((bid.amount + 1.0) / (ask.gt20 + 1.0)
+                            - (ask.amount + 1.0) / (bid.gt20 + 1.0))
+                            .clamp(-5.0, 5.0)
+                    })
+                    .collect());
+            }
             "DT23_RealizedSlip_x_HL_Asym" => {
                 return Ok(self
                     .bars
@@ -245,6 +307,7 @@ impl<'a> Features<'a> {
             .iter()
             .find_map(|p| name.strip_prefix(p).map(|rest| (&p[..2], rest)));
         let ungated = match key {
+            Some(("DT", "01_TradeHL_All_Asym")) => Some("trade_all"),
             Some(("DT", "02_TradeHL_gt50_Asym")) => Some("trade_gt50"),
             Some(("DT", "03_TradeHL_Large_gt50_Asym")) => Some("trade_large"),
             Some(("DT", "04_TradeHL_TermSlope")) => Some("trade_slope"),
@@ -262,10 +325,21 @@ impl<'a> Features<'a> {
             return Ok(self.ratio(ratio));
         }
         let (ratio, gate, days, sigmoid_gate) = match key.map_or(name, |k| k.1) {
-            "21_GateTot30_x_TradeHL_All" => ("trade_all", "total", 30, false),
-            "22_GateTot14_x_TradeHL_gt50" => ("trade_gt50", "total", 14, false),
+            "21_GateTot30_x_TradeHL_All" | "SG01_GateTot30_x_TradeHL_All" => {
+                ("trade_all", "total", 30, false)
+            }
+            "22_GateTot14_x_TradeHL_gt50" | "SG02_GateTot14_x_TradeHL_gt50" => {
+                ("trade_gt50", "total", 14, false)
+            }
+            "23_GateTot14_x_TradeHL_Large" | "SG03_GateTot14_x_TradeHL_Large" => {
+                ("trade_large", "total", 14, false)
+            }
             "24_GateTot14_x_TradeHL_Slope" => ("trade_slope", "total", 14, false),
-            "25_GateLrg14_x_TradeHL_All" => ("trade_all", "large", 14, false),
+            "25_GateLrg14_x_TradeHL_All" | "SG05_GateLrg14_x_TradeHL_All" => {
+                ("trade_all", "large", 14, false)
+            }
+            "26_GateLrg14_x_TradeHL_Large" => ("trade_large", "large", 14, false),
+            "SG06_GateLrg14_x_TradeHL_gt50" => ("trade_gt50", "large", 14, false),
             "27_GateLrgSh14_x_TradeHL_All" => ("trade_all", "large_share", 14, false),
             "28_GateTot14_x_QuoteHL_All" | "SG10_GateTot14_x_QuoteHL_All" => {
                 ("quote_all", "total", 14, false)
@@ -273,7 +347,12 @@ impl<'a> Features<'a> {
             "29_GateTot14_x_QuoteHL_Slope" => ("quote_slope", "total", 14, false),
             "30_GateTot14_x_AddSzRelStk" => ("add_size", "total", 14, false),
             "31_GateLrg14_x_AddSzRelStk" => ("add_size", "large", 14, false),
-            "32_Gate_SweepVol_x_TradeHL" => ("trade_all", "total", 14, false),
+            "32_Gate_SweepVol_x_TradeHL" | "DT48_Gate_SweepVol_x_TradeHL" => {
+                ("trade_all", "total", 14, false)
+            }
+            "33_GateSlip14_x_TradeHL_All" | "SG16_GateSlip14_x_TradeHL_All" => {
+                ("trade_all", "slip", 14, false)
+            }
             "35_SigTot14_x_TradeHL_All" => ("trade_all", "total", 14, true),
             "36_SigLrg14_x_TradeHL_All" => ("trade_all", "large", 14, true),
             "37_SigTot14_x_AddSzRelStk" | "SG23_SigTot14_x_AddSzRelStk" => {
@@ -389,6 +468,74 @@ impl<'a> Features<'a> {
             .collect()
     }
 
+    /// Train on the previous 30 complete UTC days. The hourly spectrum uses
+    /// log(mean(notional)+1), while the 5m error uses mean(log1p(notional)).
+    /// Both the eigenvalues and squared scores are invariant to PC signs.
+    fn book_pca(&self, side: usize, entropy: bool) -> Vec<f64> {
+        let rows: Vec<&[f64]> = self
+            .bars
+            .iter()
+            .map(|bar| {
+                let b = &bar.side[side];
+                if entropy {
+                    b.l20_logmean.as_slice()
+                } else {
+                    b.l20.as_slice()
+                }
+            })
+            .collect();
+        let k = rows[0].len();
+        let mut out = vec![f64::NAN; rows.len()];
+        for i in HISTORY_DAYS..self.days.len() {
+            let today = self.days[i].clone();
+            let history = &rows[self.days[i - HISTORY_DAYS].start..today.start];
+            let finite: Vec<_> = history
+                .iter()
+                .copied()
+                .filter(|r| r.iter().all(|v| v.is_finite()))
+                .collect();
+            if finite.len() < MIN_HISTORY_ROWS.max(k + 2) {
+                continue;
+            }
+            let scale = column_scale(&finite);
+            let z: Vec<_> = finite.iter().map(|r| standardize(r, &scale)).collect();
+            let mut corr = cross_product(&z, &z);
+            corr.iter_mut()
+                .flatten()
+                .for_each(|x| *x = x.clamp(-1.0, 1.0));
+            let (values, vectors) = eigen_symmetric(shrink(corr));
+            if entropy {
+                let sum: f64 = values.iter().map(|x| x.max(1e-6)).sum();
+                let h: f64 = values
+                    .iter()
+                    .map(|x| {
+                        let p = x.max(1e-6) / sum;
+                        -p * (p + 1e-12).ln()
+                    })
+                    .sum();
+                out[today].fill(h);
+            } else {
+                let mut indices: Vec<_> = (0..k).collect();
+                indices.sort_by(|&a, &b| values[b].total_cmp(&values[a]));
+                for t in today {
+                    let row = standardize(rows[t], &scale);
+                    if !row.iter().all(|v| v.is_finite()) {
+                        continue;
+                    }
+                    let residual: f64 = indices[2..]
+                        .iter()
+                        .map(|&j| {
+                            let score: f64 = row.iter().zip(&vectors).map(|(x, w)| x * w[j]).sum();
+                            score * score
+                        })
+                        .sum();
+                    out[t] = residual.max(1e-8) / k as f64;
+                }
+            }
+        }
+        out
+    }
+
     /// T13 after removing the first principal component of the prior 30 days.
     fn orthogonal_term_slope(&self) -> Result<Vec<f64>> {
         const COLUMNS: [u32; 16] = [35, 30, 13, 41, 17, 23, 39, 4, 5, 7, 19, 24, 27, 32, 40, 45];
@@ -435,6 +582,14 @@ impl<'a> Features<'a> {
         }
         Ok(out)
     }
+}
+
+fn velocity(x: &[f64]) -> Vec<f64> {
+    rolling_mean(x, 6, 1)
+        .into_iter()
+        .zip(rolling_mean(x, 72, 18))
+        .map(|(short, long)| short - long)
+        .collect()
 }
 
 fn product(values: &[f64], z: &[f64], gate: impl Fn(f64) -> f64) -> Vec<f64> {

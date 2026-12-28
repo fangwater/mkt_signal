@@ -2,6 +2,12 @@
 
 最后更新于 2026-12-28 UTC。**部署、迁移、下线任何绑核进程时，请同步更新本表。**
 
+2026-12-28 UTC，JP 新增 `~/cta-perp01`，`cta-perp01` 用 CPU 7 只读计算
+RX01 的 S41 信号。沿用逐品种计算二进制，使用独立进程名、配置和分钟目录。
+RX01 上的 `cta-perp01-bn-pos` 绑定 0 份，进程不连接 Manager 发布端。
+RX01 的 Prep01 四个组合和 RX03 的 Prep02 九个组合已归档下线，旧绑定均已停止。
+Prep、Spread、Top6、Exec 和配置服务的进程及绑核保持不变。
+
 2026-12-28 UTC，JP RX02（`binance_exec_lgq_rx02_27`）只保留一份
 `cta-top6-bn-pos`。Prep03 四个频段已停止发布，四个原绑定均为 0 份。
 `cta-top6` 使用 CPU 19，Prep 和 Spread 继续使用 CPU 17、18。

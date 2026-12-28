@@ -1,4 +1,4 @@
-//! Live Top6 worker: stored minutes, then retained Kafka, then live bars.
+//! Live per-symbol worker: stored minutes, then retained Kafka, then live bars.
 //!
 //! `history_dir/minutes/{SYMBOL}/{day}.f64` holds raw rows of
 //! [`Minute::values`]. Kafka rebuilds the book from its first retained record;
@@ -72,8 +72,17 @@ pub struct Config {
     pub book: PathBuf,
     pub history_dir: PathBuf,
     pub strategy_name: String,
+    #[serde(default = "default_history_days")]
+    history_days: usize,
+    /// Startup-only. A signal monitor has no publisher or simulated holdings.
+    #[serde(default)]
+    signal_only: bool,
     pub position: PositionConfig,
     kafka: KafkaConsumerConfig,
+}
+
+fn default_history_days() -> usize {
+    HISTORY_DAYS
 }
 
 impl Config {
@@ -86,11 +95,28 @@ impl Config {
         let parent = path.parent().unwrap_or(Path::new("."));
         config.book = parent.join(&config.book);
         config.history_dir = parent.join(&config.history_dir);
-        let p = &config.position;
         ensure!(
-            p.max_pos_u.is_finite() && p.max_pos_u > 0.0,
-            "max_pos_u must be positive"
+            (HISTORY_DAYS..=365).contains(&config.history_days),
+            "invalid history_days"
         );
+        if config.strategy_name == "cta-perp01-bn-pos" {
+            ensure!(
+                config.history_days >= 176,
+                "S41 requires its full PCA and rolling rank history"
+            );
+        }
+        let p = &config.position;
+        if config.signal_only {
+            ensure!(
+                !p.enabled && p.max_pos_u == 0.0 && p.min_change_u == 0.0,
+                "signal-only monitoring requires publication off and zero sizing"
+            );
+        } else {
+            ensure!(
+                p.max_pos_u.is_finite() && p.max_pos_u > 0.0,
+                "max_pos_u must be positive"
+            );
+        }
         ensure!(
             p.min_change_u.is_finite() && p.min_change_u >= 0.0,
             "min_change_u must not be negative"
@@ -119,8 +145,8 @@ fn append_minute(root: &Path, symbol: &str, minute: &Minute) -> Result<()> {
         .with_context(|| format!("append {}", path.display()))
 }
 
-/// Load the newest `HISTORY_DAYS` full days plus the current part-day.
-fn load_minutes(root: &Path, symbol: &str) -> Result<Vec<Minute>> {
+/// Load complete history days plus the current part-day.
+fn load_minutes(root: &Path, symbol: &str, history_days: usize) -> Result<Vec<Minute>> {
     let width = Minute::columns().len() * 8;
     let mut files: Vec<PathBuf> = fs::read_dir(root.join(symbol))
         .with_context(|| format!("{symbol}: no minute history"))?
@@ -130,7 +156,7 @@ fn load_minutes(root: &Path, symbol: &str) -> Result<Vec<Minute>> {
         .filter(|path| path.extension().is_some_and(|e| e == "f64"))
         .collect();
     files.sort();
-    let files = files.split_off(files.len().saturating_sub(HISTORY_DAYS + 1));
+    let files = files.split_off(files.len().saturating_sub(history_days + 1));
     let mut out: Vec<Minute> = Vec::with_capacity(files.len() * 1440);
     for path in files {
         let mut bytes = fs::read(&path)?;
@@ -162,7 +188,7 @@ fn load_minutes(root: &Path, symbol: &str) -> Result<Vec<Minute>> {
         }
     }
     ensure!(
-        out.len() >= HISTORY_DAYS * 1440,
+        out.len() >= history_days * 1440,
         "{symbol}: only {} stored minutes",
         out.len()
     );
@@ -254,6 +280,7 @@ fn finished(frequency: Frequency, from: i64, to: i64) -> bool {
 }
 
 struct Symbol {
+    history_days: usize,
     rules: Vec<FactorRule>,
     minutes: Vec<Minute>,
     stream: Stream,
@@ -280,7 +307,7 @@ impl Symbol {
         );
         minute.fill_missing(self.minutes.last());
         self.minutes.push(minute);
-        let keep = minute.ts.div_euclid(DAY_SECS) - HISTORY_DAYS as i64;
+        let keep = minute.ts.div_euclid(DAY_SECS) - self.history_days as i64;
         let drop = self
             .minutes
             .partition_point(|m| m.ts.div_euclid(DAY_SECS) < keep);
@@ -469,6 +496,7 @@ pub async fn main() -> Result<()> {
         return dump_kafka(&config, &book, root);
     }
     let minutes_root = config.history_dir.join("minutes");
+    let history_days = config.history_days;
     let mut symbols: BTreeMap<String, Symbol> = std::thread::scope(|scope| {
         let jobs: Vec<_> = book
             .symbols
@@ -476,9 +504,10 @@ pub async fn main() -> Result<()> {
             .map(|(name, rules)| {
                 let root = &minutes_root;
                 scope.spawn(move || -> Result<(String, Symbol)> {
-                    let minutes = load_minutes(root, &name)?;
+                    let minutes = load_minutes(root, &name, history_days)?;
                     let targets = vec![None; rules.factors.len()];
                     let symbol = Symbol {
+                        history_days,
                         rules: rules.factors,
                         minutes,
                         stream: Stream::new(),
@@ -552,7 +581,9 @@ async fn run(
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Holdings::default(),
         Err(e) => return Err(e).context("read Top6 holdings"),
     };
-    let mut publisher = PositionPublisher::from_env()?;
+    let mut publisher = (!config.signal_only)
+        .then(PositionPublisher::from_env)
+        .transpose()?;
     let feed = Feed::open(&config.kafka)?;
     info!(
         "Top6 history loaded; replaying Kafka to offset {}",
@@ -598,19 +629,21 @@ async fn run(
         if live && symbols.values().any(Symbol::due) {
             let started = Instant::now();
             let updated = tokio::task::block_in_place(|| calculate_all(&mut symbols))?;
-            for name in &updated {
-                let symbol = &symbols[name];
-                let price = symbol.minutes.last().map_or(f64::NAN, |m| m.close);
-                if let Some(target) = symbol.target() {
-                    let changed = holdings.resize(name, target, price, &position);
-                    info!(
-                        "{name} target={target:.4} price={price} qty={:.6} changed={changed}",
-                        holdings.qty.get(name).copied().unwrap_or(0.0)
-                    );
+            if !config.signal_only {
+                for name in &updated {
+                    let symbol = &symbols[name];
+                    let price = symbol.minutes.last().map_or(f64::NAN, |m| m.close);
+                    if let Some(target) = symbol.target() {
+                        let changed = holdings.resize(name, target, price, &position);
+                        info!(
+                            "{name} target={target:.4} price={price} qty={:.6} changed={changed}",
+                            holdings.qty.get(name).copied().unwrap_or(0.0)
+                        );
+                    }
                 }
+                holdings.max_pos_u = position.max_pos_u;
+                atomic_json(&holdings_path, &holdings)?;
             }
-            holdings.max_pos_u = position.max_pos_u;
-            atomic_json(&holdings_path, &holdings)?;
             info!("calculated {updated:?} in {:?}", started.elapsed());
             status_at -= Duration::from_secs(1);
         }
@@ -619,6 +652,15 @@ async fn run(
         }
         status_at = Instant::now();
         match Config::load(config_path) {
+            Ok(next)
+                if next.signal_only != config.signal_only
+                    || next.strategy_name != config.strategy_name =>
+            {
+                errors.insert(
+                    "config",
+                    "mode or strategy change requires restart".to_owned(),
+                );
+            }
             Ok(next) => {
                 errors.remove("config");
                 if next.position != position {
@@ -630,7 +672,7 @@ async fn run(
                 errors.insert("config", format!("{e:#}"));
             }
         }
-        if live && holdings.max_pos_u != position.max_pos_u {
+        if live && !config.signal_only && holdings.max_pos_u != position.max_pos_u {
             for (name, symbol) in &symbols {
                 let price = symbol.minutes.last().map_or(f64::NAN, |m| m.close);
                 if let Some(target) = symbol.target() {
@@ -663,6 +705,22 @@ async fn run(
         } else {
             errors.remove("data");
         }
+        let Some(publisher) = publisher.as_mut() else {
+            // The authenticated read-only panel serves this allowlist. Never
+            // expose raw errors, account information or Manager endpoints.
+            atomic_json(
+                &config.history_dir.join("signals.json"),
+                &json!({
+                    "strategy": config.strategy_name,
+                    "updated_ms": now_ms(),
+                    "live": live,
+                    "signal_only": true,
+                    "errors": errors.keys().collect::<Vec<_>>(),
+                    "symbols": summary(&symbols),
+                }),
+            )?;
+            continue;
+        };
         if live && position.enabled && holdings.qty.len() == symbols.len() {
             publisher.submit(BTreeMap::from([(
                 config.strategy_name.clone(),
@@ -717,10 +775,26 @@ mod tests {
     }
 
     #[test]
-    fn shipped_config_parses_and_starts_disabled() {
+    fn per_symbol_configs_are_separate_and_perp01_starts_disabled() {
         let config = Config::load(Path::new("config/cta_top6/cta_top6.toml")).unwrap();
-        assert!(!config.position.enabled);
         assert!(config.book.is_file());
+        assert_eq!(config.history_days, HISTORY_DAYS);
+        let perp = Config::load(Path::new("config/cta_perp01/cta_perp01.toml")).unwrap();
+        assert!(!perp.position.enabled);
+        assert!(perp.signal_only && !config.signal_only);
+        assert_eq!(perp.position.max_pos_u, 0.);
+        let template = include_str!("../../config/cta_perp01/cta_perp01.toml");
+        for invalid in [
+            template.replace("enabled = false", "enabled = true"),
+            template.replace("max_pos_u = 0.0", "max_pos_u = 1.0"),
+            template.replace("signal_only = true", "signal_only = false"),
+        ] {
+            assert!(Config::parse(Path::new("perp.toml"), &invalid).is_err());
+        }
+        assert_eq!(perp.history_days, 176);
+        assert_eq!(perp.strategy_name, "cta-perp01-bn-pos");
+        assert_ne!(perp.history_dir, config.history_dir);
+        assert!(perp.book.is_file());
     }
 
     #[test]

@@ -1,9 +1,9 @@
-//! Top6 per-symbol target positions.
+//! Top6 and S41 per-symbol target positions.
 //!
 //! Every factor turns completed bars into the position to hold during the next
 //! bar of its own frequency; a symbol target is the equal-weight mean of its
 //! factors. Values are in units of the per-symbol notional, before sizing.
-//! `docs/reference/top6_symbol_calc.py` is the reference implementation.
+//! Python references live in `docs/reference/{top6,s41}_symbol_calc.py`.
 pub mod bars;
 mod features;
 pub mod live;
@@ -375,6 +375,29 @@ mod tests {
             for f in factor_targets(&minutes, &rules.factors).unwrap() {
                 assert!(f.feature.is_finite(), "{} has no value", f.factor);
                 assert!(f.target.abs() <= 1.8);
+            }
+        }
+    }
+
+    #[test]
+    fn s41_book_resolves_every_feature_in_original_order() {
+        let book = Top6Book::parse(include_str!(
+            "../../config/cta_perp01/s41_symbol_deploy.json"
+        ))
+        .unwrap();
+        assert_eq!(book.symbols.len(), 18);
+        assert_eq!(book.symbols.values().map(|r| r.count).sum::<usize>(), 220);
+        let minutes = synthetic(34);
+        for (name, rules) in book.symbols {
+            let actual = factor_targets(&minutes, &rules.factors).unwrap();
+            assert_eq!(actual.len(), rules.count);
+            for (f, r) in actual.iter().zip(&rules.factors) {
+                assert_eq!(f.factor, r.name);
+                assert!(
+                    f.feature.is_finite() && f.target.abs() <= 1.8,
+                    "{name} {}",
+                    f.factor
+                );
             }
         }
     }

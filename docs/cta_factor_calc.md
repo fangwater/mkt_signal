@@ -2,6 +2,33 @@
 
 最后更新于 2026-12-28 UTC。
 
+## Perp01 信号验证
+
+jp-meta 上 `binance_exec_rx01` 的 `cta-perp01-bn-pos` 由 lgq 创建，绑定 0 份。
+RX03 没有新绑定。原有 Prep01 单池 4 个组合、259 条规则和 Prep02 三个券池
+9 个组合、197 条规则已停止、清仓并归档。退役组合保留原成交和信号身份。
+
+`config/cta_perp01/s41_symbol_deploy.json` 是 S41 清单，Python 参考程序为
+`docs/reference/s41_symbol_calc.py`。18 个品种独立计算 220 条因子，分别在
+1h、15m、5m 完整收盘后更新 89、63、68 条。每条取下一根生效的仓位系数，每个
+品种对自己的全部因子等权平均。连续引擎使用当根波动缩放，RA 使用下一根缩放。
+
+参考计算从 2021-01-01 UTC 连续读取 H5 和逐日文件至 2026-12-24。
+在线计算保留 176 个完整 UTC 日和当日分钟，启动前逐品种与参考值核对。
+12 月 25、26 日用 Binance Tardis 逐笔成交和增量盘口合成，成交分档使用
+11 月整月阈值。运行时从 Kafka 重放盘口，跳过与本地重复的分钟，断档即报错。
+训练窗口、分位数和成交分档均按真实数据计算，预热不发布历史仓位。
+
+在本机构建 `cta-top6`，以 `cta-perp01` 安装到独立的 `~/cta-perp01`。
+该目录下的 `scripts/cta_top6_process.sh start` 预览启动计划，增加
+`--execute` 才执行。独立使用 `config/cta_perp01.toml` 及 `data/cta_perp01`。
+启动项 `signal_only = true` 要求关闭发布和零金额，运行中修改模式须重启。
+此模式不创建发布客户端或写入模拟持仓。使用 `--once` 可离线检查全部因子。
+
+网关生成器 `scripts/render_cta_factor_config_nginx.py` 的 `--perp01` 参数
+添加 `/cta/cta-perp01/config/`。仅持有 RX01 配置权限的用户可读页面和
+`signals.json`。只展示系数、特征值、时间和错误类别，行情过期时隐藏旧值。
+
 ## Top6 信号配置
 
 jp-meta 上的 `binance_exec_lgq_rx02_27` 只跟随一份 `cta-top6-bn-pos`。

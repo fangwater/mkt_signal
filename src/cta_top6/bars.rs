@@ -278,8 +278,10 @@ impl Minute {
 pub struct BarSide {
     pub all: f64,
     pub s1: f64,
+    pub s2: f64,
     pub s3: f64,
     pub s4: f64,
+    pub gt20: f64,
     pub gt50: f64,
     pub i50: f64,
     pub i100: f64,
@@ -316,6 +318,7 @@ pub struct Bar {
     pub ret: f64,
     pub side: [BarSide; 2],
     pub ltau_diff_med: f64,
+    pub trade_hl_med: f64,
     pub imb12: f64,
     pub imb4: f64,
 }
@@ -350,6 +353,7 @@ struct Shell {
     s2: f64,
     s3: f64,
     s4: f64,
+    gt20: f64,
     gt50: f64,
     churn: f64,
     ltau: f64,
@@ -366,6 +370,7 @@ fn shell(b: &BookSide) -> Shell {
         s2: (b50 - b20).max(0.0),
         s3: (b100 - b50).max(0.0),
         s4: (all - b100).max(0.0),
+        gt20: (all - b20).max(0.0),
         gt50: (all - b50).max(0.0),
         churn,
         ltau: (all + EPS).ln() - churn.ln(),
@@ -407,6 +412,15 @@ pub fn fold(minutes: &[Minute], width: usize) -> Vec<Bar> {
         }
         let differences: Vec<f64> = shells.iter().map(|x| x[0].ltau - x[1].ltau).collect();
         bar.ltau_diff_med = quantile(&differences, 0.5);
+        let trade_hl: Vec<f64> = shells
+            .iter()
+            .zip(block)
+            .map(|([bid, ask], minute)| {
+                let [buy, sell] = minute.trade.map(|t| nz(t.amount) + 1.0);
+                ((bid.all + 1.0) / sell).ln() - ((ask.all + 1.0) / buy).ln()
+            })
+            .collect();
+        bar.trade_hl_med = quantile(&trade_hl, 0.5);
         bar.imb12 = mean(
             shells
                 .iter()
@@ -428,8 +442,10 @@ fn side_bar(block: &[Minute], shells: &[[Shell; 2]], s: usize) -> BarSide {
     let shell_mean = |f: fn(&Shell) -> f64| mean(shells.iter().map(|x| f(&x[s])));
     out.all = shell_mean(|x| x.all);
     out.s1 = shell_mean(|x| x.s1);
+    out.s2 = shell_mean(|x| x.s2);
     out.s3 = shell_mean(|x| x.s3);
     out.s4 = shell_mean(|x| x.s4);
+    out.gt20 = shell_mean(|x| x.gt20);
     out.gt50 = shell_mean(|x| x.gt50);
     out.i50 = mean(block.iter().map(|m| nz(m.book[s].bps_to[0])));
     let i100: Vec<f64> = block.iter().map(|m| nz(m.book[s].bps_to[1])).collect();
