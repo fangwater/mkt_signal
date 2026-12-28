@@ -132,6 +132,9 @@
       .factor-grid { list-style:none; margin:0 0 10px; padding:0; display:grid; grid-template-columns:repeat(auto-fill,minmax(min(270px,100%),1fr)); gap:4px 8px; }
       .factor-grid li { display:flex; justify-content:space-between; gap:10px; padding:5px 9px; border:1px solid var(--line); border-radius:6px; background:var(--surface); }
       .factor-grid span { min-width:0; text-align:left; white-space:normal; overflow-wrap:anywhere; }
+      .decision { list-style:none; margin:0 0 12px; padding:0; display:flex; flex-wrap:wrap; gap:4px 8px; font-size:12px; }
+      .decision li { padding:5px 9px; border:1px solid var(--line); border-radius:6px; background:var(--surface); white-space:normal; text-align:left; }
+      .decision li.met { border-color:var(--amber); color:var(--amber); }
       .strategy-message { padding:10px; text-align:left; white-space:normal; }
       .strategy-message a { color:var(--cyan); }
       .attribution-gap { color:var(--amber); font-size:12px; margin:8px 0; white-space:normal; }
@@ -663,7 +666,7 @@
       const difference = brokerNet === null || brokerNet === attributed ? '' : `<p class="attribution-gap">策略合计 ${signed(attributed)} 手，柜台与账本相差 ${signed(brokerNet-attributed)} 手</p>`;
       const table = detail ? `<div class="position-detail strategy-detail"><table aria-label="${escape(g.symbol)} 策略仓位"><thead><tr><th>策略</th><th>信号目标 · 手</th><th>账本净仓 · 手</th></tr></thead><tbody>${detail}</tbody></table></div>`
         : `<div class="position-detail strategy-message meta">${g.attribution.bound === false ? '该品种只计算信号，未绑定到本账户，不参与交易' : '该合约没有策略归因记录'}</div>`;
-      return `${factorDetails(g)}<h3 class="strategy-heading">策略归因</h3>${table}${difference}`;
+      return `${decisionDetails(g)}${factorDetails(g)}<h3 class="strategy-heading">策略归因</h3>${table}${difference}`;
     }
     const intervalOrder = ['day','1h','15min','5min','1min'];
     const intervalNames = {day:'日线','1h':'1 小时','15min':'15 分钟','5min':'5 分钟','1min':'1 分钟'};
@@ -672,6 +675,33 @@
     function factorLabel(rule) {
       if (!rule.id || rule.id === rule.factor) return rule.factor;
       return rule.id.startsWith(rule.factor) ? rule.id : `${rule.factor} (${rule.id})`;
+    }
+    const meanFormat = new Intl.NumberFormat("zh-CN", {maximumFractionDigits:3});
+    const compare = (left, right) => left > right ? '>' : left < right ? '<' : '=';
+    // The worker's own comparisons on the mean factor position: strict for v3,
+    // inclusive half lots for `mean`.
+    function decisionChecks(d, mean) {
+      const check = (label, limit, met) => ({met, text:`均值 ${meanFormat.format(mean)} ${compare(mean,limit)} ${meanFormat.format(limit)}，${met?'满足':'不满足'}${label}`});
+      if (d.algorithm === 'mean') {
+        const half = 0.5 / d.lots;
+        return [check(`开多（≥ ${meanFormat.format(half)}）`, half, mean * d.lots >= 0.5),
+          check(`开空（≤ ${meanFormat.format(-half)}）`, -half, mean * d.lots <= -0.5)];
+      }
+      const c = d.combination, open = [check(`开多（> ${c.open_long}）`, c.open_long, mean > c.open_long),
+        check(`开空（< ${c.open_short}）`, c.open_short, mean < c.open_short)];
+      if (d.direction > 0) return [check(`平多（< ${c.close_long}）`, c.close_long, mean < c.close_long), open[1]];
+      if (d.direction < 0) return [check(`平空（> ${c.close_short}）`, c.close_short, mean > c.close_short), open[0]];
+      return open;
+    }
+    function decisionDetails(g) {
+      const d = g.attribution.decision;
+      if (!d) return '';
+      const held = `当前目标 ${signed(d.target_lots)} 手，满仓 ${fmt(d.lots)} 手`;
+      if (!d.votes) return `<h3 class="strategy-heading">开平仓判断</h3><ul class="decision"><li>日频信号未就绪，保持原仓</li><li>${held}</li></ul>`;
+      const v = d.votes, mean = v.sum / v.count;
+      const rule = d.algorithm === 'mean' ? `<li>目标手数 = 均值 × ${fmt(d.lots)}，四舍五入</li>` : '';
+      const checks = decisionChecks(d, mean).map(c => `<li class="${c.met?'met':''}">${escape(c.text)}</li>`).join('');
+      return `<h3 class="strategy-heading">开平仓判断</h3><ul class="decision" aria-label="${escape(g.symbol)} 开平仓判断"><li>${v.long} 多 ${v.short} 空 ${v.count-v.long-v.short} 平，均值 ${meanFormat.format(v.sum)} ÷ ${v.count} = ${meanFormat.format(mean)}</li>${checks}${rule}<li>${held}</li></ul>`;
     }
     function factorDetails(g) {
       const signals = g.attribution.factor_signals;

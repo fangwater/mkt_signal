@@ -32,6 +32,22 @@ struct Publication {
 struct Summary {
     contract: Option<String>,
     member: Option<String>,
+    algorithm: Option<String>,
+    #[serde(default)]
+    direction: i8,
+    #[serde(default)]
+    target_lots: i64,
+    lots: Option<i64>,
+    combination: Option<Combination>,
+}
+
+/// Thresholds of the `v3` product position on the mean factor position.
+#[derive(Clone, Deserialize, Serialize)]
+struct Combination {
+    open_long: f64,
+    open_short: f64,
+    close_long: f64,
+    close_short: f64,
 }
 
 #[derive(Deserialize)]
@@ -88,6 +104,84 @@ pub struct ProductSignals {
     /// Manager member that carries the product target.
     pub member: String,
     pub signals: Vec<FactorSignals>,
+    pub decision: Option<ProductDecision>,
+}
+
+/// What the product position is decided from, for the page to compare.
+#[derive(Serialize)]
+pub struct ProductDecision {
+    /// `v3` compares the mean with `combination`; `mean` holds
+    /// `round(mean * lots)` lots, halves away from zero.
+    algorithm: String,
+    /// Sum and number of the factor positions behind the mean; `None` while a
+    /// daily input is missing (the worker then keeps its position).
+    votes: Option<Votes>,
+    direction: i8,
+    target_lots: i64,
+    lots: i64,
+    combination: Combination,
+}
+
+#[derive(Clone, Copy, Default, Serialize)]
+struct Votes {
+    sum: f64,
+    count: usize,
+    long: usize,
+    short: usize,
+}
+
+impl Votes {
+    fn add(&mut self, position: f64) {
+        self.sum += position;
+        self.count += 1;
+        self.long += usize::from(position > 0.0);
+        self.short += usize::from(position < 0.0);
+    }
+}
+
+/// The worker's equal-weight votes over every trading interval.
+fn votes(frequencies: &BTreeMap<String, Frequency>) -> Option<Votes> {
+    let mut votes = Votes::default();
+    for (interval, frequency) in frequencies {
+        if !frequency.enabled || !frequency.trading {
+            continue;
+        }
+        let rules = frequency.rules.as_deref().unwrap_or_default();
+        if interval != "day" {
+            // A factor that has not decided yet counts as flat.
+            rules
+                .iter()
+                .for_each(|rule| votes.add(rule.flag.unwrap_or(0.0)));
+            continue;
+        }
+        if frequency.factor.is_some() {
+            // A computed vote without a position takes no slot.
+            if let Some(position) = frequency.vote.as_ref()?.position {
+                votes.add(position);
+            }
+        }
+        if !rules.is_empty() {
+            for position in frequency.rule_positions.as_ref()? {
+                votes.add((*position)?);
+            }
+        }
+    }
+    (votes.count > 0).then_some(votes)
+}
+
+impl Summary {
+    fn decision(&self, votes: Option<Votes>) -> Option<ProductDecision> {
+        let algorithm = self.algorithm.clone()?;
+        matches!(algorithm.as_str(), "v3" | "mean").then_some(())?;
+        Some(ProductDecision {
+            algorithm,
+            votes,
+            direction: self.direction,
+            target_lots: self.target_lots,
+            lots: self.lots?,
+            combination: self.combination.clone()?,
+        })
+    }
 }
 
 #[derive(Serialize)]
@@ -174,6 +268,10 @@ pub async fn factor_signals(
                 return None;
             }
             let bound = groups.contains(product.strategy_group.as_str());
+            let decision = product
+                .summary
+                .as_ref()
+                .and_then(|summary| summary.decision(votes(&product.frequencies)));
             let (contract, member) = product
                 .summary
                 .map_or((None, None), |summary| (summary.contract, summary.member));
@@ -194,6 +292,7 @@ pub async fn factor_signals(
                     bound,
                     member,
                     signals,
+                    decision,
                 },
             ))
         })

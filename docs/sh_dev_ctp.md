@@ -388,3 +388,8 @@ Trader 在同一交易日完成账户对账。
 15:42 收盘后只替换 `ctp_chuangyuan01-viz.service` 的二进制（SHA-256 `cf080d99…`），交易与持久化进程未重启。
 页面读取 19401 `/state` 的 `frequencies`，列出 21 个品种、106 条因子信号，含未持仓品种。
 回滚文件在 `data/ops/viz-all-signals-20261225T154252/`。
+
+## Viz 开平仓判断（2026-12-28）
+
+15:40 收盘后只替换 `ctp_chuangyuan01-viz.service` 的二进制（SHA-256 `3eeb9e88…`），交易与持久化进程未重启。
+每个品种列出均值与开平阈值的大小比较。回滚文件在 `data/ops/viz-decision-20261228T154007/`。

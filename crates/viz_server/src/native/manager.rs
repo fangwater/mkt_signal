@@ -147,6 +147,8 @@ pub struct ContractPositions {
     strategies: Vec<StrategyPosition>,
     #[serde(skip_serializing_if = "Option::is_none")]
     factor_signals: Option<Vec<cta::FactorSignals>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    decision: Option<cta::ProductDecision>,
     /// False when the product computes signals but has no group in this account.
     bound: bool,
 }
@@ -236,13 +238,13 @@ impl Ledger {
                 );
                 let product = signals.remove(&market);
                 let bound = product.as_ref().is_none_or(|product| product.bound);
-                let factor_signals = product.map(|product| {
+                let (factor_signals, decision) = product.map_or((None, None), |product| {
                     strategies.retain(|row| {
                         row.name == product.member
                             || row.signal_target_lots != 0
                             || row.attributed_lots != 0
                     });
-                    product.signals
+                    (Some(product.signals), product.decision)
                 });
                 Ok((
                     market,
@@ -251,6 +253,7 @@ impl Ledger {
                         attributed_lots,
                         strategies,
                         factor_signals,
+                        decision,
                         bound,
                     },
                 ))

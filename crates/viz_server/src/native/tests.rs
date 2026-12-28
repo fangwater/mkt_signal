@@ -407,7 +407,9 @@ async fn strategy_positions_forward_only_the_session_to_the_pinned_manager_sourc
                     "exchange":"SHFE","dominant":{"contract":"sn2701"},
                     "frequencies":{"1h":{"enabled":true,"rules":[{"factor":"alpha","flag":1}]}}},
                 "RB":{"strategy_group":"active","manager_publication":{"source_id":"manager-ctp"},
-                    "exchange":"SHFE","dominant":{"contract":"rb2705"},"summary":{"contract":"rb2701","member":"active-1h"},
+                    "exchange":"SHFE","dominant":{"contract":"rb2705"},
+                    "summary":{"contract":"rb2701","member":"active-1h","algorithm":"mean","direction":0,"target_lots":0,"lots":1,
+                        "combination":{"open_long":0.5,"open_short":-0.5,"close_long":-0.2,"close_short":0.2}},
                     "frequencies":{
                         "1h":{"enabled":true,"trading":true,"positions":{"decision_ms":123},"rules":[
                             {"factor":"alpha","flag":1},{"factor":"beta","id":"flat","flag":0}
@@ -415,7 +417,9 @@ async fn strategy_positions_forward_only_the_session_to_the_pinned_manager_sourc
                         "5min":{"enabled":false,"trading":false,"positions":{"decision_ms":0},"rules":[]}
                     }},
                 "M":{"strategy_group":"flat","manager_publication":{"source_id":"manager-ctp"},
-                    "exchange":"DCE","dominant":{"contract":"m2705"},"summary":null,
+                    "exchange":"DCE","dominant":{"contract":"m2705"},
+                    "summary":{"member":"flat-1h","algorithm":"v3","direction":0,"target_lots":0,"lots":3,
+                        "combination":{"open_long":0.3,"open_short":-0.3,"close_long":0.1,"close_short":-0.1}},
                     "frequencies":{"day":{"enabled":true,"trading":true,"factor":"ts_mom_3d",
                         "vote":{"position":0.2,"signal_day":20261224},"rule_positions":[-1,null],
                         "rule_state":{"outcome":{"signal_day":20261224}},
@@ -481,14 +485,16 @@ async fn strategy_positions_forward_only_the_session_to_the_pinned_manager_sourc
                 {"name":"beta","signal_target_lots":-2,"target_lots":-2,"attributed_lots":-2}
             ], "factor_signals":[{"interval":"1h","trading":true,"decision_ms":123,"signal_day":null,"rules":[
                 {"factor":"alpha","id":null,"signal":1.0},{"factor":"beta","id":"flat","signal":0.0}
-            ]}], "bound":true
+            ]}], "decision":{"algorithm":"mean","votes":{"sum":1.0,"count":2,"long":1,"short":0},"direction":0,"target_lots":0,"lots":1,
+                "combination":{"open_long":0.5,"open_short":-0.5,"close_long":-0.2,"close_short":0.2}}, "bound":true
         }, "DCE:m2705": {
             "target_lots":0,"attributed_lots":0, "strategies":[
                 {"name":"flat-1h","signal_target_lots":0,"target_lots":0,"attributed_lots":0}
             ], "factor_signals":[{"interval":"day","trading":true,"decision_ms":null,"signal_day":20261224,"rules":[
                 {"factor":"ts_mom_3d","id":null,"signal":0.2},{"factor":"alpha","id":null,"signal":-1.0},
                 {"factor":"beta","id":null,"signal":null}
-            ]}], "bound":true
+            ]}], "decision":{"algorithm":"v3","votes":null,"direction":0,"target_lots":0,"lots":3,
+                "combination":{"open_long":0.3,"open_short":-0.3,"close_long":0.1,"close_short":-0.1}}, "bound":true
         }, "SHFE:sn2701": {
             "target_lots":0,"attributed_lots":0, "strategies":[], "factor_signals":[
                 {"interval":"1h","trading":false,"decision_ms":null,"signal_day":null,"rules":[
