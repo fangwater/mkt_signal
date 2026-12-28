@@ -502,3 +502,183 @@ fn instant_quotes_preserve_one_last_training_origin_and_causal_labels() {
     p.reset();
     assert!(p.reprice(u + 3000, None).is_none());
 }
+
+#[test]
+fn gate_discovery_does_not_need_bitget_or_external_calibration() {
+    let a = prior();
+    let mut p = Pricing::new(
+        Setup {
+            day: DAY,
+            asset: "A",
+            instrument: "AUSDT",
+            peers: &a.peers,
+            asset_id: 0,
+            gate: true,
+            bitget: false,
+            spot_scale: None,
+            replay: true,
+        },
+        Some(&a),
+        None,
+    )
+    .unwrap();
+    assert!(p.enable_discovery(Some(i64::MIN), None).is_err());
+    p.enable_discovery(None, None).unwrap();
+    assert!(!p.bitget_micro_enabled());
+    assert!(p.enable_discovery(None, None).is_err());
+    let t = time();
+    assert!(p.quote(Venue::Gate, t, book(t, 100.02)));
+    let s = p
+        .binance(t, book(t, 100.), Ok(inputs(0.)), None)
+        .unwrap()
+        .discovery
+        .unwrap();
+    assert!(s.pairs[0].is_none() && s.bitget_100ms_bp.is_none());
+    assert!(s.pairs[1].is_some() && s.pairs[1].unwrap().minute.bn_closer.is_none());
+    assert!(s.signals(t).iter().all(Option::is_none));
+    assert!(
+        !p.discovery_stats().unwrap().pairs[1]
+            .as_ref()
+            .unwrap()
+            .calibrated
+    );
+}
+
+#[test]
+#[ignore = "release pricing cost, batch means only"]
+fn discovery_cost() {
+    use std::{hint::black_box, time::Instant};
+    // Identical warmed input. One round contains one BBO per venue, two public trades and
+    // three immediate evaluations. Excludes IPC, feature publisher, JSON and order submission.
+    const BATCH: i64 = 128;
+    for on in [false, true] {
+        let mut p = pricing();
+        let start = time();
+        if on {
+            p.enable_discovery(Some(start), None).unwrap();
+        }
+        if on {
+            p.enable_shared(true).unwrap();
+        }
+        let mut times = [0.; 201];
+        for n in -32..201 {
+            let begin = Instant::now();
+            for i in 0..BATCH {
+                let j = (n + 32) * BATCH + i;
+                let t = start + j * 2000;
+                let m = 100. + (j % 10) as f64 * 0.001;
+                p.public_trade(None, t, t, 1, m, 1.);
+                black_box(p.binance(t, book(t, m), Ok(inputs((j % 10) as f32 * 0.1)), None));
+                p.public_trade(Some(Venue::Bitget), t + 1, t, -1, m, 1.);
+                p.quote_local(Venue::Bitget, t + 2, book(t, m - 0.01), Some([0.1; 12]));
+                black_box(p.reprice(t + 2, None));
+                p.quote(Venue::Gate, t + 3, book(t, m + 0.01));
+                black_box(p.reprice(t + 3, None));
+            }
+            if n >= 0 {
+                times[n as usize] = begin.elapsed().as_nanos() as f64 / BATCH as f64;
+            }
+        }
+        times.sort_unstable_by(f64::total_cmp);
+        if on {
+            assert!(p.discovery_stats().unwrap().pairs[0].as_ref().unwrap().rx[0].score[0].n > 256);
+        }
+        println!(
+            "discovery={on}, batch {BATCH}, per round p50 {:.0} ns p99 {:.0} ns",
+            times[100], times[198]
+        );
+    }
+}
+
+#[test]
+fn all_five_price_sources_move_the_same_center_and_cannot_replace_rx() {
+    let mut p = pricing();
+    p.enable_discovery(Some(time()), None).unwrap();
+    p.enable_shared(true).unwrap();
+    // Bybit 不读回放预置表。逐分钟用实际接口建立与三条预置腿相同的历史。
+    for i in (0..12).rev() {
+        let t = time() - i * 60_000_000 - 1_000;
+        assert!(p.bybit_trade(t, t, 100., 2.));
+        p.binance(t, book(t, 100.), Ok(inputs(0.)), None).unwrap();
+    }
+    let mut row = None;
+    for i in 0..=12 {
+        let now = time() + 600_000 + i * 1_000_000;
+        assert!(p.quote(Venue::Bitget, now, book(now, 99.99)));
+        assert!(p.quote(Venue::Gate, now, book(now, 100.02)));
+        assert!(p.quote(Venue::Spot, now, book(now, 50.)));
+        assert!(p.bybit_quote(now, book(now, 100.)));
+        row = p.binance(now, book(now, 100.), Ok(inputs(0.)), None);
+    }
+    let before = row.unwrap();
+    let shared = before.shared.unwrap();
+    assert!(shared.weights.iter().all(|w| *w > 0.), "{shared:?}");
+    assert!((shared.weights.iter().sum::<f64>() - 1.).abs() < 1e-12);
+    assert!((shared.center - 100.).abs() < 1e-9);
+    assert!(before.gate.unwrap().decision_fair.is_none());
+    let now = before.decision_us + 1;
+    assert!(p.bybit_quote(now, book(now, 100.04)));
+    let after = p.reprice(now, None).unwrap();
+    let s = after.shared.unwrap();
+    assert!(s.center > shared.center);
+    let fair = 100. * (s.weights[4] * 1.0004_f64.ln()).exp();
+    assert!((s.fair - fair).abs() < 1e-9);
+    for l in [after.gate.unwrap(), after.bitget.unwrap()] {
+        assert!((l.fair_price.unwrap() - s.fair - l.basis_bp.unwrap() * 0.01).abs() < 1e-9);
+    }
+    assert_eq!(before.bn.bid, after.bn.bid);
+    assert_eq!(
+        before.fair_price_100ms.unwrap().fair,
+        after.fair_price_100ms.unwrap().fair
+    );
+    p.reset_bybit();
+    let r = p.reprice(now + 1, None).unwrap().shared.unwrap();
+    assert_eq!(r.weights[4], 0.);
+    assert!((r.weights.iter().sum::<f64>() - 1.).abs() < 1e-12);
+    assert!(p.quote(Venue::Bitget, now + 2, book(now + 2, 99.95)));
+    let signed = p.reprice(now + 2, None).unwrap().shared.unwrap();
+    assert!(signed.center < 100. && signed.weights[1] > 0.);
+    assert!(p.quote(Venue::Gate, now + 3, book(now + 3, 100.08)));
+    assert!(p.reprice(now + 3, None).unwrap().shared.unwrap().center > signed.center);
+    assert!(p.quote(Venue::Spot, now + 4, book(now + 4, 51.)));
+    assert_eq!(
+        p.reprice(now + 4, None).unwrap().shared.unwrap().weights[3],
+        0.
+    );
+    let now = now + MAX_AGE + 10;
+    let r = p
+        .binance(now, book(now, 100.), Ok(inputs(0.)), None)
+        .unwrap();
+    assert_eq!(r.shared.unwrap().weights, [1., 0., 0., 0., 0.]);
+    assert_eq!(r.shared.unwrap().fair, r.fair_price_100ms.unwrap().fair);
+}
+
+#[test]
+fn shared_learning_uses_only_previous_frames_and_renormalizes() {
+    let mut p = pricing();
+    p.enable_shared(false).unwrap();
+    assert!(!p.has_bybit());
+    let t = time();
+    let mut tick = |at: i64, bg: f64| {
+        assert!(p.quote(Venue::Bitget, at, book(at, bg)));
+        assert!(p.quote(Venue::Gate, at, book(at, 100.02)));
+        p.binance(at, book(at, 100.), Ok(inputs(0.)), None)
+            .unwrap()
+            .shared
+            .unwrap()
+    };
+    for i in 0..=10 {
+        tick(t + i * 1_000_000, 99.99);
+    }
+    let at = t + 10_010_000;
+    let stable = tick(at, 99.99);
+    let shock = tick(at + 10_000, 100.07);
+    let edge = tick(at + 110_000, 99.99);
+    let confirm = tick(at + 110_001, 99.99);
+    let learned = tick(at + 110_002, 99.99);
+    assert_eq!(shock.error_bp[1], 0.);
+    assert_eq!(edge.error_bp[1], confirm.error_bp[1]);
+    assert!(learned.error_bp[1] > confirm.error_bp[1]);
+    assert!(learned.weights[1] < stable.weights[1]);
+    assert!(p.shared_stats().unwrap().comparison.n > 0);
+}

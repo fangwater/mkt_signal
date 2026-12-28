@@ -15,6 +15,9 @@ pub struct ActionStats {
     pub joint_probability: f64,
     pub maker: [u64; 2],
     pub negative: [u64; 2],
+    pub hedge_forecasts: [u64; 2],
+    pub additional_risk: [u64; 2],
+    pub discovery_zero_crossings: [u64; 2],
     pub sparse: [u64; 2],
     pub joint: [u64; 2],
     pub peer_checks: [u64; 2],
@@ -45,6 +48,10 @@ impl FairPortfolio {
         let symbols = (0..x.owners.len())
             .map(|i| x.book.spec(i).unwrap().symbol.as_str())
             .collect::<Vec<_>>();
+        ensure!(
+            !profile.apply_discovery || x.models.as_ref().is_some_and(|m| m.apply),
+            "applying discovery requires active execution models"
+        );
         let tables = profile.prepare(&symbols, start)?;
         let m = x.models.as_mut().unwrap();
         (m.actions.ivp_symbols, m.actions.ivp_sessions, _) = tables.coverage();
@@ -95,7 +102,8 @@ impl Shared {
         let cover_bp =
             1e4 * f64::from(s) * (ratio - 1.) - c[v].maker_fee_bp - ratio * c[BINANCE].taker_fee_bp;
         let qty = f64::from(lots) * spec.base_atoms_per_lot as f64 / ATOMS as f64;
-        let val = tab.score(
+        let waiting = m.discovery[asset][v].and_then(|d| d.cost(self.now, s));
+        let val = tab.revalue(
             factors,
             Candidate {
                 venue: v,
@@ -109,9 +117,18 @@ impl Shared {
                 margin_bp: t.local_bp.min(t.hedge_bp) - t.buffer_bp,
                 buffer_bp: c[v].maker_buffer_bp,
             },
+            waiting,
         )?;
         let st = &mut m.actions;
         st.maker[v] += 1;
+        st.hedge_forecasts[v] += u64::from(waiting.is_some());
+        st.additional_risk[v] += u64::from(val.discovery_penalty_bp > 0.);
+        st.discovery_zero_crossings[v] += u64::from(
+            m.apply
+                && val.discovery_applied
+                && val.edge_bp <= 0.
+                && val.edge_bp + val.discovery_penalty_bp > 0.,
+        );
         st.sparse[v] += u64::from(val.support < 200);
         st.joint[v] += u64::from(other > 0);
         st.negative[v] += u64::from(val.value_bp <= 0.);
@@ -133,7 +150,17 @@ impl FairCrossStrategy {
             .filter(|o| o.side == s && o.pair.action == PairAction::Build)
             .map_or(0, |o| o.lots - o.filled)
     }
+    /// 成交晚于同毫秒报价到达时清除依赖该行为的缓存。等待下一档重算，不产生报撤。
+    pub fn clear_discovery(&mut self, binance: bool) {
+        if let Some(m) = self.portfolio.0.borrow_mut().models.as_mut() {
+            m.discovery[self.asset][0] = None;
+            if binance {
+                m.discovery[self.asset][1] = None;
+            }
+        }
+    }
     pub fn reset_fifo(&mut self) {
+        self.clear_discovery(true);
         for o in self.slots.iter_mut().flatten() {
             o.fifo = None;
         }

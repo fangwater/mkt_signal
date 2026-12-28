@@ -144,6 +144,8 @@ struct Record {
 }
 #[derive(Deserialize)]
 struct Observed {
+    discovery: Option<fair_cross::discovery::Snapshot>,
+    shared: Option<fair_cross::shared::SharedPrice>,
     decision_us: i64,
     bn: Top,
     status: String,
@@ -215,6 +217,8 @@ fn aligned(q: Top, tick: f64) -> bool {
 // 只随离线行情覆盖，定时风控撤单可以回指最后一次观察，不能伪装成刚收到行情。
 #[derive(Clone, Copy)]
 struct Evidence {
+    discovery: Option<fair_cross::discovery::Snapshot>,
+    shared: Option<fair_cross::shared::SharedPrice>,
     at: i64,
     seq: u64,
     bn: Top,
@@ -310,7 +314,7 @@ impl Driver {
             let evidence = json!({
                 "seq":e.seq,"decision_us":e.at,"from_book":from_book==Some(i),
                 "inputs":e.inputs,"terms_bp":e.terms,"basis_bp":e.basis[v],
-                "binance":e.bn,"local":e.local[v]
+                "binance":e.bn,"local":e.local[v],"discovery":e.discovery,"shared":e.shared
             });
             writeln!(
                 self.out,
@@ -420,7 +424,7 @@ pub(super) fn run(args: Args) -> Result<()> {
         *left = left.checked_sub(1).context("surplus market record")?;
         let p = r.price;
         let t = p.decision_us;
-        let refresh = matches!(r.close.as_str(), "bitget" | "gate" | "spot");
+        let refresh = matches!(r.close.as_str(), "bitget" | "gate" | "spot" | "bybit");
         let revision = r.close == "same_ms";
         let raw = r.trigger_source_us.unwrap_or(p.bn.source_us);
         let a = r.bn_visible_us.unwrap_or(r.visible_us);
@@ -587,7 +591,11 @@ pub(super) fn run(args: Args) -> Result<()> {
             d.clock(t, false)?;
             clock = t;
         }
+        // 重建中心价的回放不借用另一条预测路径的增量。
+        let discovery = if args.intraday { None } else { p.discovery };
         d.last[i] = Some(Evidence {
+            discovery,
+            shared: if args.intraday { None } else { p.shared },
             at: t,
             seq: r.seq,
             bn,
@@ -603,7 +611,7 @@ pub(super) fn run(args: Args) -> Result<()> {
         d.mgr
             .fair_cross_mut(d.ids[i])
             .context("missing strategy")?
-            .handle_quotes_with_spread(
+            .handle_market(
                 t,
                 quotes,
                 std::array::from_fn(|v| fair_cross::execution_models::Observation {
@@ -611,6 +619,7 @@ pub(super) fn run(args: Args) -> Result<()> {
                     transmission: transmission[v].as_ref().map(|s| s.as_slice()),
                 }),
                 slow,
+                discovery.as_ref(),
             );
         d.drain(t, Some(i), false)?;
     }

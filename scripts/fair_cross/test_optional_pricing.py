@@ -29,6 +29,39 @@ class OptionalPricing(unittest.TestCase):
     def inputs(self, **opts):
         return pricing_inputs(DAY, self.symbols, self.plan, 1, **opts)
 
+    def test_bybit_enabled_only_with_mapping_and_shared_pricing(self):
+        self.symbols["assets"][0]["bybit"] = "AUSDT"
+        cfg, _ = self.inputs()
+        self.assertTrue(cfg["shared_price"] and cfg["bybit_reference"])
+        self.assertFalse(self.inputs(bybit=False)[0]["bybit_reference"])
+        self.assertNotIn("bybit_reference", self.inputs(shared_price=False)[0])
+        del self.symbols["assets"][0]["bybit"]
+        self.assertFalse(self.inputs()[0]["bybit_reference"])
+
+    def test_shared_price_ledger_checks_weights_and_price(self):
+        import math
+        from pair_ledger import signal
+        from test_pair_ledger import sample
+        session, rows, _ = sample()
+        row = next(r for r in rows if r.get("event") == "intent")
+        shared = dict(weights=[.2]*5, normalized_bp=[0., 1., 2., 0., 2.],
+                      trend_bp=[0.]*5, error_bp=[0.]*5, width_bp=[1.]*5,
+                      prior_ratio=[1.]*5, age_us=[5]*5, center=100*math.exp(1e-4),
+                      fair=100*math.exp(1e-4), adjustment_bp=1e4*math.expm1(1e-4))
+        row["evidence"]["price"] = dict(bn=dict(bid=99., ask=101.), shared=shared,
+                                        fair_price_100ms=dict(online_bp=0.))
+        rec = signal(row, session)
+        self.assertEqual(rec["bybit_weight"], .2)
+        self.assertEqual(rec["bitget_normalized_bp"], 1.)
+        self.assertEqual(rec["shared_center"], shared["center"])
+        shared["weights"][2] += .1
+        with self.assertRaises(ValueError):
+            signal(row, session)
+        shared["weights"][2] -= .1
+        shared["fair"] += .01
+        with self.assertRaises(ValueError):
+            signal(row, session)
+
     def test_signed_overlay_attribution(self):
         from pair_ledger import signal
         from test_pair_ledger import sample
@@ -110,7 +143,7 @@ class OptionalPricing(unittest.TestCase):
                             r["ask"] += (i % 15)*.002
                     emit(r)
         def run(spot, sip):
-            cfg, extra = self.inputs(spot=spot, sip_bundle=self.root if sip else None)
+            cfg, extra = self.inputs(shared_price=False, spot=spot, sip_bundle=self.root if sip else None)
             bars = self.read("config.json")["targets"][0]["bars"]
             cfg["targets"][0]["bars"] = [b for b in bars if b["end_us"] == bars[-1]["end_us"]
                                           and (spot or b["venue"] != "spot")]
@@ -139,3 +172,64 @@ class OptionalPricing(unittest.TestCase):
                     self.assertEqual(ref["sources"], int(spot)+2*int(sip))
                     self.assertGreaterEqual(ref["labels"], 256)
                     self.assertIsNotNone(ref["weights"])
+
+    def test_discovery_selection_and_release_cutoff(self):
+        from datetime import date, timedelta
+        from decision_plan import stamp
+        day = date.fromisoformat(DAY)
+        self.symbols["assets"][0]["kind"] = "ETF"
+        self.symbols["assets"][1]["kind"] = "COMMODITY"
+        self.plan.append({"asset":"B", "id":1, "peers":[]})
+        cfg, extra = self.inputs()
+        self.assertEqual(cfg["discovery"], {"assets":["A"], "open_us":stamp(day)+48_600_000_000})
+        self.assertFalse(extra)
+        self.assertNotIn("discovery", self.inputs(discovery=False)[0])
+        model = dict(day=DAY, history=[(day-timedelta(days=i)).isoformat() for i in range(16,6,-1)],
+                     columns=["f"]*27, bitget={"symbols":{"A":{}}}, gate={"symbols":{}})
+        path = self.root/"release.json"
+        self.write("release.json", model)
+        cfg, extra = self.inputs(discovery_release=path)
+        self.assertEqual(extra[cfg["discovery"]["release"]], model)
+        cfg, extra = self.inputs(discovery_release=path, sip_bundle=self.root)
+        self.assertEqual(set(extra), {*cfg["us"].values(), cfg["discovery"]["release"]})
+        with self.assertRaises(ValueError):
+            self.inputs(discovery_release=path, discovery=False)
+        for last in [6,14]:
+            self.write("release.json",dict(model,history=[(day-timedelta(days=i)).isoformat()
+                                                          for i in range(last+9,last-1,-1)]))
+            with self.assertRaises(ValueError):
+                self.inputs(discovery_release=path)
+
+    def test_discovery_ledger_side_and_late_columns(self):
+        import csv
+        from attribution import ACTIONS, KEY, REASONS, unpack
+        from pair_ledger import signal, save
+        from test_pair_ledger import sample
+        session, rows, _ = sample()
+        old = signal(rows[0], session)
+        head = dict(worse_bp=[4.,-1.], reference_bp=[1.,-1.], common_bp=[1.,0.],
+                    venue_bp=[.5,0.], flow_bp=[1.5,0.], validated=[True,False], prior_checks=320)
+        data = []
+        for r in rows:
+            if r.get("event") != "intent" or r["intent"]["key"]["venue"] != 0:
+                continue
+            r["evidence"]["price"] = {"discovery": dict(at_us=455, pairs=[
+                dict(minute=dict(bn_closer=.62), rx_100ms=head),None])}
+            if not data:
+                key=list(KEY.unpack(bytes.fromhex(r["from_key"])))
+                reason=list(REASONS).index("maker_value")
+                key[1], key[12], key[14]=ACTIONS.index("cancel"), reason, 1<<reason
+                raw=KEY.pack(*key)
+                r["from_key"]=raw.hex()
+                r["intent"]["key"]=unpack(raw)
+                r["intent"]["signals"]={"maker":dict(discovery_applied=True, edge_bp=-.2,
+                                            discovery_penalty_bp=1., waiting={"worse_bp":4.})}
+            data.append(signal(r,session))
+        self.assertEqual([d["rx_100ms_worse_bp"] for d in data],[4.,-1.])
+        self.assertIn("对冲报价",data[0]["risk_detail"])
+        save({"signals":[old,*data],"cycles":[]},self.root)
+        with (self.root/"signals.csv").open() as f:
+            out=list(csv.DictReader(f))
+        self.assertEqual(out[0]["discovery_bn_closer"],"")
+        self.assertEqual(out[1]["maker_wait_worse_bp"], "4.0")
+        self.assertEqual(out[2]["rx_100ms_worse_bp"], "-1.0")

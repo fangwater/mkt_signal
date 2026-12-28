@@ -11,8 +11,10 @@
 ```mermaid
 flowchart LR
     F[Binance micro_trend 与 cross_section] --> B[100 ms FairPrice]
-    B --> V[分所 Basis]
-    S[Spot 去基差残差] --> W[在线增量校准]
+    B --> P[共同 FairPrice]
+    G0[Bitget / Gate / Bybit 去 Basis] --> P
+    P --> V[分所 Basis]
+    S[Spot 去基差残差] --> P
     U[美股截面相对同名模型的增量] --> W
     B --> W
     V --> D[分所分侧 decision_fair]
@@ -112,6 +114,8 @@ $$
 
 ### 如何判断因子有没有改变决策
 
+按 [五路共同定价](DISCOVERY.md) 查看 signals.csv 的 shared_center、shared_fair 和 shared_adjustment_bp。每个来源都有 weight、normalized_bp、trend_bp、width_bp、age_us、error_bp、prior_ratio。归因工具校验五路权重非负、和为一，并从 Binance mid 重算两个几何均值和最终增量。RX 的保护价格单独记录。
+
 主模型把 Binance 的 12 列 `micro_trend` 与 2 列 `cross_section` 联合拟合。使用决策时的权重，保留每列输入和限幅前的贡献。每个已成熟的标签从下一次预测开始生效。
 
 $$
@@ -120,13 +124,13 @@ $$
 
 例如两列贡献分别为 0.3 和 −0.1 bp，其余为零，主模型产生 0.2 bp。若合计达 11 bp，实际只使用 10 bp。
 
-分所定价只加一次 Basis。Spot 和美股截面用于校准主预测尚未解释的部分。
+分所定价只加一次 Basis。共同价增量是相对独立 Binance 预测的差。Spot 已计入五路权重，独立叠加项为零。以下价格尚未叠加策略层 IVP。
 
 $$
-F_{v,s}=m_{\rm BN}\left(1+10^{-4}\left[z_t+B_v+A_{\rm Spot}+A_{\rm US}\right]\right)
+F_{v,s}=m_{\rm BN}\left(1+10^{-4}\left[z_t+\Delta_{\rm shared}+B_v+A_{\rm Spot}+A_{\rm US}\right]\right)
 $$
 
-例如 Binance mid 为 100，主模型、Basis、Spot、美股贡献依次为 0.2、1.0、0.1、−0.3 bp，决策价格为 100.01。
+例如 Binance mid 为 100，Binance、共同增量、Basis、独立 Spot、美股贡献依次为 0.2、0.1、1.0、0、−0.3 bp，决策价格为 100.01。
 
 [增量校准](src/overlay.rs) 的目标是截至 100 ms 的 Binance mid 收益扣除起点主预测。
 
@@ -134,10 +138,10 @@ $$
 y_t=\operatorname{clip}\left(10^4\log\frac{m_{t+100\,\mathrm{ms}}}{m_t}-z_t,-10,10\right)
 $$
 
-例如未来收益是 0.8 bp，主模型已预测 0.5 bp，两路增量共同学习剩余 0.3 bp。
+例如未来收益是 0.8 bp，主模型已预测 0.5 bp，可用的增量模型学习剩余 0.3 bp。
 
 - Spot 使用明确映射和单位转换后的偏离，扣除闭合分钟 Basis。美股使用完整模型与同名对照的差，先转回价格方向，限制在正负 25 bp。500/1000 ms 描述美股模型自身时距，不能直接加到 100 ms 主预测。
-- 两列同时可用时联合拟合。单路、双路、交易所、买卖方向分别维护。每所间隔至少 100 ms 取一个起点，按 30 分钟半衰期更新。Ridge 对角增量取对应平方和的 2.5% 再加 1，权重限于正负 1。两路合计超出正负 10 bp 时按比例压缩。
+- 只有关闭共同价的对照才允许独立 Spot 叠加。此时两列同时可用时联合拟合。单路、双路、交易所、买卖方向分别维护。每所间隔至少 100 ms 取一个起点，按 30 分钟半衰期更新。Ridge 对角增量取对应平方和的 2.5% 再加 1，权重限于正负 1。两路合计超出正负 10 bp 时按比例压缩。
 - 至少 256 个已确认样本才启用。确认要求 Binance 源时钟严格越过终点，按截止终点的最后有效价结算。超过 30 分钟没有更新的权重暂不使用。未就绪时保持分所基础价。以上为本轮工程初值，未按利润寻优。
 - `changed_gate` 每次只移除一组贡献，保留其余输入和当时权重，重新计算限幅及角色适用的价格条件。各组可能重叠。未改变门槛也可能改变余量或选所排序。该试算不重新拟合，不改变后续路径，不给单个因子分配已实现利润。
 

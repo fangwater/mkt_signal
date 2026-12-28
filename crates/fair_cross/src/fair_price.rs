@@ -168,8 +168,12 @@ impl Baseline {
 }
 
 // Fixed-size Cholesky; the diagonal penalty is proportional to each column's sum of squares.
-fn factor(mut g: Matrix, ridge: f64, jitter: f64) -> Option<Matrix> {
-    for i in 0..14 {
+pub(crate) fn factor<const N: usize>(
+    mut g: [[f64; N]; N],
+    ridge: f64,
+    jitter: f64,
+) -> Option<[[f64; N]; N]> {
+    for i in 0..N {
         g[i][i] += ridge * g[i][i].max(1e-6) + jitter;
         for j in 0..=i {
             let a = g[i][j] - dot(&g[i][..j], &g[j][..j]);

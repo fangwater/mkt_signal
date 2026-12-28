@@ -27,7 +27,7 @@ use mkt_signal::{
         },
         Strategy,
     },
-    tf_mkt::msg::TfMsg,
+    tf_mkt::msg::{TfMsg, KIND_TRADE},
 };
 use order_common::{
     QueryEngineResponse, QueryEngineResponseMessage, TradeEngineResponse, TradeRequestKind,
@@ -744,6 +744,28 @@ impl Driver {
         Ok(())
     }
     fn observe_market(&mut self, m: &TfMsg, t: i64) {
+        // 迟到的同区间成交只使缓存失效。既不重放原决策，也不因成交单独启动定价。
+        if m.kind == KIND_TRADE && matches!(m.venue, 0 | 2) {
+            if let Some(i) = self
+                .indexes
+                .get(m.asset as usize)
+                .copied()
+                .flatten()
+                .filter(|i| Some(*i) == self.focus)
+            {
+                let pulse = self.last[i]
+                    .as_ref()
+                    .and_then(|r| r.price.discovery.as_ref())
+                    .and_then(|d| if m.venue == 0 { d.binance } else { d.bitget });
+                if pulse.is_some_and(|b| {
+                    m.match_us / 1000 <= b.source_us / 1000 && t - b.source_us < 100_000
+                }) {
+                    if let Some(s) = self.mgr.fair_cross_mut(self.ids[i]) {
+                        s.clear_discovery(m.venue == 0);
+                    }
+                }
+            }
+        }
         if self.start > 0
             && t >= self.start
             && t < self.until

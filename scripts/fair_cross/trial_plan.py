@@ -7,6 +7,8 @@ import shutil
 import time
 import math
 from pathlib import Path
+from datetime import date, timedelta
+from decision_plan import stamp, windows
 
 from shadow_plan import HERE, require, trial_budget, universe
 
@@ -58,22 +60,44 @@ def prepare(day, symbols, fees, rules, run):
 
 
 def pricing_inputs(day, symbols, mapping, basis_min_periods, *, spot=True,
-                   spot_min_periods=1, sip_bundle=None):
+                   spot_min_periods=1, sip_bundle=None, discovery_release=None, discovery=True, shared_price=True, bybit=True):
     """沿用行情发布表的原始序号、已核验等价单位和 Spot 优先级。"""
     targets = []
+    equities = []
     for m in mapping:
         src = symbols["assets"][m["id"]]
         require(src["asset"] == m["asset"], "pricing asset index changed")
         target = {"asset": m["asset"]}
+        if discovery and src.get("kind") in ("EQUITY", "ETF"):
+            equities.append(m["asset"])
         if spot and src.get("spot"):
             # gen_symbols 已验证币种和单价。每份合约只使用一本盘口，XAU 优先 XAUT。
             target["spot"] = {"symbol": src["spot"][0], "scale": 1.0}
         targets.append(target)
     config = dict(day=day, symbols="symbols.json", online=True,
                   basis_min_periods=basis_min_periods, targets=targets)
+    if shared_price:
+        config["shared_price"] = True
+        config["bybit_reference"] = bybit and any(symbols["assets"][m["id"]].get("bybit") for m in mapping)
     if any("spot" in t for t in targets):
         config["spot_min_periods"] = spot_min_periods
     extra = {}
+    if equities:
+        d = date.fromisoformat(day)
+        # 既有交易日历从 04:00 ET 开始。仅 09:30 至 14:30 有外盘监督。
+        opening = next((t + 330 * 60_000_000 for t in windows(d) if t >= stamp(d)), None)
+        config["discovery"] = dict(assets=equities, open_us=opening)
+    if discovery_release is not None:
+        require(equities and opening is not None, "discovery requires an eligible US session")
+        model = json.loads(discovery_release.read_bytes())
+        history = [date.fromisoformat(s) for s in model["history"]]
+        require(model["day"] == day and len(history) == 10 and history == sorted(set(history))
+                and d - timedelta(days=14) < history[-1] <= d - timedelta(days=7)
+                and len(model["columns"]) == 27, "discovery day, label cutoff or columns mismatch")
+        require(any(name in model[v]["symbols"] for name in equities for v in ("bitget", "gate")),
+                "discovery release outside pricing universe")
+        extra["discovery.json"] = model
+        config["discovery"]["release"] = "discovery.json"
     if sip_bundle is not None:
         release, routes, baselines = [
             json.loads((sip_bundle / name).read_bytes())
@@ -98,8 +122,8 @@ def pricing_inputs(day, symbols, mapping, basis_min_periods, *, spot=True,
                     and base["history"][-1] < day, "missing or invalid SIP baseline for " + asset)
             selected[asset] = base
         require(selected, "no eligible SIP targets")
-        extra = {"sip-release.json": release, "sip-mapping.json": routes,
-                 "sip-baselines.json": selected}
+        extra.update({"sip-release.json": release, "sip-mapping.json": routes,
+                      "sip-baselines.json": selected})
         config["us"] = dict(release="sip-release.json", mapping="sip-mapping.json",
                              baselines="sip-baselines.json")
     return config, extra
@@ -117,9 +141,14 @@ def main():
     )
     p.add_argument("--no-spot", action="store_true", help="关闭 Binance Spot 定价增量")
     p.add_argument("--spot-min-periods", type=int, choices=range(1, 16), default=1,
-                   help="Spot 最近 15 分钟的最少有效配对数，仍须成熟 256 条标签")
+                   help="Spot 最近 15 分钟的最少有效配对数，共同价启用时合格即参与")
     p.add_argument("--sip-bundle", type=Path,
                    help="启用当日 SIP，目录含 us.json、mapping.json、baselines.json")
+    p.add_argument("--no-shared-price", action="store_true", help="关闭共同定价，用于同流核对")
+    p.add_argument("--no-bybit-reference", action="store_true", help="不使用 Bybit 行情")
+    p.add_argument("--no-discovery", action="store_true", help="关闭美股跨所统计与做市行为观察")
+    p.add_argument("--discovery-release", type=Path, help="T-7 外盘参数，缺省只使用盘中可观测行情")
+    p.add_argument("--apply-discovery", action="store_true", help="将已通过在线误差比较的对冲风险用于新增库存的 Maker 估值")
     p.add_argument("--execution-models", type=Path, help="分所执行模型，省略应用开关时只记分")
     p.add_argument("--decision-plan", type=Path, help="盘前成交、IVP、排队和动作表")
     p.add_argument("--spread-plan", type=Path, help="盘前五日分所时段表，缺表使用盘中状态")
@@ -134,7 +163,11 @@ def main():
     data = prepare(a.day, symbols, json.loads(a.fees.read_bytes()), json.loads(a.specs.read_bytes()), run)
     config, extra = pricing_inputs(a.day, symbols, data["mapping"], a.basis_min_periods,
                                    spot=not a.no_spot, spot_min_periods=a.spot_min_periods,
-                                   sip_bundle=a.sip_bundle)
+                                   sip_bundle=a.sip_bundle, discovery=not a.no_discovery,
+                                   discovery_release=a.discovery_release, shared_price=not a.no_shared_price,
+                                   bybit=not a.no_bybit_reference)
+    require(not a.apply_discovery or ("discovery" in config and a.apply_execution_models
+            and a.decision_plan), "discovery application requires equity pricing and applied decision tables")
     profile = None
     if a.execution_models:
         profile = a.execution_models.read_bytes()
@@ -143,8 +176,10 @@ def main():
     data["apply_execution_models"] = a.apply_execution_models
     spread = None
     if a.decision_plan:
-        decisions = a.decision_plan.read_bytes()
-        require(profile is not None and json.loads(decisions)["day"] == a.day, "decision plan date mismatch")
+        plan = json.loads(a.decision_plan.read_bytes())
+        require(profile is not None and plan["day"] == a.day, "decision plan date mismatch")
+        plan["apply_discovery"] = a.apply_discovery
+        decisions = (json.dumps(plan, allow_nan=False, separators=(",", ":")) + "\n").encode()
     if a.spread_plan:
         from spread_plan import validate_days
         require(profile is not None, "spread plan requires execution models")
@@ -171,7 +206,11 @@ def main():
         (a.output / name).write_text(json.dumps(obj, allow_nan=False))
     (a.output / "run.id").write_text(str(run) + "\n")
     print(len(data["mapping"]), "instruments,", sum("spot" in t for t in config["targets"]),
-          "Spot,", len(extra.get("sip-baselines.json", {})), "SIP, no trading permission")
+          "Spot,", len(extra.get("sip-baselines.json", {})), "SIP,",
+          len(config.get("discovery", {}).get("assets", [])), "discovery,",
+          "shared" if config.get("shared_price") else "standalone",
+          "with Bybit" if config.get("bybit_reference") else "without Bybit",
+          "T-7" if "discovery.json" in extra else "online only", "no trading permission")
 
 
 if __name__ == "__main__":

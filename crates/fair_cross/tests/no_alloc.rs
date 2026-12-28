@@ -29,6 +29,8 @@ unsafe impl GlobalAlloc for Counting {
 #[test]
 fn no_heap_in_pricing_and_sizing_after_setup() {
     let mut p = pricing();
+    p.enable_discovery(Some(time()), None).unwrap();
+    p.enable_shared(true).unwrap();
     let mut us = market();
     let start = time();
     let mut active = 0;
@@ -136,6 +138,7 @@ fn no_heap_in_pricing_and_sizing_after_setup() {
         assert_eq!(size.lots, risk.review(&ticket, request.price).lots);
         assert!(risk.report(&mut ticket, 0, true));
         let t = start + i * 5000;
+        assert!(p.public_trade(None, t, t, 1, 100., 1.));
         us.quote("B", t - 1, Some(book(t - 1, 100.1)));
         us.quote("QQQ", t - 1, Some(book(t - 1, 300.)));
         us.quote("A", t - 1, Some(book(t - 1, 100.)));
@@ -144,7 +147,12 @@ fn no_heap_in_pricing_and_sizing_after_setup() {
             (Venue::Bitget, 99.99),
             (Venue::Spot, 50.),
         ] {
-            p.quote(v, t, book(t, m + (i % 7) as f64 * 0.001));
+            p.quote_local(
+                v,
+                t,
+                book(t, m + (i % 7) as f64 * 0.001),
+                (v == Venue::Bitget).then_some([0.1; 12]),
+            );
             p.trade(v, t, t, m, 10.);
         }
         let r = p
@@ -262,4 +270,13 @@ fn no_heap_in_pricing_and_sizing_after_setup() {
     let calls = ALLOCATIONS.load(Relaxed) - before;
     assert!(active > 7000 && seq > 3000);
     assert_eq!(calls, 0);
+    assert!(p.shared_stats().unwrap().comparison.n > 100);
+    let stats = p.discovery_stats().unwrap();
+    assert!(stats.bitget_micro.unwrap()[0].1.n > 100);
+    for pair in stats.pairs.into_iter().flatten() {
+        assert!(pair
+            .rx
+            .iter()
+            .all(|h| h.score[0].n > 100 && h.counts.overflow == 0));
+    }
 }

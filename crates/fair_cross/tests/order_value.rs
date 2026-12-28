@@ -124,3 +124,83 @@ fn peer_uses_previous_groups_only_and_never_counts_satellite_ticks() {
         assert!((z.peer_z.unwrap() + 3.).abs() < 1e-8);
     }
 }
+
+#[test]
+fn discovery_prices_only_the_uncovered_part_of_hedge_cost() {
+    use fair_cross::discovery::{Forecast, Signal};
+    let signal = Signal {
+        shared_bp: 0.,
+        at_us: time(),
+        until_us: time() + 100_000,
+        bn_rotation: -1,
+        venue_rotation: 1,
+        forecast: Forecast {
+            labels: 600,
+            prior_checks: 340,
+            reference_bp: [1., -1.],
+            common_bp: [0., 0.],
+            flow_bp: [2., -2.],
+            venue_bp: [1., -1.],
+            worse_bp: [4., -4.],
+            validated: [true, true],
+        },
+    };
+    assert!(signal.cost(time() - 1, 1).is_none());
+    assert!(signal.cost(time() + 100_000, 1).is_none());
+    assert_eq!(signal.cost(time(), -1).unwrap().worse_bp, -4.);
+    assert!(signal.cost(time(), 0).is_none());
+    let waiting = signal.cost(time(), 1).unwrap();
+    let f = Factors {
+        ivp_bp: Some(-0.5),
+        ..Default::default()
+    };
+    let c = || Candidate {
+        venue: 0,
+        side: 1,
+        width_bp: 1.,
+        cover_bp: 1.,
+        queue_ratio: 1.,
+        margin_bp: 2.,
+        buffer_bp: 0.4,
+        weight: 1.,
+        other_weight: 0.,
+        review: false,
+    };
+    let base = prepare(input()).unwrap();
+    let plain = base.score(f, c()).unwrap();
+    let record = base.revalue(f, c(), Some(waiting)).unwrap();
+    let covered = Signal {
+        shared_bp: -2.,
+        ..signal
+    }
+    .cost(time(), 1);
+    assert_eq!(
+        base.revalue(f, c(), covered).unwrap().discovery_penalty_bp,
+        0.
+    );
+    // 4 - (1 + 0.5 IVP) - (0.4 buffer + 1 conditional loss) = 1.1
+    assert!((record.discovery_penalty_bp - 1.1).abs() < 1e-12);
+    assert_eq!(record.value_bp, plain.value_bp);
+    assert!(record.alternative_value_bp < 0. && !record.discovery_applied);
+    let mut x = input();
+    x["apply_discovery"] = json!(true);
+    let tab = prepare(x.clone()).unwrap();
+    let applied = tab.revalue(f, c(), Some(waiting)).unwrap();
+    assert_eq!(applied.value_bp, record.alternative_value_bp);
+    assert!(applied.discovery_applied);
+    let mut w = waiting;
+    w.validated = false;
+    assert_eq!(
+        tab.revalue(f, c(), Some(w)).unwrap().value_bp,
+        plain.value_bp
+    );
+    x["cells"][plain.cell][0] = json!(199);
+    assert_eq!(
+        prepare(x)
+            .unwrap()
+            .revalue(f, c(), Some(waiting))
+            .unwrap()
+            .discovery_penalty_bp,
+        0.
+    );
+}

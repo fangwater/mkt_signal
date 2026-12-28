@@ -27,11 +27,16 @@ pub struct Drivers {
     pub mid: f64,
     pub terms_bp: [f64; 14],
     pub basis_bp: f64,
+    pub shared_bp: f64,
     pub spot_bp: f64,
     pub us_bp: f64,
 }
 #[derive(Clone, Copy, Serialize)]
 pub struct Model {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub discovery: Option<fair_cross::discovery::Snapshot>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub shared: Option<fair_cross::shared::SharedPrice>,
     pub previous_drivers: Option<Drivers>,
     pub status: &'static str,
     pub bn: Top,

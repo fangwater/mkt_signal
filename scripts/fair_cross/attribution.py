@@ -21,7 +21,7 @@ REASONS = dict(
     local_edge="本所费后优势不足", hedge_edge="Binance 对冲余量不足", touch_changed="一档变化且原信号仍通过",
     entry_edge="FairPrice 穿过对侧，且本所和对冲余量均达标", passive_hedge="有未覆盖敞口，在 Binance RX 本侧一档挂单配对",
     protective_ioc="按触发原因在 RX 主动配对，或对已确认仓位紧急减仓",
-    peer_cancel="Binance 截面逆向且可挡成交损失达到门槛", maker_value="成交比例与逆向损耗使挂单价值非正",
+    peer_cancel="Binance 截面逆向且可挡成交损失达到门槛", maker_value="预计成交比例、逆向损耗与对冲成本计入后挂单价值非正",
     taker_first="双腿扣费并扣除常态升贴水后，卫星所主动捕获价差",
     early_maker="队前量接近耗尽，成交与增量价值达标，提前预挂 RX",
     parent_changed="父单失效、实际净仓变化或提前对冲窗口结束", joint_fill="同向双成压力耗尽剩余边际")
@@ -71,12 +71,42 @@ def unpack(raw):
                 asset=asset, primary=list(REASONS)[primary], source=source, reasons=reasons, revision=revision)
 
 
+SOURCES = ("binance", "bitget", "gate", "spot", "bybit")
+
+
+def shared_drivers(p):
+    """按成交当时的五路价格重建共同价。原始 Binance RX 对冲预测单列。"""
+    shared = p.get("shared")
+    if not shared:
+        return {}
+    fields = ("weights", "normalized_bp", "trend_bp", "error_bp", "prior_ratio", "age_us", "width_bp")
+    for field in fields:
+        v = shared[field]
+        require(len(v) == len(SOURCES) and all(math.isfinite(x) for x in v), "invalid shared inputs")
+    w = shared["weights"]
+    require(min(w) >= 0 and w[0] > 0 and near(sum(w), 1.), "invalid shared weights")
+    mid = (p["bn"]["bid"] + p["bn"]["ask"]) / 2
+    x = sum(a*b for a, b in zip(w, shared["normalized_bp"], strict=True))
+    z = sum(a*b for a, b in zip(w, shared["trend_bp"], strict=True))
+    prediction = p.get("fair_price_100ms") or p.get("prediction")
+    require(near(mid*math.exp(x*1e-4), shared["center"])
+            and near(mid*math.exp((x+z)*1e-4), shared["fair"])
+            and near(1e4*math.expm1((x+z)*1e-4)-prediction["online_bp"], shared["adjustment_bp"]),
+            "shared price cannot be reconciled")
+    out = {"shared_" + k: shared[k] for k in ("center", "fair", "adjustment_bp")}
+    for i, name in enumerate(SOURCES):
+        for field in fields:
+            out[name + "_" + ("weight" if field == "weights" else field)] = shared[field][i]
+    return out
+
+
 def paper_model(row, key):
     p, source = row["price"], row["origin"]
     leg = p[VENUES[key["venue"]]] if key["venue"] != 2 else {}
     side = key["side"]
     ref = leg.get("decision_fair")
     return dict(bn=p["bn"], inputs=p["inputs"], prediction=p["fair_price_100ms"],
+                shared=p.get("shared") if key["venue"] < 2 else None,
                 coefficients=source["coefficients"], terms_bp=source["terms_bp"], basis_bp=leg.get("basis_bp", 0),
                 base_fair=leg.get("fair_price", p["fair_price_100ms"]["fair"]),
                 local=leg.get("quote", p["bn"]), status=leg.get("status", p["status"]),
@@ -91,7 +121,8 @@ def drivers(model):
     bn = model["bn"]
     ref = model["decision_fair"] or {}
     return dict(mid=(bn["bid"]+bn["ask"])/2, terms_bp=model["terms_bp"], basis_bp=model["basis_bp"],
-                spot_bp=ref.get("spot_bp", 0), us_bp=ref.get("us_bp", 0))
+                spot_bp=ref.get("spot_bp", 0), us_bp=ref.get("us_bp", 0),
+                shared_bp=(model.get("shared") or {}).get("adjustment_bp", 0.))
 
 
 def validate_test(row):
@@ -122,7 +153,8 @@ def validate_test(row):
             value32 = struct.unpack("<f", struct.pack("<f", value))[0]
             require(near(value32 * weight, term), "factor contribution mismatch")
         bp = min(10, max(-10, sum(d["terms_bp"])))
-        base = d["mid"]*(1+(bp+d["basis_bp"])*1e-4)
+        shared_drivers(model)
+        base = d["mid"]*(1+(bp+d["basis_bp"]+d["shared_bp"])*1e-4)
         ref = model["decision_fair"]
         if ref:
             w = ref["weights"] or [0, 0]
@@ -393,9 +425,9 @@ def changes(row):
     def pieces(d):
         x = d["terms_bp"]
         return [1e4, sum(x[:12]), sum(x[12:]), max(-10, min(10, sum(x)))-sum(x),
-                d["basis_bp"], d["spot_bp"], d["us_bp"]]
+                d["basis_bp"], d["spot_bp"], d["us_bp"], d.get("shared_bp", 0.)]
 
-    labels = ("Binance mid", "micro_trend", "cross_section", "限幅", "Basis", "Spot", "US")
+    labels = ("Binance mid", "micro_trend", "cross_section", "限幅", "Basis", "Spot", "US", "Shared FairPrice")
     for label, a, b in zip(labels, pieces(before), pieces(after)):
         out[label] = unit*1e-4*(after["mid"]*b-before["mid"]*a)
     require(near(sum(out.values()), unit*((t["fair"]-t["opposite"])-(last["fair"]-last["opposite"]))),
@@ -411,12 +443,13 @@ def sensitivity(row):
     x = d["terms_bp"]
     s, b = k["side"], d["basis_bp"]
     groups = {"micro_trend": (sum(x[:12]), 0), "cross_section": (sum(x[12:]), 0),
-              "Spot": (0, d["spot_bp"]), "US": (0, d["us_bp"])}
+              "Spot": (0, d["spot_bp"]), "US": (0, d["us_bp"]),
+              "Shared FairPrice": (0, d["shared_bp"])}
     transition = []
     for name, (raw, adjustment) in groups.items():
         if not (raw or adjustment):
             continue
-        bp = max(-10, min(10, sum(x)-raw))+b+d["spot_bp"]+d["us_bp"]-adjustment
+        bp = max(-10, min(10, sum(x)-raw))+b+d["spot_bp"]+d["us_bp"]+d["shared_bp"]-adjustment
         fair = d["mid"]*(1+bp*1e-4)
         failed = 0
         if s*(fair-t["opposite"])*1e4/fair <= t["min_clear_bp"]:
@@ -483,6 +516,7 @@ def explain(row, events):
         for name in ("fair", "touch", "opposite", "hedge_touch", "fair_clear_bp", "local_bp", "hedge_bp",
                      "maker_bp", "hedge_maker_bp", "buffer_bp", "min_clear_bp"):
             out[f"{prefix}_{name}"] = (test or {}).get(name)
+    out.update(shared_drivers(model))
     adj = model.get("decision_fair") or {}
     for field in ("spot_bp", "us_bp", "sources", "labels"):
         out[field] = adj.get(field)

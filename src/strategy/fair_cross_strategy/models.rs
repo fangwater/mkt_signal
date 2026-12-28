@@ -41,6 +41,7 @@ pub(super) struct Models {
     pub calendar: Option<Calendar>,
     pub costs: Vec<PairCosts>,
     pub centers: Vec<[fair_cross::spread::Center; 2]>,
+    pub discovery: Vec<[Option<fair_cross::discovery::Signal>; 2]>,
 }
 impl FairPortfolio {
     /// 只允许在首次注册策略前加载。热路径不读文件，不解析 JSON。
@@ -62,6 +63,7 @@ impl FairPortfolio {
             calendar: None,
             costs: vec![PairCosts::default(); x.owners.len()],
             centers: vec![Default::default(); x.owners.len()],
+            discovery: vec![[None; 2]; x.owners.len()],
             stats: Default::default(),
         }));
         Ok(())

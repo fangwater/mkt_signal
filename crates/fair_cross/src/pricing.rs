@@ -71,6 +71,10 @@ pub struct Price {
     pub us: Option<UsFeatures>,
     pub bitget: Option<LegPrice>,
     pub gate: Option<LegPrice>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub discovery: Option<crate::discovery::Snapshot>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub shared: Option<crate::shared::SharedPrice>,
 }
 #[derive(Debug, Clone, Copy, Serialize)]
 pub struct LegPrice {
@@ -96,6 +100,10 @@ pub struct Stats {
     pub fair_price_16ms: Option<(Counts, Scores)>,
     pub bitget: Option<[VenueStats; 7]>,
     pub gate: Option<[VenueStats; 7]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub discovery: Option<crate::discovery::Stats>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub shared: Option<crate::shared::Stats>,
 }
 
 struct Leg {
@@ -244,6 +252,11 @@ pub struct Pricing {
     legs: [Option<Leg>; 2],
     spot: Option<SpotState>,
     history: History,
+    discovery: Option<Box<crate::discovery::Engine>>,
+    day_us: i64,
+    asset_name: String,
+    shared: Option<Box<crate::shared::Pool>>,
+    bybit: Option<Box<crate::shared::ReferenceBook>>,
 }
 impl Pricing {
     /// 当天从空矩阵学习，不读盘前五日文件，不跳过分钟 Basis、成交和截面检查。
@@ -345,9 +358,115 @@ impl Pricing {
                 bars: Minutes::default(),
             }),
             history: History::new(2048),
+            discovery: None,
+            day_us: day,
+            asset_name: s.asset.to_owned(),
+            bybit: None,
+            shared: None,
         })
     }
+    /// 可选的美股模型在第一笔行情前绑定。缺少历史外盘仍可训练实时对冲模型。
+    pub fn enable_discovery(
+        &mut self,
+        open_us: Option<i64>,
+        release: Option<&crate::discovery::Release>,
+    ) -> Result<()> {
+        ensure!(
+            self.prev.is_none() && self.discovery.is_none(),
+            "discovery already bound or pricing active"
+        );
+        ensure!(
+            open_us.is_none_or(|o| matches!(
+                o.checked_sub(self.day_us),
+                Some(48_600_000_000 | 52_200_000_000)
+            )),
+            "invalid US session"
+        );
+        if let Some(r) = release {
+            ensure!(
+                crate::midnight(&r.day)? == self.day_us,
+                "discovery date mismatch"
+            );
+            r.validate(&r.day)?;
+        }
+        self.discovery = Some(Box::new(crate::discovery::Engine::new(
+            self.legs.each_ref().map(Option::is_some),
+            &self.asset_name,
+            open_us,
+            release,
+        )?));
+        Ok(())
+    }
+    pub fn enable_shared(&mut self, bybit: bool) -> Result<()> {
+        ensure!(
+            self.prev.is_none() && self.shared.is_none(),
+            "shared pricing already active"
+        );
+        self.shared = Some(Box::new(crate::shared::Pool::new()));
+        if bybit {
+            self.bybit = Some(Box::new(crate::shared::ReferenceBook::new(
+                self.basis_min_periods(),
+            )));
+        }
+        Ok(())
+    }
+    pub fn shared_stats(&self) -> Option<crate::shared::Stats> {
+        self.shared.as_ref().map(|s| s.stats)
+    }
+    pub fn has_bybit(&self) -> bool {
+        self.bybit.is_some()
+    }
+    pub fn reset_bybit(&mut self) {
+        if let Some(b) = &mut self.bybit {
+            **b = crate::shared::ReferenceBook::new(b.bars.min_periods());
+            if let Some(s) = &mut self.shared {
+                s.reset(4);
+            }
+        }
+    }
+    pub fn bybit_quote(&mut self, now: i64, q: Top) -> bool {
+        let Some(b) = &mut self.bybit else {
+            return false;
+        };
+        if !q.valid()
+            || !q.fresh(now, MAX_AGE)
+            || b.top.is_some_and(|old| old.source_us > q.source_us)
+        {
+            return false;
+        }
+        b.top = Some(q);
+        true
+    }
+    pub fn bybit_trade(&mut self, now: i64, t: i64, price: f64, qty: f64) -> bool {
+        let Some(b) = &mut self.bybit else {
+            return false;
+        };
+        if t <= 0
+            || t > now
+            || now - t > MAX_AGE
+            || !price.is_finite()
+            || !qty.is_finite()
+            || price <= 0.
+            || qty <= 0.
+        {
+            return false;
+        }
+        b.bars.trade(t, price, qty);
+        true
+    }
+    pub fn discovery_stats(&self) -> Option<crate::discovery::Stats> {
+        self.discovery.as_ref().map(|d| d.stats())
+    }
+    pub fn bitget_micro_enabled(&self) -> bool {
+        self.discovery.is_some() && self.legs[Venue::Bitget as usize].is_some()
+    }
     pub fn reset_leg(&mut self, v: Venue) {
+        if let Some(s) = &mut self.shared {
+            s.reset(v as usize + 1);
+        }
+        if let Some(d) = self.discovery.as_mut() {
+            d.reset_leg(v)
+        }
         if v == Venue::Spot {
             if let Some(s) = &mut self.spot {
                 for leg in self.legs.iter_mut().flatten() {
@@ -375,6 +494,13 @@ impl Pricing {
             .map(|c| c[0].contributions(x.vector()))
     }
     pub fn reset(&mut self) {
+        self.reset_bybit();
+        if let Some(s) = &mut self.shared {
+            s.reset(0);
+        }
+        if let Some(d) = self.discovery.as_mut() {
+            d.reset_bn()
+        }
         self.history.clear();
         self.prev = None;
         self.anchor = None;
@@ -391,6 +517,9 @@ impl Pricing {
         if now >= self.stop {
             self.reset();
             return;
+        }
+        if let Some(d) = self.discovery.as_mut() {
+            d.expire(now)
         }
         if let Some(cs) = &mut self.fair_price {
             for c in cs {
@@ -416,6 +545,18 @@ impl Pricing {
             .is_some_and(|l| l.bars.add(now, b))
     }
     pub fn trade(&mut self, v: Venue, now: i64, source: i64, price: f64, qty: f64) -> bool {
+        self.public_trade(Some(v), now, source, 0, price, qty)
+    }
+    /// None 是 Binance 永续，正数为主动买。无方向成交仍排除被动调量。
+    pub fn public_trade(
+        &mut self,
+        venue: Option<Venue>,
+        now: i64,
+        source: i64,
+        side: i8,
+        price: f64,
+        qty: f64,
+    ) -> bool {
         if source <= 0
             || source > now
             || now - source > MAX_AGE
@@ -426,6 +567,13 @@ impl Pricing {
         {
             return false;
         }
+        if !matches!(side, -1..=1) {
+            return false;
+        }
+        if let Some(d) = self.discovery.as_mut() {
+            d.trade(venue, source, side, price, qty)
+        }
+        let Some(v) = venue else { return true };
         if v == Venue::Spot {
             let Some(s) = &mut self.spot else {
                 return false;
@@ -439,7 +587,16 @@ impl Pricing {
         }
         true
     }
-    pub fn quote(&mut self, v: Venue, now: i64, mut q: Top) -> bool {
+    pub fn quote(&mut self, v: Venue, now: i64, q: Top) -> bool {
+        self.quote_local(v, now, q, None)
+    }
+    pub fn quote_local(
+        &mut self,
+        v: Venue,
+        now: i64,
+        mut q: Top,
+        local: Option<[f32; 12]>,
+    ) -> bool {
         if !q.valid() || !q.fresh(now, basis::LEG_AGE) {
             self.reset_leg(v);
             return false;
@@ -460,13 +617,16 @@ impl Pricing {
                 return false;
             };
             if l.book.is_some_and(|p| p.source_us > q.source_us) {
-                l.reset();
+                self.reset_leg(v);
                 return false;
             }
             if now < self.stop {
                 for w in &mut l.windows {
                     w.confirm(l.book, q, now);
                 }
+            }
+            if let Some(d) = self.discovery.as_mut() {
+                d.quote(v, now, self.stop, q, local)
             }
             l.book = Some(q);
             l.fast.update(now, l.bars.slow(now), self.prev, l.book);
@@ -553,6 +713,9 @@ impl Pricing {
             baseline,
         };
         self.anchor = Some(a);
+        if let Some(d) = self.discovery.as_mut() {
+            d.binance(now, bn)
+        }
         let origin = self
             .prev
             .is_none_or(|q| q.source_us / 1000 != bn.source_us / 1000);
@@ -614,6 +777,8 @@ impl Pricing {
             us: us.and_then(|u| u.features(self.asset, now, bn, &self.history)),
             bitget: None,
             gate: None,
+            shared: None,
+            discovery: None,
         };
         price.bitget = self.legs[0]
             .as_mut()
@@ -631,11 +796,39 @@ impl Pricing {
                     (
                         d,
                         f,
-                        spot.and_then(|s| s.residual_bp),
+                        // Spot 已作为共同价格的一路，不能再把同一偏离叠加到每条腿。
+                        spot.filter(|_| self.shared.is_none())
+                            .and_then(|s| s.residual_bp),
                         [r.us_buy, r.us_sell],
                     )
                 });
                 r.decision_fair = l.overlay.tick(now, bn, self.prev, c, origin);
+            }
+        }
+        price.discovery = self
+            .discovery
+            .as_mut()
+            .map(|d| d.project(&price, self.stop));
+        if let Some(model) = &mut self.shared {
+            let spot = self.spot.as_ref().and_then(|s| s.book);
+            let bybit = self.bybit.as_mut().and_then(|b| b.current(now, bn));
+            price.shared = model.project(&price, spot, bybit, self.stop);
+            if let Some(s) = price.shared {
+                // 保留 RX 的独立短期预测和真实 bid/ask。只移动建仓与反向定价的共同原点。
+                if let Some(snapshot) = &mut price.discovery {
+                    snapshot.shared_bp = s.adjustment_bp;
+                }
+                let adjustment = bn.mid() * s.adjustment_bp * 1e-4;
+                for leg in [&mut price.bitget, &mut price.gate].into_iter().flatten() {
+                    if let Some(f) = leg.fair_price.as_mut() {
+                        *f += adjustment;
+                    }
+                    if let Some(refs) = leg.decision_fair.as_mut() {
+                        for r in refs {
+                            r.fair += adjustment;
+                        }
+                    }
+                }
             }
         }
         price
@@ -650,6 +843,8 @@ impl Pricing {
             fair_price_16ms: self.fair_price.as_ref().map(|c| c[1].stats()),
             bitget,
             gate,
+            discovery: self.discovery_stats(),
+            shared: self.shared_stats(),
         }
     }
 }

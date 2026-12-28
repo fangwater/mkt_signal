@@ -1,11 +1,13 @@
 //! 单写者行情定价。冷端加载盘前参数，行情路径只更新预分配状态。
 mod basis;
 pub mod decision;
+pub mod discovery;
 pub mod execution_models;
 pub mod lifecycle;
 pub mod order_value;
 mod overlay;
 pub mod queue;
+pub mod shared;
 pub mod sizing;
 pub mod spread;
 pub use overlay::Reference;

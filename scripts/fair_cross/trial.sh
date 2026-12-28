@@ -21,6 +21,10 @@ case "$mode" in
     *) exit 2 ;;
 esac
 (cd "$d" && sha256sum -c SHA256SUMS >/dev/null)
+grep -Eq '^[[:xdigit:]]{64} [ *](\./)?online\.json$' "$d/SHA256SUMS"
+if grep -q '"discovery.json"' "$d/online.json"; then
+    grep -Eq '^[[:xdigit:]]{64} [ *](\./)?discovery\.json$' "$d/SHA256SUMS"
+fi
 # SIP 模型与映射同包校验，包含模型与计划的提前启用检查。
 if grep -q '"us"[[:space:]]*:' "$d/online.json"; then
     for part in release mapping baselines; do

@@ -617,6 +617,7 @@ impl FairCrossStrategy {
                 .map(|x| x.as_slice()),
         });
         self.refresh(
+            p.discovery.as_ref(),
             p.decision_us,
             quotes,
             tops,
@@ -664,7 +665,18 @@ impl FairCrossStrategy {
         inputs: [Observation<'_>; 2],
         centers: [Center; 2],
     ) {
+        self.handle_market(now, quotes, inputs, centers, None);
+    }
+    pub fn handle_market(
+        &mut self,
+        now: i64,
+        quotes: [Option<Quote>; 3],
+        inputs: [Observation<'_>; 2],
+        centers: [Center; 2],
+        discovery: Option<&fair_cross::discovery::Snapshot>,
+    ) {
         self.refresh(
+            discovery,
             now,
             quotes,
             quotes.map(|q| q.map(|q| q.top)),
@@ -674,6 +686,7 @@ impl FairCrossStrategy {
     }
     fn refresh(
         &mut self,
+        discovery: Option<&fair_cross::discovery::Snapshot>,
         now: i64,
         quotes: [Option<Quote>; 3],
         tops: [Option<Top>; 3],
@@ -720,10 +733,12 @@ impl FairCrossStrategy {
         };
         if let Some(m) = x.models.as_mut() {
             m.centers[self.asset] = centers;
+            m.discovery[self.asset] = discovery.map_or([None; 2], |d| d.signals(now));
             for (v, input) in inputs.into_iter().enumerate() {
                 if self.quotes[v].is_some() && self.quotes[BINANCE].is_some() {
                     self.execution_state[v].update(now, m.venues[v].horizon_ms(), input);
                 } else {
+                    m.discovery[self.asset][v] = None;
                     self.execution_state[v] = State::default();
                 }
             }

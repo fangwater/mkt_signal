@@ -24,10 +24,22 @@ struct Config {
     symbols: PathBuf,
     targets: Vec<Model>,
     us: Option<UsFiles>,
+    discovery: Option<DiscoveryConfig>,
+    #[serde(default)]
+    shared_price: bool,
+    #[serde(default)]
+    bybit_reference: bool,
     #[serde(default)]
     online: bool,
     basis_min_periods: Option<u8>,
     spot_min_periods: Option<u8>,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DiscoveryConfig {
+    assets: Vec<String>,
+    open_us: Option<i64>,
+    release: Option<PathBuf>,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -108,6 +120,10 @@ pub fn load(path: &Path, replay: bool, now: i64) -> Result<Engine> {
         config.online || (config.basis_min_periods.is_none() && config.spot_min_periods.is_none()),
         "basis_min_periods requires online pricing"
     );
+    ensure!(
+        !config.bybit_reference || config.shared_price,
+        "Bybit reference requires shared pricing"
+    );
     let root = path.parent().context("invalid pricing path")?;
     let day = midnight(&config.day)?;
     ensure!(
@@ -133,6 +149,22 @@ pub fn load(path: &Path, replay: bool, now: i64) -> Result<Engine> {
         }
         _ => BTreeMap::new(),
     };
+    let mut discovery_assets = HashSet::new();
+    let mut discovery_release: Option<fair_cross::discovery::Release> = None;
+    let mut discovery_open = None;
+    if let Some(cfg) = &config.discovery {
+        discovery_open = cfg.open_us;
+        discovery_assets.extend(cfg.assets.iter().map(String::as_str));
+        ensure!(
+            !cfg.assets.is_empty() && discovery_assets.len() == cfg.assets.len(),
+            "empty or duplicate discovery asset"
+        );
+        if let Some(path) = &cfg.release {
+            let r: fair_cross::discovery::Release = read(&root.join(path))?;
+            r.validate(&config.day)?;
+            discovery_release = Some(r);
+        }
+    }
     let mut targets: Vec<Option<Target>> = (0..assets.len()).map(|_| None).collect();
     ensure!(!config.targets.is_empty(), "empty pricing list");
     for m in config.targets {
@@ -188,6 +220,12 @@ pub fn load(path: &Path, replay: bool, now: i64) -> Result<Engine> {
                 }
             }
         };
+        if discovery_assets.remove(m.asset.as_str()) {
+            pricing.enable_discovery(discovery_open, discovery_release.as_ref())?;
+        }
+        if config.shared_price {
+            pricing.enable_shared(config.bybit_reference && a.bybit.is_some())?;
+        }
         for seed in m.bars {
             let v = match seed.venue.as_str() {
                 "bitget" => Venue::Bitget,
@@ -206,6 +244,10 @@ pub fn load(path: &Path, replay: bool, now: i64) -> Result<Engine> {
             m.spot.map(|s| symbol_bytes(&s.symbol)),
         ));
     }
+    ensure!(
+        discovery_assets.is_empty(),
+        "discovery asset outside pricing targets"
+    );
     ensure!(
         sip_baselines.is_empty(),
         "SIP baseline outside pricing targets"

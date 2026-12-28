@@ -22,6 +22,9 @@ pub struct HedgeReview {
     pub side: i8,
     pub trigger: HedgeTrigger,
     pub binance_fair: Option<f64>,
+    /// 仅估值剩余等待风险，不触发主动吃单。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub waiting: Option<fair_cross::discovery::WaitingCost>,
     pub binance_cross: Option<f64>,
     pub binance_taker_bp: f64,
     pub exit_edge_bp: Option<f64>,
@@ -248,6 +251,9 @@ impl FairCrossStrategy {
             side,
             trigger,
             binance_fair: fair,
+            waiting: self.paired_cost.filter(|e| e.side == -side).and_then(|e| {
+                x.models.as_ref()?.discovery[self.asset][e.venue]?.cost(x.now, e.side)
+            }),
             binance_cross: cross,
             binance_taker_bp: fee,
             exit_edge_bp: edge,

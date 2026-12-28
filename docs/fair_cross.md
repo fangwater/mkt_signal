@@ -4,6 +4,8 @@
 
 [两个只读服务与报单量计算](../crates/fair_cross/SERVERS.md) 包含本机启动、快照协议、Trade 与 Uniform 核对，以及盘前数量和实际委托量的区别。
 
+[共同 FairPrice 与 RX 对冲成本](../crates/fair_cross/DISCOVERY.md) 将 Binance 合约、Bitget、Gate、映射现货和 Bybit 合成同一价格。首腿按共同价和本所 Basis 复核。RX 保留独立预测，Bybit 仅作行情源。
+
 ## 当前可运行范围
 
 **[Strategy 与 Intra 的逐层对照](../crates/fair_cross/STRATEGY.md)** · [交易全图](../crates/fair_cross/STRATEGY.svg) · [风控算法和参数依据](../crates/fair_cross/SIZING.md)
@@ -12,7 +14,7 @@
 
 - [报单与撤单依据](../crates/fair_cross/ATTRIBUTION.md) 记录 `from_key`、报单和复核阈值、全部撤单原因、因子值与当时权重、原挂价对照和成交配对。使用 `--audit-dir` 时可离线生成逐单 HTML 与 CSV。可选 `--retain-original` 只用于文件演练，比较追价余量不足时撤回和留原价的后续路径。[逐笔对照](../../../tradfi_signal_research/research/fair-cross-pricing/order-control/index.html) · [原生消息演练](../../../tradfi_signal_research/research/fair-cross-pricing/order-control/account/index.html)
 
-- [Pricing 定价核心与运行说明](../crates/fair_cross/README.md) 用 `--pricing` 读取历史 JSONL 或订阅本机公开行情。Gate、Bitget 任意一家可独立与 Binance 校价。保留 `fair_price` 的固定与在线预测、两段基准、分所 Basis 与传导。配置了 Spot 或美股截面时，增量经在线校准进入分侧 `decision_fair`。此入口不创建账户或交易服务。
+- [Pricing 定价核心与运行说明](../crates/fair_cross/README.md) 用 `--pricing` 读取历史 JSONL 或订阅本机公开行情。Gate、Bitget 任意一家可独立与 Binance 校价。保留 `fair_price` 的固定与在线预测、两段基准、分所 Basis 与传导。映射的 Spot 参与共同价，美股 SIP 可选进入分侧 `decision_fair`。此入口不创建账户或交易服务。
 
 - [离线单合约演练](../src/bin/fair_cross/paper.rs) 读取已可见三所报价、已算好的 fair 和模拟回报，调用现有订单编码器，向标准输出写动作。可以检查同向双挂、改价、撤单在途成交、重复回报、合并对冲和保护退出。
 - [完整三所历史回放](../../../cross_arb_tradfi/research/fair-model-book/src/mix.md) 使用研究项目中的 bin、滚动参数、动态标的池、撮合、费用与资金费账本。历史收益来自那套引擎。Rust 演练已接入组合数量与风险预留，尚未复现历史撮合、组合损益和资金费。
@@ -27,13 +29,13 @@
 ```mermaid
 flowchart TB
   A["tf_mkt_bn · Futures / 映射 Spot"] --> S
-  B["tf_mkt_cross · L1 / Public Trades"] --> S
+  B["tf_mkt_cross · Bitget / Gate / Bybit"] --> S
   C["mkt_us_sip · 可选美股截面"] --> S
   D["cross_account_monitor · 三所私报"] --> S
   subgraph Hot["一个组合 · 一个策略线程"]
     S["State · 映射、缺口、订单、持仓"] --> G["Risk · 权限和限额"]
-    G --> P["Pricing · fair_price / basis / transmission"]
-    P --> Q["Queue · 纯 L1 诊断 / Fill · 待接 P40、损耗"]
+    G --> P["Pricing · 共同价 / 分所 Basis / Transmission"]
+    P --> Q["FIFO · L1 / Fill Fraction / Markout / RX 等待成本"]
     Q --> A1["Policy · 净仓优先、撤改、开仓"]
     A1 --> R["同一 Risk 复核两腿与预留"]
     R --> O["Intent 与归因证据"]

@@ -9,6 +9,9 @@ pub struct Profile {
     pub day: String,
     pub days: Vec<String>,
     pub joint: [u64; 2],
+    /// 单独核准，默认仅记录机会成本。仍须满足策略执行开关。
+    #[serde(default)]
+    pub apply_discovery: bool,
     pub cells: Vec<[f64; 6]>,
     pub fifo: Vec<[f64; 5]>,
     opens: Vec<i64>,
@@ -134,6 +137,11 @@ pub struct Value {
     pub erosion_bp: f64,
     pub risk_bp: f64,
     pub peer_cancel: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub waiting: Option<crate::discovery::WaitingCost>,
+    pub discovery_penalty_bp: f64,
+    pub alternative_value_bp: f64,
+    pub discovery_applied: bool,
 }
 #[derive(Clone, Copy, Serialize, Debug)]
 pub struct Ahead {
@@ -187,6 +195,14 @@ impl Tables {
         )
     }
     pub fn score(&self, f: Factors, c: Candidate) -> Option<Value> {
+        self.revalue(f, c, None)
+    }
+    pub fn revalue(
+        &self,
+        f: Factors,
+        c: Candidate,
+        waiting: Option<crate::discovery::WaitingCost>,
+    ) -> Option<Value> {
         if c.venue > 1
             || !matches!(c.side, -1 | 1)
             || !(c.weight > 0. && c.queue_ratio >= 0. && c.other_weight >= 0.)
@@ -210,6 +226,23 @@ impl Tables {
             0.
         };
         let edge_bp = c.margin_bp + if c.review { 0.5 } else { 0. } - loss_bp - joint_bp;
+        // 买入首腿关心未来可卖 bid，卖出首腿关心可买 ask。原预测、缓冲与历史损耗不能重复扣。
+        let discovery_penalty_bp = waiting
+            .filter(|w| w.validated && n >= 200.)
+            .map_or(0., |w| {
+                let ivp = -s * f.ivp_bp.unwrap_or_default();
+                let reserved = (w.reference_bp + ivp + w.shared_cost_bp.max(0.)).max(0.)
+                    + c.buffer_bp.max(0.)
+                    + loss_bp;
+                (w.worse_bp - reserved).max(0.)
+            });
+        let alternative_value_bp = c.weight * fraction * (edge_bp - discovery_penalty_bp);
+        let discovery_applied = self.profile.apply_discovery && discovery_penalty_bp > 0.;
+        let edge_bp = if discovery_applied {
+            edge_bp - discovery_penalty_bp
+        } else {
+            edge_bp
+        };
         let risk_bp = p40 * share * (erosion_bp - c.cover_bp).max(0.);
         let peer_cancel = c.review
             && n >= 200.
@@ -232,6 +265,10 @@ impl Tables {
             erosion_bp,
             risk_bp,
             peer_cancel,
+            waiting,
+            discovery_penalty_bp,
+            alternative_value_bp,
+            discovery_applied,
         })
     }
     pub fn ahead(

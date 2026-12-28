@@ -6,16 +6,18 @@
 
 [执行模型与时钟标定](EXECUTION_MODELS.md)说明盘前包的可选参数 `--execution-models` 和[动作参数](DECISIONS.md) `--decision-plan`。当日包使用 `--apply-execution-models` 才允许模型影响决策，缺省只计算评分。模型开关不授予交易权限。没有真实下单授权的只读检查不产生策略订单样本。
 
+[共同 FairPrice](DISCOVERY.md) 随试跑包启用。--discovery-release 选择合格的当日历史校准，缺省只用在线行情。--apply-discovery 单独控制通过分组验证后的 RX 等待成本，要求动作表和执行模型同时生效。
+
 ## 实单怎样进入和退出
 
 ```mermaid
 flowchart TD
     Q["tf_mkt / bn 和 cross"] -->|合约 BBO 即时| P["Online Ridge · 100 ms 主预测 / 16 ms 对照"]
-    Q -->|Gate、Bitget、Spot BBO 即时| L
+    Q -->|Gate、Bitget、Bybit、Spot BBO 即时| L
     P --> V0["IVP · 5 分钟格查表"]
     V0 --> L
     Q --> B["分所 Basis · 分钟配对和盘口"]
-    P --> L["分所 FairPrice 与 L1"]
+    P --> L["共同 FairPrice + 分所 Basis 与 L1"]
     B --> L
     R["三所签名 GET · 空仓、普通单及条件单、模式、可用保证金"] --> V["启动核空与私有流就绪"]
     H["订单私报订阅 / RX 恢复 / 交易连接"] --> V
@@ -83,9 +85,9 @@ flowchart TD
 
 ## 定价与启动
 
-每条有效 Binance 合约 BBO 都即时定价。同毫秒内新序号仍复核存续挂单，训练只保留末帧。Gate、Bitget 与已绑定的 Spot BBO 更新即调用 `reprice`，复用最近一次有效中心价，不等待 Binance 下一帧。失效的中心预测不用于新开仓。订单回报、公共成交与风控时钟各自驱动对应动作。只读 `clock_audit_us` 按触发来源统计读取到定价返回、撮合到定价返回及中心预测年龄。详见[策略讲义](DECISIONS.md)。
+每条有效 Binance 合约 BBO 都即时定价。同毫秒内新序号仍复核存续挂单，训练只保留末帧。Gate、Bitget、Bybit 与已绑定的 Spot BBO 更新即调用 `reprice`，复用最近一次有效中心价，不等待 Binance 下一帧。失效的中心预测不用于新开仓。订单回报、公共成交与风控时钟各自驱动对应动作。只读 `clock_audit_us` 按触发来源统计读取到定价返回、撮合到定价返回及中心预测年龄。详见[策略讲义](DECISIONS.md)。
 
-[共享定价代码](../../src/fair_runtime.rs)将行情表原始序号映射到盘前组合。256 行行情表中有 154 个交易目标，不能把目标行号当成原始序号。每个预测头从空矩阵开始，先预测再结算已成熟标签，分别收满 256 条才输出。半衰期 30 分钟是历史权重的衰减速度。无需等满半小时，也不依赖五个交易日。断流重置需重新达到门槛。试跑以 Binance 合约和同伴合约定价，使用 Gate 和 Bitget 的 L1。Binance Spot 默认按映射接入，SIP 通过盘前文件独立启用，中心模型无需五日先验。
+[共享定价代码](../../src/fair_runtime.rs)将行情表原始序号映射到盘前组合。256 行行情表按当前规则筛选交易目标，不能把目标行号当成原始序号。每个预测头从空矩阵开始，先预测再结算已成熟标签，分别收满 256 条才输出。半衰期 30 分钟是历史权重的衰减速度。无需等满半小时，也不依赖五个交易日。断流重置需重新达到门槛。试跑用共同价复核首腿，Bybit 行情只参与定价。Binance Spot 默认按映射接入，SIP 通过盘前文件独立启用，中心模型无需五日先验。
 
 ### 实时行情如何验收决策
 
@@ -98,11 +100,12 @@ flowchart TD
 
 ### Spot 与 SIP 如何加入定价
 
-**主定价**　Binance 合约的 12 个 Micro Trend 输入和 2 个 Binance 截面输入共同预测 100 ms 后的 mid。Gate 和 Bitget 分别加自己的 Basis。Spot 与 SIP 只进入分所、分买卖侧的 `decision_fair`。二者既不改变 Binance RX 的对冲中心，也不授予交易权限。
+**主定价**　Binance 合约独立预测本所未来 100 ms mid。合格的 Bitget、Gate、Spot 和 Bybit 共同参与首腿估值。各所只加一次 Basis。SIP 可选。RX 使用本所报价和独立预测。
 
 | 来源 | 启用方法 | 实际贡献的条件 |
 |---|---|---|
-| Binance Spot | 生成试跑包时默认开启，`--no-spot` 可关闭 | 行情表有等价映射，配对分钟有效，报价新鲜，增量回归已成熟 |
+| Binance Spot | 生成试跑包时默认开启，`--no-spot` 可关闭 | 行情表有等价映射，配对分钟有效，报价新鲜且符合宽度、偏离与时间要求 |
+| Bybit | 默认按映射开启，--no-bybit-reference 可关闭 | 闭合分钟与 Fast Basis 就绪，报价年龄小于 500 ms |
 | 美股 SIP | 生成试跑包时增加 `--sip-bundle DIR` | 当日发布与 u16 特征系数通过检查，IPC 可用，标的当期入选，处于发布交易时段且截面有覆盖 |
 
 **Spot 映射**　使用 `tf_mkt` 发布表内第一个经生成器检查过价格单位的现货代码，换算倍数为 1。没有映射就跳过。黄金若同时有 XAUT 和 PAXG，按表内顺序只取 XAUT，断流时不拼接另一本盘口。Spot BBO 用推送时间，成交用撮合时间。报价超过 500 ms，与合约时钟错开超过 250 ms，价宽超过 10 bp，或去 Basis 后偏离超过 12 bp，均不给 Spot 增量。近 15 分钟内有效的配对收盘价差取中位数，刚闭合的分钟须有 Spot 成交和合约末 5 秒有效报价。试跑默认 `--spot-min-periods 1`，可独立设为 1 至 15。配置省略 `spot_min_periods` 时仍用 12。
@@ -116,11 +119,11 @@ python3 -B scripts/fair_cross/trial_plan.py --day "$DAY" --symbols "$SYMBOLS" \
 
 仅启用 Spot 时省略最后一个选项。需要同步记录执行模型分数时，加 `--execution-models` 和对应参数文件。要启用执行约束，同时指定 `--apply-execution-models`。有当日五日表时加 `--spread-plan FILE`。缺表时按分所实时行情积累盘中双向状态。该命令不连接账户。封包时把生成的 `sip-release.json`、`sip-mapping.json`、`sip-baselines.json` 、可选的 `execution-models.json` 与 `spread-plan.json` 与其余文件一同纳入 `SHA256SUMS`。在试跑开始前确定输入，运行中不热换文件。关闭 SIP 时不订阅该服务，开启时只接已有 `mkt_us_sip`，每轮至多处理一帧。缺发布端或接收出错时关闭 SIP，保留主定价和可用 Spot。
 
-**在线学习**　每 100 ms 至多取一个起点。目标是未来 Binance mid 的 100 ms 收益减去起点预测。Spot 单路、SIP 单路、双路按买卖侧各自拟合，至少 256 个成熟样本才应用，新结果从下个起点生效。少一条数据不能继承双路权重。两项相加后共同限幅 10 bp，缺数据或预热不足时仍可使用基础价。1 个配对分钟只解锁 Basis，不能保证增量生效。
+**分侧残差校准**　共同价只保留 SIP 残差校准。关闭共同价做独立对照时，可再启用 Spot 残差校准。每 100 ms 至多取一个起点。目标是未来 Binance mid 的 100 ms 收益减去起点预测。Spot 单路、SIP 单路、双路按买卖侧各自拟合，至少 256 个成熟样本才应用，新结果从下个起点生效。少一条数据不能继承双路权重。两项相加后共同限幅 10 bp，缺数据或预热不足时仍可使用基础价。1 个配对分钟只解锁 Basis，不能保证增量生效。
 
-**验收**　退出汇总的 `optional_pricing.targets` 按标的记录 `spot_quotes`、`spot_trades`、`spot_residual`、`spot_calibrated` 和 `spot_nonzero`，SIP 对应 `sip_active`、`sip_calibrated` 和 `sip_nonzero`。同一起点多场所多侧只计一次。只读预热的非零值说明决策参考价有变化。真实订单的 `signals.csv` 另按实际一侧记录 `overlay_sources`、`overlay_labels`、`overlay_ready`、`spot_bp`、`sip_bp`、`reference_fair`。最终报撤仍看该订单的原因位、实际决策价、额度和风险。
+**验收**　共同价的实际贡献看 optional_pricing.shared_price 的 included、weight_sum 以及逐单五路权重。Bybit 收包看 bybit_quotes、bybit_trades 和 bybit_invalid。独立 Spot 残差项在共同价模式为零。退出汇总的 `optional_pricing.targets` 按标的记录 `spot_quotes`、`spot_trades`、`spot_residual`、`spot_calibrated` 和 `spot_nonzero`，SIP 对应 `sip_active`、`sip_calibrated` 和 `sip_nonzero`。同一起点多场所多侧只计一次。只读预热的非零值说明决策参考价有变化。真实订单的 `signals.csv` 另按实际一侧记录 `overlay_sources`、`overlay_labels`、`overlay_ready`、`spot_bp`、`sip_bp`、`reference_fair`。最终报撤仍看该订单的原因位、实际决策价、额度和风险。
 
-**JP 只读实测**　2026 年 12 月 28 日的 150 秒窗口覆盖 154 个目标，其中 102 个配置 Spot。97 个收到 23,012 条报价，49 个收到 635 条成交，29 个形成 17,223 个有效残差起点。SOXL、SOXS 达到增量学习门槛，共 1,796 个起点产生非零调整。同窗共 130,288 个定价起点，25,283 个价格就绪。SIP 关闭，交易发送端未初始化，报改撤均为零。这些计数验证定价链路，不能估算交易收益。
+**独立 Spot 叠加对照，不含共同价**　2026 年 12 月 28 日的 150 秒窗口覆盖 154 个目标，其中 102 个配置 Spot。97 个收到 23,012 条报价，49 个收到 635 条成交，29 个形成 17,223 个有效残差起点。SOXL、SOXS 达到增量学习门槛，共 1,796 个起点产生非零调整。同窗共 130,288 个定价起点，25,283 个价格就绪。SIP 关闭，交易发送端未初始化，报改撤均为零。这些计数验证定价链路，不能估算交易收益。
 
 
 ### 一分钟启动的口径

@@ -55,7 +55,7 @@ impl Feed {
 
 #[derive(Default)]
 pub(super) struct Latency {
-    feeds: [[Feed; 2]; 3],
+    feeds: [[Feed; 2]; 4],
     pub(super) read_decision: Hist,
     pub(super) match_decision: Hist,
 }
@@ -69,6 +69,7 @@ impl Latency {
             x if x == Venue::Bitget as u8 => 0,
             x if x == Venue::Gate as u8 => 1,
             x if x == Venue::BinanceFutures as u8 => 2,
+            x if x == Venue::Bybit as u8 => 3,
             _ => return,
         };
         let k = match m.kind {
@@ -84,7 +85,11 @@ impl Latency {
             "bn_read_decision":self.read_decision.json_and_reset(),
             "bn_match_decision":self.match_decision.json_and_reset()
         });
-        for (name, [quote, trade]) in super::ports::NAMES.into_iter().zip(&mut self.feeds) {
+        for (name, [quote, trade]) in super::ports::NAMES
+            .into_iter()
+            .chain(["bybit"])
+            .zip(&mut self.feeds)
+        {
             output[name] = json!({"bbo":quote.finish(),"trade":trade.finish()});
         }
         output
@@ -131,6 +136,7 @@ mod tests {
         m.match_us = 1011;
         timing.observe(&m, 1033);
         let result = timing.finish();
+        assert_eq!(result["bybit"]["bbo"]["match_read"]["n"], 1);
         let b = &result["binance"]["bbo"];
         for (field, us) in [
             ("match_push", 10),
@@ -163,7 +169,7 @@ struct Trigger {
 }
 #[derive(Default)]
 pub(super) struct ClockAudit {
-    channels: [Trigger; 4],
+    channels: [Trigger; 5],
     same_ms: u64,
 }
 impl ClockAudit {
@@ -182,6 +188,7 @@ impl ClockAudit {
             "bitget" => 1,
             "gate" => 2,
             "spot" => 3,
+            "bybit" => 4,
             _ => return,
         };
         let c = &mut self.channels[v];
@@ -196,10 +203,7 @@ impl ClockAudit {
     }
     pub(super) fn finish(self) -> Value {
         let mut out = json!({"same_ms":self.same_ms});
-        for (name, mut t) in ["binance", "bitget", "gate", "spot"]
-            .into_iter()
-            .zip(self.channels)
-        {
+        for (name, mut t) in fair_cross::shared::SOURCES.into_iter().zip(self.channels) {
             out[name] = json!({"read_price":t.quote.json_and_reset(),"read_ready":t.ready.json_and_reset(),
                 "source_price":t.end.json_and_reset(),"source_ready":t.end_ready.json_and_reset(),
                 "anchor_age":t.anchor_age.json_and_reset(),"expired":t.expired});

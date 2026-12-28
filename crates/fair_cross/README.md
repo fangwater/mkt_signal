@@ -1,12 +1,12 @@
 # fair_cross 定价与行情校对
 
-[即时定价与动作](DECISIONS.md) · [配对、库存与收益](PAIR.md) · [交易策略](STRATEGY.md) · [跨所价差与自动选标的](SPREAD.md) · [执行模型与时钟](EXECUTION_MODELS.md)
+[共同 FairPrice 与 Maker 等待成本](DISCOVERY.md) · [即时定价与动作](DECISIONS.md) · [配对、库存与收益](PAIR.md) · [交易策略](STRATEGY.md) · [跨所价差与自动选标的](SPREAD.md) · [执行模型与时钟](EXECUTION_MODELS.md)
 
 [限时实单与退出条件](TRIAL.md) · [执行路由与私报](EXECUTION.md) · [行情和 Shadow](SHADOW.md)
 
 [Intra 与 Fair Cross 架构对照](STRATEGY.md) · [策略全图](STRATEGY.svg) · [跨所风控与动态单量](SIZING.md) · [只读账户推送](SERVERS.md)
 
-`fair_cross --pricing` 只读公开行情，启动时与 `--observe`、`--replay` 互斥。在任何账户配置和 Tokio runtime 初始化前选择入口。没有下单、撤单、划转或订单查询接口。共用一个 Binance 中心，Gate、Bitget 至少配置一家。Bybit 只经过公共流的序号与身份检查。
+`fair_cross --pricing` 只读公开行情，启动时与 `--observe`、`--replay` 互斥。在任何账户配置和 Tokio runtime 初始化前选择入口。没有下单、撤单、划转或订单查询接口。试跑的共同 FairPrice 汇总五路行情。Gate、Bitget 至少配置一家，Binance RX 负责配对，Bybit 只参与定价。
 
 [组合监控与订单归因服务](SERVERS.md) 分别展示 NAV 与三所联合风控、离线成交配平与报撤原因，包含共同份数、交易所张数和组合单笔数量的计算。
 
@@ -32,7 +32,7 @@ target/debug/fair_cross --pricing target/pricing-gate/config.json \
 
 ```mermaid
 flowchart LR
-  A[tf_mkt/bn] --> V[序号与身份检查]
+  BN[tf_mkt/bn] --> V[序号与身份检查]
   B[tf_mkt/cross] --> V
   C[mkt_us_sip 可选] --> U[美股 L1 缓存]
   V --> F[目标 Binance BBO 逐条定价]
@@ -43,9 +43,10 @@ flowchart LR
   X --> Z
   M --> D[fair_price · 联合定价]
   X --> D
-  D --> P[分所参考价]
+  D --> W[共同价 · 五路动态权重]
+  W --> P[分所参考价]
   L --> B1[basis · 分所常态价差]
-  B1 -->|卫星所或 Spot 到达即复核| P
+  B1 -->|Bitget、Gate、Bybit、Spot 到达即复核| W
   D --> H[transmission · 分所 bid / ask / mid 预测]
   B1 --> H
   L --> H
@@ -61,17 +62,17 @@ flowchart LR
   H --> O
   Q --> R[100 ms 在线残差校准]
   L --> S[Spot 残差]
-  S --> R
+  S --> W
   R --> A
 ```
 
 - [行情接入](../../src/bin/fair_cross/pricing/feed.rs) 维护每进程序号、每资产水位、可见性和预热。IPC 复用 `TfMsg` 内现成因子。原始文件回放调用 `tf_mkt::factors::Book`。两个入口共用 `Engine`。
-- [Pricing](src/pricing.rs) 一标的一实例。`Pricing::binance` 每个已闭合起点调用一次。`quote` 和 `trade` 只更新对应市场，`bar` 接受已闭合配对分钟。新增定价列需同步训练列序、模型校验和回放对照。保留 `COLUMNS` 的历史字段与顺序，按 `micro_trend` 和 `cross_section` 分组。
+- [Pricing](src/pricing.rs) 一标的一实例。`Pricing::binance` 每条有效合约 BBO 调用一次。`quote` 和 `trade` 只更新对应市场，`bar` 接受已闭合配对分钟。新增定价列需同步训练列序、模型校验和回放对照。保留 `COLUMNS` 的历史字段与顺序，按 `micro_trend` 和 `cross_section` 分组。
 - [fair_price](src/fair_price.rs) 以 Binance mid 为锚，将 `micro_trend` 的本合约信号与 `cross_section` 的相关合约信号一起拟合。当前分别有 12 列、2 列。主窗口 100 ms，独立对照 16 ms。显式设置 `"online": true` 可从当日空矩阵开始，两个窗口各自累积 256 条成熟标签后发布。也可以选择之前 5 个合格日的先验。两种路径互斥，Online Ridge 的半衰期均为 30 分钟。每次先预测，再用本次确认的标签更新固定尺寸矩阵。两段 u16 基准以 microprice 为锚，微观和截面各限幅 5 bp，独立输出。
-- [Basis](src/basis.rs) 每所取 15 个闭合分钟，常规至少 12 个有效。卫星所 Online 可用 `basis_min_periods` 调整最低有效数，[限时测试](TRIAL.md)默认 1 个。两种模式均要求上一分钟须有实际成交和 Binance 分钟末 5 秒内的报价。自动收盘留 500 ms 接收余量。30 秒平滑使用上个可见价差，连续热身 10 秒，任一盘口超过 1.5 秒重新预热。仅当本所行情年龄至多 500 ms 才输出分所价格。Spot 按明确的 symbol 和 scale 换算，记录去 Basis 偏离和不可用原因，中心保持独立。[试跑](TRIAL.md#spot-与-sip-如何加入定价)按行情表默认启用 Spot，单独配置 `spot_min_periods`。SIP 可按当日发布文件启用。
+- [Basis](src/basis.rs) 每所取 15 个闭合分钟，常规至少 12 个有效。卫星所 Online 可用 `basis_min_periods` 调整最低有效数，[限时测试](TRIAL.md)默认 1 个。两种模式均要求上一分钟须有实际成交和 Binance 分钟末 5 秒内的报价。自动收盘留 500 ms 接收余量。30 秒平滑使用上个可见价差，连续热身 10 秒，任一盘口超过 1.5 秒重新预热。仅当本所行情年龄至多 500 ms 才输出分所价格。Spot 按明确的 symbol 和 scale 换算，记录去 Basis 偏离和不可用原因，按权重计入共同价。[试跑](TRIAL.md#spot-与-sip-如何加入定价)按行情表默认启用 Spot，单独配置 `spot_min_periods`。SIP 可按当日发布文件启用。
 - [Transmission](src/transmission.rs) 每所最多每 50 ms 取一起点。每个窗口的 bid、ask、mid 独立估计截距、Mean Reversion 和 Transmission。半衰期 5 分钟，至少 256 个有效样本，低波动和共线会继续等待。用自身后续行情验证，交叉盘口单列。[执行层](EXECUTION_MODELS.md)按实测时钟选用分所预测，显式区分记录与离线干预。
 - [美股截面](src/cross_section.rs) 读取预先计算的两个排名分组。只看严格早于决策及回看时刻的可见行情。先按映射正负方向汇总，再按 Maker 买卖方向签名。两侧假设在本所 L1 挂单，比较 16 列同名对照和 22 列完整模型。两段基准保留原有对照，校准层只使用完整模型与同名对照差值。通过定价增量影响分所参考价，独立的报撤和风险检查仍由策略完成。
-- [增量校准](src/overlay.rs) 将可用 Spot 残差、美股截面增量按当时可见来源组合、场所、方向分别校准到 100 ms。输出 `decision_fair`，按买、卖顺序。缺路或预热不足时可用 `fair_price`，两者都缺失则记录失效。模型启用和实际贡献分别看 `weights` 与 `spot_bp`、`us_bp`。
+- [增量校准](src/overlay.rs) 将美股截面增量（关闭共同价的独立对照还可用 Spot 残差）按当时可见来源组合、场所、方向分别校准到 100 ms。输出 `decision_fair`，按买、卖顺序。缺路或预热不足时可用 `fair_price`，两者都缺失则记录失效。模型启用和实际贡献分别看 `weights` 与 `spot_bp`、`us_bp`。
 - [纯 L1 队列](src/queue.rs) 跟踪外部显示量。[决策判定](src/decision.rs) 输出实际价格条件和原因位。队列只作诊断。
 
 商品同样有 Binance 截面。XAU 读取 XAG，CL 读取 BZ。两者都只用已送达的相关永续合约 L1。美股 SIP 按盘前映射接入，目前 8 个商品均没有配置该路径。[截面因子清单](../../../../cross_arb_tradfi/research/fair-model-book/src/cross_section.md)按用途列出公式和经济含义。商品名单与历史增量见[截面映射与分所 Basis](../../../../cross_arb_tradfi/research/fair-model-book/src/peer.md)。
@@ -97,6 +98,7 @@ flowchart LR
 |---|---|
 | `center` | [fair_price 的盘前参数 Prior](src/fair_price.rs) 读取研究端 `train_forward` 对应的 Gram 矩阵、双列交叉矩、列名、方向映射、合约和可用时段。必需输入不一致时拒绝该配置。省略 center 只观察行情和输入。保留历史文件标识 `direct14-decision-v1` 和原始列序。历史样例只可用于 `--events` |
 | `baseline` | 可选。研究端 `train` 发布的同日 u16 两段系数。缺失或不兼容时关闭两段基准及美股增量，保留 `fair_price`。不能把联合输出拆成两列 |
+| `shared_price`、`bybit_reference` | 手写配置需显式启用。Bybit 要求共同价和原生代码映射，试跑包自动配置。详见[五路权重](DISCOVERY.md) |
 | `spot` | 可选。必须出现在该资产的 `spot` 列表中且倍数为正。Spot BBO 用推送时刻标注，无法获得撮合时间 |
 | `bars` | 可在单个 target 下按时间升序预加载 `{"venue":"gate","end_us":1790775000000000,"close":100.01,"anchor":100.0,"turnover":1000.0}`。市场用 `gate`、`bitget` 或 `spot`。收盘价按该市场原单位输入。每档截止时刻必须已过，不补空分钟 |
 | `us` | 可选。沿用 `peer_strategy_v1.fit.compile_release` 的当日名单和成对模型，以及含 `ric` 和 `routes` 的签名映射。盘前排名由 `policy.freeze` 计算。Online 启用 SIP 时另需 `us.baselines` 作为 u16 输入。盘前包校验交易日、历史和映射。启动时若 SIP IPC 不可用，保留中心与 Spot 定价 |
@@ -123,11 +125,11 @@ flowchart LR
 | `sip` | 单独连续的 `seq`，美股 `symbol`、`sip_ns`、`recv_us`、四个 L1 值和可选 `flags`。锁盘、交叉、不合规或时钟无效会撤销相应缓存。IPC 的 SIP 成交只查连续性。回放只接收已选好的报价序列 |
 | `timer` | 推进本地时钟及到期清理，无市场水位。文件末尾不会用虚构报价补齐标签 |
 
-**定价不等待。** Binance Futures 每条有效 BBO 直接产生定价行。同源毫秒内更高更新号可立即修正价格及因子。两个预测头的未成熟样本按末帧替换，严格越过终点才结算，已发动作保持原样。Gate、Bitget 和映射的 Spot BBO 在同一轮触发分所复核，不增加中心样本。Public Trades 独立处理。IPC 与逐帧回放使用同一事件引擎。
+**定价不等待。** Binance Futures 每条有效 BBO 直接产生定价行。同源毫秒内更高更新号可立即修正价格及因子。两个预测头的未成熟样本按末帧替换，严格越过终点才结算，已发动作保持原样。Gate、Bitget、已启用的 Bybit 和映射的 Spot BBO 在同一轮触发分所复核，不增加中心样本。Public Trades 独立处理。IPC 与逐帧回放使用同一事件引擎。
 
 **复核沿用原时钟。** 16 ms 和 100 ms 的预测从 Binance 盘口首次可见时分别计时，达到各自时距即失效。SIP 使用的 u16 基准另看 Binance 盘口的撮合时间。盘口年龄超过 500 ms 或交易时段结束时，清空基准与双向 SIP 估值。新到的卫星所、Spot 或 SIP 行情不能延长这些期限。即使 u16 仍可用于对照，过期的 100 ms 预测也不能用于开仓。
 
-`seq` 是合并读取顺序，对应原始行情的 `trigger_seq`、`trigger_source_us`、`bn_seq` 和 `bn_visible_us` 随行输出。`close` 取 `binance`、`same_ms`、`bitget`、`gate` 或 `spot`。`visible_us` 为触发帧到达策略的时间。数据源变化、序列间隙与身份错误清理对应缓存。回放要按进程可见顺序依次输入，不能先取同毫秒末帧再回填首帧时间。
+`seq` 是合并读取顺序，对应原始行情的 `trigger_seq`、`trigger_source_us`、`bn_seq` 和 `bn_visible_us` 随行输出。`close` 取 `binance`、`same_ms`、`bitget`、`gate` 、`spot` 或 `bybit`。`visible_us` 为触发帧到达策略的时间。数据源变化、序列间隙与身份错误清理对应缓存。回放要按进程可见顺序依次输入，不能先取同毫秒末帧再回填首帧时间。
 
 ## 验收读数
 

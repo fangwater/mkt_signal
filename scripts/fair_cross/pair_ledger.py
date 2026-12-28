@@ -7,7 +7,7 @@ from collections import Counter, defaultdict
 from decimal import Decimal as D
 from itertools import groupby
 from pathlib import Path
-from attribution import unpack, NAMES, REASONS, require, verify_prior_gate
+from attribution import unpack, NAMES, REASONS, require, verify_prior_gate, shared_drivers
 
 UNIT = 10**8
 ACTIONS = ("build", "hedge_open", "unwind", "hedge_close", "emergency_reduce")
@@ -76,7 +76,40 @@ def signal(row, session):
     controls = a.get("signals") or {}
     for group in ("factors", "maker", "fifo", "sweep"):
         for name, value in (controls.get(group) or {}).items():
-            evidence[group + "_" + name] = value
+            if group == "maker" and name == "waiting":
+                evidence.update({"maker_wait_" + key: val for key, val in (value or {}).items()})
+            else:
+                evidence[group + "_" + name] = value
+    # 决策快照按 from_key 原方向展开。只标记实际改变挂单价值的增量。
+    evidence.update(shared_drivers(p.get("price") or {}))
+    discovery = (p.get("price") or {}).get("discovery") or {}
+    if discovery:
+        evidence["discovery_at_us"] = discovery["at_us"]
+        for name in ("binance", "bitget"):
+            flow = discovery.get(name) or {}
+            for field in ("source_us", "rotation", "strength", "refill_bid", "refill_ask"):
+                evidence[name + "_" + field] = flow.get(field)
+        evidence["bitget_100ms_bp"] = discovery.get("bitget_100ms_bp")
+        evidence["bitget_16ms_bp"] = discovery.get("bitget_16ms_bp")
+        if k["venue"] < 2:
+            pair_view = discovery["pairs"][k["venue"]] or {}
+            for field, value in (pair_view.get("minute") or {}).items():
+                evidence["discovery_" + field] = value
+            evidence["discovery_deviation_bp"] = pair_view.get("deviation_bp")
+            for h in ("rx_16ms", "rx_100ms"):
+                head = pair_view.get(h)
+                if head:
+                    evidence[h + "_prior_checks"] = head["prior_checks"]
+                    for field in ("worse_bp", "reference_bp", "common_bp", "flow_bp", "venue_bp", "validated"):
+                        evidence[h + "_" + field] = head[field][int(k["side"] < 0)]
+    waiting = (a.get("hedge_review") or {}).get("waiting")
+    if waiting:
+        evidence.update({"hedge_wait_" + key: value for key, value in waiting.items()})
+    maker = controls.get("maker") or {}
+    if (detail is None and k["action"] == "cancel" and k["primary"] == "maker_value"
+            and maker.get("discovery_applied") and maker["edge_bp"] <= 0
+            and maker["edge_bp"] + maker["discovery_penalty_bp"] > 0):
+        detail = "预计 Binance 对冲报价恶化耗尽新增库存边际"
     if controls.get("parent_decision") is not None:
         evidence["parent_decision"] = controls["parent_decision"]
     execution = a.get("execution")
@@ -452,14 +485,9 @@ def save(data, output):
     ]:
         with (output / (name + ".csv")).open("w", newline="") as stream:
             cols = [k for k in (rows[0] if rows else []) if k not in ("curve", "fills")]
-            if name == "signals" and any("overlay_sources" in r for r in rows):
-                for k in ("overlay_sources", "overlay_labels", "overlay_ready", "spot_bp",
-                          "sip_bp", "reference_fair"):
-                    if k not in cols:
-                        cols.append(k)
             if name == "signals":
-                cols.extend(sorted({k for r in rows for k in r
-                                    if k.startswith(("round_trip_", "spread_")) and k not in cols}))
+                # 首行可能来自冷启动或无模型的资产。后续事件首次出现的归因字段也必须进 CSV。
+                cols.extend(sorted({k for r in rows for k in r if k not in cols}))
             if name == "signals" and any("execution" in r for r in rows):
                 cols = [k for k in cols if k != "execution"] + ["execution"]
                 rows = [dict(r, execution=json.dumps(r["execution"], separators=(",", ":"), allow_nan=False))

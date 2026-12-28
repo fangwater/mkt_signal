@@ -438,6 +438,8 @@ fn actual_price_adapter_uses_directional_overlay_and_retracts_when_cold() {
         transmission: None,
     };
     let mut p = Price {
+        shared: None,
+        discovery: None,
         decision_us: T,
         bn: q[2].unwrap().top,
         status: "ok",

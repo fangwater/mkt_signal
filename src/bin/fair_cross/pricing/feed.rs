@@ -2,7 +2,7 @@
 use super::super::audit::{Drivers, Journal, Model, Snapshot};
 use crate::{
     mkt_us_sip::msg as sip,
-    tf_mkt::{msg::*, symbols::SymbolTable},
+    tf_mkt::{factors::Book, msg::*, symbols::SymbolTable},
 };
 use anyhow::{ensure, Context, Result};
 use fair_cross::decision::{Probe, Review, Test};
@@ -94,6 +94,9 @@ struct BinanceInput {
 // 每个目标只累计整数。一个起点覆盖两所四侧也只记一次，退出时才序列化。
 #[derive(Default, Serialize)]
 struct InputCounts {
+    bybit_quotes: u64,
+    bybit_trades: u64,
+    bybit_invalid: u64,
     spot_quotes: u64,
     spot_trades: u64,
     spot_residual: u64,
@@ -128,9 +131,10 @@ impl InputCounts {
 pub(super) struct Target {
     inputs: InputCounts,
     pricing: Pricing,
+    bitget_book: Option<Box<Book>>,
     anchor: Option<BinanceInput>,
     spot: Option<[u8; 16]>,
-    cursor: [Cursor; 3],
+    cursor: [Cursor; 4],
     decisions: u64,
     eligible: u64,
     probes: [[Probe; 2]; 2],
@@ -142,6 +146,7 @@ impl Target {
     }
     pub fn new(pricing: Pricing, spot: Option<[u8; 16]>) -> Self {
         Self {
+            bitget_book: pricing.bitget_micro_enabled().then(Box::default),
             pricing,
             inputs: InputCounts::default(),
             spot,
@@ -156,6 +161,11 @@ impl Target {
     fn reset(&mut self, venue: Venue) {
         self.cursor[venue as usize] = Default::default();
         self.pricing.reset_leg(venue);
+        if venue == Venue::Bitget {
+            if let Some(b) = &mut self.bitget_book {
+                **b = Book::default();
+            }
+        }
         if let Some(pair) = self.probes.get_mut(venue as usize) {
             for probe in pair {
                 probe.invalidate();
@@ -333,6 +343,7 @@ impl Engine {
                 t.last[v][i] = if t.probes[v][i].active() {
                     r.origin.zip(l.basis_bp).map(|(origin, basis_bp)| Drivers {
                         mid: p.bn.mid(),
+                        shared_bp: p.shared.map_or(0., |s| s.adjustment_bp),
                         terms_bp: origin.terms_bp,
                         basis_bp,
                         spot_bp: ref_price.map_or(0., |a| a.spot_bp),
@@ -344,6 +355,8 @@ impl Engine {
                 if let Some(evidence) = action {
                     let model = Model {
                         previous_drivers,
+                        discovery: p.discovery,
+                        shared: p.shared,
                         status: l.status,
                         bn: p.bn,
                         local: l.quote,
@@ -375,7 +388,7 @@ impl Engine {
             .iter()
             .filter_map(|&id| {
                 let t = self.targets[id].as_ref()?;
-                (t.spot.is_some() || t.has_sip_baseline())
+                (t.spot.is_some() || t.has_sip_baseline() || t.pricing.has_bybit())
                     .then_some((&self.table.assets[id].asset, &t.inputs))
             })
             .collect();
@@ -385,7 +398,41 @@ impl Engine {
             .flatten()
             .filter(|t| t.spot.is_some())
             .count();
-        serde_json::json!({"spot_targets":spot_targets,"sip_loaded":self.us.is_some(),
+        let bybit_targets = self
+            .targets
+            .iter()
+            .flatten()
+            .filter(|t| t.pricing.has_bybit())
+            .count();
+        let discovery: BTreeMap<_, _> = self
+            .ids
+            .iter()
+            .filter_map(|&id| {
+                let t = self.targets[id].as_ref()?;
+                let d = t.pricing.discovery_stats()?;
+                // 只读定价入口保留分侧误差。限时运行的回执只记录覆盖与校验次数。
+                let pairs = d.pairs.map(|s| s.map(|p| serde_json::json!({
+                    "calibrated":p.calibrated,"historical_samples":p.historical_samples,
+                    "minutes":p.minutes,"probabilities":p.probabilities,
+                    "rx":p.rx.map(|h| serde_json::json!({"ms":h.horizon_ms,
+                    "starts":h.counts.started, "closed":h.counts.closed, "overflow":h.counts.overflow,
+                    "scored":h.by_rotation.map(|x|x[0].n), "qualified":h.qualified}))
+                })));
+                Some((&self.table.assets[id].asset,serde_json::json!({
+                    "rotations":d.rotations,"late_prints":d.late_prints,
+                    "bitget_micro":d.bitget_micro.map(|a|a.map(|(c,s)|[c.closed,s.n])), "pairs":pairs
+                })))
+            })
+            .collect();
+        let shared: BTreeMap<_, _> = self
+            .ids
+            .iter()
+            .filter_map(|&i| {
+                let stats = self.targets[i].as_ref()?.pricing.shared_stats()?;
+                Some((&self.table.assets[i].asset, stats))
+            })
+            .collect();
+        serde_json::json!({"bybit_targets":bybit_targets,"shared_price":shared,"sources":fair_cross::shared::SOURCES,"discovery":discovery,"spot_targets":spot_targets,"sip_loaded":self.us.is_some(),
                 "sip_messages":self.streams[2].messages,"targets":targets})
     }
     pub fn summary(&self, mut w: impl Write, lost: u64) -> Result<()> {
@@ -443,10 +490,15 @@ impl Engine {
                         probe.invalidate()
                     }
                     t.pricing.reset();
+                    if let Some(b) = &mut t.bitget_book {
+                        **b = Book::default();
+                    }
                     t.cursor = Default::default();
                 } else {
                     t.reset(Venue::Bitget);
                     t.reset(Venue::Gate);
+                    t.pricing.reset_bybit();
+                    t.cursor[3] = Cursor::default();
                 }
             }
         }
@@ -573,6 +625,10 @@ impl Engine {
             return None;
         }
         if m.kind == KIND_TRADE {
+            if let Some(t) = self.targets[id].as_mut() {
+                t.pricing
+                    .public_trade(None, now, q.source_us, m.side as i8, q.bid, q.bid_size);
+            }
             return None;
         }
         if w.latest()
@@ -665,9 +721,6 @@ impl Engine {
             self.invalid(i);
             return Ok(None);
         }
-        if m.venue == 4 {
-            return Ok(None);
-        }
         let source = if m.venue == 1 && m.kind == KIND_QUOTE {
             m.send_us
         } else {
@@ -710,6 +763,35 @@ impl Engine {
         let Some(t) = self.targets[id].as_mut() else {
             return Ok(None);
         };
+        if m.venue == 4 {
+            if !t.pricing.has_bybit() {
+                return Ok(None);
+            }
+            let ok = valid
+                && t.cursor[3].accept(m, source)
+                && if m.kind == KIND_QUOTE {
+                    t.pricing.bybit_quote(now, q)
+                } else {
+                    t.pricing.bybit_trade(now, source, q.bid, q.bid_size)
+                };
+            t.inputs.bybit_quotes += u64::from(ok && m.kind == KIND_QUOTE);
+            t.inputs.bybit_trades += u64::from(ok && m.kind == KIND_TRADE);
+            if !ok {
+                t.inputs.bybit_invalid += 1;
+                t.cursor[3] = Cursor::default();
+                t.pricing.reset_bybit();
+                self.streams[i].invalid += 1;
+            } else if m.kind == KIND_QUOTE && t.anchor.is_some() {
+                if let Some(price) = t.pricing.reprice(now, self.us.as_ref()) {
+                    let row = self.row(id, m, price, "bybit");
+                    if let Some(r) = &row {
+                        self.record(r)?;
+                    }
+                    return Ok(row);
+                }
+            }
+            return Ok(None);
+        }
         let v = match m.venue {
             1 if t.spot == Some(m.symbol) => Venue::Spot,
             2 => Venue::Bitget,
@@ -719,9 +801,27 @@ impl Engine {
         let ok = valid
             && t.cursor[v as usize].accept(m, source)
             && if m.kind == KIND_QUOTE {
-                t.pricing.quote(v, now, q)
+                let local = if v == Venue::Bitget {
+                    t.bitget_book.as_mut().and_then(|b| {
+                        b.on_quote(source / 1000, q.bid, q.bid_size, q.ask, q.ask_size);
+                        if b.is_warm() && t.cursor[0].trade.is_some() {
+                            b.local()
+                        } else {
+                            None
+                        }
+                    })
+                } else {
+                    None
+                };
+                t.pricing.quote_local(v, now, q, local)
             } else {
-                t.pricing.trade(v, now, source, q.bid, q.bid_size)
+                if v == Venue::Bitget {
+                    if let Some(b) = &mut t.bitget_book {
+                        b.on_trade(source / 1000, f64::from(m.side) * q.bid_size)
+                    }
+                }
+                t.pricing
+                    .public_trade(Some(v), now, source, m.side as i8, q.bid, q.bid_size)
             };
         if v != Venue::Spot {
             self.flow = Some(if !ok {
