@@ -249,7 +249,7 @@ rx03 只读共享 rx02 的 `data/cta_special/factor_history`，其 SQLite、实�
 
 ### 构建、发布与启动
 
-本地 `/home/fanghaizhou/mkt_signal` 的 `arbmm` 同步 `origin/arbmm` 后构建 release，上传临时文件、校验 SHA-256，再原子安装。生产机不执行 Cargo。现有 env.sh、trade_engine.toml、publisher 和 CPU/source-IP 配置保留。
+本地 `/mnt/Data/fanghz/project/mkt_signal` 的 `arbmm` 同步 `origin/arbmm` 后构建 release，上传临时文件、校验 SHA-256，再原子安装。生产机不执行 Cargo。现有 env.sh、trade_engine.toml、publisher 和 CPU/source-IP 配置保留。
 
 ```bash
 cargo fmt --check

@@ -12,8 +12,8 @@
 
 ## 开工前重新确认
 
-1. 阅读 `/home/fanghaizhou/mkt_signal/AGENTS.md`，执行 `git status --short`、`git diff --stat`；工作区可能有其他人的改动，仅修改和提交本任务文件。
-2. 生产操作只能来自 `/home/fanghaizhou/mkt_signal` 中与 `origin/arbmm` 同步的 `arbmm`。重新核对线上进程、实际二进制、启动脚本及配置差异，不依赖下面的历史观察。
+1. 阅读 `/mnt/Data/fanghz/project/mkt_signal/AGENTS.md`，执行 `git status --short`、`git diff --stat`；工作区可能有其他人的改动，仅修改和提交本任务文件。
+2. 生产操作只能来自 `/mnt/Data/fanghz/project/mkt_signal` 中与 `origin/arbmm` 同步的 `arbmm`。重新核对线上进程、实际二进制、启动脚本及配置差异，不依赖下面的历史观察。
 3. 只读检查现有服务风险簿、日志、来源状态及实际 CTA 市场范围。不要打印或复制 `env.sh`、API key、密码、数据库连接串或 cookie 到输出、仓库和聊天。
 4. 阅读 `docs/delist_risk_server.md` 和 `docs/public_api_cache.md`。使用新公共端点之前先确认官方契约和调用策略，并更新后者；不新增公共代理，不让私有/写请求进入缓存。
 

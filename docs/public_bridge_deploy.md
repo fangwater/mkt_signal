@@ -17,8 +17,8 @@
 
 ## Configs
 
-- JP: [config/ipc_bridge_public_jp.yaml](/home/fanghaizhou/mkt_signal/config/ipc_bridge_public_jp.yaml)
-- HK: [config/ipc_bridge_public_hk.yaml](/home/fanghaizhou/mkt_signal/config/ipc_bridge_public_hk.yaml)
+- JP: [config/ipc_bridge_public_jp.yaml](../config/ipc_bridge_public_jp.yaml)
+- HK: [config/ipc_bridge_public_hk.yaml](../config/ipc_bridge_public_hk.yaml)
 
 当前默认约定：
 
@@ -40,7 +40,7 @@
 JP:
 
 ```bash
-cd ~/mkt_signal
+cd /mnt/Data/fanghz/project/mkt_signal
 bash scripts/deploy_public_bridge.sh --env jp
 cd ~/bridge_jp_public
 ./scripts/start_ipc_bridge.sh
@@ -49,7 +49,7 @@ cd ~/bridge_jp_public
 HK:
 
 ```bash
-cd ~/mkt_signal
+cd /mnt/Data/fanghz/project/mkt_signal
 bash scripts/deploy_public_bridge.sh --env hk
 cd ~/bridge_hk_public
 ./scripts/start_ipc_bridge.sh

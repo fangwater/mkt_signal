@@ -4,7 +4,7 @@
 
 `mkt_signal` is a multi-binary Rust trading system for market data, funding-rate arbitrage, intra-exchange arbitrage, cross-exchange arbitrage, market making, account monitoring, order execution, persistence, and visualization.
 
-The actively maintained worktree is `/home/fanghaizhou/mkt_signal`.
+Use `/mnt/Data/fanghz/project/mkt_signal` for development, commits, release builds and local verification. Other local clones are mirrors.
 
 The crate is both a library and a binary collection. Primary code lives under `src/`; scripts and deployment wrappers live under `scripts/`, `xarb_scripts/`, `intra_scripts/`, `cross_scripts/`, and `mm_scripts/`.
 
@@ -442,7 +442,7 @@ with `origin/arbmm`. `main` may receive merges for integration, but it is not a
 production deployment source.
 
 Build production Rust binaries in the actively maintained local worktree
-`/home/fanghaizhou/mkt_signal`; never run Cargo builds on a production host.
+`/mnt/Data/fanghz/project/mkt_signal`. Never run Cargo builds on a production host.
 After a successful local release build, upload the exact artifacts with `scp`
 to explicit temporary paths on the target host, verify SHA-256 checksums, and
 atomically install them into the environment directory before restarting any

@@ -182,8 +182,8 @@ case "$EXEC_BACKEND" in
 esac
 
 if [[ "$CHECK_ONLY" -eq 0 && "$SKIP_BUILD" -eq 0 ]]; then
-  if [[ "$ROOT_DIR" != /home/fanghaizhou/mkt_signal ]]; then
-    echo "[ERROR] build release artifacts in /home/fanghaizhou/mkt_signal; publish prebuilt artifacts with --skip-build" >&2
+  if [[ "$ROOT_DIR" != /mnt/Data/fanghz/project/mkt_signal ]]; then
+    echo "[ERROR] build release artifacts in /mnt/Data/fanghz/project/mkt_signal; publish prebuilt artifacts with --skip-build" >&2
     exit 1
   fi
   if ! command -v cargo >/dev/null 2>&1; then

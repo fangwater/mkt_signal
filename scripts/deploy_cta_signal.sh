@@ -43,7 +43,7 @@ cd "$ROOT_DIR"
 git fetch origin arbmm
 [[ "$(git rev-parse HEAD)" == "$(git rev-parse origin/arbmm)" ]] || { echo '[ERROR] synchronize origin/arbmm first' >&2; exit 1; }
 if [[ "$SKIP_BUILD" != 1 ]]; then
-  [[ "$ROOT_DIR" == /home/fanghaizhou/mkt_signal ]] || { echo '[ERROR] build only in the maintained local worktree' >&2; exit 1; }
+  [[ "$ROOT_DIR" == /mnt/Data/fanghz/project/mkt_signal ]] || { echo '[ERROR] build only in the maintained local worktree' >&2; exit 1; }
   cargo build --release --bin "$SIGNAL_BIN" --bin "$PUB_BIN"
 fi
 if [[ "$SKIP_BUILD" == 1 ]]; then

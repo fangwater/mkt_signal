@@ -133,7 +133,7 @@ def main():
     if not args.execute:
         print('DRY RUN: local release build; SHA-256 verified SCP; independent ~/ltp_transfer_server; Delist /delist/transfers/; no transfer is submitted.')
         return
-    assert ROOT == Path('/home/fanghaizhou/mkt_signal'), 'production builds require the maintained local worktree'
+    assert ROOT == Path('/mnt/Data/fanghz/project/mkt_signal'), 'production builds require the maintained local worktree'
     assert output(['git', 'branch', '--show-current']) == 'arbmm', 'production source must be arbmm'
     command(['git', 'fetch', 'origin', 'arbmm'], cwd=ROOT)
     assert output(['git', 'rev-list', '--left-right', '--count', 'HEAD...origin/arbmm']).split() == ['0', '0'], 'arbmm is not synchronized'

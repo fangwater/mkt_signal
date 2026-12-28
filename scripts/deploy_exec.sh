@@ -97,8 +97,8 @@ if [[ "$EXEC_BACKEND" == "ltp" ]]; then
   ACCOUNT_MONITOR_BIN="rapidx_account_monitor"
   ACCOUNT_MONITOR_DEST="$ACCOUNT_MONITOR_BIN"
 fi
-if [[ "$DO_BUILD" -eq 1 && "$SKIP_BUILD" -eq 0 && "$ROOT_DIR" != /home/fanghaizhou/mkt_signal ]]; then
-  echo "[ERROR] build release artifacts in /home/fanghaizhou/mkt_signal; install prebuilt artifacts with --skip-build" >&2
+if [[ "$DO_BUILD" -eq 1 && "$SKIP_BUILD" -eq 0 && "$ROOT_DIR" != /mnt/Data/fanghz/project/mkt_signal ]]; then
+  echo "[ERROR] build release artifacts in /mnt/Data/fanghz/project/mkt_signal; install prebuilt artifacts with --skip-build" >&2
   exit 1
 fi
 

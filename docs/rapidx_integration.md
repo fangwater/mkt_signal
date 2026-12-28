@@ -128,7 +128,7 @@ the operator's account settings. RX requires `LTP_API_KEY`, `LTP_API_SECRET` and
 `LTP_PORTFOLIO_ID`, without native Binance/OKX credentials. Binance COIN-M remains
 unsupported by RX.
 
-Build release artifacts only in `/home/fanghaizhou/mkt_signal` on synchronized
+Build release artifacts only in `/mnt/Data/fanghz/project/mkt_signal` on synchronized
 `arbmm`. `--scripts-only` initializes scripts/config without installing binaries;
 `--skip-build` also installs prebuilt artifacts. To initialize a production host,
 use `--scripts-only` there, configure its `env.sh` securely, then publish locally
