@@ -576,6 +576,8 @@ impl Pricing {
             };
             a.main = None;
             a.guard = None;
+            // 卫星所到价不会延长 Binance 盘口寿命。失效的 u16 基准也不能驱动 SIP。
+            a.baseline = None;
         } else {
             if a.main.is_some_and(|d| now - a.at >= d.horizon_ms * 1000) {
                 a.status = "expired_prediction";

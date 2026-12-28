@@ -125,6 +125,8 @@ flowchart LR
 
 **定价不等待。** Binance Futures 每条有效 BBO 直接产生定价行。同源毫秒内更高更新号可立即修正价格及因子。两个预测头的未成熟样本按末帧替换，严格越过终点才结算，已发动作保持原样。Gate、Bitget 和映射的 Spot BBO 在同一轮触发分所复核，不增加中心样本。Public Trades 独立处理。IPC 与逐帧回放使用同一事件引擎。
 
+**复核沿用原时钟。** 16 ms 和 100 ms 的预测从 Binance 盘口首次可见时分别计时，达到各自时距即失效。SIP 使用的 u16 基准另看 Binance 盘口的撮合时间。盘口年龄超过 500 ms 或交易时段结束时，清空基准与双向 SIP 估值。新到的卫星所、Spot 或 SIP 行情不能延长这些期限。即使 u16 仍可用于对照，过期的 100 ms 预测也不能用于开仓。
+
 `seq` 是合并读取顺序，对应原始行情的 `trigger_seq`、`trigger_source_us`、`bn_seq` 和 `bn_visible_us` 随行输出。`close` 取 `binance`、`same_ms`、`bitget`、`gate` 或 `spot`。`visible_us` 为触发帧到达策略的时间。数据源变化、序列间隙与身份错误清理对应缓存。回放要按进程可见顺序依次输入，不能先取同毫秒末帧再回填首帧时间。
 
 ## 验收读数

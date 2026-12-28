@@ -209,6 +209,38 @@ fn us_signed_once_strict_prior_and_missing_members() {
     assert_eq!(v.baseline_fair.unwrap(), v.us_sell.unwrap().fair);
 }
 #[test]
+fn satellite_reprice_expires_sip_with_the_binance_book() {
+    let mut p = pricing();
+    let mut us = market();
+    let t = time() + 10_000_000;
+    for i in 0..=10 {
+        let now = time() + i * 1_000_000;
+        assert!(p.quote(Venue::Gate, now, book(now, 100.02)));
+        p.binance(now, book(now, 100.), Ok(inputs(0.)), Some(&us))
+            .unwrap();
+    }
+    // 新到的 SIP 和 Gate 不能刷新 Binance 的原始撮合时间。
+    let end = t + MAX_AGE;
+    us.quote("B", end - 1, Some(book(end - 1, 99.)));
+    assert!(p.quote(Venue::Gate, end, book(end, 100.01)));
+    let valid = p.reprice(end, Some(&us)).unwrap();
+    assert_eq!(valid.gate.unwrap().us_buy.unwrap().status, "active");
+    assert!(valid.fair_price_100ms.is_none());
+    assert!(p.quote(Venue::Gate, end + 1, book(end + 1, 100.03)));
+    let expired = p.reprice(end + 1, Some(&us)).unwrap();
+    assert_eq!(expired.status, "stale_bn");
+    assert!(expired.baseline.is_none());
+    let g = expired.gate.unwrap();
+    assert!(g.basis_bp.is_some() && g.baseline_fair.is_none());
+    assert!(g.us_buy.is_none() && g.us_sell.is_none());
+    assert!(g.fair_price.is_none() && g.decision_fair.is_none());
+    let fresh = p
+        .binance(end + 2, book(end + 2, 100.), Ok(inputs(0.)), Some(&us))
+        .unwrap();
+    assert_eq!(fresh.gate.unwrap().us_sell.unwrap().status, "active");
+}
+
+#[test]
 fn invalid_us_release_cannot_be_scored() {
     let load = |r| {
         UsMarket::load(
