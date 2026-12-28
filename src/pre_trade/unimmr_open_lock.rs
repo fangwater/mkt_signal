@@ -46,6 +46,18 @@ thread_local! {
 pub struct UnimmrOpenLock;
 
 impl UnimmrOpenLock {
+    /// 同一组触发和恢复边界。Fair Cross 只复用判断，不初始化 FR 的通知或平仓状态。
+    #[inline]
+    pub(crate) fn next_locked(was_locked: bool, ratio: f64, trigger: f64, recover: f64) -> bool {
+        if ratio < trigger {
+            true
+        } else if ratio > recover {
+            false
+        } else {
+            was_locked
+        }
+    }
+
     /// Binance standard accounts do not publish UniMMR, so this control is
     /// intentionally disabled for that mode.
     pub fn initialize(
@@ -115,13 +127,7 @@ impl UnimmrOpenLock {
             let global_was_locked = state.scopes.values().any(|scope_state| scope_state.locked);
             let previous = state.scopes.get(&scope).copied();
             let was_locked = previous.is_some_and(|scope_state| scope_state.locked);
-            let next_locked = if msg.margin_ratio < trigger {
-                true
-            } else if msg.margin_ratio > recover {
-                false
-            } else {
-                was_locked
-            };
+            let next_locked = Self::next_locked(was_locked, msg.margin_ratio, trigger, recover);
             let recovery_pending = if next_locked {
                 false
             } else if was_locked {

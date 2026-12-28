@@ -32,7 +32,23 @@ def signal(row, session):
     detail = None
     if k["action"] == "cancel" and k["reasons"] & 1:
         limit = a["sizing"]["limit"]
-        if pair["action"] == "build" and pair.get("account_window"):
+        locks = pair.get("open_lock") or {}
+        reasons = []
+        if pair["action"] == "build":
+            for mask, label in (
+                ("unimmr", "UniMMR Open Lock"),
+                ("no_margin", "无可用保证金"),
+                ("unknown", "账户风险字段不全"),
+            ):
+                bits = locks.get(mask, 0)
+                require(type(bits) is int and 0 <= bits <= 7, "invalid account risk mask")
+                for venue, name in enumerate(("Bitget", "Gate", "Binance RX")):
+                    if bits & (1 << venue):
+                        reasons.append(f"{name} {label}")
+        if reasons:
+            detail = "、".join(reasons) + "，撤回新增库存"
+        # 封口账本保留成交时的真实决策原因。
+        elif pair["action"] == "build" and pair.get("account_window"):
             detail = "账户核验临近到期，撤回新增库存"
         elif limit == "stale_book":
             detail = "盘口超过有效期"

@@ -181,7 +181,7 @@ impl Portfolio {
                 && l.slice_fraction <= 1.
                 && positive(l.basis_loss_fraction)
                 && positive(l.exit_loss_fraction)
-                && l.reconcile_ttl_us > 0
+                && l.reconcile_ttl_us >= 0
                 && (1..=crate::MAX_AGE).contains(&l.book_ttl_us),
             "invalid allocation, risk budgets or freshness"
         );
@@ -391,7 +391,7 @@ impl Portfolio {
         venue < 3
             && self.streams[venue] == Stream::Healthy
             && self.frame.as_ref().is_some_and(|f| {
-                f.current(self.now) && f.accounts[venue].ready(self.now, self.limits)
+                f.current(self.now) && f.ready(&f.accounts[venue], self.now, self.limits)
             })
     }
     /// 传入本地决策时钟（µs），包括没有新行情的定时复核和私报。
@@ -439,7 +439,7 @@ impl Portfolio {
                 Stream::Down => false,
                 Stream::VerifyFrom(start) => a.reconciled_us >= start,
             };
-            if !a.ready(self.now, self.limits) || !verified {
+            if !f.ready(a, self.now, self.limits) || !verified {
                 if !a.ws_healthy && self.streams[v] != Stream::Down {
                     // 即使没有独立断流事件，离线帧中的核验也不能用于重连后复开。
                     self.streams[v] = Stream::VerifyFrom(self.now.saturating_add(1));

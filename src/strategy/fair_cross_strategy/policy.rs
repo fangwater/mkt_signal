@@ -58,7 +58,7 @@ impl FairCrossStrategy {
             if !protect && self.slots.iter().flatten().any(|o| o.role == Role::Protect) {
                 return;
             }
-            if x.closing()
+            if x.stopped
                 && x.trial.is_some_and(|t| t.residual.budget > 0.)
                 && pos[BINANCE] != 0
                 && pos[..BINANCE].iter().any(|&p| p != 0)
@@ -70,7 +70,7 @@ impl FairCrossStrategy {
             }
             self.hedge(x, review, net.unsigned_abs().min(u32::MAX as u64) as u32);
         } else if x.trial.is_some()
-            && x.closing()
+            && x.stopped
             && pos[BINANCE] != 0
             && self.slots.iter().all(Option::is_none)
         {
@@ -110,8 +110,8 @@ impl FairCrossStrategy {
         }
         let mut d = x.book.review(&o.ticket, p);
         let mut constraints = 0;
-        // 核验进入保护期时先撤所有新增库存的委托，保留反向减仓和必要对冲。
-        if o.pair.action == PairAction::Build && x.renewal_risk() {
+        // Open Lock 只撤回增加库存的首腿。保留已有配对的双腿减仓和真实净量对冲。
+        if o.pair.action == PairAction::Build && x.risk.locks.blocked() {
             constraints |= Reason::RiskStop.bit();
         }
         let partial = o.filled > 0 && x.trial.is_some_and(|t| t.residual.budget > 0.);
@@ -228,7 +228,7 @@ impl FairCrossStrategy {
             price: o.desired,
             remaining: left,
             pair: decision.map(|t| t.1).unwrap_or(PairDecision {
-                account_window: x.renewal_risk(),
+                open_lock: x.risk.locks,
                 ..o.pair
             }),
             sizing: d,
@@ -429,7 +429,10 @@ impl FairCrossStrategy {
         let emergency = review.emergency();
         let mut best = None;
         for v in [BINANCE, 0, 1] {
-            if self.slots[v].is_some() || (!emergency && v != BINANCE) {
+            if self.slots[v].is_some()
+                || (!emergency && v != BINANCE)
+                || (v == BINANCE && !x.rx_hedge_allowed(self.asset, s))
+            {
                 continue;
             }
             let (purpose, price, test, score) = if protect {
@@ -515,7 +518,7 @@ impl FairCrossStrategy {
                 funding_cost_bp: 0.,
                 required_bp: test.map_or(0., |t| t.buffer_bp),
                 signal_cap: r.lots,
-                account_window: x.renewal_risk(),
+                open_lock: x.risk.locks,
             }
         };
         let (d, ticket) = x.book.reserve(r);

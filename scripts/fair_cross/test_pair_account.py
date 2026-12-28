@@ -178,7 +178,7 @@ class AccountProof(unittest.TestCase):
                     "test",
                 )
 
-    def test_only_an_exact_perp_hold_can_renew_a_pair(self):
+    def test_only_an_exact_perp_hold_can_confirm_a_pair(self):
         account = self.balances["rx_account"][0]
         pos = self.balances["rx_pos"][0]
         amount = "4.903826205963176799333816"
@@ -204,7 +204,7 @@ class AccountProof(unittest.TestCase):
                 self.attest(self.plan)
             self.balances[field]["totalSize"] = 0
 
-    def test_no_renewal_with_outstanding_or_low_margin(self):
+    def test_no_pair_audit_with_outstanding_or_low_margin(self):
         for key in ("gt_orders", "bg_algo", "gt_algo"):
             self.balances[key] = [{}]
             with self.assertRaises(ValueError):

@@ -50,13 +50,11 @@ cp "$d/flat.json" "$d/$label.before.json"
 taskset -c "$SIDE_CPUS" "$d/pre_trade" --fair-cross trial --directory "$d" "${args[@]}" > "$d/$label.jsonl" 2>"$d/$label.log" &
 worker=$!
 trap 'touch "$d/STOP"' INT TERM HUP
-next=$((SECONDS + 15))
 while kill -0 "$worker" 2>/dev/null;do
     sleep 1 || true
-    # 与定时核验共用一个签名 GET 进程。只合并请求，核验失败不能移动策略有效期。
-    if [[ -f $d/renew.request || $SECONDS -ge $next ]] && kill -0 "$worker" 2>/dev/null;then
-        rm -f -- "$d/renew.request"
-        next=$((SECONDS + 15))
+    # 首个就绪价核空，随后仅在成交净量归零时按事件核账。请求不包含交易权限。
+    if [[ $mode == --execute && -f $d/audit.request ]] && kill -0 "$worker" 2>/dev/null;then
+        rm -f -- "$d/audit.request"
         if ! (set -e;attest --inventory-plan "$d/session.json") 2>>"$d/$label.refresh.err";then echo "fresh account check unavailable" >> "$d/$label.refresh.err";fi
     fi
 done

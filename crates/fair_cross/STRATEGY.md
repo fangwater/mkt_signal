@@ -19,7 +19,7 @@
 | 策略管理 | [StrategyManager](../../src/strategy/manager.rs) 按策略 ID 注册、维护 symbol 索引和周期队列 | 复用 `Strategy`、`insert`、`take`、`get` 和 `handle_period_clock`。新增强类型 `fair_cross_mut`，只在单写线程里投递信号 |
 | 首腿 | [ArbOpenStrategy](../../src/strategy/arb_open_strategy.rs) 每单一个实例，借助 [OpenStrategyCommon](../../src/strategy/open_strategy_common.rs) 管理生命周期 | 每标的常驻，两个卫星所各一个订单槽。共用 [OrderManager](../../crates/order_common/src/lib.rs) 维护实际订单字段与活单计数。每张单附一个 `Ticket` 和一个 `OrderLink` |
 | 对冲 | [ArbHedgeStrategy](../../src/strategy/arb_hedge_strategy.rs) 归集终态或配置允许的部分成交增量，用 [NetQtyQueue](../../src/strategy/net_qty_queue.rs) 和待对冲队列管理 | 同一策略直接从三所确认仓位计算剩余量。每个累计回报只入账一次，真实对冲单替换已有预留。无需再向同标的 `ArbHedgeStrategy` 移交成交 |
-| 风控 | [UniMMR 开仓限制](../../src/pre_trade/unimmr_open_lock.rs) 有自己的适用模式，[IntraTrailingBook](../../src/strategy/intra_trailing_stop.rs) 针对同所开仓批次 | 复用方向阻断和恢复语义。三所风险以 [Portfolio](src/sizing/book.rs) 统一试算。FR/Intra 开关的作用域独立 |
+| 风控 | [UniMMR Open Lock](../../src/pre_trade/unimmr_open_lock.rs) 为 Intra 和 FR 提供开仓保护 | [AccountRisk](../../src/strategy/fair_cross_strategy/account.rs) 复用同一滞回判断与参数读取，固定三所风险位。用 [Portfolio](src/sizing/book.rs) 试算双腿预算。独立的 `UnimmrForceClose` 只在 FundingArb 初始化 |
 | 回报 | [MonitorChannel](../../src/pre_trade/monitor_channel.rs) 按客户端订单号高 32 位找策略，核验归属后调用回调 | 复用 `OrderUpdate`、`apply_live_order_query`、`apply_order_amendment_result` 和 `TradeEngineResponse`。普通成交明细不再次更新累计仓位 |
 | 交易与核账 | [TradeEngHub](../../src/pre_trade/trade_eng_channel.rs)、[QueryEngHub](../../src/pre_trade/query_eng_channel.rs)、[孤儿单](../../src/strategy/orphan_manager.rs)、PersistChannel | 复用报撤、改价和查单编码。演练只复核 WS 编码。限时实单直连已经存在的同一协议 IPC，单独写归因日志，尚未接入 Trade 和 Uniform 的持久化联结 |
 
@@ -34,7 +34,7 @@
 | 账户 | `cross_account_monitor` 把账户、仓位和私报发到 `account_pubs/*`。RX 风险及恢复状态走 `AccountRisk` 和 `RapidXFinancial` 两类事件 | JP 上 `pre_trade --fair-cross observe` 订阅并生成 1 Hz 摘要，Viz 通过 WebSocket 发给浏览器 |
 | 执行 | 策略产出 `Intent`。限时实单把已审批的意图按 `TradeEngHub` 相同的二进制协议投递，通过 `order_reqs/*` 和 `order_resps/*` 与交易引擎通信 | 仅 `trial --execute` 能发布。私报或主动查单确认累计量，单独的请求 ACK 不计成交 |
 
-配平或归零时，终态齐全后由日志线程唤醒签名核验。核验请求、成交与准许开仓分别记录。[账户时钟](TRIAL.md)只由验证通过的快照更新。组合开仓许可由可核账的全量 `Frame` 和共享 `FairPortfolio` 决定。面板的 `rx_recovery`、单次 `AccountRisk` 和 Signal 都不能独立授权开仓。面板的 Gate 余额补查只经过 `query_reqs/gate` 和 `query_resps/gate`。
+首个可用价格触发独立核空。配平或归零且终态齐全后由日志线程请求[辅助核账](TRIAL.md)。交易线程直接消费 `AccountRisk`，本地持仓只由私报与查单的确证增量推进。面板补查和摘要不参与交易决策。
 
 ### 风控究竟接在哪里
 
@@ -42,10 +42,11 @@
 |---|---|---|
 | 盘前启动 | `FairPortfolio::new` → `register` | 每标的只有一个策略所有者。不同标的共用一份权益，不能各自按整笔本金限额交易 |
 | 行情 / 模型 | `handle_price` → `refresh` → `evaluate` | 先复核存续单，再处理净仓。常规首腿要求新报价和零净仓。[限时运行](TRIAL.md)允许同标的、同所、同方向的预算内尾量在新信号下累计 |
-| 账户 / 划转 | `reconcile` → `StrategyManager::handle_period_clock` | 同一批快照统一作用于所有标的。风险变坏时撤回不合规挂单。账户与本地成交序号不一致就禁开 |
+| 账户风险 | `account_risk` → `handle_period_clock` | 限制变化立即复核当前试跑标的，撤回增加库存的挂单。真正的硬风险才触发紧急减险 |
+| 账户核账 | `refresh_flat_trial` 或 `refresh_pair_trial` | 与本地成交水位、实际持仓一致的独立快照可核销预扣。不得用快照或转账预期抵消已确认净仓 |
 | 请求提交 | `Portfolio::preview` → `reserve` → `OrderManager::insert` | 在同一单写线程内扣减库存、分所保证金、组合预算和主所承接，成功才写出 `Intent` |
 | 私报 / 明确查单 | `on_update` → `Portfolio::report` → `evaluate` | 只处理新增累计量。真实待对冲量与已在途的反向单一并复核。常规部分成交撤回余量。启用尾量预算后，未达 RX 门槛且信号有效的原单可在一档继续排队 |
-| 周期时钟 | `handle_period_clock` → `review` | 检查行情、账户有效性与未决请求。Live Maker 不因时长撤单。只收到 Live 的 IOC 仍要追查终态 |
+| 周期时钟 | `handle_period_clock` → `review` | 检查行情、账户风险与未决请求。Live Maker 不因时长撤单。只收到 Live 的 IOC 仍要追查终态 |
 
 `Portfolio` 按标的增量维护组合占用。报价事件只处理该标的的三个槽。全局风险变化后要立即调度所有常驻策略复核，不能等待每个标的的下一笔报价。`stop()` 是停开并安排保护退出，已确认敞口仍可按权限减险。`Reconcile` 期间暂停新单并保留风险额度，其他已确认存续单仍可发撤。映射错误时保留现场供人工核账。
 
@@ -54,7 +55,8 @@
 | 时钟 | 何时更新 | 决策 |
 |---|---|---|
 | 账户私有 WS | 连接、断流与订阅状态变化，经 `set_ws_health` 输入 | 账户 20 秒没有成交或余额变化也可以正常报价。断流就停开并复核活单，重连后等待该所新核验 |
-| 账户核验 | 每个账户分别维护 `reconciled_us`、`recovery_ready`，整体受 `Frame.valid_until_us` 和 `fill_seq` 约束 | 样例允许 60 秒。心跳和普通账户增量均不能续期。REST 用于初始核对、周期校验及运行中断线补核 |
+| 账户风险事件 | 三所独立记录事件时间及开仓限制，新事件才能解除本所限制 | 默认覆盖率低于 2.0 禁开，高于 2.2 恢复，等号保持原状态。实时账户无 REST 到期动作 |
+| 独立核账 | `reconciled_us` 和 `fill_seq` 只在可信快照通过时推进 | 冷端建账、成交归零辅助复核和结束核空。离线数据另按录制区间校验 |
 | 行情和定价 | Binance 每次刷新都重估未来 100 ms 的中心价 | 100 ms 是滚动预测窗口。演练的 L1 在 500 ms 后过期。新数据持续送达时，挂单没有寿命上限 |
 | 报撤回报 | 每次发送请求记录 `sent_us`，未决请求使用 `ack_us` | 演练中 100 ms 未决开始查单。只计新单未确认、改撤未确认和 IOC 未终结。查单不能推断已撤成 |
 
@@ -63,7 +65,7 @@
 ## 2　信号如何进入报单
 
 1. **定价**　取 Binance Futures 的 `fair_price_100ms`，分所优先用 `decision_fair`，无 Spot 或美股增量时使用该所已包含 Basis 的 `fair_price`。未预热或价格失效就撤回依赖该输入的活单。价格对象按标的投递，调用方必须保证映射正确。试跑采用空矩阵在线启动，持有完整的行情表序号到策略编号映射。
-2. **候选**　只考虑 Gate 或 Bitget 的本侧 L1。复用 [Test::evaluate](src/decision.rs)，要求 FairPrice 越过对侧、本所边际收益与报价对冲余量通过缓冲。优先选符合条件的减仓方向，同类按两条腿费后余量的较小值减去门槛排序。账户核验剩余时间不超过 30 秒时，禁止新增并撤回增加库存的委托。
+2. **候选**　只考虑 Gate 或 Bitget 的本侧 L1。复用 [Test::evaluate](src/decision.rs)，要求 FairPrice 越过对侧、本所边际收益与报价对冲余量通过缓冲。优先选符合条件的减仓方向，同类按两条腿费后余量的较小值减去门槛排序。任一所触发 Open Lock 时，禁止新增并撤回增加库存的委托。
 3. **数量**　按[库存曲线](PAIR.md)计算 `signal_cap`，再 `preview` 和 `reserve`。对反向库存优先复核减仓条件。限时运行同时一组，已配平仅允许同一卫星所反向减仓。组合回放可测试两所同时占用。
 4. **队列与归因**　`QueueL1` 只追踪 BBO 队前量情景。丢档变为未知，不能触发虚构成交。`Intent` 带 `Test`、`Decision`、`QueueL1` 和 64 字节 `from_key`。低位主因与全部命中位并存。行情探针、回放和限时实单的 source 分别为 1、2、3。
 5. **成本口径**　[价格检查](src/decision.rs) 对两腿分别计费。`maker_buffer_bp` 控制本所与配对报价的余量，`ioc_buffer_bp` 控制经济退出。两者可按合约独立设置，研究初值均为 0.4 bp。已成交账单用来核实真实扣返。缓冲需要结合 Markout、到场滑点、未成交和实际配平结果校准，ACK 只能说明请求受理。
@@ -99,7 +101,7 @@
 |---|---|---|
 | 预测与预热 | 100 ms 滚动定价，16 ms 对照。慢 Basis 看最近 15 个分钟槽，常规至少 12 个有效值，限时测试默认 1 个，快 Basis 连续预热 10 秒。可选增量模型至少 256 个成熟样本 | 模型验证与实时覆盖率 |
 | 可执行行情 | 样例 `book_ttl_us` 为 500 ms，定价侧卫星所最长 1.5 秒，策略还要过执行侧时效 | 分所按 L1 更新间隔、接收延迟和坏价损失复验 |
-| 请求未决与核账 | `ack_us` 为 100 ms，未决后 6 秒复查。样例完整核账时限 60 秒 | 真实私报尾延迟、查询可靠性、WS 健康 |
+| 请求未决与核账 | `ack_us` 为 100 ms，未决后 6 秒复查 | 真实私报尾延迟、查询可靠性、WS 健康 |
 | 数量与仓位 | 限时运行取单标的目标的 75%，首腿至多 45 U，每所毛仓至多 60 U，同时仅一组。组合杠杆上限 3 倍，分所上限 1 倍 | 订单可成交率、深度衰减、账户风险阶梯 |
 | 订单槽 | 每标的每所一张存续或在途单。Maker 只挂 L1，保护 IOC 需冲突单终态 | 策略执行约束。没有 Maker 单龄上限 |
 
@@ -135,9 +137,9 @@ $$
 | 本所挂价失去优势，净仓方向仍安全 | 撤回不合格的 Maker | 重新找合格 Maker。没有合格报价就继续复核，不因一次失档强制吃单 |
 | Binance 方向恶化，且有可行的费后优势路线 | 发撤并保留全部在途量 | 撤成后重算。风险消失可重新挂 Maker，信号仍成立才在 RX 发限价 IOC |
 | RX 一档失效 | 撤无有效盘口的挂单，等待真实报价 | 恢复后按[分所正常定价差](PAIR.md)复核 `pair_edge` |
-| 核账有效期剩余 15 至 30 秒，含 30 秒、不含 15 秒 | 禁止新增库存，撤回新增首腿。RX 有可执行保护路径时撤冲突对冲单 | 按未决终态决定 `account_window` 保护量。配平后可按原卫星所反向信号减仓 |
+| UniMMR Open Lock | 只撤增加库存的首腿，已确认成交继续按真实净量对冲 | 保留合规的 RX 队列和原卫星所反向 ReduceOnly 机会。RX 比率未知或可用保证金耗尽时暂停新发 RX 增仓单 |
 | 达到已配置回吐上限 | 撤冲突单 | RX 限价 IOC 配平 |
-| 账户或组合触线、停开退出、尾量超限、中心定价失效 | 撤回冲突挂单 | 仅有真实仓位的场所可 ReduceOnly 减险 |
+| 硬保证金风险、组合预算超限、停机退出、尾量超限、中心定价失效 | 撤回冲突挂单 | 仅有真实仓位的场所可 ReduceOnly 减险 |
 
 **第一步，检查挂价。** 用 `s` 表示对冲方向，买为正一，卖为负一。`F` 是对应场所、对应方向的 FairPrice，`X` 是同侧一档，`f_m` 是 Maker 费率。当前 Rust 策略新挂和存续复核共用同一条门槛。
 

@@ -6,7 +6,6 @@ use super::*;
 pub enum HedgeTrigger {
     Passive,
     PairEdge,
-    AccountWindow,
     NoExecutableIoc,
     AdverseFair,
     Giveback,
@@ -155,7 +154,7 @@ impl FairCrossStrategy {
             self.favorable_mid = None;
             self.paired_cost = None;
             self.lost_queue = false;
-            if !(x.closing() && x.trial.is_some()) {
+            if !(x.stopped && x.trial.is_some()) {
                 self.last_ioc = [None; 3];
             }
             return None;
@@ -220,7 +219,7 @@ impl FairCrossStrategy {
         {
             self.lost_queue = true;
         }
-        let trigger = if x.closing() {
+        let trigger = if x.stopped {
             HedgeTrigger::Stopped
         } else if residual_breach {
             HedgeTrigger::ResidualBudget
@@ -230,8 +229,6 @@ impl FairCrossStrategy {
             HedgeTrigger::NoBook
         } else if fair.is_none() {
             HedgeTrigger::NoFair
-        } else if x.renewal_risk() {
-            HedgeTrigger::AccountWindow
         } else if self.lost_queue && pair_edge.is_some_and(|p| p > buffer_bp) {
             HedgeTrigger::PairEdge
         } else if giveback
@@ -258,29 +255,36 @@ impl FairCrossStrategy {
         };
         // 纯经济信号没有可行的 IOC 路线时，不丢掉仍合规的 Maker 队列。
         // 交易权限、深度和原生步长必须能同时满足。硬风控仍优先撤回。
-        if matches!(
-            trigger,
-            HedgeTrigger::AdverseFair | HedgeTrigger::PairEdge | HedgeTrigger::AccountWindow
-        ) && !{
-            let v = BINANCE;
-            self.ioc_price(x, v, review).is_some_and(|(price, _)| {
-                x.book.can_protect_after_cancels(Request {
-                    asset: self.asset,
-                    venue: v,
-                    side,
-                    purpose: Purpose::Protect,
-                    price,
-                    lots: net.unsigned_abs().min(u32::MAX as u64) as u32,
-                }) && x.permitted(
-                    self.asset,
-                    v,
-                    Action::Place,
-                    Role::Protect,
-                    None,
-                    review.reason().unwrap().bit() | Reason::ProtectiveIoc.bit(),
-                )
-            })
-        } {
+        if !review.emergency()
+            && review.reason().is_some()
+            && trigger != HedgeTrigger::NoBook
+            && !x.rx_hedge_allowed(self.asset, side)
+        {
+            review.trigger = HedgeTrigger::NoExecutableIoc;
+            return Some(review);
+        }
+        if matches!(trigger, HedgeTrigger::AdverseFair | HedgeTrigger::PairEdge)
+            && !{
+                let v = BINANCE;
+                self.ioc_price(x, v, review).is_some_and(|(price, _)| {
+                    x.book.can_protect_after_cancels(Request {
+                        asset: self.asset,
+                        venue: v,
+                        side,
+                        purpose: Purpose::Protect,
+                        price,
+                        lots: net.unsigned_abs().min(u32::MAX as u64) as u32,
+                    }) && x.permitted(
+                        self.asset,
+                        v,
+                        Action::Place,
+                        Role::Protect,
+                        None,
+                        review.reason().unwrap().bit() | Reason::ProtectiveIoc.bit(),
+                    )
+                })
+            }
+        {
             review.trigger = HedgeTrigger::NoExecutableIoc;
         }
         Some(review)

@@ -47,7 +47,7 @@ flowchart TB
 
 ### 状态所有权与接入点
 
-定价模型由 `crates/fair_cross` 持有，[适配层](../src/bin/fair_cross/pricing/mod.rs) 负责消息校验、轮询和有界输出。已实现逐单归因和只读 L1 排队。已接入组合预算、账户约束和意图回放。真实账户的许可、初始核账和生产交易仍待接入。入口在盘前完成分配、订阅校验、映射、预热与对账。模块间通过同线程借用顺序调用，无新增 Mutex、RwLock、SpinLock、等待式 Channel 或同步请求。风控禁开是状态字段。
+定价模型由 `crates/fair_cross` 持有，[适配层](../src/bin/fair_cross/pricing/mod.rs) 负责消息校验、轮询和有界输出。已实现逐单归因和只读 L1 排队。已接入组合预算、账户约束和意图回放。限时入口通过签名 GET 独立核空，交易中直接消费私有流风险消息与回报。入口在盘前完成分配、订阅校验、映射、预热与对账。模块间通过同线程借用顺序调用，无新增 Mutex、RwLock、SpinLock、等待式 Channel 或同步请求。风控禁开是状态字段。
 
 | 模块 | 依据与输入 | 状态与输出 |
 |---|---|---|
@@ -56,7 +56,7 @@ flowchart TB
 | [queue.rs](../crates/fair_cross/src/queue.rs) | 同侧最优价、显示量和源时钟 | 纯 L1 更新三种假设的队前量，失档未知。Public Trades 不进入队列 |
 | [lifecycle.rs](../crates/fair_cross/src/lifecycle.rs) | 原始报价键、在途动作与确认价 | 订单槽独占生效版本。成交回报保留生效报价键及独立撤单号，无法定版时保留空值 |
 | [decision.rs](../crates/fair_cross/src/decision.rs) | 买卖方向、分所价格、一档、费用与缓冲 | 记录实际判断、报价版本、最后一次通过的值与全部命中原因，单独标明行情失效 |
-| [Portfolio](../crates/fair_cross/src/sizing/book.rs) | 三所单向仓、活单、在途和杠杆。[Open Lock](../src/pre_trade/unimmr_open_lock.rs) 原本适用于 FR 与 Intra | 先更新风险许可，再核对首腿和 Binance 承接。分配唯一预留，禁止穿零反开与在途资金提前入账 |
+| [Portfolio](../crates/fair_cross/src/sizing/book.rs) | 三所单向仓、活单、在途和杠杆。[AccountRisk](../src/strategy/fair_cross_strategy/account.rs) 复用 [Intra Open Lock](../src/pre_trade/unimmr_open_lock.rs) 的滞回判断 | 先更新风险许可，再核对首腿和 Binance 承接。分配唯一预留，禁止穿零反开与在途资金提前入账 |
 | [Policy](../src/strategy/fair_cross_strategy/policy.rs) | 同序号下的视图和权限 | 已确认敞口优先。原风控和策略撤单优先于额外撤单。空仓仅卫星所 Maker 入场。[Maker Hedge](../src/strategy/fair_cross_strategy/hedge.rs) 按滚动定价和风险复核，不设单龄上限。方向恶化或风险触发先撤，终态重算后决定恢复 Maker 或发限价 IOC。输出意图、主因和全部命中条件 |
 
 **新增信号的例子。** Queue Depletion 独立声明所、价格、订单版本、源时间水位与可用性。由 `queue.rs` 增量计算，只记录新列。用同一批完整订单版本复算已有 42 列输入，比较加列前后可挡净开仓、条件成交量、误撤盈利和配平净额。设置关闭后逐条比对原有意图、原因和预留。通过旁路验证再单独审查是否接入 Policy。
@@ -66,7 +66,7 @@ flowchart TB
 1. **协议**。TfMsg 的 asset 取自 [SymbolTable](../src/tf_mkt/symbols.rs) 顺序。行情侧 Bitget 2、Gate 3 映射至撤单接口 0、1。Trade 的价格和量在 bid 与 bid_size，Gate 乘数已由发布端处理。先验进程序号再过滤。SIP 时钟和 flags 独立解释。
 2. **预热**。Binance 需要 32 个已提交的不同源毫秒、有效掩码和完整订阅。分所慢 Basis 用最近 15 个已闭合分钟内至少 12 个有效配对。公开成交特征需 300 秒完整覆盖。额外美股截面要求有效同伴或指数。账户缺口先禁增险。
 3. **撤单研究，尚未接入策略**。每个原本愿留的普通同侧 L1 Maker 版本按行情事件最短 10 ms 复核。按实测可用时刻构造特征。P40 代表模拟撤单到场后 40 ms 内出现净开仓。零缓冲与 0.4 bp 独立观察，缺真实回报无法核实排队与撤成。Binance 经 RX 的回放指令 3.5 ms 已含一次 2 ms 附加。
-4. **运行中核验**。开盘前及私有 WS 重连后核对三所持仓、订单、在途、各腿预留与可开余额。账户业务静默不单独触发禁开。进程重启接管不在本期范围。RX 的订单累计、逐笔成交、重连补数只能入账一次。对照实际运行制品检查回报合流方式。Gate 与 Bitget 的转入未确认不释放额度。
+4. **运行中核验**。开盘前及私有 WS 重连后核对三所持仓、订单、在途、各腿预留与可开余额。账户业务静默不单独触发禁开。任一所覆盖率低于 2.0，撤回新增首腿，保留净量配对和只减仓路径。该所高于 2.2 才解除对应限制。进程重启接管不在本期范围。RX 的订单累计、逐笔成交、重连补数只能入账一次。对照实际运行制品检查回报合流方式。Gate 与 Bitget 的转入未确认不释放额度。
 5. **HFT**。模型间没有并发共享写入。跨线程记录可用每方向独立的有界 SPSC，满即标缺口。盘前拟合和 IPC 写盘在冷端，在线预测用定长矩阵更新。回放基准和逐模块启用时分别测排队、决策 p50 / p99 / p99.9、最大停顿、热路径分配、阻塞调用和丢失。性能仍待实现后实测。
 
 ### 本地验证覆盖到哪里

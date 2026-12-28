@@ -18,7 +18,10 @@ use mkt_parsers::msg::basic_account_msg::{
 use mkt_signal::{
     fair_runtime::pricing::{self, feed::Row},
     strategy::{
-        fair_cross_strategy::{ResidualStats, TRIAL_MAX_ENTRY, TRIAL_RESIDUAL},
+        fair_cross_strategy::{
+            OpenLock, ResidualStats, RiskChange, TRIAL_LIQUIDATION_LINE, TRIAL_MAX_ENTRY,
+            TRIAL_RESIDUAL,
+        },
         Strategy,
     },
     tf_mkt::msg::TfMsg,
@@ -95,7 +98,6 @@ impl Attestation {
     /// 每帧必须来自当前进程配套的 GET 核验。订阅状态取自 IPC，绝不从账户文件导入。
     fn frame(&self, run: u64, t: i64, after: i64, state: State, seq: u64) -> Option<Frame> {
         let from = self.started_us.min(self.gate_refresh_us);
-        let end = from.checked_add(60_000_000)?;
         if self.kind
             != if self.pair.is_some() {
                 "verified_pair"
@@ -108,7 +110,6 @@ impl Attestation {
             || self.gate_refresh_us <= after
             || self.started_us.max(self.gate_refresh_us) > self.observed_us
             || self.observed_us > t
-            || t - from > 25_000_000
             || !state.ready()
         {
             return None;
@@ -172,7 +173,7 @@ impl Attestation {
                 max_gross: 60.,
                 max_leverage: 1.,
                 open_above: 2.,
-                liquidate_at: 1.05,
+                liquidate_at: TRIAL_LIQUIDATION_LINE,
                 warning: false,
                 takeover: false,
                 buy_open: true,
@@ -182,7 +183,7 @@ impl Attestation {
         });
         Some(Frame {
             ts_us: self.observed_us,
-            valid_until_us: end,
+            valid_until_us: None,
             fill_seq: seq,
             reconciled: true,
             transfer_pending: false,
@@ -258,6 +259,7 @@ struct Counters {
     amend: [u64; 3],
     cancel: [u64; 3],
     private: [u64; 3],
+    account_risk: [u64; 3],
     replies: [u64; 3],
     queries: [u64; 3],
     confirmed_cancel_races: u64,
@@ -296,7 +298,11 @@ enum Trace {
         venue: usize,
         seq: u64,
     },
-    Renew {
+    Risk {
+        at: i64,
+        change: RiskChange,
+    },
+    Audit {
         at: i64,
         seq: u64,
     },
@@ -315,7 +321,7 @@ enum Trace {
         at: i64,
         start: i64,
         until: i64,
-        valid_until: i64,
+        open_lock: OpenLock,
         health: State,
         counts: Counters,
         fill_seq: u64,
@@ -324,27 +330,6 @@ enum Trace {
         locked: bool,
         residual: ResidualStats,
     },
-}
-/// 净量归零时催促冷端核验。Gate 的账户刷新可能落后于成交，最多补两次；
-/// 即使所有请求都丢失，也不会改变核验截止时间、成交水位或仓位。
-#[derive(Default)]
-struct Renewal {
-    next_us: i64,
-    left: u8,
-}
-impl Renewal {
-    fn inventory(&mut self, at: i64, net_atoms: i64) {
-        self.next_us = at;
-        self.left = if net_atoms == 0 { 3 } else { 0 };
-    }
-    fn due(&mut self, at: i64, idle: bool) -> bool {
-        if self.left == 0 || at < self.next_us || !idle {
-            return false;
-        }
-        self.next_us = at.saturating_add(5_000_000);
-        self.left -= 1;
-        true
-    }
 }
 /// 自动停止文件与账户快照由冷线程轮询。订单归因序列化只在此处发生。
 fn journal(
@@ -357,9 +342,11 @@ fn journal(
     let mut last = 0;
     loop {
         while let Ok(ev) = input.pop() {
-            if matches!(ev, Trace::Renew { .. }) {
+            if matches!(ev, Trace::Audit { .. }) {
                 // 空文件只能唤醒只读进程，不能传递账户状态或交易授权。
-                fs::write(path.join("renew.request"), [])?;
+                if let Err(e) = fs::write(path.join("audit.request"), []) {
+                    eprintln!("account audit unavailable: {e}");
+                }
             }
             match ev {
                 Trace::Intent {
@@ -418,10 +405,9 @@ struct Driver {
     has_pair: bool,
     start: i64,
     until: i64,
-    expiry: i64,
     checked: i64,
     after: i64,
-    renewal: Renewal,
+    audit_pending: bool,
     focus: Option<usize>,
     halt: bool,
 }
@@ -445,7 +431,7 @@ impl Driver {
             at: t,
             start: self.start,
             until: self.until,
-            valid_until: self.expiry,
+            open_lock: self.risk.open_lock(),
             health: self.health,
             counts: self.counts,
             fill_seq: self.risk.fill_seq(),
@@ -466,6 +452,14 @@ impl Driver {
         let Some(a) = self.fresh.as_ref().filter(|a| a.observed_us > self.checked) else {
             return Ok(());
         };
+        // 实单只在首次就绪之后独立核空一次。持仓期核账不授予交易时长。
+        if self.start == 0
+            && self
+                .first_priced_us
+                .is_none_or(|first| a.started_us <= first)
+        {
+            return Ok(());
+        }
         let Some(f) = a.frame(self.run, t, self.after, self.health, self.risk.fill_seq()) else {
             return Ok(());
         };
@@ -502,8 +496,6 @@ impl Driver {
             );
         }
         self.checked = f.ts_us;
-        self.expiry = f.valid_until_us;
-        self.renewal = Renewal::default();
         self.counts.frames += 1;
         Ok(())
     }
@@ -541,7 +533,7 @@ impl Driver {
             self.has_pair = false;
             self.counts.completed_episodes += 1;
         }
-        self.renewal.inventory(at, net_atoms);
+        self.audit_pending = net_atoms == 0;
         self.log(Trace::Inventory {
             at,
             seq: self.risk.fill_seq(),
@@ -640,7 +632,12 @@ impl Driver {
                 .flatten()
                 .any(|l| l.status == "ok" && l.fair_price.is_some());
         if ready {
-            self.first_priced_us.get_or_insert(t);
+            if self.first_priced_us.is_none() {
+                self.first_priced_us = Some(t);
+                if self.execute {
+                    self.log(Trace::Audit { at: t, seq: 0 });
+                }
+            }
             self.counts.priced += 1;
             if self.start > 0 && !self.halt && t < self.until {
                 self.latency
@@ -675,18 +672,12 @@ impl Driver {
         if t >= self.until {
             self.stop();
         }
-        if self.expiry - t <= 15_000_000 {
-            self.risk.drain_trial();
-        }
         if !self.halt {
             self.refresh(t, false)?;
-            if self.renewal.left > 0
-                && self.renewal.due(
-                    t,
-                    !self.risk.has_working() && !self.risk.needs_reconciliation(),
-                )
-            {
-                self.log(Trace::Renew {
+            // 仅净量归零且委托已终态时请求一次独立对账，不以 GET 成败控制持仓。
+            if self.audit_pending && !self.risk.has_working() && !self.risk.needs_reconciliation() {
+                self.audit_pending = false;
+                self.log(Trace::Audit {
                     at: t,
                     seq: self.risk.fill_seq(),
                 });
@@ -721,20 +712,28 @@ impl Driver {
 impl Driver {
     fn incoming(&mut self, p: &mut Ports) -> Result<()> {
         p.private(|v, k, b| {
-            if self.start == 0 {
-                return Ok(());
-            }
             let at = now();
             if k == Kind::AccountRisk {
                 let (_, _, data) = split_basic_account_event(b).context("bad risk header")?;
                 let a = BasicAccountRiskMsg::from_bytes(data)?;
-                if a.margin_ratio.is_finite() && a.margin_ratio > 0. && a.margin_ratio <= 2.
-                    || a.maintenance_margin_usd > 0.
-                        && (!a.margin_ratio.is_finite() || a.margin_ratio <= 2.)
-                    || a.available_margin_usd.is_finite() && a.available_margin_usd <= 0.
-                {
-                    self.stop();
+                self.counts.account_risk[v] += 1;
+                if let Some(change) = self.risk.account_risk(v, &a) {
+                    self.log(Trace::Risk { at, change });
+                    if self.execute && change.liquidation_risk {
+                        self.stop();
+                    }
+                    if let Some(i) = self.focus {
+                        self.mgr
+                            .fair_cross_mut(self.ids[i])
+                            .context("missing trial owner")?
+                            .handle_period_clock(at);
+                        self.dispatch()?;
+                    }
                 }
+                return Ok(());
+            }
+            if self.start == 0 {
+                return Ok(());
             }
             if k == Kind::OrderUpdate {
                 ensure!(self.risk.advance(at), "private clock rollback");
@@ -896,7 +895,7 @@ fn load(args: &Args, tx: rtrb::Producer<Trace>) -> Result<(Driver, pricing::feed
     }
     let limits: RateLimits = read(&dir.join("rate_limits.json"))?;
     ensure!(
-        c.plan.limits.reconcile_ttl_us == 60_000_000
+        c.plan.limits.reconcile_ttl_us == 0
             && c.plan.limits.book_ttl_us == 500_000
             && c.plan.limits.capital <= 6000.
             && c.plan.limits.entry_fraction <= 0.01
@@ -928,10 +927,9 @@ fn load(args: &Args, tx: rtrb::Producer<Trace>) -> Result<(Driver, pricing::feed
         has_pair: false,
         start: 0,
         until: 0,
-        expiry: 0,
         checked: 0,
         after: 0,
-        renewal: Renewal::default(),
+        audit_pending: false,
         focus: None,
         halt: false,
     };
@@ -1080,7 +1078,7 @@ pub(super) fn run(args: Args) -> Result<()> {
         };
     let ended = now();
     let latency_us = std::mem::take(&mut d.latency).finish();
-    let result = serde_json::json!({"pricing_begin_us":begin,"first_priced_us":d.first_priced_us,"tx_init_us":tx_init_us,"basis_min_periods":engine.basis_min_periods(),"latency_us":latency_us,"mode":"trial","trading":args.execute,"max_entry":TRIAL_MAX_ENTRY,"run":d.run,"complete":complete,"start":d.start,"until":d.until,"ended":ended,"health":d.health,"counts":d.counts,"filled_increments":d.risk.fill_seq(),"final_reserved":d.risk.gross(),"flat_local":flat,"requires_query":d.risk.needs_reconciliation(),"residual_limit":TRIAL_RESIDUAL,"residual":d.risk.residual_stats(),"dry_verified":dry_verified});
+    let result = serde_json::json!({"pricing_begin_us":begin,"first_priced_us":d.first_priced_us,"tx_init_us":tx_init_us,"basis_min_periods":engine.basis_min_periods(),"latency_us":latency_us,"mode":"trial","trading":args.execute,"max_entry":TRIAL_MAX_ENTRY,"run":d.run,"complete":complete,"start":d.start,"until":d.until,"ended":ended,"health":d.health,"open_lock":d.risk.open_lock(),"counts":d.counts,"filled_increments":d.risk.fill_seq(),"final_reserved":d.risk.gross(),"flat_local":flat,"requires_query":d.risk.needs_reconciliation(),"residual_limit":TRIAL_RESIDUAL,"residual":d.risk.residual_stats(),"dry_verified":dry_verified});
     drop(d);
     writer
         .join()
@@ -1099,24 +1097,6 @@ pub(super) fn run(args: Args) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[test]
-    fn renew_only_after_balancing_and_order_terminal_with_bounded_retries() {
-        let mut w = Renewal::default();
-        assert!(!w.due(1, true));
-        w.inventory(10, -1);
-        assert!(!w.due(10, true));
-        w.inventory(20, 0);
-        assert!(!w.due(20, false));
-        assert!(w.due(53, true));
-        assert!(!w.due(5_000_052, true));
-        assert!(w.due(5_000_053, true));
-        assert!(w.due(10_000_053, true));
-        assert!(!w.due(15_000_053, true));
-        w.inventory(16_000_000, 0);
-        assert!(w.due(16_000_000, true));
-        w.inventory(16_000_010, 1);
-        assert!(!w.due(22_000_000, true));
-    }
     #[test]
     fn trial_start_requires_independent_flat_after_last_fill_and_both_channels() {
         let mut a = Attestation {
@@ -1139,12 +1119,12 @@ mod tests {
             ..State::default()
         };
         let f = a.frame(12, 110, 90, h, 4).unwrap();
-        assert_eq!((f.valid_until_us, f.fill_seq), (60_000_098, 4));
+        assert_eq!((f.valid_until_us, f.fill_seq), (None, 4));
         assert!(a.frame(12, 110, 98, h, 4).is_none());
         assert!(a.frame(12, 110, 0, State::default(), 4).is_none());
         assert!(a.frame(13, 110, 0, h, 4).is_none());
         assert!(a.frame(12, 104, 0, h, 4).is_none());
-        assert!(a.frame(12, 25_000_099, 0, h, 4).is_none());
+        assert!(a.frame(12, 600_000_099, 0, h, 4).is_some());
         a.kind = "flat_shadow".into();
         assert!(a.frame(12, 110, 0, h, 4).is_none());
     }

@@ -46,13 +46,19 @@ pub struct Account {
 #[serde(deny_unknown_fields)]
 pub struct Frame {
     pub ts_us: i64,
-    /// 发布方给出的整体截止时间，各所核验期限另行检查。
-    pub valid_until_us: i64,
+    /// 历史回放必须提供快照覆盖终点。运行中由私有流推进，独立对账没有到期动作。
+    #[serde(deserialize_with = "replay_end")]
+    pub valid_until_us: Option<i64>,
     /// 只接受对齐本地累计成交增量序号的全量账户快照。
     pub fill_seq: u64,
     pub reconciled: bool,
     pub transfer_pending: bool,
     pub accounts: [Account; 3],
+}
+
+// 文件中的历史帧不能通过省略字段或写 null 取得实时流权限。
+fn replay_end<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<i64>, D::Error> {
+    i64::deserialize(d).map(Some)
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -109,11 +115,6 @@ impl Account {
             }
             Native::BinanceRXPM { uni_mmr } => uni_mmr,
         }
-    }
-    pub(super) fn ready(&self, now: i64, limits: Limits) -> bool {
-        self.ws_healthy
-            && self.recovery_ready
-            && now - self.reconciled_us <= limits.reconcile_ttl_us
     }
     pub(super) fn valid(&self, v: usize, frame_us: i64) -> bool {
         let correct = matches!(
@@ -224,10 +225,20 @@ impl Locks {
 
 impl Frame {
     pub(super) fn current(&self, now: i64) -> bool {
-        self.ts_us > 0 && now >= self.ts_us && self.valid_until_us >= now && self.reconciled
+        self.ts_us > 0
+            && now >= self.ts_us
+            && self.valid_until_us.is_none_or(|end| now <= end)
+            && self.reconciled
     }
 
+    pub(super) fn ready(&self, a: &Account, now: i64, limits: Limits) -> bool {
+        a.ws_healthy
+            && a.recovery_ready
+            && (self.valid_until_us.is_none()
+                || (limits.reconcile_ttl_us > 0
+                    && now - a.reconciled_us <= limits.reconcile_ttl_us))
+    }
     pub(super) fn fresh(&self, now: i64, limits: Limits) -> bool {
-        self.current(now) && self.accounts.iter().all(|a| a.ready(now, limits))
+        self.current(now) && self.accounts.iter().all(|a| self.ready(a, now, limits))
     }
 }

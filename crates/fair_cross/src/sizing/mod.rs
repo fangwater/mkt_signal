@@ -44,7 +44,8 @@ pub struct Limits {
     pub basis_loss_fraction: f64,
     pub exit_loss_fraction: f64,
     pub book_ttl_us: i64,
-    /// 距各所最近一次完整核账的最长间隔。私有流无事件不会单独触发停开。
+    /// 仅用于历史帧的覆盖检查。实时计划不发布此项，历史计划缺失时不接受快照。
+    #[serde(default)]
     pub reconcile_ttl_us: i64,
 }
 

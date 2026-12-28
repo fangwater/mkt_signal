@@ -325,8 +325,8 @@ pub(super) fn run(args: Args) -> Result<()> {
             && spec.frames.windows(2).all(|x| x[0].ts_us < x[1].ts_us)
             && spec.frames.iter().all(|f| f.ts_us >= start
                 && f.ts_us < stop
-                && f.valid_until_us >= f.ts_us
-                && f.valid_until_us - f.ts_us <= 60_000_000
+                && f.valid_until_us
+                    .is_some_and(|end| end >= f.ts_us && end - f.ts_us <= 60_000_000)
                 && f.fill_seq == 0
                 && f.reconciled
                 && !f.transfer_pending
@@ -409,7 +409,9 @@ pub(super) fn run(args: Args) -> Result<()> {
                 d.clock(expiry + 1, false)?;
             }
             ensure!(d.risk.reconcile(f.ts_us, f), "risk snapshot failed");
-            expiry = f.valid_until_us;
+            expiry = f
+                .valid_until_us
+                .context("missing recorded account coverage")?;
             checked += 1;
             d.clock(f.ts_us, false)?;
         }

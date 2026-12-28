@@ -1,6 +1,8 @@
 //! Fair Cross 的三所策略。复用既有 Strategy 回调和 OrderManager，只有单写者能提交预留。
 //! 产出有版本的意图，不在策略内发布交易 IPC，也不在这里写磁盘或推 WebSocket。
+mod account;
 mod execution;
+pub use account::{OpenLock, RiskChange, TRIAL_LIQUIDATION_LINE};
 mod hedge;
 pub use hedge::{HedgeReview, HedgeTrigger};
 mod pair;
@@ -153,13 +155,11 @@ struct Trial {
     max_entry: f64,
     live: bool,
     require_exit_grid: bool,
-    draining: bool,
-    // 只由成功采纳的独立账户快照推进。按每次决策的时钟检查，避免跨过边界再发首腿。
-    renew_at_us: i64,
     grid_rejections: [u64; 2],
     residual: ResidualStats,
 }
 struct Shared {
+    risk: account::Risk,
     trial: Option<Trial>,
     book: Portfolio,
     orders: OrderManager,
@@ -193,14 +193,8 @@ impl Shared {
         self.now = t;
         true
     }
-    fn closing(&self) -> bool {
-        self.stopped || self.trial.is_some_and(|t| t.draining)
-    }
-    fn renewal_risk(&self) -> bool {
-        self.trial.is_some_and(|t| self.now >= t.renew_at_us)
-    }
     fn locked(&self) -> bool {
-        self.closing() || self.broken || self.unresolved > 0
+        self.stopped || self.broken || self.unresolved > 0
     }
     fn room(&mut self) -> bool {
         if self.intents.len() >= self.limit || self.seq == u64::MAX {
@@ -238,6 +232,7 @@ impl FairPortfolio {
             .collect::<Result<Vec<_>>>()?;
         let book = Portfolio::new(plan)?;
         Ok(Self(Rc::new(RefCell::new(Shared {
+            risk: account::Risk::default(),
             trial: None,
             book,
             owners,
@@ -299,7 +294,7 @@ impl FairPortfolio {
         let mut x = self.0.borrow_mut();
         x.advance(now) && x.book.reconcile(frame)
     }
-    /// WS 心跳只说明连接状态，不移动账户核验时钟。
+    /// WS 心跳只说明连接状态，不能清除保证金限制。
     pub fn set_ws_health(&self, venue: usize, healthy: bool) -> bool {
         self.0.borrow_mut().book.set_ws_health(venue, healthy)
     }
@@ -321,8 +316,6 @@ impl FairPortfolio {
             max_entry,
             live: false,
             require_exit_grid: false,
-            draining: false,
-            renew_at_us: i64::MAX,
             grid_rejections: [0; 2],
             residual: ResidualStats::default(),
         });
@@ -368,15 +361,10 @@ impl FairPortfolio {
     pub fn grid_rejections(&self) -> [u64; 2] {
         self.0.borrow().trial.map_or([0; 2], |b| b.grid_rejections)
     }
-    /// 核账即将超期时先收回试单。只能由新的、空仓且覆盖本地成交的核验解除。
-    pub fn drain_trial(&self) {
-        if let Some(t) = self.0.borrow_mut().trial.as_mut() {
-            t.draining = true;
-        }
-    }
     pub fn refresh_flat_trial(&self, now: i64, frame: Frame) -> bool {
         let mut x = self.0.borrow_mut();
         if x.trial.is_none()
+            || x.locked()
             || x.book.gross() != 0.
             || x.orders.active_orders().next().is_some()
             || !frame.reconciled
@@ -389,10 +377,6 @@ impl FairPortfolio {
             || !x.book.reconcile(frame)
         {
             return false;
-        }
-        if let Some(t) = x.trial.as_mut() {
-            t.draining = false;
-            t.renew_at_us = frame.valid_until_us.saturating_sub(30_000_000);
         }
         !x.locked()
     }
@@ -438,13 +422,7 @@ impl FairPortfolio {
         {
             return false;
         }
-        if x.locked() || x.book.hedge_risk_breached() {
-            return false;
-        }
-        if let Some(t) = x.trial.as_mut() {
-            t.renew_at_us = frame.valid_until_us.saturating_sub(30_000_000);
-        }
-        true
+        !x.locked()
     }
     pub fn has_working(&self) -> bool {
         self.0.borrow().orders.active_orders().next().is_some()

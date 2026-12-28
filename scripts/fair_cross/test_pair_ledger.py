@@ -117,7 +117,7 @@ def sample(hard=False, rx_ioc=None):
 
 
 class Audit(unittest.TestCase):
-    def test_account_expiry_is_not_misattributed_to_a_weak_signal(self):
+    def test_open_lock_reasons_and_archived_signals_are_distinct(self):
         session, rows, _ = sample()
         row = rows[0]
         a = row["intent"]
@@ -129,6 +129,12 @@ class Audit(unittest.TestCase):
         a["pair"].update(signal_cap=0, account_window=True)
         self.assertIn("账户核验", signal(row, session)["risk_detail"])
         a["pair"]["account_window"] = False
+        a["pair"]["open_lock"] = dict(unimmr=2, no_margin=1, unknown=4)
+        self.assertEqual(
+            signal(row, session)["risk_detail"],
+            "Gate UniMMR Open Lock、Bitget 无可用保证金、Binance RX 账户风险字段不全，撤回新增库存",
+        )
+        a["pair"]["open_lock"] = dict(unimmr=0, no_margin=0, unknown=0)
         self.assertIn("信号允许量", signal(row, session)["risk_detail"])
 
     def test_cash_evidence_only_confirms_rx_on_its_own_account(self):

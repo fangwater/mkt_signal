@@ -235,7 +235,7 @@ def inventory(rows, plan, portfolio):
 
 
 def verified_balances(rows, now_us, start_us, portfolio, plan=None):
-    """初始及最终核账仅接受空仓。运行中的配对续期须由调用者提供当次计划。"""
+    """初始及最终核账仅接受空仓。运行中的配对核账须由调用者提供当次计划。"""
     check(0 <= now_us - start_us <= 15_000_000, "snapshot too slow")
     proof = inventory(rows, plan, portfolio) if plan else None
     m, b = rows["bg_mode"], rows["bg_account"]
@@ -374,7 +374,7 @@ def verified_balances(rows, now_us, start_us, portfolio, plan=None):
         proof.update(
             maintenance=list(map(float, mm)), uni_mmr=float(amount(x, "uniMMR"))
         )
-    # 只有策略持仓、成交序号和时间水位也一致时才允许续期。
+    # 只有策略持仓、成交序号和时间水位也一致时才允许核销成交预扣。
     return {
         **({"pair": proof} if proof else {}),
         "observed_us": now_us,

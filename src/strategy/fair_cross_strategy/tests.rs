@@ -1,5 +1,6 @@
 use super::*;
 use crate::strategy::ws_order_update::WsOrderUpdate;
+use mkt_parsers::msg::basic_account_msg::BasicAccountRiskMsg;
 use order_common::TimeInForce;
 
 const T: i64 = 1_780_000_000_000_000;
@@ -1525,7 +1526,7 @@ fn trial_normal_signal_sizes_on_the_grid_and_cancels_over_cap_reprice() {
 }
 
 #[test]
-fn trial_ledger_requires_flat_to_rearm_and_never_reopens_after_stop() {
+fn flat_audit_cannot_clear_the_ws_open_lock_or_an_explicit_stop() {
     let x = fixture();
     let row: serde_json::Value = serde_json::from_str(
         include_str!("../../../scripts/fair_cross/sizing_tape.jsonl")
@@ -1542,8 +1543,9 @@ fn trial_ledger_requires_flat_to_rearm_and_never_reopens_after_stop() {
     let a = x.pop().unwrap();
     let id = a.key.order as i64;
     s.apply_order_update(&update(&x, id, 0., OrderStatus::New));
-    x.drain_trial();
-    assert!(x.locked());
+    x.account_risk(1, &BasicAccountRiskMsg::ratio_only(1, 1.9))
+        .unwrap();
+    assert!(!x.locked() && x.open_lock().blocked());
     assert!(!x.refresh_flat_trial(T + 1, f));
     s.handle_period_clock(T + 1);
     let cancel = x.pop().unwrap();
@@ -1568,7 +1570,9 @@ fn trial_ledger_requires_flat_to_rearm_and_never_reopens_after_stop() {
     assert!(!x.refresh_flat_trial(T + 3, f));
     f.transfer_pending = false;
     assert!(x.refresh_flat_trial(T + 3, f));
-    assert!(!x.locked());
+    assert!(!x.locked() && x.open_lock().blocked());
+    s.handle_quotes(T + 3, book(T + 3));
+    assert!(x.pop().is_none());
     x.stop();
     assert!(!x.refresh_flat_trial(T + 4, f));
     s.handle_quotes(T + 4, book(T + 4));
@@ -1957,7 +1961,7 @@ fn rx_execution_before_order_terminal_credits_once_and_waits_for_final_state() {
         assert_eq!(x.fill_seq(), 2);
         assert!(!x.has_working() && !x.needs_reconciliation() && !x.locked());
         assert!(x.pop().is_none());
-        x.drain_trial();
+        x.stop();
         s.handle_quotes(T + delay + 1, book(T + delay + 1));
         let exit = x.pop().unwrap();
         assert_eq!(exit.pair.action, PairAction::EmergencyReduce);
@@ -2038,6 +2042,34 @@ fn maker_pair_cycle_for_both_satellites_and_both_directions() {
 }
 
 #[test]
+fn both_funding_clocks_determine_the_net_cost_without_forcing_exit() {
+    use fair_cross::sizing::Funding;
+    for (settlement, expected) in [(T + 1, 1.), (T + 100_000, 10.)] {
+        let mut p: Plan =
+            serde_json::from_str(include_str!("../../../scripts/fair_cross/sizing_plan.json"))
+                .unwrap();
+        p.assets[0].contracts[0].funding = Some(Funding {
+            next_us: T + 1,
+            rate_bp: 10.,
+        });
+        p.assets[0].contracts[BINANCE].funding = Some(Funding {
+            next_us: settlement,
+            rate_bp: 9.,
+        });
+        let x = fixture_plan(p);
+        x.bound_trial(T + 50_000, TRIAL_MAX_ENTRY).unwrap();
+        let q = book(T);
+        for side in [-1, 1] {
+            let (_, pair) =
+                x.0.borrow()
+                    .pair_test(0, 0, side, q[0].unwrap(), q[BINANCE].unwrap(), 0);
+            assert_eq!(pair.funding_cost_bp, f64::from(side) * expected);
+        }
+        assert!(!x.locked() && !x.open_lock().blocked() && x.pop().is_none());
+    }
+}
+
+#[test]
 fn signal_cap_uses_occupied_inventory_and_only_upcoming_funding() {
     use fair_cross::sizing::Funding;
     let decision = |pos, side, at, rate| {
@@ -2076,7 +2108,7 @@ fn signal_cap_uses_occupied_inventory_and_only_upcoming_funding() {
 }
 
 #[test]
-fn paired_renewal_requires_exact_units_and_no_working_orders() {
+fn paired_audit_requires_exact_units_and_no_working_orders() {
     let (x, mut s) = small_lots(1, 5., 4.9);
     s.handle_quotes(T, book(T));
     let a = x.pop().unwrap();
@@ -2110,8 +2142,14 @@ fn paired_renewal_requires_exact_units_and_no_working_orders() {
 }
 
 #[test]
-fn verified_account_deadline_closes_build_only_and_reopens_after_fresh_proof() {
-    let (x, mut s) = small_lots(1, 5., 4.9);
+fn no_rest_clock_on_entry_rx_hedge_or_paired_inventory() {
+    let mut plan: Plan =
+        serde_json::from_str(include_str!("../../../scripts/fair_cross/sizing_plan.json")).unwrap();
+    plan.assets[0].valid_until_us = T + 901_000_000;
+    plan.limits.reconcile_ttl_us = 0;
+    let x = FairPortfolio::new(plan, 9001, 1, 100_000).unwrap();
+    x.bound_trial(T + 900_000_000, TRIAL_MAX_ENTRY).unwrap();
+    x.budget_residuals(true).unwrap();
     let row: serde_json::Value = serde_json::from_str(
         include_str!("../../../scripts/fair_cross/sizing_tape.jsonl")
             .lines()
@@ -2120,48 +2158,155 @@ fn verified_account_deadline_closes_build_only_and_reopens_after_fresh_proof() {
     )
     .unwrap();
     let mut f: Frame = serde_json::from_value(row["input"]["frame"].clone()).unwrap();
-    let flat = |f: &mut Frame, t, until| {
-        f.ts_us = t;
-        f.valid_until_us = until;
-        for a in &mut f.accounts {
-            a.ts_us = t;
-            a.reconciled_us = t;
-            a.maintenance = 0.;
-            a.zero_mm_verified = true;
+    f.valid_until_us = None;
+    for a in &mut f.accounts {
+        a.maintenance = 0.;
+        a.zero_mm_verified = true;
+    }
+    assert!(x.refresh_flat_trial(T, f));
+    let mut s = FairCrossStrategy::new(8, 0, "XAUUSDT".into(), x.clone());
+    for dt in [30_000_001, 45_000_001, 60_000_001, 300_000_000] {
+        s.handle_quotes(T + dt, book(T + dt));
+        if dt == 30_000_001 {
+            let entry = x.pop().unwrap();
+            assert_eq!(entry.pair.action, PairAction::Build);
+            assert!(!entry.pair.open_lock.blocked());
+            finish_fill(&x, &mut s, entry);
+            let rx = x.pop().unwrap();
+            assert_eq!(rx.key.role, Role::Hedge);
+            assert_eq!(rx.hedge_review.unwrap().trigger, HedgeTrigger::Passive);
+            finish_fill(&x, &mut s, rx);
         }
-    };
-    flat(&mut f, T + 1, T + 30_000_003);
-    assert!(x.refresh_flat_trial(T + 1, f));
-    s.handle_quotes(T + 2, book(T + 2));
-    let entry = x.pop().unwrap();
-    assert_eq!(entry.pair.action, PairAction::Build);
-    assert!(!entry.pair.account_window);
-    let id = entry.key.order as i64;
-    s.apply_order_update(&update(&x, id, 0., OrderStatus::New));
-    s.handle_period_clock(T + 3);
-    let cancel = x.pop().unwrap();
-    assert_eq!(
-        (cancel.key.action, cancel.key.order),
-        (Action::Cancel, entry.key.order)
-    );
-    assert!(cancel.pair.account_window && cancel.pair.signal_cap == 0);
-    assert_ne!(cancel.key.reasons & Reason::RiskStop.bit(), 0);
-    s.apply_order_update(&update(&x, id, 0., OrderStatus::Canceled));
-    s.handle_quotes(T + 4, book(T + 4));
-    assert!(x.pop().is_none() && !x.locked());
-    flat(&mut f, T + 5, T + 60_000_005);
-    assert!(x.refresh_flat_trial(T + 5, f));
-    s.handle_quotes(T + 6, book(T + 6));
-    assert_eq!(x.pop().unwrap().pair.action, PairAction::Build);
+        assert!(x.pop().is_none() && !x.locked());
+        let a = x.position_atoms(0).unwrap();
+        assert_ne!(a[BINANCE], 0);
+        assert_eq!(a.iter().sum::<i64>(), 0);
+    }
 }
 
 #[test]
-fn renewal_window_keeps_the_original_satellite_reduce_only_path() {
+fn account_risk_is_scoped_hysteretic_and_never_recovers_on_an_old_event() {
+    let x = fixture();
+    let ratio = |v, t, r| x.account_risk(v, &BasicAccountRiskMsg::ratio_only(t, r));
+    assert!(ratio(0, 1, 2.).is_none());
+    assert_eq!(ratio(0, 2, 1.99).unwrap().locks.unimmr, 1);
+    assert!(ratio(0, 1, 3.).is_none());
+    assert!(ratio(0, 2, 3.).is_none());
+    assert!(ratio(0, 3, 2.2).is_none());
+    assert_eq!(ratio(1, 4, 1.8).unwrap().locks.unimmr, 3);
+    assert_eq!(ratio(0, 4, 2.201).unwrap().locks.unimmr, 2);
+    assert_eq!(ratio(2, 1, 0.).unwrap().locks.unknown, 4);
+    assert!(!ratio(2, 2, 2.3).unwrap().liquidation_risk);
+    assert!(x.open_lock().blocked() && !x.locked());
+    assert!(!ratio(1, 5, 3.).unwrap().locks.blocked());
+    assert!(ratio(1, 5, 1.9).unwrap().locks.blocked());
+    assert!(ratio(3, 6, 1.0).is_none());
+    assert!(ratio(1, 7, f64::NAN).is_some());
+    assert!(ratio(1, 8, 2.1).unwrap().locks.blocked());
+}
+
+#[test]
+fn zero_mm_unknown_data_and_hard_margin_have_separate_meanings() {
+    let x = fixture();
+    let mut m = BasicAccountRiskMsg::create(1, 100., 100., 0., 0., 0., 0., 0.);
+    m.available_margin_usd = 100.;
+    assert!(x.account_risk(1, &m).is_none());
+    assert!(!x.account_risk(BINANCE, &m).unwrap().liquidation_risk);
+    m.timestamp += 1;
+    m.margin_ratio = 3.;
+    m.available_margin_usd = 0.;
+    let c = x.account_risk(BINANCE, &m).unwrap();
+    assert!(!c.liquidation_risk && c.locks.no_margin == 4 && c.locks.unknown == 0);
+    assert!(x
+        .account_risk(BINANCE, &BasicAccountRiskMsg::ratio_only(3, 4.))
+        .is_none());
+    assert!(x.open_lock().blocked());
+    m.timestamp = 4;
+    m.available_margin_usd = 10.;
+    assert!(!x.account_risk(BINANCE, &m).unwrap().locks.blocked());
+    m.timestamp += 1;
+    m.maintenance_margin_usd = 90.;
+    m.margin_ratio = 1.06;
+    assert!(!x.account_risk(BINANCE, &m).unwrap().liquidation_risk);
+    m.timestamp += 1;
+    m.margin_ratio = TRIAL_LIQUIDATION_LINE;
+    assert!(x.account_risk(BINANCE, &m).unwrap().liquidation_risk);
+}
+
+#[test]
+fn open_lock_cancels_build_and_permits_reserved_hedge_on_cancel_race() {
+    for filled in [false, true] {
+        let (x, mut s) = small_lots(1, 5., 4.9);
+        let id = first_small(&x, &mut s);
+        let qty = x.order(id).unwrap().quantity;
+        s.apply_order_update(&update(&x, id, 0., OrderStatus::New));
+        x.account_risk(1, &BasicAccountRiskMsg::ratio_only(1, 1.9))
+            .unwrap();
+        s.handle_period_clock(T + 2);
+        let cancel = x.pop().unwrap();
+        assert_eq!(
+            (cancel.key.action, cancel.key.order),
+            (Action::Cancel, id as u64)
+        );
+        assert_eq!(cancel.pair.open_lock.unimmr, 2);
+        assert_eq!(cancel.pair.signal_cap, 0);
+        assert_ne!(cancel.key.reasons & Reason::RiskStop.bit(), 0);
+        if filled {
+            s.apply_order_update(&update(&x, id, qty, OrderStatus::Filled));
+            let rx = x.pop().unwrap();
+            assert_eq!(
+                (rx.key.venue, rx.key.role, rx.pair.action),
+                (2, Role::Hedge, PairAction::HedgeOpen)
+            );
+            assert_eq!(rx.hedge_review.unwrap().trigger, HedgeTrigger::Passive);
+            finish_fill(&x, &mut s, rx);
+            assert_eq!(x.position_atoms(0).unwrap().iter().sum::<i64>(), 0);
+        } else {
+            s.apply_order_update(&update(&x, id, 0., OrderStatus::Canceled));
+            s.handle_quotes(T + 3, book(T + 3));
+            assert!(x.pop().is_none() && !x.locked());
+            x.account_risk(1, &BasicAccountRiskMsg::ratio_only(2, 2.3))
+                .unwrap();
+            s.handle_quotes(T + 4, book(T + 4));
+            assert_eq!(x.pop().unwrap().pair.action, PairAction::Build);
+        }
+    }
+}
+
+#[test]
+fn rx_without_margin_cannot_submit_a_new_open_hedge_until_recovery() {
     let (x, mut s) = small_lots(1, 5., 4.9);
-    x.0.borrow_mut().trial.as_mut().unwrap().renew_at_us = T + 1;
+    let id = first_small(&x, &mut s);
+    let qty = x.order(id).unwrap().quantity;
+    let mut m = BasicAccountRiskMsg::ratio_only(1, 1.9);
+    m.available_margin_usd = 0.;
+    x.account_risk(BINANCE, &m).unwrap();
+    s.apply_order_update(&update(&x, id, qty, OrderStatus::Filled));
+    s.handle_quotes(T + 2, book(T + 2));
+    assert!(x.pop().is_none() && x.position_atoms(0).unwrap()[0] > 0);
+    m.timestamp += 1;
+    m.available_margin_usd = 100.;
+    x.account_risk(BINANCE, &m).unwrap();
+    assert!(x.open_lock().blocked());
+    s.handle_period_clock(T + 3);
+    let rx = x.pop().unwrap();
+    assert_eq!((rx.key.role, rx.key.venue), (Role::Hedge, 2));
+    assert!(!rx.sizing.reduce_only);
+    finish_fill(&x, &mut s, rx);
+    assert_eq!(x.position_atoms(0).unwrap().iter().sum::<i64>(), 0);
+}
+
+#[test]
+fn open_lock_keeps_the_original_satellite_reduce_only_path() {
+    let (x, mut s) = small_lots(1, 5., 4.9);
     s.handle_quotes(T, book(T));
     finish_fill(&x, &mut s, x.pop().unwrap());
     finish_fill(&x, &mut s, x.pop().unwrap());
+    let mut m = BasicAccountRiskMsg::ratio_only(1, 1.9);
+    m.available_margin_usd = 0.;
+    x.account_risk(BINANCE, &m).unwrap();
+    s.handle_period_clock(T + 1);
+    assert!(x.pop().is_none());
     let mut reverse = book(T + 1);
     let l = reverse[0].as_mut().unwrap();
     l.top.bid = 100.06;
@@ -2173,7 +2318,9 @@ fn renewal_window_keeps_the_original_satellite_reduce_only_path() {
         (0, PairAction::Unwind)
     );
     assert!(
-        close.sizing.reduce_only && close.sizing.anchor_reduce_only && close.pair.account_window
+        close.sizing.reduce_only
+            && close.sizing.anchor_reduce_only
+            && close.pair.open_lock.blocked()
     );
     finish_fill(&x, &mut s, close);
     let rx = x.pop().unwrap();
@@ -2199,18 +2346,13 @@ fn a_lost_rx_book_does_not_send_an_ioc_to_the_satellite() {
     assert_eq!(cancel.key.action, Action::Cancel);
     s.apply_order_update(&update(&x, h.key.order as i64, 0., OrderStatus::Canceled));
     assert!(x.pop().is_none());
-    x.0.borrow_mut().trial.as_mut().unwrap().renew_at_us = T + 3;
+    x.account_risk(0, &BasicAccountRiskMsg::ratio_only(1, 1.9))
+        .unwrap();
     s.handle_quotes(T + 3, book(T + 3));
-    let ioc = x.pop().unwrap();
-    assert_eq!(
-        (ioc.key.venue, ioc.key.role, ioc.pair.action),
-        (2, Role::Protect, PairAction::HedgeOpen)
-    );
-    assert_eq!(
-        ioc.hedge_review.unwrap().trigger,
-        HedgeTrigger::AccountWindow
-    );
-    finish_fill(&x, &mut s, ioc);
+    let rx = x.pop().unwrap();
+    assert_eq!((rx.key.venue, rx.pair.action), (2, PairAction::HedgeOpen));
+    assert!(rx.pair.open_lock.blocked());
+    finish_fill(&x, &mut s, rx);
     assert_eq!(x.position_atoms(0).unwrap().iter().sum::<i64>(), 0);
 }
 

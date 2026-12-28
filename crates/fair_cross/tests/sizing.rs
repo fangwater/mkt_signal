@@ -15,7 +15,7 @@ fn frame(dt: i64) -> Frame {
     .unwrap();
     let mut f: Frame = serde_json::from_value(row["input"]["frame"].clone()).unwrap();
     f.ts_us += dt;
-    f.valid_until_us += dt;
+    f.valid_until_us = f.valid_until_us.map(|end| end + dt);
     for a in &mut f.accounts {
         a.ts_us += dt;
         a.reconciled_us += dt;
@@ -390,7 +390,7 @@ fn invalid_or_stale_frames_have_no_fallback() {
         check(&b, req(GATE, 1), 0, Limit::StaleAccount, None);
     }
     let mut b = setup(plan(), frame(0));
-    b.advance(frame(0).valid_until_us + 1);
+    b.advance(frame(0).valid_until_us.unwrap() + 1);
     check(&b, req(GATE, 1), 0, Limit::StaleAccount, None);
     assert!(!b.advance(T));
     let mut p = plan();
@@ -401,7 +401,47 @@ fn invalid_or_stale_frames_have_no_fallback() {
 }
 
 #[test]
-fn idle_stream_allows_entry_until_audit_expires_and_pong_never_renews_it() {
+fn live_stream_has_no_account_countdown_but_disconnect_still_blocks_entry() {
+    let mut p = plan();
+    p.limits.reconcile_ttl_us = 0;
+    p.assets[0].valid_until_us = T + 901_000_000;
+    let mut f = frame(0);
+    f.valid_until_us = None;
+    let mut b = setup(p, f);
+    for dt in [30_000_000, 45_000_000, 60_000_001, 880_000_000] {
+        assert!(b.advance(T + dt));
+        assert!(b.update_book(0, book(T + dt)));
+        assert_eq!(b.preview(req(GATE, 1)).lots, 10);
+        assert!(b.account_trusted(BINANCE));
+    }
+    assert!(b.set_ws_health(BINANCE, false));
+    assert!(!b.account_trusted(BINANCE));
+    assert_eq!(b.preview(req(GATE, 1)).lots, 0);
+}
+
+#[test]
+fn replay_cannot_claim_live_stream_coverage() {
+    let row: serde_json::Value = serde_json::from_str(
+        include_str!("../../../scripts/fair_cross/sizing_tape.jsonl")
+            .lines()
+            .next()
+            .unwrap(),
+    )
+    .unwrap();
+    let mut f = row["input"]["frame"].clone();
+    f["valid_until_us"] = serde_json::Value::Null;
+    assert!(serde_json::from_value::<Frame>(f.clone()).is_err());
+    f.as_object_mut().unwrap().remove("valid_until_us");
+    assert!(serde_json::from_value::<Frame>(f).is_err());
+    let mut p = plan();
+    p.limits.reconcile_ttl_us = 0;
+    let mut b = Portfolio::new(p).unwrap();
+    assert!(b.advance(T));
+    assert!(!b.reconcile(frame(0)));
+}
+
+#[test]
+fn replay_requires_account_coverage_even_with_a_healthy_stream() {
     let mut p = plan();
     let deadline = 30_000_000;
     p.limits.reconcile_ttl_us = deadline;
@@ -466,7 +506,7 @@ fn websocket_reconnect_needs_a_new_full_check_on_that_venue() {
 #[test]
 fn frame_deadline_and_fill_watermark_cannot_be_bypassed_by_healthy_streams() {
     let mut f = frame(0);
-    f.valid_until_us = T + 100;
+    f.valid_until_us = Some(T + 100);
     let mut b = setup(plan(), f);
     assert!(b.advance(T + 101));
     assert!(b.set_ws_health(BINANCE, true));
