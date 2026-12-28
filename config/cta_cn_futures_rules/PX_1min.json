@@ -1,0 +1,56 @@
+{
+  "frequencies": {
+    "1min": {
+      "enabled": true,
+      "position_algorithm": "v2",
+      "entry": {
+        "factor_long_quantile": 0.9,
+        "factor_short_quantile": 0.1,
+        "nq_change_enabled": false,
+        "nq_long_quantile": 0.5,
+        "nq_short_quantile": 0.5
+      },
+      "exits": {
+        "factor_exit_quantile_long": 0.3,
+        "factor_exit_quantile_short": 0.7
+      },
+      "rules": [
+        {
+          "factor": "fl_snet_trend90",
+          "id": "fl_snet_trend90_ma15",
+          "sign": -1,
+          "NQ": "关",
+          "smoothing": 15
+        },
+        {
+          "factor": "fl_vol_amt_acf1440",
+          "id": "fl_vol_amt_acf1440_ma30",
+          "sign": -1,
+          "NQ": "关",
+          "smoothing": 30
+        },
+        {
+          "factor": "fl_vol_amt_acf1440",
+          "id": "fl_vol_amt_acf1440_ma60",
+          "sign": -1,
+          "NQ": "关",
+          "smoothing": 60
+        },
+        {
+          "factor": "sr_168a5649e1",
+          "id": "sr_168a5649e1_ma15",
+          "sign": -1,
+          "NQ": "关",
+          "smoothing": 15
+        },
+        {
+          "factor": "x_sml_b20_acf240",
+          "id": "x_sml_b20_acf240_ma30",
+          "sign": -1,
+          "NQ": "关",
+          "smoothing": 30
+        }
+      ]
+    }
+  }
+}

@@ -47,6 +47,7 @@ pub struct Input {
     pub small_buy: f64,
     pub small_sell: f64,
     pub net_buy_large: f64,
+    pub net_buy_medium: f64,
     pub net_buy_small: f64,
     pub avg_amount: f64,
     pub vwap: f64,
@@ -88,6 +89,7 @@ impl Default for Input {
             small_buy: f64::NAN,
             small_sell: f64::NAN,
             net_buy_large: f64::NAN,
+            net_buy_medium: f64::NAN,
             net_buy_small: f64::NAN,
             avg_amount: f64::NAN,
             vwap: f64::NAN,
@@ -205,11 +207,26 @@ enum Atom {
     /// Signed length, up to and including the bar, of the run of equal
     /// `MediumImbalance` signs; 0 on a zero imbalance.
     MediumRun,
+    // Chemical and rubber 1-minute list of 2026-12-28.
+    /// imb(amount) - five-level quantity imbalance (`x_amt_b20`).
+    AmountQuantity,
+    Sr168a5649e1,
+    Sr497a159b3e,
+    Sr5660d133e7,
+    Sr67a77f05f3,
+    Sr736c5f258b,
+    Sr75ca964e39,
+    Sr8e82a1335a,
+    Sr97c73747f4,
+    SrB93c4ab982,
+    SrD2e15d6cb5,
+    SrD381398298,
+    SrD3d903ad4d,
 }
 
 impl Atom {
     /// Every atom, in declaration order (the per-bar cache index).
-    const ALL: [Atom; 58] = [
+    const ALL: [Atom; 71] = [
         Self::CloseReturn,
         Self::ShadowFlow,
         Self::OpenClose,
@@ -268,6 +285,19 @@ impl Atom {
         Self::CountImbalance,
         Self::MediumImbalance,
         Self::MediumRun,
+        Self::AmountQuantity,
+        Self::Sr168a5649e1,
+        Self::Sr497a159b3e,
+        Self::Sr5660d133e7,
+        Self::Sr67a77f05f3,
+        Self::Sr736c5f258b,
+        Self::Sr75ca964e39,
+        Self::Sr8e82a1335a,
+        Self::Sr97c73747f4,
+        Self::SrB93c4ab982,
+        Self::SrD2e15d6cb5,
+        Self::SrD381398298,
+        Self::SrD3d903ad4d,
     ];
 }
 
@@ -283,6 +313,12 @@ impl Atom {
                 | Self::GapReturn
                 | Self::Sr27d9b3f6f1
                 | Self::PreviousSmallShare
+                | Self::Sr736c5f258b
+                | Self::Sr75ca964e39
+                | Self::Sr8e82a1335a
+                | Self::Sr97c73747f4
+                | Self::SrB93c4ab982
+                | Self::SrD2e15d6cb5
         )
     }
 }
@@ -325,6 +361,17 @@ enum Op {
     /// Mean length of the positive runs minus that of the negative runs, over
     /// the bars of a signed run length atom; a side without a bar counts 0.
     Run(usize),
+    /// Excess kurtosis.
+    Kurt(usize),
+    /// The atom minus its value that many bars earlier.
+    Delta(usize),
+    /// The atom's deviation from its window mean in population standard
+    /// deviations; 0 on a flat window.
+    Surprise(usize),
+    /// `Surprise` of the atom minus that of another atom.
+    SurpriseGap(Atom, usize),
+    /// The cumulative sum below its highest point of the window.
+    SumDrawdown(usize),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -418,10 +465,38 @@ pub enum Factor {
     PxClocTrend720,
     FlMedSkew1440,
     FlMedRun1440,
+    // Chemical and rubber 1-minute list of 2026-12-28.
+    Bk5DistKurt240,
+    Bk5EntTrend90,
+    FlAmtCdd5,
+    FlMedTurn90,
+    FlSnetTrend90,
+    FlVolAmtAcf1440,
+    PxShadowAcfslow240,
+    PxShadowTrend15,
+    PxTwapretD1440,
+    PxVwapretSurprise1440,
+    Sr168a5649e1,
+    Sr497a159b3e,
+    Sr5660d133e7,
+    Sr67a77f05f3,
+    Sr736c5f258b,
+    Sr75ca964e39,
+    Sr8e82a1335a,
+    Sr97c73747f4,
+    SrB93c4ab982,
+    SrD2e15d6cb5,
+    SrD381398298,
+    SrD3d903ad4d,
+    XAmtB20D1440,
+    XAmtB20D60,
+    XAmtB20Surprise15,
+    XSmlB20Acf240,
+    ZPxRetBk5QtyW1440,
 }
 
 impl Factor {
-    pub const ALL: [Factor; 83] = [
+    pub const ALL: [Factor; 110] = [
         Self::SrCb388dfcc7,
         Self::PxOcSigncorr15,
         Self::Bk20NtlMean15,
@@ -505,6 +580,33 @@ impl Factor {
         Self::PxClocTrend720,
         Self::FlMedSkew1440,
         Self::FlMedRun1440,
+        Self::Bk5DistKurt240,
+        Self::Bk5EntTrend90,
+        Self::FlAmtCdd5,
+        Self::FlMedTurn90,
+        Self::FlSnetTrend90,
+        Self::FlVolAmtAcf1440,
+        Self::PxShadowAcfslow240,
+        Self::PxShadowTrend15,
+        Self::PxTwapretD1440,
+        Self::PxVwapretSurprise1440,
+        Self::Sr168a5649e1,
+        Self::Sr497a159b3e,
+        Self::Sr5660d133e7,
+        Self::Sr67a77f05f3,
+        Self::Sr736c5f258b,
+        Self::Sr75ca964e39,
+        Self::Sr8e82a1335a,
+        Self::Sr97c73747f4,
+        Self::SrB93c4ab982,
+        Self::SrD2e15d6cb5,
+        Self::SrD381398298,
+        Self::SrD3d903ad4d,
+        Self::XAmtB20D1440,
+        Self::XAmtB20D60,
+        Self::XAmtB20Surprise15,
+        Self::XSmlB20Acf240,
+        Self::ZPxRetBk5QtyW1440,
     ];
 
     pub fn name(self) -> &'static str {
@@ -592,6 +694,33 @@ impl Factor {
             Self::PxClocTrend720 => "px_cloc_trend720",
             Self::FlMedSkew1440 => "fl_med_skew1440",
             Self::FlMedRun1440 => "fl_med_run1440",
+            Self::Bk5DistKurt240 => "bk5_dist_kurt240",
+            Self::Bk5EntTrend90 => "bk5_ent_trend90",
+            Self::FlAmtCdd5 => "fl_amt_cdd5",
+            Self::FlMedTurn90 => "fl_med_turn90",
+            Self::FlSnetTrend90 => "fl_snet_trend90",
+            Self::FlVolAmtAcf1440 => "fl_vol_amt_acf1440",
+            Self::PxShadowAcfslow240 => "px_shadow_acfslow240",
+            Self::PxShadowTrend15 => "px_shadow_trend15",
+            Self::PxTwapretD1440 => "px_twapret_d1440",
+            Self::PxVwapretSurprise1440 => "px_vwapret_surprise1440",
+            Self::Sr168a5649e1 => "sr_168a5649e1",
+            Self::Sr497a159b3e => "sr_497a159b3e",
+            Self::Sr5660d133e7 => "sr_5660d133e7",
+            Self::Sr67a77f05f3 => "sr_67a77f05f3",
+            Self::Sr736c5f258b => "sr_736c5f258b",
+            Self::Sr75ca964e39 => "sr_75ca964e39",
+            Self::Sr8e82a1335a => "sr_8e82a1335a",
+            Self::Sr97c73747f4 => "sr_97c73747f4",
+            Self::SrB93c4ab982 => "sr_b93c4ab982",
+            Self::SrD2e15d6cb5 => "sr_d2e15d6cb5",
+            Self::SrD381398298 => "sr_d381398298",
+            Self::SrD3d903ad4d => "sr_d3d903ad4d",
+            Self::XAmtB20D1440 => "x_amt_b20_d1440",
+            Self::XAmtB20D60 => "x_amt_b20_d60",
+            Self::XAmtB20Surprise15 => "x_amt_b20_surprise15",
+            Self::XSmlB20Acf240 => "x_sml_b20_acf240",
+            Self::ZPxRetBk5QtyW1440 => "z_px_ret_bk5_qty_w1440",
         }
     }
 
@@ -622,14 +751,20 @@ impl Factor {
             | Op::Burst(w)
             | Op::SignMean(w)
             | Op::Run(w)
+            | Op::Kurt(w)
+            | Op::Surprise(w)
+            | Op::SumDrawdown(w)
             | Op::Semivar(w) => w + lagged,
+            Op::Delta(lag) => lag + 1 + lagged,
             Op::Acf(w) | Op::Turn(w) | Op::Persist(w) | Op::Lead(w) => w + 1 + lagged,
             Op::AcfLag(w, lag) => w + lag + lagged,
             // The close return reaches the bar before the window.
             Op::CorrReturn(w) | Op::SignCorr(w) | Op::UpDown(w) | Op::Impact(w) => {
                 w + lagged.max(1)
             }
-            Op::CorrWith(other, w) => w + lagged.max(usize::from(other.lagged())),
+            Op::CorrWith(other, w) | Op::SurpriseGap(other, w) => {
+                w + lagged.max(usize::from(other.lagged()))
+            }
             Op::StdTerm(_, long) => long + lagged,
         }
     }
@@ -736,6 +871,33 @@ impl Factor {
             Self::PxClocTrend720 => (CloseLocation, Op::Trend(720)),
             Self::FlMedSkew1440 => (MediumImbalance, Op::Skew(1440)),
             Self::FlMedRun1440 => (MediumRun, Op::Run(1440)),
+            Self::Bk5DistKurt240 => (BookDistance, Op::Kurt(240)),
+            Self::Bk5EntTrend90 => (BookEntropy, Op::Trend(90)),
+            Self::FlAmtCdd5 => (AmountImbalance, Op::SumDrawdown(5)),
+            Self::FlMedTurn90 => (MediumImbalance, Op::Turn(90)),
+            Self::FlSnetTrend90 => (SmallNetShare, Op::Trend(90)),
+            Self::FlVolAmtAcf1440 => (VolumeAmountImbalance, Op::Acf(1440)),
+            Self::PxShadowAcfslow240 => (ShadowDifference, Op::AcfLag(240, 20)),
+            Self::PxShadowTrend15 => (ShadowDifference, Op::Trend(15)),
+            Self::PxTwapretD1440 => (TwapReturn, Op::Delta(1440)),
+            Self::PxVwapretSurprise1440 => (VwapReturn, Op::Surprise(1440)),
+            Self::Sr168a5649e1 => (Sr168a5649e1, Op::Current),
+            Self::Sr497a159b3e => (Sr497a159b3e, Op::Current),
+            Self::Sr5660d133e7 => (Sr5660d133e7, Op::Current),
+            Self::Sr67a77f05f3 => (Sr67a77f05f3, Op::Current),
+            Self::Sr736c5f258b => (Sr736c5f258b, Op::Current),
+            Self::Sr75ca964e39 => (Sr75ca964e39, Op::Current),
+            Self::Sr8e82a1335a => (Sr8e82a1335a, Op::Current),
+            Self::Sr97c73747f4 => (Sr97c73747f4, Op::Current),
+            Self::SrB93c4ab982 => (SrB93c4ab982, Op::Current),
+            Self::SrD2e15d6cb5 => (SrD2e15d6cb5, Op::Current),
+            Self::SrD381398298 => (SrD381398298, Op::Current),
+            Self::SrD3d903ad4d => (SrD3d903ad4d, Op::Current),
+            Self::XAmtB20D1440 => (AmountQuantity, Op::Delta(1440)),
+            Self::XAmtB20D60 => (AmountQuantity, Op::Delta(60)),
+            Self::XAmtB20Surprise15 => (AmountQuantity, Op::Surprise(15)),
+            Self::XSmlB20Acf240 => (SmallQuantity, Op::Acf(240)),
+            Self::ZPxRetBk5QtyW1440 => (CloseReturn, Op::SurpriseGap(QuantityImbalance, 1440)),
         }
     }
 }
@@ -869,6 +1031,34 @@ fn quantity_imbalance(bar: &Input) -> Option<f64> {
     imbalance(total(&bar.bids), total(&bar.asks))
 }
 
+/// Quantity imbalance of one level. Unlike the whole-book atoms it needs only
+/// that level's prices and an uncrossed best level.
+fn level_imbalance(bar: &Input, level: usize) -> Option<f64> {
+    let (bid, ask) = (bar.bids[level], bar.asks[level]);
+    if ![bid.price, ask.price]
+        .iter()
+        .all(|price| price.is_finite() && *price > 0.0)
+        || bar.asks[0].price.is_nan()
+        || bar.bids[0].price.is_nan()
+        || bar.asks[0].price < bar.bids[0].price
+    {
+        return None;
+    }
+    imbalance(bid.qty, ask.qty)
+}
+
+/// Share of the best levels in the five-level quantity (`bk5_top`).
+fn top_share(bar: &Input) -> Option<f64> {
+    if !book_qualified(bar) {
+        return None;
+    }
+    let total = |levels: &[Level; 5]| levels.iter().map(|l| l.qty).sum::<f64>();
+    safe_div(
+        bar.bids[0].qty + bar.asks[0].qty,
+        total(&bar.bids) + total(&bar.asks),
+    )
+}
+
 /// Quantity-weighted level number (0..=4) of one side; empty without quantity.
 fn weighted_level(levels: &[Level; 5]) -> Option<f64> {
     let total = levels.iter().map(|l| l.qty).sum::<f64>();
@@ -920,6 +1110,7 @@ fn micro(bar: &Input) -> Option<f64> {
 fn atom(kind: Atom, bars: &VecDeque<Input>, i: usize) -> Option<f64> {
     let bar = &bars[i];
     let previous = || i.checked_sub(1).map(|j| &bars[j]);
+    let value = |kind| atom(kind, bars, i);
     match kind {
         Atom::CloseReturn => log_ratio(bar.close, previous()?.close),
         Atom::ShadowFlow => {
@@ -1150,6 +1341,76 @@ fn atom(kind: Atom, bars: &VecDeque<Input>, i: usize) -> Option<f64> {
             let shadow = atom(Atom::ShadowDifference, bars, i)?;
             safe_div(safe_div(large, small)?, shadow)
         }
+        Atom::AmountQuantity => {
+            finite(imbalance(bar.buy_amount, bar.sell_amount)? - quantity_imbalance(bar)?)
+        }
+        Atom::Sr168a5649e1 => {
+            let cost = value(Atom::BookCost)? - value(Atom::CountImbalance)?;
+            let lead = level_imbalance(bar, 0)?.max(share(bar.large_order, bar.amount)?);
+            let lead = safe_div(lead, sign(value(Atom::BookEntropy)?))?;
+            safe_div(safe_div(-cost, lead)?, value(Atom::LowerShadow)?)
+        }
+        Atom::Sr497a159b3e => {
+            let volume = imbalance(bar.buy_volume, bar.sell_volume)?;
+            let book = value(Atom::AmountQuantity)? + value(Atom::BookEntropy)?;
+            finite(volume.tanh() - sign(book))
+        }
+        Atom::Sr5660d133e7 => {
+            let edge = level_imbalance(bar, 4)?.min(top_share(bar)?);
+            finite(value(Atom::AmountImbalance)? * edge.powi(2))
+        }
+        Atom::Sr67a77f05f3 => {
+            let flow = value(Atom::LargeNetShare)? * imbalance(bar.buy_volume, bar.sell_volume)?;
+            let bound = value(Atom::AmountQuantity)?.max(share(bar.net_buy_medium, bar.amount)?);
+            let depth = (-top_share(bar)?).min(value(Atom::LowerShadow)?);
+            finite(sign(flow - bound).min(depth.powi(2)))
+        }
+        Atom::Sr736c5f258b => {
+            let volume = imbalance(bar.buy_volume, bar.sell_volume)?;
+            let range = bar.high - bar.low;
+            if !(exceeds(bar.close, 0.0) && range >= 0.0) {
+                return None;
+            }
+            let large = value(Atom::LargeBookImbalance)? + value(Atom::TwapReturn)?;
+            let ratio = safe_div(large, logabs(range / bar.close)?)?;
+            finite(volume.tanh().min(ratio) * value(Atom::SlopeDifference)?)
+        }
+        Atom::Sr75ca964e39 => {
+            let high = value(Atom::GapReturn)?.max(value(Atom::MediumSmallImbalance)?);
+            let low = share(bar.net_buy_medium, bar.amount)?.min(value(Atom::LowerShadow)?);
+            finite((high - low) * value(Atom::TwapReturn)?)
+        }
+        Atom::Sr8e82a1335a => {
+            let skew = value(Atom::BestLevelSkew)? - value(Atom::TwapReturn)?;
+            finite((-skew).min(value(Atom::TwapDeviation)?))
+        }
+        Atom::Sr97c73747f4 => {
+            if !exceeds(bar.close, 0.0) {
+                return None;
+            }
+            let log_volume = exceeds(bar.volume, 0.0).then(|| bar.volume.ln_1p())?;
+            let large = value(Atom::LargeBookImbalance)?.min(finite(log_volume)?);
+            finite(value(Atom::BuySellVwap)? - large * value(Atom::TrueRange)?)
+        }
+        Atom::SrB93c4ab982 => {
+            let count = value(Atom::CountAmountImbalance)?.tanh();
+            let level = count
+                .min(value(Atom::BookLog)?)
+                .max(share(bar.small_order, bar.amount)?);
+            finite(level * value(Atom::VwapReturn)?)
+        }
+        Atom::SrD2e15d6cb5 => {
+            let flow = value(Atom::AmountImbalance)? - value(Atom::VwapReturn)?;
+            let bound = flow.max(value(Atom::BuySellVwap)?);
+            finite((value(Atom::BookEntropy)? - bound).powi(2))
+        }
+        Atom::SrD381398298 => {
+            let side = logabs(sign(value(Atom::BuySellVwap)?.tanh()))?;
+            let flow = share(bar.medium_order, bar.amount)? + value(Atom::SmallImbalance)?;
+            let quantity = quantity_imbalance(bar)?;
+            finite(side * (flow * value(Atom::AmountQuantity)? - quantity.powi(2).powi(2)))
+        }
+        Atom::SrD3d903ad4d => finite(logabs(top_share(bar)?)?.max(value(Atom::AmountQuantity)?)),
     }
 }
 
@@ -1238,6 +1499,29 @@ pub fn skew(values: &[f64]) -> Option<f64> {
     }
     let m3 = s3 - 3.0 * m1 * s2 + 2.0 * m1.powi(3);
     finite(m3 / m2.powf(1.5))
+}
+
+/// Excess kurtosis; empty on a flat window and beyond 1e6.
+fn kurtosis(values: &[f64]) -> Option<f64> {
+    let n = values.len() as f64;
+    let m = mean(values);
+    let power = |k: i32| values.iter().map(|v| v.powi(k)).sum::<f64>() / n;
+    let m2 = power(2) - m * m;
+    if !exceeds(m2, TINY) {
+        return None;
+    }
+    let m4 = power(4) - 4.0 * m * power(3) + 6.0 * m * m * power(2) - 3.0 * m.powi(4);
+    finite(m4 / (m2 * m2) - 3.0).filter(|k| k.abs() <= 1e6)
+}
+
+/// The newest value's distance from the window mean in population standard
+/// deviations; 0 on a flat window.
+fn surprise(values: &[f64]) -> Option<f64> {
+    let spread = variance(values);
+    if !exceeds(spread, TINY) {
+        return Some(0.0);
+    }
+    safe_div(values.last()? - mean(values), spread.sqrt())
 }
 
 pub fn trend(values: &[f64]) -> Option<f64> {
@@ -1380,6 +1664,24 @@ fn evaluate(factor: Factor, bars: &impl Atoms) -> Option<f64> {
                 return None;
             }
             finite(buy.unwrap_or(0.0) - sell.unwrap_or(0.0))
+        }
+        Op::Kurt(w) => kurtosis(&window(kind, bars, w, 0)?),
+        Op::Delta(lag) => {
+            let last = bars.count().checked_sub(1)?;
+            finite(bars.value(kind, last)? - bars.value(kind, last.checked_sub(lag)?)?)
+        }
+        Op::Surprise(w) => surprise(&window(kind, bars, w, 0)?),
+        Op::SurpriseGap(other, w) => {
+            finite(surprise(&window(kind, bars, w, 0)?)? - surprise(&window(other, bars, w, 0)?)?)
+        }
+        Op::SumDrawdown(w) => {
+            // The sum's fall from each earlier bar of the window to the newest.
+            let falls = window(kind, bars, w, 0)?;
+            let (_, lowest) = falls[1..].iter().rev().fold((0.0, 0.0f64), |acc, v| {
+                let sum: f64 = acc.0 + v;
+                (sum, acc.1.min(sum))
+            });
+            finite(lowest)
         }
         Op::Impact(w) => impact(
             &window(Atom::CloseReturn, bars, w, 0)?,
@@ -2480,6 +2782,51 @@ mod tests {
             hourly.observe(Some(1e-12));
         }
         assert_eq!(hourly.observe(Some(0.0)), Some(1.0));
+    }
+
+    #[test]
+    fn chemical_and_rubber_operators() {
+        let y = [0.3, -0.2, 0.1, -0.4, 0.2];
+        let flows = bars(y.iter().map(|v| Input {
+            buy_amount: 1.0 + v,
+            sell_amount: 1.0 - v,
+            ..Input::default()
+        }));
+        // Sums after bars 0..=4: .3 .1 .2 -.2 0; the newest is .3 below the top.
+        let fall = evaluate(Factor::FlAmtCdd5, &flows).unwrap();
+        assert!((fall + 0.3).abs() < 1e-12);
+        assert_eq!(
+            evaluate(Factor::FlAmtCdd5, &bars(flows.into_iter().skip(1))),
+            None
+        );
+
+        let n = y.len() as f64;
+        let m = mean(&y);
+        let moment = |k| y.iter().map(|v| (v - m).powi(k)).sum::<f64>() / n;
+        let expected = moment(4) / moment(2).powi(2) - 3.0;
+        assert!((kurtosis(&y).unwrap() - expected).abs() < 1e-12);
+        assert_eq!(kurtosis(&[2.0; 5]), None);
+        assert!((surprise(&y).unwrap() - (0.2 - m) / moment(2).sqrt()).abs() < 1e-12);
+        assert_eq!(surprise(&[2.0; 5]), Some(0.0));
+
+        assert_eq!(Factor::PxTwapretD1440.bars(), 1442);
+        assert_eq!(Factor::XAmtB20D60.bars(), 61);
+        assert_eq!(Factor::ZPxRetBk5QtyW1440.bars(), 1441);
+        assert_eq!(Factor::PxShadowAcfslow240.bars(), 260);
+        assert_eq!(Factor::Sr75ca964e39.bars(), 2);
+    }
+
+    #[test]
+    fn single_level_imbalance_needs_only_its_own_level() {
+        let mut bar = book([10.0, 1.0, 1.0, 1.0, 6.0], [30.0, 1.0, 1.0, 1.0, 2.0]);
+        assert_eq!(level_imbalance(&bar, 0), Some(-0.5));
+        assert_eq!(level_imbalance(&bar, 4), Some(0.5));
+        assert!((top_share(&bar).unwrap() - 40.0 / 54.0).abs() < 1e-15);
+        bar.bids[2].price = f64::NAN;
+        assert_eq!(level_imbalance(&bar, 4), Some(0.5));
+        assert_eq!(top_share(&bar), None);
+        bar.bids[0].price = 200.0;
+        assert_eq!(level_imbalance(&bar, 4), None);
     }
 
     #[test]

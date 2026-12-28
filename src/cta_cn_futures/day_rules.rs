@@ -26,7 +26,7 @@ use std::{
     time::{Duration, SystemTime},
 };
 
-const SCALARS: [&str; 30] = [
+const SCALARS: [&str; 31] = [
     "open",
     "high",
     "low",
@@ -50,6 +50,7 @@ const SCALARS: [&str; 30] = [
     "small_buy",
     "small_sell",
     "net_buy_large",
+    "net_buy_medium",
     "net_buy_small",
     "avg_amount",
     "vwap",
@@ -143,6 +144,7 @@ fn bar_of(v: &dyn Fn(&str) -> f64) -> Input {
         small_buy: v("small_buy"),
         small_sell: v("small_sell"),
         net_buy_large: v("net_buy_large"),
+        net_buy_medium: v("net_buy_medium"),
         net_buy_small: v("net_buy_small"),
         avg_amount: v("avg_amount"),
         vwap: v("vwap"),

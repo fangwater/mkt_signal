@@ -3414,6 +3414,7 @@ fn new_library_parity(hourly: ParityRules, daily: ParityRules) {
                     (22, bar.small_sell),
                     (23, bar.vwap),
                     (29, bar.net_buy_large),
+                    (30, bar.net_buy_medium),
                     (31, bar.net_buy_small),
                 ] {
                     trade[i] = v;
@@ -3977,6 +3978,35 @@ fn bond_rule_file_builds_twelve_distinct_rules() {
     assert_eq!(summary.target_lots(), 0);
 }
 
+#[test]
+fn chemical_and_rubber_minute_rules_build_for_every_product() {
+    let expected = [
+        ("TA", 2),
+        ("PX", 5),
+        ("PR", 2),
+        ("EG", 2),
+        ("PF", 11),
+        ("L", 2),
+        ("PP", 6),
+        ("V", 5),
+        ("PG", 6),
+        ("PL", 3),
+        ("RU", 20),
+        ("NR", 14),
+        ("BR", 23),
+    ];
+    for (symbol, count) in expected {
+        let path = format!("config/cta_cn_futures_rules/{symbol}_1min.json");
+        let request: super::api::FactorsRequest =
+            serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        let product = config().new_product(symbol).unwrap();
+        let cfg = super::api::build(&product, &request.frequencies, true).unwrap();
+        let minute = cfg.for_interval(crate::cta_factor_calc::config::Interval::Minute);
+        assert_eq!(minute.rules.len(), count, "{symbol}");
+        assert!(minute.rules.iter().all(|r| r.new_factor().is_some()));
+    }
+}
+
 /// Dumps every 1-minute bar's raw / z / quantile / position of the index
 /// list and the v3 product direction, from the research 1-minute HFQ files,
 /// for the Python reference (/tmp/idx26/ref.py):
@@ -3996,13 +4026,9 @@ fn index_minute_parity_dump() {
         env("PARITY_TO").parse().unwrap(),
     );
     std::fs::create_dir_all(&out).unwrap();
-    // PARITY_RULES names another rule file of config/cta_cn_futures_rules,
-    // PARITY_BARS another directory of bars.
+    // PARITY_RULES names another rule file of config/cta_cn_futures_rules
+    // (`{}` stands for the product), PARITY_BARS another directory of bars.
     let rules = std::env::var("PARITY_RULES").unwrap_or_else(|_| "IF_IH_IC_IM_1min.json".into());
-    let request: super::api::FactorsRequest = serde_json::from_slice(
-        &std::fs::read(std::path::Path::new("config/cta_cn_futures_rules").join(rules)).unwrap(),
-    )
-    .unwrap();
     let combination = crate::cta_perp::config::CombinationConfig {
         open_long: 0.3,
         open_short: -0.3,
@@ -4021,6 +4047,10 @@ fn index_minute_parity_dump() {
     // final factor positions (the paper backfill input), not every bar.
     let summary_only = std::env::var("PARITY_SUMMARY").is_ok_and(|v| v == "1");
     let run = |symbol: &String| {
+        let rules =
+            std::path::Path::new("config/cta_cn_futures_rules").join(rules.replace("{}", symbol));
+        let request: super::api::FactorsRequest =
+            serde_json::from_slice(&std::fs::read(rules).unwrap()).unwrap();
         let mut product = config().new_product(symbol).unwrap();
         product.history_days = 240;
         let mut cfg = super::api::build(&product, &request.frequencies, true)
@@ -4088,6 +4118,7 @@ fn index_minute_parity_dump() {
                     (24, bar.buy_vwap),
                     (25, bar.sell_vwap),
                     (29, bar.net_buy_large),
+                    (30, bar.net_buy_medium),
                     (31, bar.net_buy_small),
                 ] {
                     trade[i] = v;
@@ -4103,7 +4134,7 @@ fn index_minute_parity_dump() {
                     writeln!(
                         csv,
                         "{ts},{},{},{},{},{}",
-                        state.factor,
+                        state.id.as_ref().unwrap_or(&state.factor),
                         f(state.raw),
                         f(state.value),
                         f(state.quantile),
@@ -4142,7 +4173,7 @@ fn index_minute_parity_dump() {
     // Each product replays on its own thread.
     std::thread::scope(|scope| {
         for symbol in &symbols {
-            scope.spawn(move || run(symbol));
+            scope.spawn(|| run(symbol));
         }
     });
 }

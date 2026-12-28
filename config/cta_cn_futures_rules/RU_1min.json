@@ -1,0 +1,149 @@
+{
+  "frequencies": {
+    "1min": {
+      "enabled": true,
+      "position_algorithm": "v2",
+      "entry": {
+        "factor_long_quantile": 0.9,
+        "factor_short_quantile": 0.1,
+        "nq_change_enabled": false,
+        "nq_long_quantile": 0.5,
+        "nq_short_quantile": 0.5
+      },
+      "exits": {
+        "factor_exit_quantile_long": 0.3,
+        "factor_exit_quantile_short": 0.7
+      },
+      "rules": [
+        {
+          "factor": "fl_amt_cdd5",
+          "id": "fl_amt_cdd5_ma1",
+          "sign": -1,
+          "NQ": "关"
+        },
+        {
+          "factor": "fl_med_turn90",
+          "id": "fl_med_turn90_ma5",
+          "sign": -1,
+          "NQ": "关",
+          "smoothing": 5
+        },
+        {
+          "factor": "fl_med_turn90",
+          "id": "fl_med_turn90_ma15",
+          "sign": -1,
+          "NQ": "关",
+          "smoothing": 15
+        },
+        {
+          "factor": "fl_med_turn90",
+          "id": "fl_med_turn90_ma30",
+          "sign": -1,
+          "NQ": "关",
+          "smoothing": 30
+        },
+        {
+          "factor": "px_shadow_acfslow240",
+          "id": "px_shadow_acfslow240_ma15",
+          "sign": -1,
+          "NQ": "关",
+          "smoothing": 15
+        },
+        {
+          "factor": "px_shadow_trend15",
+          "id": "px_shadow_trend15_ma15",
+          "sign": -1,
+          "NQ": "关",
+          "smoothing": 15
+        },
+        {
+          "factor": "px_twapret_d1440",
+          "id": "px_twapret_d1440_ma1",
+          "sign": -1,
+          "NQ": "关"
+        },
+        {
+          "factor": "px_vwapret_surprise1440",
+          "id": "px_vwapret_surprise1440_ma1",
+          "sign": -1,
+          "NQ": "关"
+        },
+        {
+          "factor": "sr_497a159b3e",
+          "id": "sr_497a159b3e_ma1",
+          "sign": -1,
+          "NQ": "关"
+        },
+        {
+          "factor": "sr_736c5f258b",
+          "id": "sr_736c5f258b_ma30",
+          "sign": -1,
+          "NQ": "关",
+          "smoothing": 30
+        },
+        {
+          "factor": "sr_75ca964e39",
+          "id": "sr_75ca964e39_ma1",
+          "sign": -1,
+          "NQ": "关"
+        },
+        {
+          "factor": "sr_75ca964e39",
+          "id": "sr_75ca964e39_ma5",
+          "sign": -1,
+          "NQ": "关",
+          "smoothing": 5
+        },
+        {
+          "factor": "sr_8e82a1335a",
+          "id": "sr_8e82a1335a_ma1",
+          "sign": -1,
+          "NQ": "关"
+        },
+        {
+          "factor": "sr_97c73747f4",
+          "id": "sr_97c73747f4_ma1",
+          "sign": 1,
+          "NQ": "关"
+        },
+        {
+          "factor": "sr_b93c4ab982",
+          "id": "sr_b93c4ab982_ma1",
+          "sign": -1,
+          "NQ": "关"
+        },
+        {
+          "factor": "sr_d381398298",
+          "id": "sr_d381398298_ma1",
+          "sign": -1,
+          "NQ": "关"
+        },
+        {
+          "factor": "x_amt_b20_d1440",
+          "id": "x_amt_b20_d1440_ma5",
+          "sign": -1,
+          "NQ": "关",
+          "smoothing": 5
+        },
+        {
+          "factor": "x_amt_b20_d60",
+          "id": "x_amt_b20_d60_ma1",
+          "sign": -1,
+          "NQ": "关"
+        },
+        {
+          "factor": "x_amt_b20_surprise15",
+          "id": "x_amt_b20_surprise15_ma1",
+          "sign": -1,
+          "NQ": "关"
+        },
+        {
+          "factor": "z_px_ret_bk5_qty_w1440",
+          "id": "z_px_ret_bk5_qty_w1440_ma1",
+          "sign": -1,
+          "NQ": "关"
+        }
+      ]
+    }
+  }
+}

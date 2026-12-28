@@ -117,6 +117,7 @@ fn new_library_input(bar: &Bar) -> newlib::Input {
         buy_vwap: v[24],
         sell_vwap: v[25],
         net_buy_large: v[29],
+        net_buy_medium: v[30],
         net_buy_small: v[31],
         twap: bar.twap,
         mid: bar.mid,
