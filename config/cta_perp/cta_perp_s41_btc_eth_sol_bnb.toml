@@ -1,14 +1,27 @@
-# Perp S41-BTC-ETH-SOL-BNB per-symbol positions. Relative paths start at this file.
+# Perp S41-BTC-ETH-SOL-BNB independent factor positions. Relative paths start at this file.
 book = "s41_symbol_deploy.json"
 history_dir = "../data/cta_perp_s41_btc_eth_sol_bnb"
 strategy_name = "cta-perp-s41-btc-eth-sol-bnb-bn-pos"
 history_days = 176
 
-[position]
+# Independent entry size per rule. Changes apply to future entries only.
+[signals.5min]
 enabled = true
-# One unit of coefficient represents 1 USDT per symbol before account scaling.
-max_pos_u = 1.0
-min_change_u = 0.0
+max_pos_u = 100.0
+entry = { factor_long_quantile = 0.9, factor_short_quantile = 0.1 }
+execution = { factor_exit_quantile_long = 0.3, factor_exit_quantile_short = 0.7 }
+
+[signals.15min]
+enabled = true
+max_pos_u = 100.0
+entry = { factor_long_quantile = 0.9, factor_short_quantile = 0.1 }
+execution = { factor_exit_quantile_long = 0.3, factor_exit_quantile_short = 0.7 }
+
+[signals.1h]
+enabled = true
+max_pos_u = 100.0
+entry = { factor_long_quantile = 0.9, factor_short_quantile = 0.1 }
+execution = { factor_exit_quantile_long = 0.3, factor_exit_quantile_short = 0.7 }
 
 [kafka]
 group_id = "cta-perp-s41-btc-eth-sol-bnb"

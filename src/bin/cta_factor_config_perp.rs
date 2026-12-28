@@ -2,25 +2,18 @@
 //! one strategy, one warmed book and a separate parameter audit directory.
 use super::*;
 use mkt_signal::cta_perp::symbol::{
-    live::{Config as SignalConfig, PositionConfig, Profile},
-    FactorBook, Frequency,
+    config::{Config as SignalConfig, Profile},
+    FactorBook,
 };
 use sha2::{Digest, Sha256};
 use std::{collections::BTreeMap, fs, io::Write};
-use toml_edit::{DocumentMut, Item, Table};
-
-const INTERVALS: [(&str, Frequency); 3] = [
-    ("5min", Frequency::M5),
-    ("15min", Frequency::M15),
-    ("1h", Frequency::H1),
-];
+use toml_edit::DocumentMut;
 
 pub(super) struct Panel {
     path: PathBuf,
     audit: PathBuf,
     pub(super) profile: Profile,
     book: FactorBook,
-    book_hash: String,
 }
 
 #[derive(Deserialize)]
@@ -28,26 +21,7 @@ pub(super) struct Panel {
 struct Edit {
     expected_revision: String,
     worker: String,
-    combination: CombinationEdit,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct CombinationEdit {
-    name: String,
-    factor_rules: Vec<Row>,
-    signal: PositionConfig,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Row {
-    #[serde(rename = "标的")]
-    symbol: String,
-    #[serde(rename = "因子")]
-    factor: String,
-    #[serde(rename = "符号")]
-    sign: i8,
+    combination: Combination,
 }
 
 fn hash(bytes: &[u8]) -> String {
@@ -65,14 +39,12 @@ impl Panel {
             "Perp configuration path does not match its publisher"
         );
         let book = cfg.base_book()?;
-        cfg.active_book(&book)?;
-        let book_hash = hash(profile.book.as_bytes());
+        cfg.combinations(&book)?;
         Ok(Self {
             path,
             profile,
             audit: audit.join(profile.environment),
             book,
-            book_hash,
         })
     }
 
@@ -83,42 +55,15 @@ impl Panel {
             cfg.strategy_name == self.profile.strategy,
             "Perp publisher changed"
         );
-        ensure!(
-            hash(&fs::read(&cfg.book)?) == self.book_hash,
-            "Perp baseline changed"
-        );
+        ensure!(cfg.base_book()? == self.book, "Perp baseline changed");
         Ok((text, cfg))
     }
 
-    fn name(&self, interval: &str) -> String {
-        format!(
-            "{}_binance-futures_{interval}",
-            &self.profile.environment[4..]
-        )
-    }
-
     fn view(&self, text: &str, cfg: &SignalConfig) -> Result<Value> {
-        let book = cfg.active_book(&self.book)?;
-        let mut combinations = BTreeMap::new();
-        for (interval, frequency) in INTERVALS {
-            let name = self.name(interval);
-            let mut rules = vec![];
-            for (sym, group) in &book.symbols {
-                for f in group.factors.iter().filter(|f| f.frequency == frequency) {
-                    rules.push(json!({"标的":sym,"因子":f.name,"符号":f.sign}));
-                }
-            }
-            combinations.insert(
-                name.clone(),
-                json!({
-                    "name":name,"interval":interval,"venue":"binance-futures",
-                    "strategy_group":&self.profile.environment[4..],"signal":cfg.position,"factor_rules":rules,
-                }),
-            );
-        }
+        let combinations = cfg.combinations(&self.book)?;
         Ok(json!({
             "worker":self.profile.environment,"label":self.profile.label,"strategy":cfg.strategy_name,"revision":hash(text.as_bytes()),
-            "symbols":book.symbols.keys().collect::<Vec<_>>(),
+            "symbols":self.book.symbols.keys().collect::<Vec<_>>(),
             "plan":{"combinations":combinations,"symbol_groups":{}}
         }))
     }
@@ -128,96 +73,45 @@ impl Panel {
         if hash(text.as_bytes()) != req.expected_revision {
             return Err(CatalogConflict("配置已变更，请重新读取后保存").into());
         }
-        let original = cfg.factor_overrides.clone();
-        let edit = req.combination;
         ensure!(
             req.worker == self.profile.environment,
             InputError("策略不匹配".into())
         );
-        let (_, freq) = INTERVALS
-            .into_iter()
-            .find(|(label, _)| self.name(label) == edit.name)
-            .context(InputError("频段不匹配".into()))?;
-        // Only the selected interval is replaced. Reordering JSON never changes the
-        // canonical factor order. Omitted rows are excluded from the equal-weight mean.
-        let mut requested = BTreeMap::new();
-        for r in edit.factor_rules {
-            ensure!(
-                matches!(r.sign, 1 | -1),
-                InputError("符号必须是 +1 或 -1".into())
-            );
-            ensure!(
-                requested.insert((r.symbol, r.factor), r.sign).is_none(),
-                InputError("同一品种的因子重复".into())
-            );
+        let interval = req.combination.interval;
+        let original = cfg.clone();
+        cfg.replace(&self.book, req.combination)
+            .map_err(|e| InputError(e.to_string()))?;
+        if original.signals == cfg.signals && original.factor_rules == cfg.factor_rules {
+            return self.view(&text, &cfg);
         }
-        for (sym, group) in &self.book.symbols {
-            let overrides = cfg.factor_overrides.entry(sym.clone()).or_default();
-            for f in group.factors.iter().filter(|r| r.frequency == freq) {
-                let sign = requested
-                    .remove(&(sym.clone(), f.name.clone()))
-                    .unwrap_or(0);
-                if sign == f.sign {
-                    overrides.remove(&f.name);
-                } else {
-                    overrides.insert(f.name.clone(), sign);
-                }
-            }
-        }
-        ensure!(
-            requested.is_empty(),
-            InputError("品种、因子或频段不属于已预热的清单".into())
-        );
-        cfg.factor_overrides.retain(|_, v| !v.is_empty());
-        cfg.active_book(&self.book)
-            .map_err(|err| InputError(err.to_string()))?;
+        // Keep the host's market feed, history paths and other frequencies intact.
         let mut doc = text.parse::<DocumentMut>()?;
-        let p = &edit.signal;
-        for (key, val) in [
-            ("enabled", toml_edit::value(p.enabled)),
-            ("max_pos_u", toml_edit::value(p.max_pos_u)),
-            ("min_change_u", toml_edit::value(p.min_change_u)),
-        ] {
-            let item = &mut doc["position"][key];
-            let decor = item
-                .as_value()
-                .context("missing position field")?
-                .decor()
-                .clone();
-            *item = val;
-            *item
-                .as_value_mut()
-                .context("invalid position value")?
-                .decor_mut() = decor;
-        }
-        doc.remove("factor_overrides");
-        if !cfg.factor_overrides.is_empty() {
-            let mut groups = Table::new();
-            groups.set_implicit(true);
-            for (symbol, changes) in &cfg.factor_overrides {
-                let mut rules = Table::new();
-                for (factor, sign) in changes {
-                    rules[factor] = toml_edit::value(i64::from(*sign));
-                }
-                groups[symbol] = Item::Table(rules);
+        let key = interval.name();
+        let signal = toml::to_string(&cfg.signals[&interval])?.parse::<DocumentMut>()?;
+        doc["signals"][key] = toml_edit::Item::Table(signal.into_table());
+        if cfg.factor_rules != original.factor_rules {
+            doc.remove("factor_rules");
+            if !cfg.factor_rules.is_empty() {
+                let rules = cfg
+                    .factor_rules
+                    .iter()
+                    .map(|(i, rows)| (i.name(), rows))
+                    .collect::<BTreeMap<_, _>>();
+                let rules = toml::to_string(&rules)?.parse::<DocumentMut>()?;
+                doc["factor_rules"] = toml_edit::Item::Table(rules.into_table());
             }
-            doc["factor_overrides"] = Item::Table(groups);
         }
         let updated = doc.to_string();
-        let next = SignalConfig::parse(&self.path, &updated)
-            .context(InputError("请检查单份金额和调仓门槛".into()))?;
+        let next = SignalConfig::parse(&self.path, &updated)?;
         ensure!(
-            next.position == edit.signal && next.factor_overrides == cfg.factor_overrides,
+            next.signals == cfg.signals && next.factor_rules == cfg.factor_rules,
             "配置校验失败"
         );
         let result = self.view(&updated, &next)?;
         if !save {
             return Ok(result);
         }
-        if cfg.position == next.position && original == next.factor_overrides {
-            return self.view(&text, &cfg);
-        }
-        let object = format!("{}/signal", self.profile.environment);
+        let object = format!("{}/{}", self.profile.environment, key);
         parameter_audit::apply(
             &self.audit,
             request_metadata(headers, "cta_prep", self.profile.environment, &object),
@@ -226,7 +120,7 @@ impl Panel {
                 let (_, current) = self.read()?;
                 Ok(BTreeMap::from([(
                     object.clone(),
-                    json!({"position":current.position,"factor_overrides":current.factor_overrides}),
+                    json!({"signal":current.signals[&interval],"factor_rules":current.factor_rules.get(&interval)}),
                 )]))
             },
             || {
@@ -313,7 +207,7 @@ async fn status(State(p): State<Arc<Panel>>) -> ApiResult {
     Ok(Json(
         json!({"strategy":cfg.strategy_name,"updated_ms":state["updated_ms"],
         "live":state["live"],"ready":state["ready"],"publication":state["publication"],
-        "symbols":state["symbols"],"errors":keys}),
+        "symbols":state["symbols"],"observations":state["observations"],"errors":keys}),
     ))
 }
 
@@ -340,7 +234,7 @@ async fn save(State(p): State<Arc<Panel>>, headers: HeaderMap, Json(req): Json<E
 #[cfg(test)]
 mod tests {
     use super::*;
-    use mkt_signal::cta_perp::symbol::live::PROFILES;
+    use mkt_signal::cta_perp::symbol::config::PROFILES;
 
     fn fixture(profile: Profile) -> (tempfile::TempDir, Panel) {
         let dir = tempfile::tempdir().unwrap();
@@ -362,8 +256,17 @@ mod tests {
 
     fn body(view: &Value, name: &str) -> Value {
         let doc = &view["plan"]["combinations"][name];
-        json!({"worker":view["worker"],"expected_revision":view["revision"],"combination":{
-            "name":name,"signal":doc["signal"],"factor_rules":doc["factor_rules"]}})
+        json!({"worker":view["worker"],"expected_revision":view["revision"],"combination":doc})
+    }
+    fn name(view: &Value, interval: &str) -> String {
+        view["plan"]["combinations"]
+            .as_object()
+            .unwrap()
+            .iter()
+            .find(|(_, c)| c["interval"] == interval)
+            .unwrap()
+            .0
+            .clone()
     }
 
     #[test]
@@ -372,8 +275,8 @@ mod tests {
             let (_dir, p) = fixture(profile);
             let (text, cfg) = p.read().unwrap();
             let before = p.view(&text, &cfg).unwrap();
-            let name = p.name("1h");
-            let other = p.name("5min");
+            let other = name(&before, "5min");
+            let name = name(&before, "1h");
             let mut request = body(&before, &name);
             let send = |v: &Value, save| {
                 p.edit(
@@ -400,24 +303,35 @@ mod tests {
                 .unwrap();
             rows.push(rows[0].clone());
             assert!(send(&invalid, true).is_err());
+            invalid = request.clone();
+            invalid["combination"]["signal"]["execution"]["factor_exit_quantile_long"] =
+                json!(0.95);
+            assert!(send(&invalid, true).is_err());
+            invalid = request.clone();
+            invalid["combination"]["factor_rules"][0]["nq"] = json!("invalid");
+            assert!(send(&invalid, true).is_err());
+            invalid = request.clone();
+            invalid["combination"]["interval"] = json!("5min");
+            assert!(send(&invalid, true).is_err());
             let row = &mut request["combination"]["factor_rules"][0];
-            row["符号"] = json!(-row["符号"].as_i64().unwrap());
+            row["nq"] = json!("0.2/0.8");
+            row["符号"] = json!(-row["符号"].as_f64().unwrap());
             request["combination"]["signal"]["max_pos_u"] = json!(555.);
+            request["combination"]["signal"]["entry"]["factor_long_quantile"] = json!(0.85);
+            request["combination"]["signal"]["execution"]["factor_exit_quantile_long"] =
+                json!(0.25);
             let preview = send(&request, false).unwrap();
             assert_eq!(p.read().unwrap().0, text);
             let after = send(&request, true).unwrap();
             assert_eq!(preview, after);
             assert_eq!(
-                after["plan"]["combinations"][&other]["signal"]["max_pos_u"],
-                555.
+                after["plan"]["combinations"][&other],
+                before["plan"]["combinations"][&other]
             );
-            assert_eq!(
-                after["plan"]["combinations"][&other]["factor_rules"],
-                before["plan"]["combinations"][&other]["factor_rules"]
-            );
+            assert_eq!(after["plan"]["combinations"][&name], request["combination"]);
             let (written, loaded) = p.read().unwrap();
             assert_eq!(after, p.view(&written, &loaded).unwrap());
-            assert_eq!(loaded.factor_overrides.len(), 1);
+            assert_eq!(loaded.factor_rules.len(), 1);
             assert!(send(&request, true).unwrap_err().is::<CatalogConflict>());
             assert_eq!(
                 parameter_audit::read_batch(&p.audit, 0)
@@ -429,7 +343,7 @@ mod tests {
             let mut restore = body(&before, &name);
             restore["expected_revision"] = after["revision"].clone();
             send(&restore, true).unwrap();
-            assert!(p.read().unwrap().1.factor_overrides.is_empty());
+            assert!(p.read().unwrap().1.factor_rules.is_empty());
         }
     }
 
@@ -449,7 +363,7 @@ mod tests {
         .unwrap();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
-        let name = p.name("5min");
+        let name = name(&p.view(&p.read().unwrap().0, &cfg).unwrap(), "5min");
         tokio::spawn(async move { axum::serve(listener, p.router()).await.unwrap() });
         let client = reqwest::Client::builder().no_proxy().build().unwrap();
         let page = client
@@ -461,6 +375,16 @@ mod tests {
             .await
             .unwrap();
         assert!(page.contains("CTA 配置中心") && page.contains("保存当前频段"));
+        for id in [
+            "entry-long",
+            "entry-short",
+            "exit-long",
+            "exit-short",
+            "max-pos",
+        ] {
+            assert!(page.contains(&format!(r#"id="{id}""#)));
+        }
+        assert!(!page.contains("min-change") && !page.contains("最小调仓金额"));
         let read = |path| client.get(format!("{base}/api/{path}")).send();
         let state: Value = read("status").await.unwrap().json().await.unwrap();
         assert!(!state.to_string().contains("private"));

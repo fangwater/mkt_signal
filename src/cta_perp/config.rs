@@ -434,6 +434,16 @@ impl CtaPerpConfig {
     }
 
     pub fn validate(&self) -> Result<()> {
+        self.validate_position_rules()?;
+        if !self.factor_rules.is_empty() {
+            super::factors::parse_factor_table(&serde_json::to_string(&self.rule_table())?)?;
+        }
+        Ok(())
+    }
+
+    /// Shared controls and rule validation. Each input source separately
+    /// verifies that its own evaluator can supply every referenced factor.
+    pub(crate) fn validate_position_rules(&self) -> Result<()> {
         anyhow::ensure!(
             self.position_algorithm != PositionAlgorithm::V2,
             "position_algorithm v2 is only supported by domestic futures"
@@ -479,9 +489,6 @@ impl CtaPerpConfig {
             }
         }
 
-        if !self.factor_rules.is_empty() {
-            super::factors::parse_factor_table(&serde_json::to_string(&self.rule_table())?)?;
-        }
         self.validate_controls()?;
         if self.symbol_overrides.len() > 256 {
             bail!("symbol_overrides supports at most 256 symbols");

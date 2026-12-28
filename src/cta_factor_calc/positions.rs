@@ -31,6 +31,9 @@ type SpreadRows = BTreeMap<String, BTreeMap<String, SpreadPosition>>;
 #[path = "migration.rs"]
 pub mod migration;
 
+mod perp;
+pub(crate) use perp::PerpPositions;
+
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", content = "rows", rename_all = "snake_case")]
 enum Ledger {
@@ -89,6 +92,11 @@ impl Table {
             self.strategy_name == self.combination.manager_strategy_name(),
             "position ledger identity changed; migrate Manager bindings explicitly"
         );
+        self.validate_rows()?;
+        self.targets()?;
+        Ok(())
+    }
+    fn validate_rows(&self) -> Result<()> {
         match &self.ledger {
             Ledger::Prep(rows) => {
                 ensure!(
@@ -121,7 +129,6 @@ impl Table {
                 }
             }
         }
-        self.targets()?;
         Ok(())
     }
     fn update(&mut self, next: &Combination, now_us: i64) -> Result<()> {
@@ -154,8 +161,16 @@ impl Table {
     fn sync_scope(&mut self) -> Result<()> {
         let config = self.combination.signal_config()?;
         let table = self.combination.signal_table()?;
+        self.apply_scope(&config, &table);
+        Ok(())
+    }
+    fn apply_scope(
+        &mut self,
+        config: &CtaPerpConfig,
+        table: &crate::cta_perp::factors::SymbolFactorTable,
+    ) {
         let mut scope = BTreeMap::<String, Vec<String>>::new();
-        for (symbol, row) in &table {
+        for (symbol, row) in table {
             let names = if config.position_algorithm == PositionAlgorithm::V1 {
                 vec![SYMBOL_MEAN_STRATEGY.into()]
             } else {
@@ -189,7 +204,6 @@ impl Table {
                 }
             }
         }
-        Ok(())
     }
     fn retire(&mut self, now_us: i64) -> Result<()> {
         if self.retiring || self.retired {
@@ -295,10 +309,33 @@ impl Table {
         if self.retiring || self.retired || !self.enabled() {
             return Ok(());
         }
-        self.ever_enabled = true;
         let config = self.combination.signal_config()?;
         let source_market = self.combination.signal_source_market()?;
-        for (symbol, row) in self.combination.signal_table()? {
+        self.observe_inputs(
+            &config,
+            source_market,
+            self.combination.signal_table()?,
+            points,
+            previous,
+            now_us,
+            quote,
+        )
+    }
+
+    // Depth-book workers have their own feature catalog. Once inputs are
+    // resolved, the decision, quote and quantity path is identical.
+    fn observe_inputs(
+        &mut self,
+        config: &CtaPerpConfig,
+        source_market: super::config::Market,
+        rows: crate::cta_perp::factors::SymbolFactorTable,
+        points: &BTreeMap<String, FactorPoint>,
+        previous: &BTreeMap<String, FactorPoint>,
+        now_us: i64,
+        quote: &impl Fn(&str, TradingVenue) -> Option<Quote>,
+    ) -> Result<()> {
+        self.ever_enabled = true;
+        for (symbol, row) in rows {
             if config.position_algorithm == PositionAlgorithm::V1 {
                 let effective = config.for_symbol(&symbol);
                 let mut factor_input = effective.clone();

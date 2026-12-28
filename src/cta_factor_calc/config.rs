@@ -276,6 +276,33 @@ pub struct SignalParameters {
     pub spread: Option<SpreadFilters>,
 }
 
+impl SignalParameters {
+    pub(crate) fn position_config(
+        &self,
+        interval: Interval,
+        rules: Vec<crate::cta_perp::config::FactorNqRule>,
+    ) -> crate::cta_perp::config::CtaPerpConfig {
+        use crate::cta_perp::{config::CtaPerpConfig, interval::BarInterval};
+        CtaPerpConfig {
+            bar_interval: match interval {
+                Interval::Minute => BarInterval::OneMinute,
+                Interval::FiveMinutes => BarInterval::FiveMinutes,
+                Interval::FifteenMinutes => BarInterval::FifteenMinutes,
+                Interval::Hour => BarInterval::OneHour,
+            },
+            enabled: self.enabled,
+            max_pos_u: self.max_pos_u,
+            position_algorithm: self.position_algorithm,
+            symbol_overrides: self.symbol_overrides.clone(),
+            factor_rules: rules,
+            strict_nq: false,
+            linear_nq: true,
+            entry: self.entry.clone(),
+            execution: self.execution.clone(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SpreadFilters {
@@ -558,10 +585,7 @@ impl Combination {
         Ok(source.unwrap_or(self.reference_venue.unwrap_or(self.venue)))
     }
     pub fn signal_config(&self) -> Result<crate::cta_perp::config::CtaPerpConfig> {
-        use crate::cta_perp::{
-            config::{CtaPerpConfig, FactorNqRule, PositionAlgorithm},
-            interval::BarInterval,
-        };
+        use crate::cta_perp::config::{FactorNqRule, PositionAlgorithm};
         let p = self
             .signal
             .as_ref()
@@ -623,23 +647,7 @@ impl Combination {
             );
             rules.clear();
         }
-        Ok(CtaPerpConfig {
-            bar_interval: match self.interval {
-                Interval::Minute => BarInterval::OneMinute,
-                Interval::FiveMinutes => BarInterval::FiveMinutes,
-                Interval::FifteenMinutes => BarInterval::FifteenMinutes,
-                Interval::Hour => BarInterval::OneHour,
-            },
-            enabled: p.enabled,
-            max_pos_u: p.max_pos_u,
-            position_algorithm: p.position_algorithm,
-            symbol_overrides: p.symbol_overrides.clone(),
-            factor_rules: rules,
-            strict_nq: false,
-            linear_nq: true,
-            entry: p.entry.clone(),
-            execution: p.execution.clone(),
-        })
+        Ok(p.position_config(self.interval, rules))
     }
     pub fn spread_config(&self) -> Result<crate::cta_spread::config::CtaSpreadConfig> {
         use crate::cta_spread::config::{

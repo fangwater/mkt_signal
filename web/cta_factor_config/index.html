@@ -66,7 +66,6 @@
     <div class="kv-table">
       <label for="enabled" class="kv-key">策略开关</label><div class="kv-input"><select id="enabled"><option value="false">关闭</option><option value="true">启用</option></select></div><div id="enabled-desc" class="kv-desc">只控制当前策略组、券池和频段。</div>
       <label for="max-pos" class="kv-key">单份金额（USDT）</label><div class="kv-input"><input id="max-pos" type="number" min="0" step="any"></div><div class="kv-desc">每条因子规则的单份金额，修改后用于后续新开仓。</div>
-      <label for="min-change" class="kv-key" hidden>最小调仓金额（USDT）</label><div class="kv-input" hidden><input id="min-change" type="number" min="0" step="any"></div><div class="kv-desc" hidden>小于此金额时保留上次模板数量，归零时始终更新。</div>
       <label for="native-position-algorithm" class="kv-key" hidden>仓位算法</label><div class="kv-input" hidden><select id="native-position-algorithm"><option value="v0">v0 · 逐因子判断</option><option value="v1">v1 · 等权均值</option><option value="v2">v2 · 逐因子仓位均值</option></select></div><div class="kv-desc" hidden>同一品种的每个频段最多一手。</div>
       <label for="native-lots" class="kv-key" hidden>每方向手数</label><div class="kv-input" hidden><input id="native-lots" type="number" min="1" max="100" step="1"></div><div class="kv-desc" hidden>lots_per_rule：v1/v2 每个方向持有的手数，不低于交易所最小开仓手数。保存后立即推送新目标。</div>
       <label for="entry-long" class="kv-key">多头开仓阈值</label><div class="kv-input"><input id="entry-long" type="number" min="-1" max="1" step="any"></div><div class="kv-desc">因子值高于此阈值时开多。</div>
@@ -191,17 +190,10 @@ async function saveAccountRisk(account,input){
   finally{riskBusy=false;for(const el of $('account-risk').querySelectorAll('input,button'))el.disabled=busy;}
 }
 $('reload-account-risk').onclick=()=>loadAccountRisk();
-// Perp uses the same editor and validation workflow. Its three frequencies
-// contribute to one target per symbol, so sizing belongs to the whole strategy.
+// Perp profiles have a fixed, separately authorized universe.
 if(perpMode){
   document.querySelector('main>details').hidden=true;
-  for(const id of ['entry-long','entry-short','exit-long','exit-short','min-change']){
-    const field=$(id).closest('.kv-input');
-    for(const item of [field.previousElementSibling,field,field.nextElementSibling])item.hidden=id!=='min-change';
-  }
-  $('enabled-desc').textContent='控制模板发布。关闭后 Manager 保留上次模板。账户按绑定份数执行，0 份时不跟单。';
-  $('max-pos').closest('.kv-input').nextElementSibling.textContent='每个品种的目标系数为 1 时对应的金额。目标系数按该品种全部因子等权计算。';
-  $('factor-status').before($('factor-json').closest('section'));
+  $('factor-json').closest('section').after($('factor-status'));
 }
 let readingSignals=false;
 async function refreshPerp(){
@@ -213,19 +205,24 @@ async function refreshPerp(){
     if(state.strategy!==catalog.strategy||!state.live||!Number.isFinite(state.updated_ms)||Date.now()-state.updated_ms>90000||state.errors?.length){
       renderFactorStatus({title:'等待实时数据',columns:[]});return;
     }
-    const label=!p?'等待发布状态':!p.enabled?'发布已暂停':p.failed?'发布失败':!state.ready?'等待行情':p.pending||!p.last_success_ts_us?'等待 Manager 确认':'Manager 已确认';
+    const label=draft?.signal?.enabled===false?'当前频段已关闭':!p?'等待发布状态':!p.enabled?'发布已暂停':p.failed?'发布失败':!state.ready?'等待行情':p.pending||!p.last_success_ts_us?'等待 Manager 确认':'Manager 已确认';
     const ack=p?.last_success_ts_us?' · '+new Date(p.last_success_ts_us/1000).toISOString().slice(5,19).replace('T',' ')+' UTC':'';
-    const rows=catalog.symbols.map(sym=>{
-      const s=state.symbols[sym];
-      return [sym,s?.factors?.length,Number.isFinite(s?.target)?s.target.toFixed(6):null,s?.calculated_to?new Date(1000*s.calculated_to).toISOString().slice(11,16):null];
+    if(!draft)return;
+    const rows=draft.factor_rules.map(rule=>{
+      const symbol=rule['标的'],factor=rule['因子'];
+      const id=['binance-futures',symbol.toLowerCase(),draft.interval,factor.toLowerCase()].join('-');
+      const point=state.symbols?.[symbol]?.points?.[id],field=point?.fields?.value;
+      const value=field?.ready?field.quantile:null;
+      const corrected=Number.isFinite(value)?(rule['符号']<0?1-value:value):null;
+      return [symbol,factor,Number.isFinite(field?.raw)?plain(field.raw):null,corrected===null?null:corrected.toFixed(4),
+        point?.ts_ms?new Date(point.ts_ms).toISOString().slice(5,19).replace('T',' '):null];
     });
-    renderFactorStatus({title:label+ack,columns:['标的','全部频段因子数','下一根目标系数','计算至（UTC）'],rows,signed:[2]});
+    renderFactorStatus({title:draft.interval+' · '+label+ack,columns:['标的','因子','原始特征','方向修正后分位','收盘时间（UTC）'],rows});
   }catch{renderFactorStatus({title:'实时状态暂不可用',columns:[]});}
   finally{readingSignals=false;}
 }
 if(perpMode)setInterval(refreshPerp,10000);
 function factorRows(doc){
-  if(perpMode)return doc.factor_rules.map(row=>({'标的':row['标的'].replace(/USDT$/,''),'符号':row['符号'],'因子':row['因子']}));
   if(nativeMode)return doc.rules.map(row=>({'标的':row.symbol,nq:row.NQ,'符号':row.sign,'因子':row.factor,...(row.id?{id:row.id}:{})}));
   return doc.factor_rules.map(row=>({'标的':row['标的'].replace(/USDT$/i,''),nq:row.nq,'符号':row['符号'],'因子':row['因子']}));
 }
@@ -235,15 +232,6 @@ function factorSourceMarket(doc){
 }
 function parseRules(){
   let rows;try{rows=JSON.parse($('factor-json').value);}catch(error){throw Error('JSON 格式错误：'+error.message);}
-  if(perpMode){
-    if(!Array.isArray(rows))throw Error('因子配置必须是 JSON 数组');
-    return rows.map((row,i)=>{
-      if(!row||typeof row!=='object'||Object.keys(row).length!==3||typeof row['标的']!=='string'||typeof row['因子']!=='string'||![-1,1].includes(row['符号']))throw Error('第 '+(i+1)+' 项需要标的、符号（1 或 -1）和因子');
-      const symbol=row['标的'].trim().toUpperCase().replace(/USDT$/,'')+'USDT';
-      if(!catalog.symbols.includes(symbol))throw Error('第 '+(i+1)+' 项的标的不在当前策略内');
-      return {'标的':symbol,'符号':row['符号'],'因子':row['因子'].trim()};
-    });
-  }
   if(!Array.isArray(rows)||(!rows.length&&!((draft?.symbol_group||draft?.interval==='1h')&&draft?.signal)))throw Error('因子配置必须是 JSON 数组；未限定券池的配置至少需要一条规则');
   const fields=['标的','nq','符号','因子'],result=[],seen=new Set();
   for(const [index,row] of rows.entries()){
@@ -266,7 +254,6 @@ function parseRules(){
 function number(id){const text=$(id).value;if(!text.trim()||!Number.isFinite(Number(text)))throw Error('请填写有效参数：'+$(id).closest('.kv-input').previousElementSibling.textContent);return Number(text);}
 function collect(){
   if(!draft)throw Error('请先选择策略组和频段');
-  if(perpMode)return {name:draft.name,factor_rules:parseRules(),signal:{enabled:$('enabled').value==='true',max_pos_u:number('max-pos'),min_change_u:number('min-change')}};
   const doc=clone(draft),key=row=>JSON.stringify([row['标的'],row.nq,row['符号'],row['因子'].toLowerCase(),row.venue||doc.venue,row.interval||doc.interval,row['因子'].toLowerCase()==='spread'?(row.reference_venue||doc.reference_venue):null]);
   const pending=new Map(parseRules().map(row=>[key(row),row]));
   // Keep unchanged rows in their original order, with their existing market scope.
@@ -284,15 +271,13 @@ function updateCount(rows){$('factor-count').textContent=new Set(rows.map(row=>n
 function show(doc){
   draft=clone(doc);dirty=false;$('dirty').textContent=groupsDirty?'券池定义有未保存修改':'';$('strategy-group').value=doc.strategy_group;$('symbol-group').value=doc.symbol_group||'';$('current-frequency').textContent=(doc.symbol_group?doc.symbol_group+' · ':'')+doc.interval;
   const signal=doc.signal;$('strategy-settings').hidden=!signal;
-  if(perpMode){
-    $('enabled').value=String(signal.enabled);$('max-pos').value=signal.max_pos_u;$('min-change').value=signal.min_change_u;
-  }else if(signal){$('enabled').value=String(signal.enabled);$('max-pos').value=signal.max_pos_u;$('entry-long').value=signal.entry.factor_long_quantile;$('entry-short').value=signal.entry.factor_short_quantile;$('exit-long').value=signal.execution.factor_exit_quantile_long;$('exit-short').value=signal.execution.factor_exit_quantile_short;$('spread-long').value=signal.spread?.long_quantile??.3;$('spread-short').value=signal.spread?.short_quantile??.7;}
+  if(signal){$('enabled').value=String(signal.enabled);$('max-pos').value=signal.max_pos_u;$('entry-long').value=signal.entry.factor_long_quantile;$('entry-short').value=signal.entry.factor_short_quantile;$('exit-long').value=signal.execution.factor_exit_quantile_long;$('exit-short').value=signal.execution.factor_exit_quantile_short;$('spread-long').value=signal.spread?.long_quantile??.3;$('spread-short').value=signal.spread?.short_quantile??.7;}
   $('spread-settings').hidden=!doc.reference_venue;$('factor-json').value=JSON.stringify(factorRows(doc),null,2);updateCount(doc.factor_rules);
   $('factor-hint').textContent='每项只填「标的、nq、符号、因子」，标的为字符串。频率统一使用上方选择的 '+doc.interval+'。nq 填「0.50」「0.2/0.8」或「关闭」。'+(doc.reference_venue?' 因子与 NQ 来源：'+({'okex-futures':'OKX 永续','binance-futures':'Binance 永续'}[factorSourceMarket(doc)]||factorSourceMarket(doc))+'。':'');
   $('symbol-members').textContent=doc.symbol_group?'券池 '+doc.symbol_group+'：'+(catalog.plan.symbol_groups[doc.symbol_group]||[]).join(', '):'all：当前配置未限定券池。';
   if(perpMode){
-    $('factor-hint').textContent='填写标的、符号（1 或 -1）和因子。只接受该品种 '+doc.interval+' 已预热的因子。移除的因子不参与等权计算，每个品种至少保留一条。';
     $('symbol-members').textContent='当前标的　'+catalog.symbols.join('、');
+    refreshPerp();
   }
   renderTabs();const url=new URL(location.href);url.searchParams.set('worker',selectedWorker);url.hash=doc.name;history.replaceState(null,'',url);
 }
@@ -327,8 +312,6 @@ function renderCatalog(preferred){
   groupsDirty=false;$('symbol-groups-json').value=JSON.stringify(catalog.plan.symbol_groups||{},null,2);
   if(perpMode){
     $('strategy-group').options[0].text=catalog.label;
-    $('strategy-hint').textContent=catalog.strategy+' 的发布开关、单份金额和最小调仓金额对全部频段生效。因子配置只保存当前频段。';
-    refreshPerp();
   }
   const doc=catalog.plan.combinations[preferred]||Object.values(catalog.plan.combinations).find(doc=>doc.interval==='1min')||Object.values(catalog.plan.combinations)[0];
   if(doc)show(doc);else{draft=null;$('factor-json').value='[]';$('frequency-tabs').replaceChildren();$('strategy-settings').hidden=true;message('尚无该策略的频段配置');}
@@ -695,7 +678,7 @@ $('symbol-groups-json').addEventListener('input',()=>{groupsDirty=true;$('dirty'
 $('save-groups').onclick=()=>groupsAction(true);$('validate-groups').onclick=()=>groupsAction(false);
 $('reload').onclick=load;$('recompute').onclick=nativeRecompute;$('save-product').onclick=nativeSaveProduct;$('add-product').onclick=nativeAddProduct;$('product-switch').onclick=nativeSwitch;$('save').onclick=()=>action(true);$('validate').onclick=()=>action(false);
 $('format').onclick=()=>{if(!draft||busy)return;try{const doc=clone(draft);if(nativeMode){doc.rules=nativeRules();$('factor-json').value=JSON.stringify(factorRows(doc),null,2);updateCount(doc.rules);}else{doc.factor_rules=parseRules();$('factor-json').value=JSON.stringify(factorRows(doc),null,2);updateCount(doc.factor_rules);}changed();message('JSON 已格式化，尚未保存');}catch(error){message(error.message,true);}};
-for(const id of ['factor-json','enabled','max-pos','min-change','native-lots',...comboFields,'entry-long','entry-short','exit-long','exit-short','spread-long','spread-short'])$(id).addEventListener('input',changed);
+for(const id of ['factor-json','enabled','max-pos','native-lots',...comboFields,'entry-long','entry-short','exit-long','exit-short','spread-long','spread-short'])$(id).addEventListener('input',changed);
 window.addEventListener('hashchange',()=>{if(nativeMode||!catalog||busy)return;const requested=decodeURIComponent(location.hash.slice(1)),next=catalog.plan.combinations[requested];if(!next||next.name===draft?.name)return;if(dirty&&!confirm('放弃未保存修改，切换频段？')){const url=new URL(location.href);url.hash=draft.name;history.replaceState(null,'',url);return;}show(next);message('');});
 $('sector-valuation-save').addEventListener('click',saveValuationLots);
 $('sector-valuation-reset').addEventListener('click',()=>{valuationEdits={};renderSectorValuation();});

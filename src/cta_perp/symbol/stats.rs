@@ -98,28 +98,6 @@ pub fn rolling_std(x: &[f64], window: usize, min_periods: usize) -> Vec<f64> {
     out
 }
 
-/// `Series.ewm(halflife, adjust=True, min_periods=1, ignore_na=False).mean()`.
-pub fn ewm_mean(x: &[f64], halflife: f64) -> Vec<f64> {
-    let decay = (-std::f64::consts::LN_2 / halflife).exp();
-    let (mut mean, mut weight) = (f64::NAN, 1.0);
-    x.iter()
-        .map(|&value| {
-            if mean.is_nan() {
-                mean = value;
-            } else {
-                weight *= decay;
-                if !value.is_nan() {
-                    if mean != value {
-                        mean = (weight * mean + value) / (weight + 1.0);
-                    }
-                    weight += 1.0;
-                }
-            }
-            mean
-        })
-        .collect()
-}
-
 /// The specification's `zscore(..., fill0=True)`.
 pub fn zscore_fill0(x: &[f64], window: usize) -> Vec<f64> {
     let min_periods = (window / 4).max(8);
@@ -133,57 +111,6 @@ pub fn zscore_fill0(x: &[f64], window: usize) -> Vec<f64> {
             } else {
                 0.0
             }
-        })
-        .collect()
-}
-
-/// Rolling percentile of `x` and of `-x`; ties take the upper bound.
-pub fn rolling_percentiles(x: &[f64], window: usize, min_periods: usize) -> Vec<(f64, f64)> {
-    let mut sorted: Vec<f64> = x.iter().copied().filter(|v| v.is_finite()).collect();
-    sorted.sort_by(f64::total_cmp);
-    sorted.dedup_by(|a, b| a == b);
-    let rank = |v: f64| {
-        if v.is_finite() {
-            sorted.partition_point(|s| *s < v) + 1
-        } else {
-            0
-        }
-    };
-    let ranks: Vec<usize> = x.iter().map(|v| rank(*v)).collect();
-    let mut tree = vec![0i32; sorted.len() + 1];
-    let add = |tree: &mut [i32], mut i: usize, delta: i32| {
-        while i < tree.len() {
-            tree[i] += delta;
-            i += 1 << i.trailing_zeros();
-        }
-    };
-    let prefix = |tree: &[i32], mut i: usize| {
-        let mut sum = 0;
-        while i > 0 {
-            sum += tree[i];
-            i &= i - 1;
-        }
-        f64::from(sum)
-    };
-    let mut count = 0usize;
-    (0..x.len())
-        .map(|i| {
-            if ranks[i] > 0 {
-                add(&mut tree, ranks[i], 1);
-                count += 1;
-            }
-            if i >= window && ranks[i - window] > 0 {
-                add(&mut tree, ranks[i - window], -1);
-                count -= 1;
-            }
-            if ranks[i] == 0 || count < min_periods {
-                return (f64::NAN, f64::NAN);
-            }
-            let n = count as f64;
-            (
-                prefix(&tree, ranks[i]) / n,
-                (n - prefix(&tree, ranks[i] - 1)) / n,
-            )
         })
         .collect()
 }
@@ -367,7 +294,7 @@ mod tests {
     }
 
     #[test]
-    fn rolling_and_ewm_follow_pandas_missing_value_rules() {
+    fn rolling_statistics_follow_pandas_missing_value_rules() {
         let nan = f64::NAN;
         let x = [1.0, nan, 3.0, 3.0, 3.0, 7.0];
         close(
@@ -378,17 +305,11 @@ mod tests {
             &rolling_std(&x, 3, 2),
             &[nan, nan, 2f64.sqrt(), 0.0, 0.0, (16.0f64 / 3.0).sqrt()],
         );
-        // Weights decay across the missing row: 3 has 1, 1 has 0.5^2.
-        close(&ewm_mean(&[1.0, nan, 3.0], 1.0), &[1.0, 1.0, 3.25 / 1.25]);
         assert_eq!(zscore_fill0(&[5.0; 20], 8), vec![0.0; 20]);
     }
 
     #[test]
-    fn percentiles_count_ties_from_above_on_both_sides() {
-        let p = rolling_percentiles(&[1.0, 2.0, 2.0, f64::NAN, 0.0], 3, 2);
-        assert!(p[0].0.is_nan() && p[3].0.is_nan());
-        assert_eq!(p[2], (1.0, 2.0 / 3.0));
-        assert_eq!(p[4], (0.5, 1.0));
+    fn quantile_uses_linear_interpolation() {
         assert_eq!(quantile(&[4.0, 1.0, 3.0, 2.0], 0.1), 1.3);
     }
 
