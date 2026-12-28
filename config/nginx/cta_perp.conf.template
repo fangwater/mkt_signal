@@ -1,28 +1,26 @@
-# __ACCOUNT__ has no editor in signal-only mode. Serve only these two files.
-location = /cta/cta-__PANEL__/config {
-    return 303 /cta/cta-__PANEL__/config/;
+# __PROFILE__ is served by the shared Perp editor on its own loopback listener.
+location = /cta/cta-perp-__PROFILE__/config {
+    return 303 /cta/cta-perp-__PROFILE__/config/;
 }
-location = /cta/cta-__PANEL__/config/ {
-    auth_request /manager-auth/cta-__PANEL__;
-    limit_except GET { deny all; }
-    root /home/ubuntu/cta-__PANEL__/web;
-    rewrite ^ /index.html break;
-    default_type text/html;
-    charset utf-8;
+location ^~ /cta/cta-perp-__PROFILE__/config/ {
+    set $perp_origin "$scheme://$http_host";
+    set $perp_request_origin $http_origin;
+    if ($request_method ~ ^(GET|HEAD)$) {
+        set $perp_request_origin $perp_origin;
+    }
+    if ($perp_request_origin != $perp_origin) { return 403; }
+    auth_request /manager-auth/cta-perp-__PROFILE__;
+    proxy_set_header X-Parameter-Actor "manager_session";
+    proxy_set_header X-Real-IP $remote_addr;
+    proxy_set_header Host $http_host;
+    proxy_set_header X-Forwarded-Proto $scheme;
+    proxy_pass http://127.0.0.1:__PORT__/;
+    proxy_http_version 1.1;
     add_header Cache-Control "no-store" always;
     add_header X-Content-Type-Options "nosniff" always;
     add_header X-Frame-Options "DENY" always;
 }
-location = /cta/cta-__PANEL__/config/signals.json {
-    auth_request /manager-auth/cta-__PANEL__;
-    limit_except GET { deny all; }
-    alias /home/ubuntu/cta-__PANEL__/data/cta___PANEL__/signals.json;
-    default_type application/json;
-    add_header Cache-Control "no-store" always;
-    add_header X-Content-Type-Options "nosniff" always;
-}
-location ^~ /cta/cta-__PANEL__/ { return 404; }
-location = /manager-auth/cta-__PANEL__ {
+location = /manager-auth/cta-perp-__PROFILE__ {
     internal;
     proxy_pass http://127.0.0.1:18201/api/auth/verify;
     proxy_set_header Cookie $http_cookie;

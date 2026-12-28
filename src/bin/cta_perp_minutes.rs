@@ -1,11 +1,11 @@
-//! Rebuild Top6 one-minute rows from Tardis trades and incremental L2 with the
+//! Rebuild Perp one-minute rows from Tardis trades and incremental L2 with the
 //! same aggregator that processes live data. Writes CSV; publishes nothing.
 use anyhow::{ensure, Context, Result};
 use chrono::{Duration, NaiveDate};
 use clap::Parser;
 use mkt_signal::{
     common::amount_threshold::AmountThreshold,
-    cta_top6::bars::Minute,
+    cta_perp::symbol::bars::Minute,
     factor_pub::{
         tardis_input::{ReplayEvent, ReplayInput},
         trade_flow_feature_pub::local_baseline::LocalBaselineAggregator,

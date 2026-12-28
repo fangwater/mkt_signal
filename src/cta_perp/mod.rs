@@ -7,3 +7,4 @@ pub mod model_service;
 pub mod positions;
 pub mod recovery;
 pub mod signal;
+pub mod symbol;

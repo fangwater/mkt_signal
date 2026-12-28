@@ -361,7 +361,7 @@ impl<'a> Features<'a> {
             "39_GateMI_x_TradeHL_All" => ("trade_all", "joint_mi", 14, false),
             "SG17_GateSlip14_x_QuoteHL_All" => ("quote_all", "slip", 14, false),
             "SG18_GateSlip14_x_AddSzRelStk" => ("add_size", "slip", 14, false),
-            _ => bail!("unknown Top6 feature {name}"),
+            _ => bail!("unknown Perp feature {name}"),
         };
         let values = self.ratio(ratio);
         let z = self.gate(gate, days);
@@ -377,7 +377,7 @@ impl<'a> Features<'a> {
             .iter()
             .map(|b| {
                 book_feature(b, id)
-                    .ok_or_else(|| anyhow::anyhow!("unknown Top6 book feature T{id}"))
+                    .ok_or_else(|| anyhow::anyhow!("unknown Perp book feature T{id}"))
             })
             .collect()
     }

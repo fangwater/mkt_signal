@@ -8,6 +8,7 @@ use std::{
     time::Duration,
 };
 
+#[derive(Clone)]
 pub struct Settings {
     pub catalog: PathBuf,
     pub sources: BTreeSet<String>,
@@ -203,7 +204,28 @@ fn snapshot(conn: &mut redis::Connection, account: &Account) -> Result<Snapshot>
     })
 }
 
-pub async fn read(State(app): State<Arc<App>>) -> ApiResult {
+struct RiskState {
+    account_risk: Option<Settings>,
+    audit_dir: Option<PathBuf>,
+}
+
+pub(super) fn routes(app: &App, source: Option<&str>) -> Router {
+    let mut account_risk = app.account_risk.clone();
+    if let Some(source) = source {
+        account_risk = account_risk.filter(|settings| settings.sources.contains(source));
+        if let Some(settings) = &mut account_risk {
+            settings.sources.retain(|id| id == source);
+        }
+    }
+    Router::new()
+        .route("/api/account-risk", get(read).post(save))
+        .with_state(Arc::new(RiskState {
+            account_risk,
+            audit_dir: app.audit_dir.clone(),
+        }))
+}
+
+async fn read(State(app): State<Arc<RiskState>>) -> ApiResult {
     tokio::task::spawn_blocking(move || -> Result<_> {
         match &app.account_risk {
             Some(settings) => Ok(json!({"accounts":settings.read()?})),
@@ -216,8 +238,8 @@ pub async fn read(State(app): State<Arc<App>>) -> ApiResult {
     .map_err(error)
 }
 
-pub async fn save(
-    State(app): State<Arc<App>>,
+async fn save(
+    State(app): State<Arc<RiskState>>,
     headers: HeaderMap,
     Json(request): Json<Save>,
 ) -> ApiResult {

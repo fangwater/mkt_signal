@@ -2,22 +2,11 @@
 
 最后更新于 2026-12-28 UTC。**部署、迁移、下线任何绑核进程时，请同步更新本表。**
 
-2026-12-28 UTC，JP 在 CPU 16 新增独立的 `~/cta-perp02`。只计算 RX03 的
-BTCUSDT、ETHUSDT、SOLUSDT 共 140 条 S41 因子。绑定 0 份，关闭发布。
-RX01 继续独立计算 18 个品种，其他进程的绑核不变。
-
-2026-12-28 UTC，JP 新增 `~/cta-perp01`，`cta-perp01` 用 CPU 7 只读计算
-RX01 的 S41 信号。沿用逐品种计算二进制，使用独立进程名、配置和分钟目录。
-RX01 上的 `cta-perp01-bn-pos` 绑定 0 份，进程不连接 Manager 发布端。
-RX01 的 Prep01 四个组合和 RX03 的 Prep02 九个组合已归档下线，旧绑定均已停止。
-Prep、Spread、Top6、Exec 和配置服务的进程及绑核保持不变。
-
-2026-12-28 UTC，JP RX02（`binance_exec_lgq_rx02_27`）只保留一份
-`cta-top6-bn-pos`。Prep03 四个频段已停止发布，四个原绑定均为 0 份。
-`cta-top6` 使用 CPU 19，Prep 和 Spread 继续使用 CPU 17、18。
-Top6 配置入口与 Prep、Spread 共用配置服务进程，独立使用回环 19226，
-保持共享 CPU 0–5、48–95。交易和信号进程未重启。
-详见[配置说明](cta_factor_calc.md#top6-信号配置)。
+2026-12-28 UTC，JP 三个 Binance 永续环境共用 `cta-perp` 程序和配置中心。
+`cta-perp-s41` 使用 CPU 7，`cta-perp-top6` 使用 CPU 19，
+`cta-perp-s41-btc-eth-sol-bnb` 使用 CPU 16。各环境通过 `CTA_PERP_CPUS` 和
+`scripts/cta_perp_process.sh` 独立启停。配置服务使用 CPU 0–5。
+RX02 保留原有 Top6 策略 1 份，两个 S41 绑定各 0 份。详见[配置说明](cta_factor_calc.md#perp-信号配置)。
 
 2026-12-27 04:35 UTC，JP 的 `cross_tradfi` 刷新 RX 无借贷配置，`cross_trade_engine` 与
 `cross_account_monitor` 的热线程分别留在 CPU 37 和 38。Gate、Bitget 仍共用这两个进程。
@@ -2602,7 +2591,7 @@ CPU 布局:`0-5` housekeeping(OS、SSH、PM2、系统服务),`6-47` 隔离
 | 0–5 | 四个 rolling_metrics | Binance、Bitget、Gate、Bybit 共用 housekeeping |
 | 5 | spread_bbo_zmq_pub(binance-futures) | 绑在 housekeeping 边缘核 |
 | 6 | fusion_factor_pub(binance-futures) | |
-| 7 | cta-perp01 | RX01 独立只读信号，18 个品种、220 条因子 |
+| 7 | cta-perp-s41 | RX01 独立发布，绑定 0 份，18 个品种、220 条因子 |
 | 8 | spread_pbs binance-margin | |
 | 9 | spread_pbs binance-futures bookticker | BBO 专核；USD-M 双连接选优，试验时短暂增加一条影子连接 |
 | 10 | spread_pbs gate-both | |
@@ -2611,10 +2600,10 @@ CPU 布局:`0-5` housekeeping(OS、SSH、PM2、系统服务),`6-47` 隔离
 | 13 | depth_pub_general / Bybit depth_pub | Binance、OKX、Bitget、Gate 各两路 depth25 由 `dp_general` 发布，Bybit 两路由 `dp_bb_both` 发布 |
 | 14 | spread_pbs binance-futures market | 原 depth_pub binance-both 腾出；trade/incremental/derivatives |
 | 15 | persist_manager ×N | 原FR等及okex_exec_trade01/binance_exec_spread01持久化；新账户MM PID421889，旧MM alpha停止 |
-| 16 | cta-perp02 | RX03 独立只读信号，3 个品种、140 条因子。2026-12-24 下架 `spp_gate_bitget_futures_bbo`；部署目录保留。美股行情 `mkt_us_sip`（2026-12-25 部署）没有延迟要求，不绑核，运行在 CPU 0–5，见 `docs/tf_mkt.md` |
+| 16 | cta-perp-s41-btc-eth-sol-bnb | RX03 独立发布，绑定 0 份，4 个品种、149 条因子。2026-12-24 下架 `spp_gate_bitget_futures_bbo`；部署目录保留。美股行情 `mkt_us_sip`（2026-12-25 部署）没有延迟要求，不绑核，运行在 CPU 0–5，见 `docs/tf_mkt.md` |
 | 17 | cta-prep-binance-futures | Prep01 和 Prep02 共 13 张表已退役。Prep03 四个频段均已关闭发布。 |
 | 18 | cta-factor-spread | PID1140614，Spread01 和 Spread02 各四个频段发布开启，双侧各 1 份，小时项分别 109/109 和 130/130 就绪 |
-| 19 | cta-top6 | 六个 Binance 永续品种、117 个因子，发布至 RX02。 |
+| 19 | cta-perp-top6 | 六个 Binance 永续品种、117 个因子，发布至 RX02。 |
 | 20 | exec_volatility_pub(exec_volatility_binance) | 共享Binance现货/永续Vol，PID2865016；独立于RX01生命周期 |
 | 21 | okex_exec_trade01 account_monitor | PID944519；UID577437828112804477（LTOKEx656） |
 | 22 | okex_exec_trade01 exec-pre-trade | PID1244465，Spread01/02 |

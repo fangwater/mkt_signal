@@ -1,0 +1,24 @@
+# Perp S41-BTC-ETH-SOL-BNB per-symbol positions. Relative paths start at this file.
+book = "s41_symbol_deploy.json"
+history_dir = "../data/cta_perp_s41_btc_eth_sol_bnb"
+strategy_name = "cta-perp-s41-btc-eth-sol-bnb-bn-pos"
+history_days = 176
+
+[position]
+enabled = true
+# One unit of coefficient represents 1 USDT per symbol before account scaling.
+max_pos_u = 1.0
+min_change_u = 0.0
+
+[kafka]
+group_id = "cta-perp-s41-btc-eth-sol-bnb"
+client_id = "cta-perp-s41-btc-eth-sol-bnb"
+enable_partition_eof = true
+brokers = "156.231.137.189:1501"
+payload_compression = "zlib"
+poll_timeout_ms = 1000
+enable_auto_commit = false
+security_protocol = "none"
+broker_addr_rewrites = [
+  { from_host = "10.140.140.55", to_host = "156.231.137.189" },
+]

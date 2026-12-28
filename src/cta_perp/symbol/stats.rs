@@ -1,5 +1,5 @@
 //! Rolling statistics with pandas semantics and the small dense linear algebra
-//! needed by the Top6 factors.
+//! needed by the Perp factors.
 
 fn finite_or_nan(value: f64) -> f64 {
     if value.is_finite() {

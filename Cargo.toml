@@ -65,12 +65,12 @@ name = "crypto_tradfi_baseline"
 path = "src/bin/crypto_tradfi_baseline.rs"
 
 [[bin]]
-name = "cta-top6"
-path = "src/bin/cta_top6.rs"
+name = "cta-perp"
+path = "src/bin/cta_perp.rs"
 
 [[bin]]
-name = "cta-top6-minutes"
-path = "src/bin/cta_top6_minutes.rs"
+name = "cta-perp-minutes"
+path = "src/bin/cta_perp_minutes.rs"
 
 [[bin]]
 name = "cta_baseline_seed"

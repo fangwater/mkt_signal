@@ -26,8 +26,8 @@ use std::{
 
 #[path = "cta_factor_config_account_risk.rs"]
 mod account_risk;
-#[path = "cta_factor_config_top6.rs"]
-mod top6;
+#[path = "cta_factor_config_perp.rs"]
+mod perp;
 
 #[derive(Parser)]
 struct Args {
@@ -42,11 +42,9 @@ struct Args {
     /// Optional independent Spread catalog shown in the same configuration page.
     #[arg(long)]
     spread_config: Option<PathBuf>,
-    /// Serve Top6 on its own loopback listener to isolate RX02 permissions.
+    /// Repeat once per independent Perp profile on this host.
     #[arg(long, conflicts_with = "spread")]
-    top6_config: Option<PathBuf>,
-    #[arg(long, default_value_t = 19226)]
-    top6_port: u16,
+    perp_config: Vec<PathBuf>,
     /// Separate hourly Prep runtime, edited through this same catalog API.
     #[arg(long)]
     hourly_config: Option<PathBuf>,
@@ -536,6 +534,7 @@ async fn status(State(app): State<Arc<App>>, Query(profile): Query<Profile>) -> 
     Json(read.unwrap_or_else(|_| json!({"available":false})))
 }
 fn router(app: App) -> Router {
+    let risk = account_risk::routes(&app, None);
     Router::new()
         .route(
             "/",
@@ -543,15 +542,13 @@ fn router(app: App) -> Router {
         )
         .route("/api/config", get(catalog))
         .route("/api/status", get(status))
-        .route(
-            "/api/account-risk",
-            get(account_risk::read).post(account_risk::save),
-        )
         .route("/api/combinations", post(save))
         .route("/api/preview", post(preview))
         .route("/api/symbol-groups", post(save_groups))
         .route("/api/symbol-groups/preview", post(preview_groups))
         .route("/api/combinations/:name", delete(remove))
+        .with_state(Arc::new(app))
+        .merge(risk)
         .layer(DefaultBodyLimit::max(2 * 1024 * 1024))
         .layer(axum::middleware::map_response(
             |mut response: Response| async move {
@@ -564,7 +561,6 @@ fn router(app: App) -> Router {
                 response.into_response()
             },
         ))
-        .with_state(Arc::new(app))
 }
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -634,15 +630,18 @@ async fn main() -> Result<()> {
         ),
     };
     let plan = app.plan(worker)?;
-    let top6 = args
-        .top6_config
-        .map(|path| {
-            top6::Panel::open(
-                path,
-                app.audit_dir.clone().context("missing audit directory")?,
-            )
-        })
-        .transpose()?;
+    let mut editors = Vec::new();
+    let mut ports = std::collections::BTreeSet::from([args.port]);
+    for path in args.perp_config {
+        let panel = perp::Panel::open(
+            path,
+            app.audit_dir.clone().context("missing audit directory")?,
+        )?;
+        let profile = panel.profile;
+        ensure!(ports.insert(profile.port), "duplicate Perp listener");
+        let risk = account_risk::routes(&app, Some(profile.source));
+        editors.push((profile.port, panel.router().merge(risk)));
+    }
     if args.check {
         println!(
             "{}",
@@ -650,16 +649,12 @@ async fn main() -> Result<()> {
         );
         return Ok(());
     }
-    let listener = tokio::net::TcpListener::bind(SocketAddr::new(args.bind, args.port)).await?;
-    let main = axum::serve(listener, router(app));
-    if let Some(panel) = top6 {
-        let local =
-            tokio::net::TcpListener::bind(SocketAddr::new(args.bind, args.top6_port)).await?;
-        tokio::try_join!(async { main.await }, async {
-            axum::serve(local, panel.router()).await
-        })?;
-    } else {
-        main.await?;
+    editors.push((args.port, router(app)));
+    let mut servers = Vec::new();
+    for (port, editor) in editors {
+        let listener = tokio::net::TcpListener::bind(SocketAddr::new(args.bind, port)).await?;
+        servers.push(async move { axum::serve(listener, editor).await });
     }
+    futures::future::try_join_all(servers).await?;
     Ok(())
 }

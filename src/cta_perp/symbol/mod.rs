@@ -60,7 +60,7 @@ pub enum Library {
     FiveMinute,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, PartialEq)]
 pub struct FactorRule {
     #[serde(rename = "因子")]
     pub name: String,
@@ -85,14 +85,14 @@ pub struct SymbolRules {
 }
 
 #[derive(Debug, Clone, Deserialize)]
-pub struct Top6Book {
+pub struct FactorBook {
     #[serde(rename = "组合")]
     pub symbols: BTreeMap<String, SymbolRules>,
 }
 
-impl Top6Book {
+impl FactorBook {
     pub fn parse(text: &str) -> Result<Self> {
-        let book: Self = serde_json::from_str(text).context("parse Top6 book")?;
+        let book: Self = serde_json::from_str(text).context("parse Perp book")?;
         for (symbol, rules) in &book.symbols {
             ensure!(
                 !rules.factors.is_empty() && rules.count == rules.factors.len(),
@@ -124,14 +124,14 @@ pub fn symbol_target(factors: &[FactorTarget]) -> f64 {
 /// Compute all factors of one symbol from filled, contiguous minutes that start
 /// at a UTC day boundary. Each frequency uses its latest completed bar.
 pub fn factor_targets(minutes: &[Minute], rules: &[FactorRule]) -> Result<Vec<FactorTarget>> {
-    let first = minutes.first().context("no Top6 minutes")?;
+    let first = minutes.first().context("no Perp minutes")?;
     ensure!(
         first.ts.rem_euclid(DAY_SECS) == 0,
-        "Top6 history must start at a UTC day boundary"
+        "Perp history must start at a UTC day boundary"
     );
     ensure!(
         minutes.windows(2).all(|w| w[1].ts - w[0].ts == MINUTE_SECS),
-        "Top6 minutes are not contiguous"
+        "Perp minutes are not contiguous"
     );
     let mut out: Vec<Option<FactorTarget>> = vec![None; rules.len()];
     for frequency in [Frequency::M5, Frequency::M15, Frequency::H1] {
@@ -140,7 +140,7 @@ pub fn factor_targets(minutes: &[Minute], rules: &[FactorRule]) -> Result<Vec<Fa
         }
         let width = frequency.minutes();
         let bars = fold(minutes, width);
-        ensure!(!bars.is_empty(), "no completed Top6 {width}m bar");
+        ensure!(!bars.is_empty(), "no completed Perp {width}m bar");
         let next_start = first.ts + (bars.len() * width) as i64 * MINUTE_SECS;
         let next_day = next_start.div_euclid(DAY_SECS);
         let mut features = Features::new(&bars, width);
@@ -174,7 +174,7 @@ pub fn factor_targets(minutes: &[Minute], rules: &[FactorRule]) -> Result<Vec<Fa
         }
     }
     out.into_iter()
-        .map(|v| v.context("Top6 factor was not computed"))
+        .map(|v| v.context("Perp factor was not computed"))
         .collect()
 }
 
@@ -320,7 +320,7 @@ mod tests {
     use super::bars::{BookSide, TradeSide, OUTER_LEVELS};
     use super::*;
 
-    const BOOK: &str = include_str!("../../config/cta_top6/top6_symbol_deploy.json");
+    const BOOK: &str = include_str!("../../../config/cta_perp/top6_symbol_deploy.json");
 
     fn synthetic(days: usize) -> Vec<Minute> {
         (0..days * 1440)
@@ -367,7 +367,7 @@ mod tests {
 
     #[test]
     fn configured_book_is_complete_and_every_feature_resolves() {
-        let book = Top6Book::parse(BOOK).unwrap();
+        let book = FactorBook::parse(BOOK).unwrap();
         let counts: Vec<_> = book.symbols.values().map(|s| s.count).collect();
         assert_eq!(counts.iter().sum::<usize>(), 117);
         let minutes = synthetic(35);
@@ -381,8 +381,8 @@ mod tests {
 
     #[test]
     fn s41_book_resolves_every_feature_in_original_order() {
-        let book = Top6Book::parse(include_str!(
-            "../../config/cta_perp01/s41_symbol_deploy.json"
+        let book = FactorBook::parse(include_str!(
+            "../../../config/cta_perp/s41_symbol_deploy.json"
         ))
         .unwrap();
         assert_eq!(book.symbols.len(), 18);
@@ -404,7 +404,7 @@ mod tests {
 
     #[test]
     fn gaps_and_unaligned_history_are_rejected() {
-        let rules = &Top6Book::parse(BOOK).unwrap().symbols["SOLUSDT"].factors;
+        let rules = &FactorBook::parse(BOOK).unwrap().symbols["SOLUSDT"].factors;
         let mut minutes = synthetic(1);
         assert!(factor_targets(&minutes[1..], rules).is_err());
         minutes.remove(100);

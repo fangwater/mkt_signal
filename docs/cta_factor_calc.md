@@ -2,66 +2,46 @@
 
 最后更新于 2026-12-28 UTC。
 
-## Perp01 和 Perp02 信号验证
+## Perp 信号配置
 
-jp-meta 上 `binance_exec_rx01` 的 `cta-perp01-bn-pos` 由 lgq 创建，绑定 0 份。
-`binance_exec_rx03` 只绑定 0 份 `cta-perp02-bn-pos`。原有 Prep01 单池 4 个组合、259 条规则和 Prep02 三个券池
-9 个组合、197 条规则已停止、清仓并归档。退役组合保留原成交和信号身份。
+jp-meta 使用一个 `cta-perp` 程序、一个 `cta-factor-config` 服务和原有的
+`web/cta_factor_config/index.html` 配置中心。各账户分开运行，独立保存参数、分钟数据、
+持仓、回执和审计。原有仓位与历史成交保留原始标识。配置目录为 `config/cta_perp/`。
 
-`config/cta_perp01/s41_symbol_deploy.json` 是 S41 清单，Python 参考程序为
-`docs/reference/s41_symbol_calc.py`。18 个品种独立计算 220 条因子，分别在
-1h、15m、5m 完整收盘后更新 89、63、68 条。每条取下一根生效的仓位系数，每个
-品种对自己的全部因子等权平均。连续引擎使用当根波动缩放，RA 使用下一根缩放。
+| 账户 | 目录和进程 | Manager 策略 | 份数 | 5m / 15m / 1h | 本机配置端口 |
+| --- | --- | --- | ---: | --- | ---: |
+| RX01 | `cta-perp-s41` | `cta-perp-s41-bn-pos` | 0 | 68 / 63 / 89 | 19227 |
+| RX02 | `cta-perp-top6` | `cta-top6-bn-pos` | 1 | 39 / 44 / 34 | 19226 |
+| RX03 | `cta-perp-s41-btc-eth-sol-bnb` | `cta-perp-s41-btc-eth-sol-bnb-bn-pos` | 0 | 53 / 52 / 44 | 19228 |
 
-参考计算从 2021-01-01 UTC 连续读取 H5 和逐日文件至 2026-12-24。
-在线计算保留 176 个完整 UTC 日和当日分钟，启动前逐品种与参考值核对。
-12 月 25、26 日用 Binance Tardis 逐笔成交和增量盘口合成，成交分档使用
-11 月整月阈值。运行时从 Kafka 重放盘口，跳过与本地重复的分钟，断档即报错。
-训练窗口、分位数和成交分档均按真实数据计算，预热不发布历史仓位。
+S41 的 18 个品种共 220 条因子。RX03 按清单选取 BTC 89、ETH 14、SOL 37 和 BNB 9，
+共 149 条。两套部署从同一份 `s41_symbol_deploy.json` 读取因子，各自独立计算。
+Top6 沿用原有 `top6_symbol_deploy.json`、Manager 标识、持仓和 Kafka 配置。
+三个策略按品种将各因子下一根完整 bar 的持仓系数等权平均。连续引擎取当根
+波动缩放，RA 取下一根缩放。参考计算见 `docs/reference/` 下的两个单品种脚本。
 
-在本机构建 `cta-top6`，以 `cta-perp01` 安装到独立的 `~/cta-perp01`。
-该目录下的 `scripts/cta_top6_process.sh start` 预览启动计划，增加
-`--execute` 才执行。独立使用 `config/cta_perp01.toml` 及 `data/cta_perp01`。
-启动项 `signal_only = true` 要求关闭发布和零金额，运行中修改模式须重启。
-此模式不创建发布客户端或写入模拟持仓。使用 `--once` 可离线检查全部因子。
+S41 从 2021-01-01 UTC 读 H5 和逐日文件至 2026-12-24，在线保留 176 个完整 UTC 日和当日分钟，
+12 月 25、26 日用 Binance Tardis 逐笔成交和增量盘口补齐，成交分档用 11 月整月阈值。
+Top6 使用已核验的 110 天窗口。部署前核对历史文件哈希、UTC 连续分钟、行情接续和各频段因子。
+运行时从 Kafka 重放盘口，跳过已落盘分钟，断档即报错。追上启动时的末端、全部品种已计算完
+当前收盘边界且行情新鲜时才按开关发布。预热期间不会发送历史目标。
 
-RX03 用同一二进制，安装为 `~/cta-perp02/cta-perp02`。在源码根目录运行
-`python3 scripts/render_cta_perp02_book.py`，将输出保存到发布包的
-`config/s41_symbol_deploy.json`，与 `config/cta_perp02/cta_perp02.toml` 一起部署。
-清单只包含原始 BTCUSDT、ETHUSDT、SOLUSDT 三组，依次有 89、14、37 条因子，
-按 1h、15m、5m 分别有 40、49、51 条。Kafka 消费组、进程、锁和
-`data/cta_perp02` 均独立。只复制经逐日哈希和 UTC 连续性校验的三币原始分钟，
-从 Kafka 独立回放。启动前核对 176 天窗口、关闭发布和零金额，
-启动后与 RX01 同收盘时刻的每条因子和品种均值核对。
+在本机执行 `cargo build --release --bin cta-perp --bin cta-factor-config`。
+每个环境安装同一版 `cta-perp`，二进制按进程命名。环境内用
+`scripts/cta_perp_process.sh start` 预演，核验后加 `--execute`。使用
+`--config config/<profile>.toml --once` 可在独立分钟快照上离线验算。
+只从当前环境读取发布地址和权限，地址限定为本机 4191 的 Manager API。
+S41 默认每个品种每单位系数 1 USDT，最小调仓金额 0，按当前品种最短因子周期的
+最近完整收盘价换算币数。RX02 保持原有每品种 1000 USDT、调仓门槛 20 USDT 和分钟定价。
+0 份只保存模板，调高份数前应核对金额。
 
-网关生成器 `scripts/render_cta_factor_config_nginx.py` 的 `--perp01 --perp02`
-分别添加 `/cta/cta-perp01/config/` 和 `/cta/cta-perp02/config/`。
-两个环境独立安装 `web/cta_factor_config/perp01.html` 为 `web/index.html`。
-读取页面和 `signals.json` 分别要求 RX01 和 RX03 的配置权限。页面只展示系数、
-特征值、时间和错误类别，行情过期时隐藏旧值。
-
-## Top6 信号配置
-
-jp-meta 上的 `binance_exec_lgq_rx02_27` 只跟随一份 `cta-top6-bn-pos`。
-Prep03 的 1min、5min、15min、1h 四个发布开关都已关闭，原绑定保留为 0 份。
-Manager 从账户、总览和策略启用页进入 `/cta/cta-top6/config/`。
-该入口只接受具有 RX02 配置权限的 Manager 会话。它与共享 Prep、Spread
-和 Delist 编辑器使用不同的回环监听，两个方向均不能跨接口编辑。
-
-`cta-factor-config` 的 `--top6-config` 指定 Top6 的 TOML 文件。Prep 的
-`scripts/start_cta_factor_config.sh` 读取 `CTA_TOP6_CONFIG`，默认检查相邻的
-`cta-top6/config/cta_top6.toml`。配置服务在同一进程额外监听 `127.0.0.1:19226`，
-通过 `scripts/render_cta_factor_config_nginx.py` 的 `--top6` 选项生成 4191 网关入口。
-原有的 `--source-ids` 仍然只用于共享编辑器。
-
-页面读取进程的 `state.json`，展示各币种目标、因子值、计算时点和发布状态。
-目标数量来自 Top6 的信号，交易所实际持仓请查看执行监控。页面只改
-`[position]` 的 `enabled`、`max_pos_u`、`min_change_u`，使用完整文件的版本校验、
-原子替换和参数审计。审计日志单独写在参数审计根目录下的 `cta-top6/`，
-不进入仅识别 Prep 和 Spread 的 Delist 读取队列。
-每币金额按目标系数缩放，保存后由 Top6 自动读取。
-暂停发布保留已发送目标，账户停止并清仓仍从 Manager 的策略启用页操作。
-更新因子清单需要独立部署和预热。
+按环境名访问 `/cta/<环境名>/config/`。网关生成器的 `--perp` 为每个账户配置独立的
+Manager configure 鉴权。服务用重复的 `--perp-config` 加载各自的 TOML。
+配置中心显示账户风控、策略参数、因子 JSON 和信号状态。保存按同源、配置版本、品种和
+因子清单校验。可按频段编辑标的、因子和符号，省略的因子从等权组合排除，每个品种至少保留
+一条。配置只记录相对清单的变更，恢复原规则即移除覆盖。发布开关、单份金额和调仓门槛在
+同一策略内跨频段生效。关闭发布保留上次 Manager 模板，清仓使用 Manager 的停止并清仓操作。
+配置变更经过参数审计并原子写入，信号进程热加载，因子变更从完整分钟重新计算。
 
 ## 券池维度
 

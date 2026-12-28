@@ -1,20 +1,18 @@
-# S41 Perp02 per-symbol positions. Relative paths start at this file.
+# Perp S41 per-symbol positions. Relative paths start at this file.
 book = "s41_symbol_deploy.json"
-history_dir = "../data/cta_perp02"
-strategy_name = "cta-perp02-bn-pos"
+history_dir = "../data/cta_perp_s41"
+strategy_name = "cta-perp-s41-bn-pos"
 history_days = 176
 
-# Compute dimensionless coefficients only. Never connect to a publisher.
-signal_only = true
-
 [position]
-enabled = false
-max_pos_u = 0.0
+enabled = true
+# One unit of coefficient represents 1 USDT per symbol before account scaling.
+max_pos_u = 1.0
 min_change_u = 0.0
 
 [kafka]
-group_id = "cta-perp02"
-client_id = "cta-perp02"
+group_id = "cta-perp-s41"
+client_id = "cta-perp-s41"
 enable_partition_eof = true
 brokers = "156.231.137.189:1501"
 payload_compression = "zlib"

@@ -4,28 +4,31 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 BASE_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 action="${1:-}"; execute="${2:-}"
-[[ "$action" == start || "$action" == stop ]] || { echo 'Usage: cta_top6_process.sh start|stop [--execute]' >&2; exit 1; }
+[[ "$action" == start || "$action" == stop ]] || { echo 'Usage: cta_perp_process.sh start|stop [--execute]' >&2; exit 1; }
 [[ -z "$execute" || "$execute" == --execute ]] || { echo "[ERROR] unknown option $execute" >&2; exit 1; }
-[[ ! -f "$BASE_DIR/env.sh" ]] || source "$BASE_DIR/env.sh"
 # Use an independent supervisor slot even for stop and dry-run.
 name="${BASE_DIR##*/}"
 case "$name" in
-  cta-perp01|cta-perp02)
-    config="config/${name/-/_}.toml"
-    if [[ "$name" == cta-perp01 ]]; then cpus="${CTA_PERP01_CPUS:-}"
-    else cpus="${CTA_PERP02_CPUS:-}"; fi
-    unset CTA_MANAGER_API_URL CTA_MANAGER_API_URLS CTA_PUBLISH_TOKEN CTA_PUBLISH_TOKENS
-    ;;
-  *)
-    if [[ "$name" == cta-perp* ]] || compgen -G "$BASE_DIR/config/cta_perp*.toml" >/dev/null; then
-      echo 'Perp workers require a cta-perp01 or cta-perp02 environment' >&2
-      exit 1
-    fi
-    name=cta-top6
-    config=config/cta_top6.toml
-    cpus="${CTA_TOP6_CPUS:-}"
-    ;;
+  cta-perp-s41|cta-perp-s41-btc-eth-sol-bnb) profile="$name" ;;
+  cta-perp-top6) profile="cta-top6" ;; # Keep the existing live publisher and Kafka identity.
+  *) echo '[ERROR] unknown Perp environment' >&2; exit 1 ;;
 esac
+unset CTA_MANAGER_API_URL CTA_MANAGER_API_URLS CTA_PUBLISH_TOKEN CTA_PUBLISH_TOKENS CTA_PERP_CPUS
+[[ ! -f "$BASE_DIR/env.sh" ]] || source "$BASE_DIR/env.sh"
+cpus="${CTA_PERP_CPUS:-}"
+config="config/${profile//-/_}.toml"
+if [[ "$action" == start ]]; then
+  python3 - "$profile" "$BASE_DIR/$config" <<'PYTHON'
+import os, sys, tomllib
+profile, path = sys.argv[1:]
+with open(path, 'rb') as f:
+    cfg = tomllib.load(f)
+if cfg['strategy_name'] != profile + '-bn-pos':
+    sys.exit('Perp strategy does not match environment')
+if os.getenv('CTA_MANAGER_API_URLS') or os.getenv('CTA_MANAGER_API_URL') != 'http://127.0.0.1:4191/manager/api':
+    sys.exit('Perp publication requires the local jp-meta Manager gateway')
+PYTHON
+fi
 echo "[PLAN] env=$BASE_DIR process=$name config=$config cpus=${cpus:-inherited} action=$action"
 [[ "$execute" == --execute ]] || { echo '[DRY-RUN] no process changes'; exit 0; }
 cd "$BASE_DIR"

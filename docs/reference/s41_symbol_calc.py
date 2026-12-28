@@ -20,7 +20,7 @@ import numpy as np
 import pandas as pd
 
 HERE = Path(__file__).resolve().parent
-BOOK = HERE.parents[1] / "config/cta_perp01/s41_symbol_deploy.json"
+BOOK = HERE.parents[1] / "config/cta_perp/s41_symbol_deploy.json"
 H5_ROOT = Path("/mnt/hdd-raid5-72t/liang_torch/crypto_data/baseline_data/depth_book/1m/binance-futures")
 DAY_ROOT = Path("/mnt/hdd-raid5-72t/liang_torch/crypto_data/baseline_data/depth_book/days/1m")
 EPS = 1e-9

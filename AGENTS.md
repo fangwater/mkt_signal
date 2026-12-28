@@ -270,6 +270,19 @@ Key config files:
 
 Prefer existing config loaders and Redis sync/print scripts over ad hoc parsing.
 
+## Crypto CTA Signal Configuration
+
+Use the existing editable CTA 配置中心 (`web/cta_factor_config/index.html`)
+for Manager’s “信号配置” links. Keep the original controls and save workflow
+connected to the active strategy, with account-scoped permissions and
+audited, validated writes. Never substitute a standalone read-only status
+page, including during zero-share verification. Show signal status within
+the editor. Check that saved values reach the intended worker.
+Use descriptive Perp profile names (Top6, S41 or S41 with its symbol subset).
+Keep one Perp implementation and one editor. Isolate each profile's account,
+authorization, configuration, publication and position history. Never assign
+a retired publisher's history to a new profile.
+
 ## CTA Hourly Factor Warm-Up
 
 ### Domestic Futures CTA
