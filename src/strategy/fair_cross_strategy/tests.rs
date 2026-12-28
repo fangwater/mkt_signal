@@ -25,7 +25,7 @@ fn fixture() -> FairPortfolio {
         serde_json::from_str(include_str!("../../../scripts/fair_cross/sizing_plan.json")).unwrap(),
     )
 }
-fn fixture_plan(p: Plan) -> FairPortfolio {
+fn fixture_frame() -> Frame {
     let row: serde_json::Value = serde_json::from_str(
         include_str!("../../../scripts/fair_cross/sizing_tape.jsonl")
             .lines()
@@ -33,11 +33,11 @@ fn fixture_plan(p: Plan) -> FairPortfolio {
             .unwrap(),
     )
     .unwrap();
+    serde_json::from_value(row["input"]["frame"].clone()).unwrap()
+}
+fn fixture_plan(p: Plan) -> FairPortfolio {
     let x = FairPortfolio::new(p, 9001, 1, 100_000).unwrap();
-    assert!(x.reconcile(
-        T,
-        serde_json::from_value(row["input"]["frame"].clone()).unwrap()
-    ));
+    assert!(x.reconcile(T, fixture_frame()));
     x
 }
 fn update(x: &FairPortfolio, id: i64, filled: f64, status: OrderStatus) -> WsOrderUpdate {
@@ -1528,14 +1528,7 @@ fn trial_normal_signal_sizes_on_the_grid_and_cancels_over_cap_reprice() {
 #[test]
 fn flat_audit_cannot_clear_the_ws_open_lock_or_an_explicit_stop() {
     let x = fixture();
-    let row: serde_json::Value = serde_json::from_str(
-        include_str!("../../../scripts/fair_cross/sizing_tape.jsonl")
-            .lines()
-            .next()
-            .unwrap(),
-    )
-    .unwrap();
-    let mut f: Frame = serde_json::from_value(row["input"]["frame"].clone()).unwrap();
+    let mut f = fixture_frame();
     let mut s = FairCrossStrategy::new(8, 0, "XAUUSDT".into(), x.clone());
     x.bound_trial(T + 200, 15.).unwrap();
     x.budget_residuals(true).unwrap();
@@ -2070,6 +2063,53 @@ fn both_funding_clocks_determine_the_net_cost_without_forcing_exit() {
 }
 
 #[test]
+fn live_build_withdraws_when_the_revised_inventory_budget_cannot_hold_its_remainder() {
+    // 同一笔已配库存占 10 格。压力扣减令总容量由 20 降到 14 或 10，盘口不动。
+    for (stress, capacity) in [([100.; 3], 14), ([165., 165., 170.], 10)] {
+        let mut p: Plan =
+            serde_json::from_str(include_str!("../../../scripts/fair_cross/sizing_plan.json"))
+                .unwrap();
+        p.assets[0].initial_positions = [5, 0, -5];
+        let x = fixture_plan(p);
+        let mut s = FairCrossStrategy::new(8, 0, "XAUUSDT".into(), x.clone());
+        let mut q = book(T);
+        q[1] = None;
+        s.handle_quotes(T, q);
+        let a = x.pop().unwrap();
+        assert_eq!(
+            (a.pair.action, a.pair.utilization),
+            (PairAction::Build, 0.5)
+        );
+        assert!((a.pair.required_bp - 1.15).abs() < 1e-9);
+        assert_eq!((a.remaining, a.pair.signal_cap), (10, 10));
+        s.apply_order_update(&update(&x, a.key.order as i64, 0., OrderStatus::New));
+        assert!(x.pop().is_none());
+
+        let mut f = fixture_frame();
+        f.ts_us = T + 2;
+        for (account, debit) in f.accounts.iter_mut().zip(stress) {
+            account.ts_us = f.ts_us;
+            account.reconciled_us = f.ts_us;
+            account.stress = debit;
+        }
+        assert!(x.reconcile(f.ts_us, f));
+        s.handle_period_clock(T + 2);
+        let cancel = x
+            .pop()
+            .expect("inventory budget no longer covers the live build");
+        assert_eq!(
+            (cancel.key.action, cancel.key.order),
+            (Action::Cancel, a.key.order)
+        );
+        assert_eq!((cancel.pair.capacity, cancel.pair.occupied), (capacity, 10));
+        assert_eq!(cancel.pair.signal_cap, capacity - 10);
+        assert_eq!(cancel.sizing.lots, a.remaining);
+        assert_eq!(cancel.key.reasons, Reason::RiskStop.bit());
+        assert!(x.pop().is_none());
+    }
+}
+
+#[test]
 fn signal_cap_uses_occupied_inventory_and_only_upcoming_funding() {
     use fair_cross::sizing::Funding;
     let decision = |pos, side, at, rate| {
@@ -2116,14 +2156,7 @@ fn paired_audit_requires_exact_units_and_no_working_orders() {
     let b = x.pop().unwrap();
     finish_fill(&x, &mut s, b);
     let atoms = x.position_atoms(0).unwrap();
-    let row: serde_json::Value = serde_json::from_str(
-        include_str!("../../../scripts/fair_cross/sizing_tape.jsonl")
-            .lines()
-            .next()
-            .unwrap(),
-    )
-    .unwrap();
-    let mut f: Frame = serde_json::from_value(row["input"]["frame"].clone()).unwrap();
+    let mut f = fixture_frame();
     f.ts_us = T + 1;
     f.fill_seq = x.fill_seq();
     for (j, a) in f.accounts.iter_mut().enumerate() {
@@ -2150,14 +2183,7 @@ fn no_rest_clock_on_entry_rx_hedge_or_paired_inventory() {
     let x = FairPortfolio::new(plan, 9001, 1, 100_000).unwrap();
     x.bound_trial(T + 900_000_000, TRIAL_MAX_ENTRY).unwrap();
     x.budget_residuals(true).unwrap();
-    let row: serde_json::Value = serde_json::from_str(
-        include_str!("../../../scripts/fair_cross/sizing_tape.jsonl")
-            .lines()
-            .next()
-            .unwrap(),
-    )
-    .unwrap();
-    let mut f: Frame = serde_json::from_value(row["input"]["frame"].clone()).unwrap();
+    let mut f = fixture_frame();
     f.valid_until_us = None;
     for a in &mut f.accounts {
         a.maintenance = 0.;

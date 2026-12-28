@@ -155,8 +155,11 @@ impl FairCrossStrategy {
         {
             constraints |= Reason::RiskStop.bit();
         }
+        // 价格复核只读价格位。额度归零时 pair_test 已置 RiskStop，须显式带入约束。
         if o.role == Role::Entry
-            && decision.is_some_and(|(test, p)| test.allowed() && left > p.signal_cap)
+            && decision.is_some_and(|(test, p)| {
+                test.failed & Reason::RiskStop.bit() != 0 || (test.allowed() && left > p.signal_cap)
+            })
         {
             constraints |= Reason::RiskStop.bit();
         }
