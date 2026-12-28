@@ -81,7 +81,11 @@ def check(binary, out, venue):
     run = subprocess.run(cmd, capture_output=True, check=True)
     repeat = subprocess.run(cmd, capture_output=True, check=True)
     assert run.stdout == repeat.stdout and run.stderr == repeat.stderr
-    rows = [json.loads(r)["price"] for r in run.stdout.splitlines()]
+    events = [json.loads(r) for r in run.stdout.splitlines()]
+    assert all(e["visible_us"] == e["price"]["decision_us"] for e in events)
+    assert [e["close"] for e in events] == ["binance", "spot", venue]*241
+    assert all(b["seq"]>a["seq"] for a,b in zip(events,events[1:]))
+    rows = [e["price"] for e in events if e["close"]==venue]
     summary = json.loads(run.stderr)
     assert len(rows)==241 and rows[31]["status"]=="micro_trend_warmup"
     last = rows[-1]

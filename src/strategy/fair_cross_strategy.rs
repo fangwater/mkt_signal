@@ -5,8 +5,17 @@ mod execution;
 pub use account::{OpenLock, RiskChange, TRIAL_LIQUIDATION_LINE};
 mod hedge;
 pub use hedge::{HedgeReview, HedgeTrigger};
+mod models;
 mod pair;
+use fair_cross::execution_models::{Observation, Score, State};
+use fair_cross::spread::Center;
+pub use models::{ModelStats, Recommendation};
+mod actions;
 mod policy;
+pub use actions::ActionStats;
+use fair_cross::order_value::{
+    Evidence as DecisionEvidence, Factors, Fifo, History as SignalHistory, Tables,
+};
 pub use pair::{PairAction, PairDecision, INVENTORY_SKEW_BP};
 mod query;
 mod rate;
@@ -100,6 +109,10 @@ pub struct Intent {
     /// 复核净仓时的定价和风险证据，与挂单本身的 Test 分开记录。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub hedge_review: Option<HedgeReview>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub execution: Option<Score>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub signals: Option<DecisionEvidence>,
 }
 
 #[derive(Debug, Clone, Copy, Serialize)]
@@ -115,7 +128,17 @@ pub struct OrderView {
     pub version: u32,
 }
 
+impl Intent {
+    pub fn is_ioc(&self) -> bool {
+        self.key.role == Role::Protect || self.key.primary == Reason::TakerFirst
+    }
+}
 struct Working {
+    is_ioc: bool,
+    fifo: Option<Fifo>,
+    parent: Option<(usize, u64)>,
+    started_us: i64,
+    last_peer_us: i64,
     id: i64,
     side: i8,
     stage: Stage,
@@ -159,6 +182,7 @@ struct Trial {
     residual: ResidualStats,
 }
 struct Shared {
+    models: Option<Box<models::Models>>,
     risk: account::Risk,
     trial: Option<Trial>,
     book: Portfolio,
@@ -232,6 +256,7 @@ impl FairPortfolio {
             .collect::<Result<Vec<_>>>()?;
         let book = Portfolio::new(plan)?;
         Ok(Self(Rc::new(RefCell::new(Shared {
+            models: None,
             risk: account::Risk::default(),
             trial: None,
             book,
@@ -475,6 +500,13 @@ pub struct FairCrossStrategy {
     // 每所只允许一个实际在途或存续订单，过渡期不把旧单当成已撤。
     slots: [Option<Working>; 3],
     quotes: [Option<Quote>; 3],
+    execution_state: [State; 2],
+    history: SignalHistory,
+    terms: Option<[f64; 2]>,
+    factors: Factors,
+    last_sweep: [i64; 2],
+    withdrawn: [Option<(i8, f64)>; 2],
+    force_rx: bool,
     counter: u32,
     favorable_mid: Option<(i8, f64)>,
     paired_cost: Option<hedge::EntryBound>,
@@ -492,6 +524,13 @@ impl FairCrossStrategy {
             portfolio,
             slots: Default::default(),
             quotes: [None; 3],
+            execution_state: Default::default(),
+            history: Default::default(),
+            terms: None,
+            factors: Default::default(),
+            last_sweep: [0; 2],
+            withdrawn: [None; 2],
+            force_rx: false,
             counter: 0,
             favorable_mid: None,
             paired_cost: None,
@@ -541,18 +580,93 @@ impl FairCrossStrategy {
                 }
             }
         }
+        // 卫星所唤醒时，过期的方向预测不可再开仓。只要 RX 原盘口仍有效，
+        // 沿用同一撮合时刻的 RX 保护参考，不能因卫星所更新凭空触发 NoFair 强制退出。
+        if p.status == "expired_prediction" {
+            quotes[BINANCE] = self.quotes[BINANCE].filter(|q| {
+                q.top.source_us == p.bn.source_us
+                    && q.top.bid == p.bn.bid
+                    && q.top.ask == p.bn.ask
+                    && q.top.fresh(p.decision_us, fair_cross::MAX_AGE)
+            });
+            self.terms = None;
+        }
         // 模型预热或截面输入中断只影响 Maker。有效原生 BBO 仍可用于 IOC。
         let tops = [
             p.bitget.and_then(|l| l.quote),
             p.gate.and_then(|l| l.quote),
             Some(p.bn),
         ];
-        self.refresh(p.decision_us, quotes, tops);
+        let inputs = [p.bitget.as_ref(), p.gate.as_ref()].map(|l| Observation {
+            basis_bp: l.and_then(|l| l.basis_bp),
+            transmission: l
+                .and_then(|l| l.transmission.as_ref())
+                .map(|x| x.as_slice()),
+        });
+        self.refresh(
+            p.decision_us,
+            quotes,
+            tops,
+            inputs,
+            [p.bitget, p.gate].map(|q| {
+                q.map_or_else(Center::default, |l| Center {
+                    slow_bp: l.slow_bp,
+                    intraday: l.intraday,
+                })
+            }),
+        );
     }
     pub fn handle_quotes(&mut self, now: i64, quotes: [Option<Quote>; 3]) {
-        self.refresh(now, quotes, quotes.map(|q| q.map(|q| q.top)));
+        self.handle_quotes_with_models(now, quotes, [Observation::default(); 2]);
     }
-    fn refresh(&mut self, now: i64, quotes: [Option<Quote>; 3], tops: [Option<Top>; 3]) {
+    pub fn handle_quotes_with_models(
+        &mut self,
+        now: i64,
+        quotes: [Option<Quote>; 3],
+        inputs: [Observation<'_>; 2],
+    ) {
+        self.handle_quotes_with_centers(now, quotes, inputs, [None; 2]);
+    }
+    pub fn handle_quotes_with_centers(
+        &mut self,
+        now: i64,
+        quotes: [Option<Quote>; 3],
+        inputs: [Observation<'_>; 2],
+        slow: [Option<f64>; 2],
+    ) {
+        self.handle_quotes_with_spread(
+            now,
+            quotes,
+            inputs,
+            slow.map(|slow_bp| Center {
+                slow_bp,
+                intraday: None,
+            }),
+        );
+    }
+    pub fn handle_quotes_with_spread(
+        &mut self,
+        now: i64,
+        quotes: [Option<Quote>; 3],
+        inputs: [Observation<'_>; 2],
+        centers: [Center; 2],
+    ) {
+        self.refresh(
+            now,
+            quotes,
+            quotes.map(|q| q.map(|q| q.top)),
+            inputs,
+            centers,
+        );
+    }
+    fn refresh(
+        &mut self,
+        now: i64,
+        quotes: [Option<Quote>; 3],
+        tops: [Option<Top>; 3],
+        inputs: [Observation<'_>; 2],
+        centers: [Center; 2],
+    ) {
         let shared = self.portfolio.clone();
         let mut x = shared.0.borrow_mut();
         if !x.advance(now) {
@@ -560,11 +674,47 @@ impl FairCrossStrategy {
         }
         let valid =
             quotes.map(|q| q.filter(|q| [q.buy, q.sell].iter().all(|v| v.is_finite() && *v > 0.)));
+        let mut valid = valid;
+        let terms = self.terms.take();
+        self.factors = Factors::default();
+        if let Some(m) = x.models.as_mut().filter(|m| m.tables.is_some()) {
+            if let Some(b) = valid[BINANCE] {
+                self.factors =
+                    self.history
+                        .observe(m.tables.as_ref().unwrap(), self.asset, now, b.top, terms);
+                m.actions.priced += 1;
+                m.actions.peer_ready += u64::from(self.factors.peer_z.is_some());
+                if let Some(d) = self.factors.ivp_bp {
+                    m.actions.ivp_ready += 1;
+                    m.actions.ivp_proxy += u64::from(self.factors.proxy);
+                    if m.apply {
+                        let offset = d * b.top.mid() * 1e-4;
+                        for q in valid.iter_mut().flatten() {
+                            q.buy += offset;
+                            q.sell += offset;
+                        }
+                        m.actions.ivp_applied += u64::from(d != 0.);
+                    }
+                }
+            } else {
+                self.history = SignalHistory::default();
+            }
+        }
         self.quotes = if x.book.update_book(self.asset, tops) {
             valid
         } else {
             [None; 3]
         };
+        if let Some(m) = x.models.as_mut() {
+            m.centers[self.asset] = centers;
+            for (v, input) in inputs.into_iter().enumerate() {
+                if self.quotes[v].is_some() && self.quotes[BINANCE].is_some() {
+                    self.execution_state[v].update(now, m.venues[v].horizon_ms(), input);
+                } else {
+                    self.execution_state[v] = State::default();
+                }
+            }
+        }
         self.evaluate(&mut x, true);
     }
 }

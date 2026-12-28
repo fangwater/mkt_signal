@@ -64,12 +64,6 @@ pub(super) fn run(mut engine: Engine, seconds: u64) -> Result<()> {
         runtime_common::affinity::maybe_pin_current_thread(None, "FAIR_CROSS_PRICING_CORE")?;
         while Instant::now() < end {
             for _ in 0..64 {
-                let now = get_timestamp_us();
-                while let Some(row) = engine.due(now, false)? {
-                    if tx.push(row).is_err() {
-                        lost += 1;
-                    }
-                }
                 if let Some(s) = bn.receive()? {
                     engine.publisher(0, s.origin());
                     if let Some(row) = engine.tf(get_timestamp_us(), false, &s)? {
@@ -80,7 +74,11 @@ pub(super) fn run(mut engine: Engine, seconds: u64) -> Result<()> {
                 }
                 if let Some(s) = cross.receive()? {
                     engine.publisher(1, s.origin());
-                    engine.tf(get_timestamp_us(), true, &s)?;
+                    if let Some(row) = engine.tf(get_timestamp_us(), true, &s)? {
+                        if tx.push(row).is_err() {
+                            lost += 1;
+                        }
+                    }
                 }
                 if let Some(q) = &sip {
                     if let Some(s) = q.receive()? {

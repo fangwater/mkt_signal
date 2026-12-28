@@ -127,6 +127,11 @@ impl Minutes {
             self.cache = None;
         }
     }
+    pub fn closed(&self, slow: Option<f64>) -> Option<(i64, f64, f64)> {
+        let center = slow?;
+        let (end, close) = self.samples[(self.last / MIN % 15) as usize];
+        (self.active && end == self.last && end > 0).then_some((end, close, center))
+    }
     pub fn slow(&mut self, now: i64) -> Option<f64> {
         self.flush(now);
         if !self.active {

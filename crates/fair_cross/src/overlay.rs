@@ -92,6 +92,7 @@ impl Overlay {
         book: Top,
         prev: Option<Top>,
         candidate: Option<Candidate>,
+        origin: bool,
     ) -> Option<[Reference; 2]> {
         self.window.expire(now);
         let result = candidate.and_then(|(d, base, spot, us)| {
@@ -115,7 +116,7 @@ impl Overlay {
             if inputs.iter().all(|(m, _)| *m == 0) {
                 return None;
             }
-            if now >= self.next {
+            if origin && now >= self.next {
                 self.next = now + STEP;
                 self.window.push(
                     now + STEP,
@@ -144,6 +145,9 @@ impl Overlay {
                 }
             }))
         });
+        if !origin {
+            return result;
+        }
         self.window.confirm(prev, book.source_us, |end, p, q| {
             let residual = 1e4 * (q.mid() / p.mid).ln() - p.predicted;
             for (i, (mask, x)) in p.inputs.into_iter().enumerate() {

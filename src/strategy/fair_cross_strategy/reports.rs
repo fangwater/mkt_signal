@@ -237,9 +237,35 @@ impl FairCrossStrategy {
         }
         if delta {
             self.last_fill_key = receipt.price_key;
+            if o.role == Role::Entry && o.is_ioc {
+                self.force_rx = true;
+            }
+            if o.parent.is_some()
+                && x.book
+                    .positions(self.asset)
+                    .is_some_and(|p| p[0] == 0 && p[1] == 0)
+            {
+                self.force_rx = true;
+                if let Some(m) = x.models.as_mut() {
+                    m.actions.early_rx_first += 1;
+                }
+            }
+            if x.models.is_some() {
+                let pos = x.book.positions(self.asset).expect("registered asset");
+                let c = x.book.spec(self.asset).expect("registered asset").contracts[v];
+                let fee = if o.is_ioc {
+                    c.taker_fee_bp
+                } else {
+                    c.maker_fee_bp
+                };
+                // 仅按本次累计成交增量入账，改单竞态缺唯一版本时禁用成本判定。
+                let fill = receipt.price_key.map(|_| (o.link.price(), fee));
+                let lots = i64::from(filled - o.filled) * i64::from(o.side);
+                x.models.as_mut().unwrap().costs[self.asset].update(v, lots, pos, fill);
+            }
             // 单一卫星腿的 PostOnly 成交以成交回报对应限价作保守边界。
             // 无法唯一确认版本时保留常规对冲逻辑，不估算可锁定收益。
-            if o.role == Role::Entry && x.trial.is_some() {
+            if o.role == Role::Entry && !o.is_ioc && x.trial.is_some() {
                 let cost = o.pair.funding_cost_bp.max(0.);
                 self.paired_cost = receipt.price_key.and_then(|_| {
                     hedge::EntryBound::merge(self.paired_cost, v, o.side, u.price(), cost)
@@ -264,6 +290,18 @@ impl FairCrossStrategy {
                         .then(|| QueueL1::join(px, sz, q.top.source_us))
                         .flatten()
                 });
+            }
+            if x.decisions()
+                && !o.is_ioc
+                && (o.stage == Stage::New || receipt.before.number != receipt.effective.number)
+            {
+                o.started_us = x.now;
+                o.last_peer_us = 0;
+                o.fifo = self.quotes[v]
+                    .filter(|b| {
+                        b.top.fresh(x.now, fair_cross::MAX_AGE) && b.level(o.side).0 == price
+                    })
+                    .map(|b| Fifo::join(b.top, o.side, x.now));
             }
             o.desired = price;
             o.stage = Stage::Live;

@@ -3,35 +3,35 @@
 <rect width="1080" height="854" rx="20" fill="#f3f7fb"/>
 <g font-family="Inter, Noto Sans CJK SC, sans-serif" fill="#152d45">
 <text x="36" y="45" font-weight="700" font-size="28" fill="#122e48">Fair Cross   /   跨所配对与库存</text>
-<text x="36" y="75" font-weight="400" font-size="17" fill="#305473">Gate 或 Bitget 提供首腿流动性，Binance RX 配平。整组回到零仓才核算实际净额。</text>
+<text x="36" y="75" font-weight="400" font-size="17" fill="#305473">Gate 或 Bitget 即时评估 Maker 与 Taker First，Binance RX 配平。整组回到零仓才核算实际净额。</text>
 <rect x="36" y="106" width="312" height="100" rx="12" fill="white" stroke="#c8d9e5"/><rect x="36" y="121" width="5" height="70" rx="2" fill="#205da1"/>
 <text x="55" y="137" font-weight="700" font-size="19" fill="#205da1">01   共享定价</text>
-<text x="55" y="165" font-weight="400" font-size="15" fill="#305473">Binance 合约、微观与截面</text>
-<text x="55" y="188" font-weight="400" font-size="15" fill="#305473">各所 Basis，100 ms 滚动预测</text>
+<text x="55" y="165" font-weight="400" font-size="15" fill="#305473">Binance BBO · 微观与截面 · IVP</text>
+<text x="55" y="188" font-weight="400" font-size="15" fill="#305473">Spot 与分所 BBO 到达即复核</text>
 <rect x="384" y="106" width="312" height="100" rx="12" fill="white" stroke="#c8d9e5"/><rect x="384" y="121" width="5" height="70" rx="2" fill="#205da1"/>
 <text x="403" y="137" font-weight="700" font-size="19" fill="#205da1">02   入场信号与数量</text>
-<text x="403" y="165" font-weight="400" font-size="15" fill="#305473">穿价与两项费后边际</text>
-<text x="403" y="188" font-weight="400" font-size="15" fill="#305473">库存曲线、下一次 Funding</text>
+<text x="403" y="165" font-weight="400" font-size="15" fill="#305473">Fill Fraction · Markout · Joint Fill</text>
+<text x="403" y="188" font-weight="400" font-size="15" fill="#305473">Inventory Control · Funding</text>
 <rect x="732" y="106" width="312" height="100" rx="12" fill="white" stroke="#c8d9e5"/><rect x="732" y="121" width="5" height="70" rx="2" fill="#205da1"/>
 <text x="751" y="137" font-weight="700" font-size="19" fill="#205da1">03   两腿审批</text>
 <text x="751" y="165" font-weight="400" font-size="15" fill="#305473">预留 RX 承接、L1、步长、限频</text>
 <text x="751" y="188" font-weight="400" font-size="15" fill="#305473">方向、杠杆、UniMMR Open Lock</text>
 <rect x="36" y="250" width="312" height="100" rx="12" fill="white" stroke="#c8d9e5"/><rect x="36" y="265" width="5" height="70" rx="2" fill="#007663"/>
 <text x="55" y="281" font-weight="700" font-size="19" fill="#007663">06   持有配对</text>
-<text x="55" y="309" font-weight="400" font-size="15" fill="#305473">等量反向，终态齐全即请求核验</text>
-<text x="55" y="332" font-weight="400" font-size="15" fill="#305473">继续扣两所预算，等待反向信号</text>
+<text x="55" y="309" font-weight="400" font-size="15" fill="#305473">保留两腿含费成本与真实占用</text>
+<text x="55" y="332" font-weight="400" font-size="15" fill="#305473">评分　KWW · Holding Value</text>
 <rect x="384" y="250" width="312" height="100" rx="12" fill="white" stroke="#c8d9e5"/><rect x="384" y="265" width="5" height="70" rx="2" fill="#007663"/>
 <text x="403" y="281" font-weight="700" font-size="19" fill="#007663">05   RX 反向承接</text>
-<text x="403" y="309" font-weight="400" font-size="15" fill="#305473">确认净量减未决覆盖量</text>
+<text x="403" y="309" font-weight="400" font-size="15" fill="#305473">FIFO 预挂 · 确认净量减在途量</text>
 <text x="403" y="332" font-weight="400" font-size="15" fill="#305473">Maker 排队，价差或风险触发 IOC</text>
 <rect x="732" y="250" width="312" height="100" rx="12" fill="white" stroke="#c8d9e5"/><rect x="732" y="265" width="5" height="70" rx="2" fill="#007663"/>
-<text x="751" y="281" font-weight="700" font-size="19" fill="#007663">04   卫星所 Maker</text>
-<text x="751" y="309" font-weight="400" font-size="15" fill="#305473">只挂同侧 L1，信号失效发撤</text>
-<text x="751" y="332" font-weight="400" font-size="15" fill="#305473">符合新档才改价，终态释放额度</text>
+<text x="751" y="281" font-weight="700" font-size="19" fill="#007663">04   卫星所 Maker 或 IOC</text>
+<text x="751" y="309" font-weight="400" font-size="15" fill="#305473">L1 · 价差与 Peer Cancel 撤回</text>
+<text x="751" y="332" font-weight="400" font-size="15" fill="#305473">Transmission · GMM · Basis</text>
 <rect x="36" y="394" width="312" height="100" rx="12" fill="white" stroke="#c8d9e5"/><rect x="36" y="409" width="5" height="70" rx="2" fill="#007663"/>
 <text x="55" y="425" font-weight="700" font-size="19" fill="#007663">07   原卫星所反向 Maker</text>
-<text x="55" y="453" font-weight="400" font-size="15" fill="#305473">ReduceOnly 分次释放</text>
-<text x="55" y="476" font-weight="400" font-size="15" fill="#305473">每笔按累计新增数量更新</text>
+<text x="55" y="453" font-weight="400" font-size="15" fill="#305473">本所反向信号 · ReduceOnly</text>
+<text x="55" y="476" font-weight="400" font-size="15" fill="#305473">检查反向余量或整组双情景估值</text>
 <rect x="384" y="394" width="312" height="100" rx="12" fill="white" stroke="#c8d9e5"/><rect x="384" y="409" width="5" height="70" rx="2" fill="#007663"/>
 <text x="403" y="425" font-weight="700" font-size="19" fill="#007663">08   RX 反向减仓</text>
 <text x="403" y="453" font-weight="400" font-size="15" fill="#305473">ReduceOnly，按真实余量执行</text>
@@ -74,5 +74,5 @@
 <text x="577" y="749" font-weight="400" font-size="15" fill="#305473">封口日志 + 三所签名 GET → 配对账本与库存曲线</text>
 <text x="577" y="772" font-weight="400" font-size="15" fill="#305473">账户观察单独推送，分析不访问交易端口</text>
 <path fill="none" stroke="#668094" stroke-width="2" marker-end="url(#arrow)" d="M522 740H556"/>
-<text x="36" y="828" font-weight="400" font-size="15" fill="#305473">UniMMR &lt; 2.0 禁止新增并撤回开仓单，&gt; 2.2 解锁。保留净量对冲与双腿减仓。Funding 调整信号门槛。</text>
+<text x="36" y="828" font-weight="400" font-size="15" fill="#305473">UniMMR &lt; 2.0 禁止新增并撤回开仓单，&gt; 2.2 解锁。保留净量对冲与双腿减仓。Funding 调整信号门槛。只读检查不发单。</text>
 </g></svg>

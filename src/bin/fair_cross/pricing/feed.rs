@@ -9,10 +9,7 @@ use fair_cross::decision::{Probe, Review, Test};
 use fair_cross::{cross_section::UsMarket, Inputs, Price, Pricing, Top, Venue, DAY_US, MAX_AGE};
 use iceoryx2::port::port_identifiers::UniquePublisherId;
 use serde::Serialize;
-use std::{cmp::Reverse, collections::BinaryHeap, io::Write};
-
-// 合并上限只用于生成起点，不用作标签终点的确认水位。
-const COALESCE_US: i64 = 1_000;
+use std::{collections::BTreeMap, io::Write};
 
 #[derive(Default, Copy, Clone)]
 struct Cursor {
@@ -86,21 +83,52 @@ struct Coverage {
     trade_seen: bool,
     updates: usize,
 }
-struct Pending {
+#[derive(Clone, Copy)]
+struct BinanceInput {
     visible_us: i64,
-    deadline: i64,
-    quote: Top,
     seq: u64,
-    recv_us: i64,
-    publish_us: i64,
     mask: u32,
     coverage: Coverage,
     inputs: Result<Inputs, &'static str>,
 }
+// 每个目标只累计整数。一个起点覆盖两所四侧也只记一次，退出时才序列化。
+#[derive(Default, Serialize)]
+struct InputCounts {
+    spot_quotes: u64,
+    spot_trades: u64,
+    spot_residual: u64,
+    spot_calibrated: u64,
+    spot_nonzero: u64,
+    sip_active: u64,
+    sip_calibrated: u64,
+    sip_nonzero: u64,
+}
+impl InputCounts {
+    fn record(&mut self, p: &Price) {
+        self.spot_residual += u64::from(p.spot.is_some_and(|s| s.residual_bp.is_some()));
+        let (mut active, mut ready, mut nonzero) = (0u8, 0u8, 0u8);
+        for leg in [p.bitget.as_ref(), p.gate.as_ref()].into_iter().flatten() {
+            if let Some(pair) = &leg.decision_fair {
+                for r in pair {
+                    active |= r.sources;
+                    if r.weights.is_some() {
+                        ready |= r.sources;
+                        nonzero |= u8::from(r.spot_bp != 0.) | (u8::from(r.us_bp != 0.) << 1);
+                    }
+                }
+            }
+        }
+        self.spot_calibrated += u64::from(ready & 1 != 0);
+        self.spot_nonzero += u64::from(nonzero & 1 != 0);
+        self.sip_active += u64::from(active & 2 != 0);
+        self.sip_calibrated += u64::from(ready & 2 != 0);
+        self.sip_nonzero += u64::from(nonzero & 2 != 0);
+    }
+}
 pub(super) struct Target {
+    inputs: InputCounts,
     pricing: Pricing,
-    pending: Option<Pending>,
-    scheduled: bool,
+    anchor: Option<BinanceInput>,
     spot: Option<[u8; 16]>,
     cursor: [Cursor; 3],
     decisions: u64,
@@ -109,12 +137,15 @@ pub(super) struct Target {
     last: [[Option<Drivers>; 2]; 2],
 }
 impl Target {
+    pub(super) fn has_sip_baseline(&self) -> bool {
+        self.pricing.has_sip_baseline()
+    }
     pub fn new(pricing: Pricing, spot: Option<[u8; 16]>) -> Self {
         Self {
             pricing,
+            inputs: InputCounts::default(),
             spot,
-            scheduled: false,
-            pending: None,
+            anchor: None,
             cursor: Default::default(),
             decisions: 0,
             eligible: 0,
@@ -134,8 +165,7 @@ impl Target {
 }
 #[derive(Default, Serialize)]
 struct Stream {
-    late_replacements: u64,
-    late_resets: u64,
+    same_ms: u64,
     seq: Option<u64>,
     messages: u64,
     gaps: u64,
@@ -158,8 +188,13 @@ pub struct Row {
     pub online_terms_bp: Option<[f64; 14]>,
     pub asset: u16,
     pub visible_us: i64,
-    close: &'static str,
+    /// 触发源与本进程内的定价序号。两个 IPC 流的原始序号相互独立。
+    pub close: &'static str,
     pub seq: u64,
+    pub trigger_seq: u64,
+    pub trigger_source_us: i64,
+    pub bn_seq: u64,
+    pub bn_visible_us: i64,
     pub recv_us: i64,
     pub publish_us: i64,
     mask: u32,
@@ -172,8 +207,21 @@ pub(super) fn emit(writer: &mut impl Write, row: &Row) -> Result<()> {
     Ok(())
 }
 
+impl Row {
+    pub fn signal_terms(&self) -> Option<[f64; 14]> {
+        self.online_terms_bp
+            .or_else(|| self.origin.map(|r| r.terms_bp))
+    }
+}
+#[derive(Clone, Copy)]
+pub enum PublicFlow {
+    Level(usize, Top),
+    Print(usize, i64, i8, f64, f64),
+    Reset,
+}
 pub struct Engine {
-    schedule: BinaryHeap<Reverse<(i64, usize)>>,
+    flow: Option<PublicFlow>,
+    pub fifo_generation: u64,
     publishers: [Option<UniquePublisherId>; 3],
     pub day: i64,
     now: i64,
@@ -209,7 +257,6 @@ impl Engine {
             .collect();
         let watch = (0..targets.len()).map(|_| Watch::new()).collect();
         Self {
-            schedule: BinaryHeap::with_capacity(ids.len()),
             publishers: [None; 3],
             day,
             now: day,
@@ -219,6 +266,8 @@ impl Engine {
             targets,
             ids,
             streams: Default::default(),
+            flow: None,
+            fifo_generation: 0,
             journal: None,
             us,
         }
@@ -319,14 +368,34 @@ impl Engine {
         }
         Ok(())
     }
+    /// 冷端汇总。配置、收到了行情、完成拟合、对决策价有贡献分别检查。
+    pub fn optional_pricing(&self) -> serde_json::Value {
+        let targets: BTreeMap<_, _> = self
+            .ids
+            .iter()
+            .filter_map(|&id| {
+                let t = self.targets[id].as_ref()?;
+                (t.spot.is_some() || t.has_sip_baseline())
+                    .then_some((&self.table.assets[id].asset, &t.inputs))
+            })
+            .collect();
+        let spot_targets = self
+            .targets
+            .iter()
+            .flatten()
+            .filter(|t| t.spot.is_some())
+            .count();
+        serde_json::json!({"spot_targets":spot_targets,"sip_loaded":self.us.is_some(),
+                "sip_messages":self.streams[2].messages,"targets":targets})
+    }
     pub fn summary(&self, mut w: impl Write, lost: u64) -> Result<()> {
         for &id in &self.ids {
             if let Some(t) = &self.targets[id] {
                 let a = &self.table.assets[id];
                 let out = serde_json::json!({"summary":a.asset,"asset":id,"peers":a.peers,"decisions":t.decisions,
-                    "online":t.pricing.is_online(),"basis_min_periods":t.pricing.basis_min_periods(),"eligible":t.eligible,"unclosed_bn_ms":t.pending.is_some(),"models":t.pricing.stats(),
+                    "online":t.pricing.is_online(),"basis_min_periods":t.pricing.basis_min_periods(),"eligible":t.eligible,"models":t.pricing.stats(),
                     "streams":{"bn":self.streams[0],"cross":self.streams[1],"sip":self.streams[2]},
-                    "output_lost":lost,"us_loaded":self.us.is_some()});
+                    "output_lost":lost,"us_loaded":self.us.is_some(),"optional_pricing":t.inputs});
                 writeln!(w, "{out}")?;
             }
         }
@@ -351,6 +420,9 @@ impl Engine {
     }
     fn reset(&mut self, stream: usize) {
         self.streams[stream].resets += 1;
+        if stream < 2 {
+            self.fifo_generation = self.fifo_generation.wrapping_add(1);
+        }
         if stream == 2 {
             for target in self.targets.iter_mut().flatten() {
                 target.pricing.reset_extra_inputs();
@@ -362,13 +434,11 @@ impl Engine {
         }
         if stream == 0 {
             self.watch.fill_with(Watch::new);
-            self.schedule.clear();
         }
         for &id in &self.ids {
             if let Some(t) = &mut self.targets[id] {
                 if stream == 0 {
-                    t.pending = None;
-                    t.scheduled = false;
+                    t.anchor = None;
                     for probe in t.probes.iter_mut().flatten() {
                         probe.invalidate()
                     }
@@ -444,7 +514,7 @@ impl Engine {
         }
         Ok(())
     }
-    fn pending(&self, id: usize, q: Top, m: &TfMsg) -> Pending {
+    fn inputs(&self, id: usize, q: Top, m: &TfMsg) -> BinanceInput {
         let w = &self.watch[id];
         let peers = &self.peers[id];
         let mut c = Coverage {
@@ -483,13 +553,9 @@ impl Engine {
             }
             Inputs::checked(&x).ok_or("invalid_factors")
         };
-        Pending {
+        BinanceInput {
             visible_us: self.now,
-            deadline: self.now + COALESCE_US,
-            quote: q,
             seq: m.seq,
-            recv_us: m.recv_us,
-            publish_us: m.publish_us,
             mask: m.factor_mask,
             coverage: c,
             inputs,
@@ -518,38 +584,23 @@ impl Engine {
         let same = w.latest() == Some(ms);
         w.update(ms, warm);
         self.targets[id].as_ref()?;
-        let mut next = self.pending(id, q, m);
+        let input = self.inputs(id, q, m);
         let t = self.targets[id].as_mut()?;
+        // 撮合时间只控制学习权重。收到有效 BBO 即出分，绝不等下一帧。
         if same {
-            if let Some(old) = t.pending.as_ref() {
-                next.deadline = old.deadline;
-                t.pending = Some(next);
-            } else {
-                // 源时间不前进。合法修正只从当前可见时刻生效，不多发起点或丢失队列。
-                self.streams[0].late_replacements += 1;
-                if !t.pricing.revise_binance(now, q) {
-                    self.streams[0].late_resets += 1;
-                    for probe in t.probes.iter_mut().flatten() {
-                        probe.invalidate()
-                    }
-                    t.pricing.reset();
-                }
-            }
-            return None;
+            self.streams[0].same_ms += 1;
         }
-        if !t.scheduled {
-            self.schedule.push(Reverse((next.deadline, id)));
-            t.scheduled = true;
-        }
-        let old = t.pending.replace(next)?;
-        self.close(id, now, old, "next_ms")
+        let price = t.pricing.binance(now, q, input.inputs, self.us.as_ref())?;
+        t.anchor = Some(input);
+        self.row(id, m, price, if same { "same_ms" } else { "binance" })
     }
-    fn close(&mut self, id: usize, now: i64, old: Pending, close: &'static str) -> Option<Row> {
+    fn row(&mut self, id: usize, m: &TfMsg, price: Price, close: &'static str) -> Option<Row> {
         let t = self.targets[id].as_mut()?;
-        let price = t
-            .pricing
-            .binance(now, old.quote, old.inputs, self.us.as_ref())?;
+        let old = t.anchor?;
         t.decisions += 1;
+        if price.spot.is_some() || price.us.is_some() {
+            t.inputs.record(&price);
+        }
         t.eligible += u64::from(price.fair_price_100ms.is_some());
         let origin = self.journal.as_ref().and_then(|j| {
             price.fair_price_100ms?;
@@ -570,47 +621,25 @@ impl Engine {
             origin,
             online_terms_bp,
             asset: id as u16,
-            visible_us: old.visible_us,
+            visible_us: price.decision_us,
             close,
-            seq: old.seq,
-            recv_us: old.recv_us,
-            publish_us: old.publish_us,
+            seq: self.streams[0].messages + self.streams[1].messages,
+            trigger_seq: m.seq,
+            trigger_source_us: if m.venue == 1 { m.send_us } else { m.match_us },
+            bn_seq: old.seq,
+            bn_visible_us: old.visible_us,
+            recv_us: m.recv_us,
+            publish_us: m.publish_us,
             mask: old.mask,
             coverage: old.coverage,
             price,
         })
     }
-    /// 每标的最多一个唤醒项。回放插入精确计时事件，IPC 计入实际轮询延迟。
-    pub fn due(&mut self, now: i64, replay: bool) -> Result<Option<Row>> {
-        while let Some(&Reverse((wake, id))) = self.schedule.peek() {
-            if wake > now {
-                break;
-            }
-            self.schedule.pop();
-            let Some(t) = self.targets[id].as_mut() else {
-                continue;
-            };
-            t.scheduled = false;
-            let Some(p) = t.pending.as_ref() else {
-                continue;
-            };
-            if p.deadline > wake {
-                self.schedule.push(Reverse((p.deadline, id)));
-                t.scheduled = true;
-                continue;
-            }
-            if let Some(item) = t.pending.take() {
-                let d = if replay { item.deadline } else { now };
-                self.clock(d)?;
-                if let Some(row) = self.close(id, d, item, "timer") {
-                    self.record(&row)?;
-                    return Ok(Some(row));
-                }
-            }
-        }
-        Ok(None)
+    pub fn take_flow(&mut self) -> Option<PublicFlow> {
+        self.flow.take()
     }
     pub fn tf(&mut self, now: i64, cross: bool, m: &TfMsg) -> Result<Option<Row>> {
+        self.flow = None;
         self.clock(now)?;
         let i = usize::from(cross);
         self.sequence(i, m.seq);
@@ -694,6 +723,19 @@ impl Engine {
             } else {
                 t.pricing.trade(v, now, source, q.bid, q.bid_size)
             };
+        if v != Venue::Spot {
+            self.flow = Some(if !ok {
+                PublicFlow::Reset
+            } else if m.kind == KIND_QUOTE {
+                PublicFlow::Level(v as usize, q)
+            } else {
+                PublicFlow::Print(v as usize, source, m.side as i8, q.bid, q.bid_size)
+            });
+        }
+        if ok && v == Venue::Spot {
+            t.inputs.spot_quotes += u64::from(m.kind == KIND_QUOTE);
+            t.inputs.spot_trades += u64::from(m.kind == KIND_TRADE);
+        }
         if ok && self.journal.is_some() && m.kind == KIND_QUOTE && v != Venue::Spot {
             let pair = &mut t.probes[v as usize];
             pair[0].level(q.bid, q.bid_size, source);
@@ -702,6 +744,21 @@ impl Engine {
         if !ok {
             self.streams[i].invalid += 1;
             t.reset(v);
+        }
+        if ok && m.kind == KIND_QUOTE && t.anchor.is_some() {
+            let Some(price) = t.pricing.reprice(now, self.us.as_ref()) else {
+                return Ok(None);
+            };
+            let trigger = match v {
+                Venue::Bitget => "bitget",
+                Venue::Gate => "gate",
+                Venue::Spot => "spot",
+            };
+            let row = self.row(id, m, price, trigger);
+            if let Some(r) = &row {
+                self.record(r)?;
+            }
+            return Ok(row);
         }
         Ok(None)
     }
@@ -785,9 +842,11 @@ mod tests {
         trade.side = 1;
         send(&mut e, trade);
         assert_eq!(e.streams[0].resets, 0);
+        // 成交在 34 ms 已送达，35 ms 的即时价格必须读取到它。
         let m = msg(&e, 0, 35);
         let r = send(&mut e, m).unwrap();
-        assert_eq!(r.price.status, "no_public_trade");
+        assert!(r.coverage.trade_seen);
+        assert_eq!(r.price.status, "missing_peer_feed");
         let m = msg(&e, 0, 36);
         let r = send(&mut e, m).unwrap();
         assert_eq!(r.coverage.observed, 1);
@@ -813,39 +872,61 @@ mod tests {
         assert_eq!(r.price.status, "no_valid_peer");
     }
     #[test]
-    fn same_ms_replaces_pending_and_never_backdates() {
+    fn every_valid_bbo_triggers_at_read_including_same_ms() {
         let mut e = engine();
-        let t = e.day;
-        let m = msg(&e, 0, 10);
-        send(&mut e, m);
         let mut m = msg(&e, 0, 10);
-        m.flags |= FLAG_SAME_MS;
-        m.bid = 1.2;
-        m.update_id += 1;
-        m.recv_us += 300;
-        m.publish_us += 300;
-        assert!(send(&mut e, m).is_none());
-        assert!(e.due(t + 10_999, true).unwrap().is_none());
-        let r = e.due(t + 12_000, true).unwrap().unwrap();
-        assert_eq!(r.price.bn.bid, 1.2);
-        assert_eq!(r.price.decision_us, t + 11_000);
-        m.recv_us = t + 12_000;
-        m.publish_us = m.recv_us;
-        m.update_id += 1;
+        let first = send(&mut e, m).unwrap();
+        assert_eq!(first.price.decision_us, m.recv_us);
+        assert_eq!(first.close, "binance");
+        for lag in [300, 2000] {
+            m.flags |= FLAG_SAME_MS;
+            m.bid += 0.1;
+            m.update_id += 1;
+            m.seq += 1;
+            m.recv_us = m.match_us + lag;
+            m.publish_us = m.recv_us;
+            let r = send(&mut e, m).unwrap();
+            assert_eq!(r.price.bn.bid, m.bid);
+            assert_eq!(r.price.decision_us, m.recv_us);
+            assert_eq!(r.close, "same_ms");
+            assert!(r.seq > first.seq);
+        }
+        assert_eq!(first.price.bn.bid, 1.);
+        assert_eq!(e.streams[0].same_ms, 2);
+        assert_eq!(e.targets[0].as_ref().unwrap().decisions, 3);
+        // 重复更新号绝不能触发。
         m.seq += 1;
         assert!(send(&mut e, m).is_none());
-        assert_eq!(e.streams[0].late_replacements, 1);
-        assert_eq!(e.streams[0].late_resets, 0);
-        assert!(e.due(t + 13_000, true).unwrap().is_none());
-        assert_eq!(e.targets[0].as_ref().unwrap().decisions, 1);
-        // 序号正常但源时刻已经过期，不能沿用盘前状态。
-        m.seq += 1;
-        m.update_id += 1;
-        m.recv_us = m.match_us + MAX_AGE + 1;
-        m.publish_us = m.recv_us;
-        assert!(send(&mut e, m).is_none());
-        assert_eq!(e.streams[0].late_replacements, 2);
-        assert_eq!(e.streams[0].late_resets, 1);
+        assert_eq!(e.streams[0].invalid, 1);
+    }
+    #[test]
+    fn gate_bbo_immediately_reprices_without_a_new_binance_sample() {
+        let mut e = engine();
+        let b = msg(&e, 0, 10);
+        let first = send(&mut e, b).unwrap();
+        let mut m = msg(&e, 0, 11);
+        m.venue = 3;
+        m.symbol = symbol_bytes("AAPL_USDT");
+        m.seq = 0;
+        for j in 0..2 {
+            m.bid += 0.1;
+            m.update_id += 1;
+            m.recv_us += 13;
+            m.publish_us = m.recv_us;
+            let r = e.tf(m.recv_us, true, &m).unwrap().unwrap();
+            assert_eq!(r.price.decision_us, m.recv_us);
+            assert_eq!(r.close, "gate");
+            assert_eq!(r.price.gate.unwrap().quote.unwrap().bid, m.bid);
+            assert_eq!(r.bn_visible_us, first.visible_us);
+            assert_eq!(r.bn_seq, first.bn_seq);
+            assert_eq!(r.trigger_seq, j);
+            assert!(r.seq > first.seq);
+            m.seq += 1;
+        }
+        m.kind = KIND_TRADE;
+        m.side = 1;
+        assert!(e.tf(m.recv_us, true, &m).unwrap().is_none());
+        assert!(matches!(e.take_flow(), Some(PublicFlow::Print(..))));
     }
     #[test]
     fn sequence_gap_on_peer_discards_old_origin_and_warm_state() {
@@ -857,7 +938,7 @@ mod tests {
         send(&mut e, m);
         assert_eq!(e.streams[0].gaps, 1);
         assert_eq!(e.watch[0].len, 0);
-        assert!(e.due(e.day + 11_000, true).unwrap().is_none());
+        assert!(e.targets[0].as_ref().unwrap().anchor.is_none());
         let mut corrupt = msg(&e, 0, 12);
         corrupt.symbol = symbol_bytes("OTHER");
         corrupt.seq += 1;
@@ -877,13 +958,12 @@ mod tests {
         }
         assert_eq!(e.streams[1].invalid, 0);
         let m = msg(&e, 0, 20);
-        send(&mut e, m);
-        let r = e.due(e.day + 21_100, false).unwrap().unwrap();
+        let r = send(&mut e, m).unwrap();
         assert!(r.price.bitget.is_none());
         assert_eq!(
             r.price.gate.unwrap().quote.unwrap().source_us,
             e.day + 19_000
         );
-        assert_eq!(r.price.decision_us, e.day + 21_100);
+        assert_eq!(r.price.decision_us, m.recv_us);
     }
 }

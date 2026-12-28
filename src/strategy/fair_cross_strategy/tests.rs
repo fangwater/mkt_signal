@@ -421,6 +421,7 @@ fn actual_price_adapter_uses_directional_overlay_and_retracts_when_cold() {
         status: "ok",
         quote: Some(q[1].unwrap().top),
         slow_bp: None,
+        intraday: None,
         basis_bp: Some(0.),
         fair_price: Some(99.99),
         baseline_fair: None,
@@ -910,6 +911,28 @@ fn same_thread_pricing_to_registry_to_order_with_only_one_satellite() {
                 p.gate.unwrap().fair_price.unwrap()
             );
             assert!(strategy.prepare_intent(&order).is_ok());
+            assert!(x.pop().is_none());
+            strategy.apply_order_update(&update(&x, order.key.order as i64, 0., OrderStatus::New));
+            let at = t + 71;
+            let changed = Top {
+                bid: 100.05,
+                ask: 100.07,
+                source_us: at,
+                ..top
+            };
+            assert!(pricing.quote(Venue::Gate, at, changed));
+            let review = pricing.reprice(at, None).unwrap();
+            assert_eq!(review.bn.source_us, t);
+            strategy.handle_price(&review);
+            let cancel = x.pop().unwrap();
+            assert_eq!(
+                (cancel.key.venue, cancel.key.action, cancel.key.time_us),
+                (1, Action::Cancel, at)
+            );
+            let expired = pricing.reprice(t + 100_000, None).unwrap();
+            assert_eq!(expired.status, "expired_prediction");
+            strategy.handle_price(&expired);
+            assert!(strategy.quotes[1].is_none() && strategy.quotes[BINANCE].is_some());
             assert!(x.pop().is_none());
         }
     }
@@ -2422,3 +2445,417 @@ fn queue_loss_needs_a_positive_basis_adjusted_edge_for_economic_ioc() {
         );
     }
 }
+
+fn model_fixture() -> fair_cross::execution_models::Profile {
+    let mut p: fair_cross::execution_models::Profile = serde_json::from_str(include_str!(
+        "../../../scripts/fair_cross/execution-models.json"
+    ))
+    .unwrap();
+    // 合成报价早于研究窗口。只用受控分布测试行为，不评价这些日期的收益。
+    p.train_end = "2025-01-01".into();
+    for m in [&mut p.bitget, &mut p.gate] {
+        m.gmm.rates = [[[0.8, 0.1, 0.05]; 3]; 4];
+        m.gmm.count = [500; 4];
+        m.gmm.complete = [400; 4];
+        m.gmm.days = [10; 4];
+        m.gmm.net_bp = [[1.; 3]; 4];
+        m.gmm.optimistic_bp = [[1.5; 3]; 4];
+        m.holding.mean = [0.; 10];
+        m.holding.tail = [0.; 10];
+    }
+    p
+}
+
+#[test]
+fn execution_veto_is_local_and_shadow_preserves_order_keys() {
+    let run = |enabled, apply| {
+        let x = fixture();
+        let mut p = model_fixture();
+        p.bitget.gmm.rates = [[[0.1, 0.6, 0.1]; 3]; 4];
+        p.bitget.gmm.net_bp = [[-2.; 3]; 4];
+        p.bitget.gmm.optimistic_bp = [[-1.; 3]; 4];
+        if enabled {
+            x.configure_execution(p, apply).unwrap();
+        }
+        let mut s = FairCrossStrategy::new(8, 0, "XAUUSDT".into(), x.clone());
+        s.handle_quotes(T, book(T));
+        let actions: Vec<_> = std::iter::from_fn(|| x.pop()).collect();
+        if enabled {
+            let stats = x.execution_stats().unwrap();
+            assert!(stats[0].poor_coverage > 0);
+            assert_eq!(stats[0].vetoed > 0, apply);
+            assert_eq!(stats[1].vetoed, 0);
+            for a in &actions {
+                let score = a.execution.unwrap();
+                assert_eq!(score.qty, a.sizing.base_atoms as f64 / ATOMS as f64);
+                assert_eq!(score.horizon_ms, if a.key.venue == 0 { 10 } else { 5 });
+                assert!(score.transmission.is_none() && score.gap_bp.is_none());
+            }
+        }
+        actions
+            .into_iter()
+            .map(|a| (a.key.venue, a.key.encode(), a.remaining))
+            .collect::<Vec<_>>()
+    };
+    let original = run(false, false);
+    assert_eq!(original.len(), 2);
+    assert_eq!(original, run(true, false));
+    let gate = run(true, true);
+    assert_eq!(gate.len(), 1);
+    assert_eq!(gate[0].0, 1);
+}
+
+#[test]
+fn transmission_cancels_build_but_never_the_rx_hedge() {
+    use fair_cross::{Coefficients, Forecast, Touch};
+    let x = fixture();
+    x.configure_execution(model_fixture(), true).unwrap();
+    x.bound_trial(T + 60_000_000, 15.).unwrap();
+    let mut s = FairCrossStrategy::new(8, 0, "XAUUSDT".into(), x.clone());
+    s.handle_quotes(T, book(T));
+    let first = x.pop().unwrap();
+    let id = first.key.order as i64;
+    assert_eq!(first.key.venue, 0);
+    s.apply_order_update(&update(&x, id, 0., OrderStatus::New));
+    let touch = Touch {
+        price: 99.9,
+        online_bp: -8.,
+        reversion_only_bp: 0.,
+        coefficients: Coefficients {
+            alpha: -8.,
+            phi: 0.,
+            gamma: 0.,
+        },
+    };
+    let samples = [Some(Forecast {
+        horizon_ms: 10,
+        gap_bp: 0.,
+        mid: None,
+        bid: Some(touch),
+        ask: Some(Touch {
+            price: 99.92,
+            ..touch
+        }),
+        coherent: Some(true),
+        effective_n: 500.,
+    })];
+    let input = Observation {
+        basis_bp: Some(0.),
+        transmission: Some(&samples),
+    };
+    s.handle_quotes_with_models(T + 1, book(T + 1), [input, Observation::default()]);
+    let c = x.pop().unwrap();
+    assert_eq!(
+        (c.key.action, c.key.order),
+        (Action::Cancel, first.key.order)
+    );
+    assert_eq!(
+        c.execution.unwrap().advice,
+        fair_cross::execution_models::Advice::AdverseTouch
+    );
+    let qty = x.order(id).unwrap().quantity;
+    s.apply_order_update(&update(&x, id, qty, OrderStatus::Filled));
+    let h = x.pop().unwrap();
+    assert_eq!((h.key.role, h.key.venue), (Role::Hedge, 2));
+    assert!(h.execution.is_none());
+}
+
+#[test]
+fn waiting_only_defers_fresh_unwind_and_cannot_block_exit() {
+    for (apply, known) in [(false, true), (true, true), (true, false)] {
+        let mut plan: Plan =
+            serde_json::from_str(include_str!("../../../scripts/fair_cross/sizing_plan.json"))
+                .unwrap();
+        if known {
+            for c in &mut plan.assets[0].contracts {
+                c.funding = Some(fair_cross::sizing::Funding {
+                    next_us: T + 30_000_000,
+                    rate_bp: 0.,
+                });
+            }
+        }
+        let x = fixture_plan(plan);
+        let mut p = model_fixture();
+        p.bitget.holding.mean[0] = 20.;
+        x.configure_execution(p, apply).unwrap();
+        x.bound_trial(T + 60_000_000, 45.).unwrap();
+        let mut s = FairCrossStrategy::new(8, 0, "XAUUSDT".into(), x.clone());
+        s.handle_quotes(T, book(T));
+        for role in [Role::Entry, Role::Hedge] {
+            let a = x.pop().unwrap();
+            assert_eq!(a.key.role, role);
+            let id = a.key.order as i64;
+            let qty = x.order(id).unwrap().quantity;
+            // 本例只成交一手，保留部分未使用库存额度。
+            let amount = if role == Role::Entry {
+                qty.min(0.1)
+            } else {
+                qty
+            };
+            let status = if amount == qty {
+                OrderStatus::Filled
+            } else {
+                OrderStatus::Canceled
+            };
+            s.apply_order_update(&update(&x, id, amount, status));
+        }
+        assert_eq!(x.positions(0).unwrap().iter().sum::<i64>(), 0);
+        let mut q = book(T + 2);
+        q[0].as_mut().unwrap().top = Top {
+            bid: 100.02,
+            ask: 100.04,
+            ..q[0].unwrap().top
+        };
+        let inputs = [Observation {
+            basis_bp: Some(0.),
+            transmission: None,
+        }; 2];
+        s.handle_quotes_with_models(T + 2, q, inputs);
+        let stats = x.execution_stats().unwrap()[0];
+        assert_eq!(stats.defer_unwind, u64::from(known), "{:?}", stats);
+        if !apply || !known {
+            let a = x.pop().unwrap();
+            assert_eq!(a.pair.action, PairAction::Unwind);
+            let value = a.execution.unwrap().waiting.unwrap().value_bp;
+            if known {
+                assert!(value.unwrap() > 0.);
+            } else {
+                assert!(value.is_none());
+            }
+        } else {
+            assert!(x.pop().is_none());
+            // 在有效盘口下要求立即退出。模型即使持续推荐等待，也不能阻止减仓。
+            x.stop();
+            s.handle_period_clock(T + 3);
+            let a = x.pop().unwrap();
+            assert_eq!(a.pair.action, PairAction::EmergencyReduce);
+            assert!(a.execution.is_none() && a.sizing.reduce_only);
+        }
+    }
+}
+
+fn round_portfolio(
+    apply: bool,
+    funding: Option<(i64, f64)>,
+    v: usize,
+    side: i8,
+) -> (FairPortfolio, FairCrossStrategy) {
+    let mut p: Plan =
+        serde_json::from_str(include_str!("../../../scripts/fair_cross/sizing_plan.json")).unwrap();
+    for (i, c) in p.assets[0].contracts.iter_mut().enumerate() {
+        c.funding = funding.map(|(next_us, rate_bp)| fair_cross::sizing::Funding {
+            next_us,
+            rate_bp: if i == v { rate_bp } else { 0. },
+        });
+    }
+    let x = fixture_plan(p);
+    x.configure_execution(model_fixture(), apply).unwrap();
+    x.bound_trial(T + 50_000_000, 45.).unwrap();
+    let mut s = FairCrossStrategy::new(8, 0, "XAUUSDT".into(), x.clone());
+    let mut q = book(T);
+    q[1 - v] = None;
+    let a = q[v].as_mut().unwrap();
+    a.top.bid = if side == 1 { 99.90 } else { 100.10 };
+    a.top.ask = a.top.bid + 0.02;
+    a.sell = 100.;
+    a.buy = 100.;
+    s.handle_quotes(T, q);
+    for (action, venue) in [(PairAction::Build, v), (PairAction::HedgeOpen, BINANCE)] {
+        let intent = x.pop().unwrap();
+        assert_eq!(
+            (intent.pair.action, usize::from(intent.key.venue)),
+            (action, venue)
+        );
+        finish_fill(&x, &mut s, intent);
+    }
+    assert!(x.pop().is_none());
+    (x, s)
+}
+fn reverse_book(v: usize, side: i8, now: i64) -> [Option<Quote>; 3] {
+    let mut q = book(now);
+    q[1 - v] = None;
+    let a = q[v].as_mut().unwrap();
+    a.top.bid = if side == 1 { 99.96 } else { 100.04 };
+    a.top.ask = a.top.bid + 0.02;
+    a.sell = if side == 1 { 99.95 } else { 100.07 };
+    a.buy = a.sell;
+    q
+}
+#[test]
+fn fair_profitable_pair_can_release_before_raw_spread_crosses_zero() {
+    for v in 0..2 {
+        for side in [-1, 1] {
+            for apply in [true, false] {
+                let (x, mut s) = round_portfolio(apply, Some((T + 30_000_000, 0.)), v, side);
+                s.handle_quotes(T + 10, reverse_book(v, side, T + 10));
+                let stats = x.execution_stats().unwrap()[v];
+                assert_eq!(
+                    (
+                        stats.round_trip_checked,
+                        stats.round_trip_extra,
+                        stats.round_trip_passed
+                    ),
+                    (1, 1, u64::from(apply))
+                );
+                if !apply {
+                    assert!(x.pop().is_none());
+                    continue;
+                }
+                let a = x.pop().unwrap();
+                assert_eq!(
+                    (a.key.side, a.key.venue as usize, a.pair.action),
+                    (-side, v, PairAction::Unwind)
+                );
+                let rt = a.pair.round_trip.unwrap();
+                let check = a.test.unwrap();
+                assert!(rt.clears && rt.applied && rt.depth_ok && rt.taker_bp > 0.4);
+                assert!(rt.maker_bp > rt.taker_bp && check.hedge_bp < 0. && check.allowed());
+                assert!((check.hedge_bp - rt.close_maker_bp).abs() < 1e-10);
+                assert!(a.sizing.reduce_only && a.sizing.anchor_reduce_only);
+                let id = a.key.order as i64;
+                s.prepare_intent(&a).unwrap();
+                s.apply_order_update(&update(&x, id, 0., OrderStatus::New));
+                s.handle_quotes(T + 11, reverse_book(v, side, T + 11));
+                assert!(x.pop().is_none());
+                let qty = x.order(id).unwrap().quantity;
+                s.apply_order_update(&update(&x, id, qty, OrderStatus::Filled));
+                let h = x.pop().unwrap();
+                assert_eq!(
+                    (h.key.side, h.key.venue, h.pair.action),
+                    (side, 2, PairAction::HedgeClose)
+                );
+                assert!(h.sizing.reduce_only);
+                finish_fill(&x, &mut s, h);
+                assert!(x.gross() == 0. && x.pop().is_none() && !x.locked());
+            }
+        }
+    }
+}
+#[test]
+fn fair_round_trip_respects_funding_depth_and_local_direction() {
+    for funding in [
+        None,
+        Some((T + 9, 0.)),
+        Some((T + 100, 9.)),
+        Some((T + 100, 0.)),
+    ] {
+        let (x, mut s) = round_portfolio(true, funding, 0, 1);
+        let mut q = reverse_book(0, 1, T + 10);
+        if funding == Some((T + 100, 0.)) {
+            q[2].as_mut().unwrap().top.ask_size = 0.01;
+        }
+        s.handle_quotes(T + 10, q);
+        assert!(x.pop().is_none());
+        assert_eq!(x.execution_stats().unwrap()[0].round_trip_passed, 0);
+        let mut q = reverse_book(0, 1, T + 11);
+        q[0].as_mut().unwrap().sell = 100.;
+        s.handle_quotes(T + 11, q);
+        assert!(x.pop().is_none());
+        x.stop();
+        s.handle_period_clock(T + 12);
+        let a = x.pop().unwrap();
+        assert_eq!(a.pair.action, PairAction::EmergencyReduce);
+        assert!(a.sizing.reduce_only && a.pair.round_trip.is_none());
+    }
+}
+#[test]
+fn fair_unwind_reprices_then_cancels_if_stress_value_disappears() {
+    let (x, mut s) = round_portfolio(true, Some((T + 1000, 0.)), 0, 1);
+    s.handle_quotes(T + 10, reverse_book(0, 1, T + 10));
+    let a = x.pop().unwrap();
+    let id = a.key.order as i64;
+    s.apply_order_update(&update(&x, id, 0., OrderStatus::New));
+    let mut q = reverse_book(0, 1, T + 11);
+    q[0].as_mut().unwrap().top.ask = 99.97;
+    s.handle_quotes(T + 11, q);
+    let amend = x.pop().unwrap();
+    assert_eq!(amend.key.action, Action::Amend);
+    assert!(amend.pair.round_trip.unwrap().applied);
+    let o = x.order(id).unwrap();
+    s.apply_order_amendment_result(&WsOrderUpdate::new(
+        T + 12,
+        o.symbol,
+        101,
+        id,
+        o.side,
+        o.order_type,
+        TimeInForce::GTX,
+        amend.price,
+        o.quantity,
+        0.,
+        OrderStatus::New,
+        o.venue,
+    ));
+    let mut q = reverse_book(0, 1, T + 13);
+    q[2].as_mut().unwrap().top.ask = 100.16;
+    s.handle_quotes(T + 13, q);
+    let cancel = x.pop().unwrap();
+    assert_eq!(cancel.key.action, Action::Cancel);
+    assert!(!cancel.pair.round_trip.unwrap().clears);
+    assert_ne!(cancel.key.reasons & Reason::HedgeEdge.bit(), 0);
+}
+#[test]
+fn fair_lagged_spread_ranking_is_a_local_soft_preference() {
+    use fair_cross::spread::{History, Schedule, Window};
+    for (apply, have_prior, close, expected) in [
+        (false, true, true, 0),
+        (true, true, true, 1),
+        (true, false, true, 0),
+        (true, true, false, 0),
+    ] {
+        let x = fixture();
+        x.configure_execution(model_fixture(), apply).unwrap();
+        let windows = (0..2)
+            .filter(|v| have_prior || *v == 1)
+            .map(|v| Window {
+                symbol: "XAUUSDT".into(),
+                venue: v,
+                start_us: T,
+                end_us: T + 1000,
+                history: History {
+                    days: 5,
+                    starts: 120,
+                    low: 12,
+                    high: 12,
+                    low_flip: 1,
+                    high_flip: 2,
+                    width_bp: Some(9.),
+                    selected: v == 1,
+                },
+            })
+            .collect();
+        x.configure_spread(Schedule {
+            day: "2026-05-28".into(),
+            history_days: [
+                "2026-05-20",
+                "2026-05-21",
+                "2026-05-22",
+                "2026-05-26",
+                "2026-05-27",
+            ]
+            .map(String::from),
+            windows,
+        })
+        .unwrap();
+        x.bound_trial(T + 50_000_000, 45.).unwrap();
+        let mut s = FairCrossStrategy::new(8, 0, "XAUUSDT".into(), x.clone());
+        let mut q = book(T);
+        q[1] = q[0];
+        if !close {
+            q[0].as_mut().unwrap().top.bid = 99.90;
+        }
+        s.handle_quotes_with_centers(T, q, [Observation::default(); 2], [Some(0.); 2]);
+        let a = x.pop().unwrap();
+        assert_eq!(a.key.venue, expected);
+        assert_eq!(a.pair.spread.unwrap().selected, expected == 1);
+        assert!(a.remaining <= a.pair.signal_cap);
+        assert_eq!(
+            x.execution_stats().unwrap()[1].priority_changes,
+            u64::from(close && have_prior)
+        );
+        assert!(x.pop().is_none());
+    }
+}
+
+#[path = "action_tests.rs"]
+mod action_tests;

@@ -77,6 +77,13 @@ impl<T> Window<T> {
             self.counts.expired += 1;
         }
     }
+    /// 当前源毫秒仍可收到修正。只替换同组未成熟的最后一笔起点。
+    pub fn withdraw_last(&mut self, matches: impl FnOnce(&T) -> bool) {
+        if self.waiting.back().is_some_and(|(_, p)| matches(p)) {
+            self.waiting.pop_back();
+            self.counts.started -= 1;
+        }
+    }
     pub fn push(&mut self, end: i64, p: T) {
         self.counts.started += 1;
         if self.waiting.len() == self.waiting.capacity() {

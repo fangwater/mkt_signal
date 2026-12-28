@@ -275,7 +275,9 @@ class Attribution(unittest.TestCase):
                             "--run-id", "9001"], check=True, capture_output=True)
         a.load(probe)
         rows = [json.loads(line) for line in r.stdout.splitlines()]
-        last = rows[-2]
+        last = [r for r in rows if r["close"] == "bitget"][-2]
+        self.assertEqual(last["price"]["bitget"]["quote"]["bid"],99.93-.01)
+        self.assertEqual(last["price"]["decision_us"],last["visible_us"])
         leg = last["price"]["bitget"]
         ref = leg["decision_fair"][0]
         self.assertEqual(ref["sources"], 3)

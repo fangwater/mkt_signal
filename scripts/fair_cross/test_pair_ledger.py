@@ -117,6 +117,27 @@ def sample(hard=False, rx_ioc=None):
 
 
 class Audit(unittest.TestCase):
+    def test_pricing_diagnostics_on_later_rows_never_replace_cash(self):
+        import csv
+        import tempfile
+        from pathlib import Path
+        from pair_ledger import save
+        s, e, f = sample()
+        truth = audit(s, e, f)
+        pair = e[6]["intent"]["pair"]
+        pair["spread"] = dict(slow_bp=-6., width_bp=12., selected=True, regime="two_sided")
+        pair["round_trip"] = dict(entry_bp=15., taker_bp=8., applied=False)
+        result = audit(s, e, f)
+        self.assertEqual(truth["cycles"], result["cycles"])
+        with tempfile.TemporaryDirectory() as folder:
+            save(result, Path(folder))
+            with (Path(folder)/"signals.csv").open() as stream:
+                data = list(csv.DictReader(stream))
+            self.assertEqual(data[0]["round_trip_taker_bp"], "")
+            self.assertEqual(data[2]["round_trip_taker_bp"], "8.0")
+            self.assertEqual(data[2]["spread_regime"], "two_sided")
+
+
     def test_open_lock_reasons_and_archived_signals_are_distinct(self):
         session, rows, _ = sample()
         row = rows[0]

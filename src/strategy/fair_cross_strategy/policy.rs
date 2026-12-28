@@ -25,11 +25,13 @@ impl FairCrossStrategy {
             return;
         };
         let net = pos.iter().sum::<i64>();
+        if net == 0 {
+            self.force_rx = false
+        }
         let exposure = self.review_exposure(x, net);
         for o in self.slots.iter_mut().flatten() {
             // IOC 即使收到 Live 也必须等终态，超时只能查单，严禁重复对冲。
-            let awaiting =
-                o.stage != Stage::Reconcile && (o.stage != Stage::Live || o.role == Role::Protect);
+            let awaiting = o.stage != Stage::Reconcile && (o.stage != Stage::Live || o.is_ioc);
             if awaiting && x.now - o.sent_us >= x.ack_us {
                 o.stage = Stage::Reconcile;
                 o.next_query_us = 0;
@@ -55,7 +57,7 @@ impl FairCrossStrategy {
             if protect && self.slots.iter().any(Option::is_some) {
                 return;
             }
-            if !protect && self.slots.iter().flatten().any(|o| o.role == Role::Protect) {
+            if !protect && self.slots.iter().flatten().any(|o| o.is_ioc) {
                 return;
             }
             if x.stopped
@@ -80,6 +82,7 @@ impl FairCrossStrategy {
             && self.slots.iter().flatten().all(|o| {
                 !o.rate_deferred
                     && o.role == Role::Entry
+                    && !o.is_ioc
                     && matches!(o.stage, Stage::Live | Stage::New)
             })
         {
@@ -88,10 +91,30 @@ impl FairCrossStrategy {
     }
 
     fn review(&mut self, x: &mut Shared, v: usize, fresh: bool, exposure: Option<HedgeReview>) {
+        let sibling = if v < BINANCE {
+            self.slots[1 - v]
+                .as_ref()
+                .map(|o| (o.side, o.lots - o.filled))
+        } else {
+            None
+        };
+        let parent_ok =
+            self.slots[v]
+                .as_ref()
+                .and_then(|o| o.parent)
+                .is_none_or(|(parent, version)| {
+                    self.slots[parent].as_ref().is_some_and(|w| {
+                        w.stage == Stage::Live
+                            && !w.rate_deferred
+                            && w.filled == 0
+                            && w.link.effective().decision == version
+                            && w.fifo.is_some()
+                    })
+                });
         let Some(o) = self.slots[v].as_mut() else {
             return;
         };
-        if o.stage != Stage::Live || o.role == Role::Protect {
+        if o.stage != Stage::Live || o.is_ioc {
             return;
         }
         // 限频未发出时不进入在途态。到下次行情或时钟重新决策，不补发旧指令。
@@ -110,6 +133,29 @@ impl FairCrossStrategy {
         }
         let mut d = x.book.review(&o.ticket, p);
         let mut constraints = 0;
+        if o.parent.is_some()
+            && (!parent_ok
+                || x.risk.locks.blocked()
+                || exposure.is_some()
+                || x.now.saturating_sub(o.started_us) >= 100_000
+                || test.is_none_or(|t| t.touch != p))
+        {
+            constraints |= Reason::ParentChanged.bit();
+        }
+        if fresh {
+            if let Some(q) = self.quotes[v] {
+                let (px, sz) = q.level(o.side);
+                if px != p
+                    || o.fifo.as_mut().is_some_and(|f| {
+                        q.top.source_us >= f.level_us && !f.level(q.top.source_us, sz)
+                    })
+                {
+                    o.fifo = None;
+                }
+            } else {
+                o.fifo = None;
+            }
+        }
         // Open Lock 只撤回增加库存的首腿。保留已有配对的双腿减仓和真实净量对冲。
         if o.pair.action == PairAction::Build && x.risk.locks.blocked() {
             constraints |= Reason::RiskStop.bit();
@@ -169,6 +215,90 @@ impl FairCrossStrategy {
         if let Some(reason) = exposure.and_then(HedgeReview::reason) {
             constraints |= reason.bit();
         }
+        // 只对有效的新增库存候选复核。平仓队列、RX 和应急通道均不受模型干预。
+        let execution = if fresh
+            && constraints == 0
+            && o.pair.action == PairAction::Build
+            && o.filled == 0
+            && x.models.is_some()
+        {
+            decision
+                .filter(|(t, pair)| t.allowed() && pair.action == PairAction::Build)
+                .and_then(|(t, pair)| {
+                    x.execution_score(
+                        self.asset,
+                        v,
+                        o.side,
+                        left,
+                        self.quotes,
+                        self.execution_state[v],
+                        t,
+                        pair,
+                        true,
+                    )
+                })
+        } else {
+            None
+        };
+        if execution.is_some_and(|s| s.applied) {
+            constraints |= Reason::RiskStop.bit();
+        }
+        let mut signals = None;
+        if fresh
+            && constraints == 0
+            && o.pair.action == PairAction::Build
+            && o.filled == 0
+            && x.decisions()
+        {
+            if let Some((t, _)) =
+                decision.filter(|(t, pair)| t.allowed() && pair.action == PairAction::Build)
+            {
+                let same = t.touch == p;
+                let other = sibling.filter(|q| q.0 == o.side).map_or(0, |q| q.1);
+                let due = same && x.now.saturating_sub(o.last_peer_us) >= 10_000;
+                if due {
+                    o.last_peer_us = x.now
+                }
+                if let Some(val) = x.maker_value(
+                    self.asset,
+                    v,
+                    o.side,
+                    self.quotes,
+                    t,
+                    left,
+                    other,
+                    same,
+                    self.factors,
+                ) {
+                    let mut reason = 0;
+                    if due && self.factors.peer_z.is_some() {
+                        let stats = &mut x.models.as_mut().unwrap().actions;
+                        stats.peer_checks[v] += 1;
+                        if val.peer_cancel {
+                            reason |= Reason::PeerCancel.bit();
+                            stats.peer_alerts[v] += 1;
+                        }
+                    }
+                    if val.value_bp <= 0.
+                        && (!same || (o.fifo.is_some() && x.now - o.started_us >= 50_000))
+                    {
+                        reason |= if val.joint_bp > 0. && val.edge_bp + val.joint_bp > 0. {
+                            Reason::JointFill.bit()
+                        } else {
+                            Reason::MakerValue.bit()
+                        };
+                    }
+                    if x.apply_actions() {
+                        constraints |= reason;
+                    }
+                    signals = Some(DecisionEvidence {
+                        factors: self.factors,
+                        maker: Some(val),
+                        ..Default::default()
+                    });
+                }
+            }
+        }
         let outcome = match test {
             None => Outcome::Cancel(constraints | Reason::FeedGap.bit()),
             Some(candidate) => Policy::default().review(LiveReview {
@@ -226,6 +356,9 @@ impl FairCrossStrategy {
         };
         o.desired = proposed.unwrap_or(p);
         o.sent_us = x.now;
+        if v < BINANCE && reasons & Reason::PeerCancel.bit() != 0 {
+            self.withdrawn[v] = Some((o.side, p));
+        }
         x.emit(Intent {
             key,
             price: o.desired,
@@ -238,6 +371,14 @@ impl FairCrossStrategy {
             test,
             queue: o.queue,
             hedge_review: exposure,
+            signals: signals.or_else(|| {
+                x.decisions().then_some(DecisionEvidence {
+                    factors: self.factors,
+                    parent_decision: o.parent.map(|p| p.1),
+                    ..Default::default()
+                })
+            }),
+            execution,
         });
     }
 
@@ -248,10 +389,15 @@ impl FairCrossStrategy {
         let Some(bn) = self.quotes[BINANCE] else {
             return;
         };
+        if self.sweep(x, bn) {
+            return;
+        }
+        let mut values = [None; 2];
         let fixed = self.slots.iter().flatten().next().map(|o| o.side);
         let carry = x.book.accumulating(self.asset);
         let pos = x.book.positions(self.asset).expect("registered asset");
         let mut choices = [None; 2];
+        let mut preferences = [None; 2];
         for (v, choice) in choices.iter_mut().enumerate() {
             let Some(q) = self.quotes[v].filter(|_| self.slots[v].is_none()) else {
                 continue;
@@ -262,6 +408,16 @@ impl FairCrossStrategy {
                     continue;
                 }
                 let (test, pair) = x.pair_test(self.asset, v, s, q, bn, 0);
+                if let Some(m) = x.models.as_mut() {
+                    let stats = &mut m.stats[v];
+                    if let Some(rt) = pair.round_trip {
+                        stats.round_trip_checked += 1;
+                        stats.round_trip_extra += u64::from(
+                            rt.clears && (rt.applied || test.failed == Reason::HedgeEdge.bit()),
+                        );
+                        stats.round_trip_passed += u64::from(rt.applied);
+                    }
+                }
                 if !test.allowed() {
                     continue;
                 }
@@ -283,6 +439,11 @@ impl FairCrossStrategy {
                 );
                 let d = x.book.preview(req);
                 self.last_decision[v] = Some(d);
+                if pair.round_trip.is_some_and(|r| r.applied)
+                    && !(d.reduce_only && d.anchor_reduce_only)
+                {
+                    continue;
+                }
                 if d.limit == fair_cross::sizing::Limit::ResidualBudget {
                     if let Some(t) = &mut x.trial {
                         t.residual.rejected_checks[v] += 1;
@@ -326,25 +487,119 @@ impl FairCrossStrategy {
                     ) {
                         return;
                     }
-                    *choice = Some((req, test, d));
+                    let score = if x.models.is_some() {
+                        x.execution_score(
+                            self.asset,
+                            v,
+                            s,
+                            d.lots,
+                            self.quotes,
+                            self.execution_state[v],
+                            test,
+                            pair,
+                            false,
+                        )
+                    } else {
+                        None
+                    };
+                    if score.is_some_and(|s| s.applied) {
+                        continue;
+                    }
+                    if pair.action == PairAction::Build {
+                        preferences[v] = pair.spread.and_then(|p| p.priority(s));
+                        if let Some(m) = x.models.as_mut() {
+                            m.stats[v].spread_known += u64::from(preferences[v].is_some());
+                            m.stats[v].spread_preferred +=
+                                u64::from(preferences[v].is_some_and(|p| p.1 > 0.));
+                        }
+                    }
+                    if pair.action == PairAction::Build && x.decisions() {
+                        // 已被截面撤回的同方向同价单，风险未消退时不得反复重新入队。
+                        if self.withdrawn[v] == Some((s, test.touch)) && x.apply_actions() {
+                            if x.maker_value(
+                                self.asset,
+                                v,
+                                s,
+                                self.quotes,
+                                test,
+                                d.lots,
+                                self.other_live(v, s),
+                                true,
+                                self.factors,
+                            )
+                            .is_some_and(|r| r.peer_cancel)
+                            {
+                                continue;
+                            }
+                        }
+                        self.withdrawn[v] = None;
+                        values[v] = x.maker_value(
+                            self.asset,
+                            v,
+                            s,
+                            self.quotes,
+                            test,
+                            d.lots,
+                            self.other_live(v, s),
+                            false,
+                            self.factors,
+                        );
+                        if x.apply_actions() && values[v].is_some_and(|a| a.value_bp <= 0.) {
+                            continue;
+                        }
+                    }
+                    *choice = Some((req, test, d, score));
                     break;
                 }
             }
         }
-        let rank = |c: &(Request, Test, Decision)| {
+        let rank = |c: &(Request, Test, Decision, Option<Score>)| {
             (
                 c.2.reduce_only,
-                c.1.local_bp.min(c.1.hedge_bp) - c.1.buffer_bp,
+                values[c.0.venue]
+                    .filter(|_| {
+                        x.apply_actions()
+                            && !c.2.reduce_only
+                            && values.iter().all(|z| z.is_some_and(|a| a.support >= 200))
+                    })
+                    .map_or(c.1.local_bp.min(c.1.hedge_bp) - c.1.buffer_bp, |a| {
+                        a.value_bp
+                    }),
             )
         };
-        if choices[0].as_ref().map(rank) < choices[1].as_ref().map(rank) {
+        let mut swap = choices[0].as_ref().map(rank) < choices[1].as_ref().map(rank);
+        // 只在同向建仓价值接近且两边都有历史时调整顺序，沿用两侧较小的基础缓冲。
+        if let ([Some(a), Some(b)], [Some(pa), Some(pb)]) = (&choices, preferences) {
+            let c = &x.book.spec(self.asset).expect("registered asset").contracts;
+            let tolerance = c[0].maker_buffer_bp.min(c[1].maker_buffer_bp);
+            if !a.2.reduce_only
+                && !b.2.reduce_only
+                && a.0.side == b.0.side
+                && pa.0 == pb.0
+                && pa.1 != pb.1
+                && ((a.1.local_bp.min(a.1.hedge_bp) - a.1.buffer_bp)
+                    - (b.1.local_bp.min(b.1.hedge_bp) - b.1.buffer_bp))
+                    .abs()
+                    <= tolerance
+                && swap != (pb.1 > pa.1)
+            {
+                if let Some(m) = x.models.as_mut() {
+                    m.stats[usize::from(pb.1 > pa.1)].priority_changes += 1;
+                    if m.apply {
+                        swap = pb.1 > pa.1;
+                    }
+                }
+            }
+        }
+        if swap {
             choices.swap(0, 1);
         }
-        let Some((mut req, t, d)) = choices[0] else {
+        let Some((mut req, t, d, score)) = choices[0] else {
             return;
         };
-        let second = choices[1].filter(|(other, _, _)| x.trial.is_none() && other.side == req.side);
-        if let Some((other, _, _)) = second {
+        let mut second =
+            choices[1].filter(|(other, _, _, _)| x.trial.is_none() && other.side == req.side);
+        if let Some((other, _, _, _)) = second {
             let common = if d.limited_at == Some(req.venue) {
                 d.slice_lots.min(d.entry_cap_lots).min(d.depth_left)
             } else {
@@ -367,16 +622,88 @@ impl FairCrossStrategy {
                     .lots
                     > 0
             {
-                req.lots = half;
+                let n2 = x
+                    .book
+                    .preview(Request {
+                        lots: common - lead,
+                        ..other
+                    })
+                    .lots;
+                let mut split = true;
+                if x.apply_actions() && !d.reduce_only {
+                    if let Some((_, t2, _, _)) = second {
+                        let a = x.maker_value(
+                            self.asset,
+                            req.venue,
+                            req.side,
+                            self.quotes,
+                            t,
+                            lead,
+                            n2,
+                            false,
+                            self.factors,
+                        );
+                        let b = x.maker_value(
+                            self.asset,
+                            other.venue,
+                            other.side,
+                            self.quotes,
+                            t2,
+                            n2,
+                            lead,
+                            false,
+                            self.factors,
+                        );
+                        split = a
+                            .zip(b)
+                            .is_some_and(|(a, b)| a.value_bp > 0. && b.value_bp > 0.);
+                    }
+                }
+                if split {
+                    req.lots = half
+                } else {
+                    second = None
+                }
             }
         }
-        self.place(x, req, Some(t), None);
-        if let Some((mut r, _, _)) = second {
+        let companion = second
+            .filter(|_| x.decisions())
+            .map_or(0, |(other, _, _, _)| {
+                x.book
+                    .preview(Request {
+                        lots: d.lots.saturating_sub(x.book.preview(req).lots),
+                        ..other
+                    })
+                    .lots
+            });
+        let ev = if companion > 0 && !d.reduce_only {
+            x.maker_value(
+                self.asset,
+                req.venue,
+                req.side,
+                self.quotes,
+                t,
+                x.book.preview(req).lots,
+                companion,
+                false,
+                self.factors,
+            )
+            .map(|val| DecisionEvidence {
+                factors: self.factors,
+                maker: Some(val),
+                ..Default::default()
+            })
+        } else {
+            None
+        };
+        self.place(x, req, Some(t), None, score, ev);
+        if let Some((mut r, _, _, _)) = second {
             if let Some(q) = self.quotes[r.venue] {
                 let (t, pair) = x.pair_test(self.asset, r.venue, r.side, q, bn, 0);
                 r.lots = r.lots.min(pair.signal_cap);
                 if t.allowed() && r.lots > 0 {
-                    self.place(x, r, Some(t), None);
+                    // 第一家预留会改变第二家的库存门槛，即使报单量不变也要重算。
+                    self.place(x, r, Some(t), None, None, None);
                 }
             }
         }
@@ -422,7 +749,7 @@ impl FairCrossStrategy {
                 Reason::RiskStop.bit() | Reason::ProtectiveIoc.bit(),
             )
         {
-            self.place(x, req, None, None);
+            self.place(x, req, None, None, None, None);
         }
     }
     fn hedge(&mut self, x: &mut Shared, review: HedgeReview, n: u32) {
@@ -472,22 +799,41 @@ impl FairCrossStrategy {
             }
         }
         if let Some((r, t, _)) = best {
-            self.place(x, r, t, Some(review));
+            self.place(x, r, t, Some(review), None, None);
         }
     }
-    fn place(
+    pub(super) fn place(
         &mut self,
         x: &mut Shared,
         r: Request,
         test: Option<Test>,
         hedge_review: Option<HedgeReview>,
+        mut execution: Option<Score>,
+        mut signals: Option<DecisionEvidence>,
     ) {
         if x.broken || !x.room() || self.counter == u32::MAX {
             x.broken = true;
             return;
         }
         let v = r.venue;
-        let pair = if r.purpose == Purpose::Entry {
+        let pair = if r.purpose == Purpose::Sweep {
+            let Some((q, bn)) = self.quotes[v].zip(self.quotes[BINANCE]) else {
+                return;
+            };
+            let (_, mut pair) = x.pair_test(self.asset, v, r.side, q, bn, 0);
+            let Some(t) = test.filter(|t| t.allowed()) else {
+                return;
+            };
+            if pair.action != PairAction::Build
+                || pair.open_lock.blocked()
+                || signals.and_then(|a| a.sweep).is_none()
+            {
+                return;
+            }
+            pair.signal_cap = r.lots;
+            pair.required_bp = t.buffer_bp;
+            pair
+        } else if r.purpose == Purpose::Entry {
             let Some((q, bn)) = self.quotes[v].zip(self.quotes[BINANCE]) else {
                 return;
             };
@@ -522,8 +868,98 @@ impl FairCrossStrategy {
                 required_bp: test.map_or(0., |t| t.buffer_bp),
                 signal_cap: r.lots,
                 open_lock: x.risk.locks,
+                spread: None,
+                round_trip: None,
             }
         };
+        // 同向两所拆量后深度比改变，按最终可批量再算一次，拦截不得占用 Ticket。
+        if r.purpose == Purpose::Entry && x.models.is_some() {
+            let d = x.book.preview(r);
+            if d.lots == 0
+                || (pair.round_trip.is_some_and(|r| r.applied)
+                    && !(d.reduce_only && d.anchor_reduce_only))
+            {
+                self.last_decision[v] = Some(d);
+                return;
+            }
+            let qty = d.base_atoms as f64 / ATOMS as f64;
+            if execution.is_none_or(|s| s.qty != qty) {
+                execution = test.and_then(|t| {
+                    x.execution_score(
+                        self.asset,
+                        v,
+                        r.side,
+                        d.lots,
+                        self.quotes,
+                        self.execution_state[v],
+                        t,
+                        pair,
+                        false,
+                    )
+                });
+            }
+            if execution.is_some_and(|s| s.applied) {
+                return;
+            }
+        }
+        if x.decisions() && r.purpose == Purpose::Entry && pair.action == PairAction::Build {
+            if signals.is_none() {
+                let n = x.book.preview(r).lots;
+                signals = test
+                    .and_then(|t| {
+                        x.maker_value(
+                            self.asset,
+                            v,
+                            r.side,
+                            self.quotes,
+                            t,
+                            n,
+                            self.other_live(v, r.side),
+                            false,
+                            self.factors,
+                        )
+                    })
+                    .map(|val| DecisionEvidence {
+                        factors: self.factors,
+                        maker: Some(val),
+                        ..Default::default()
+                    });
+            }
+            if x.apply_actions()
+                && signals
+                    .and_then(|s| s.maker)
+                    .is_some_and(|v| v.value_bp <= 0.)
+            {
+                return;
+            }
+        }
+        if signals.is_none() && x.decisions() {
+            signals = Some(DecisionEvidence {
+                factors: self.factors,
+                ..Default::default()
+            });
+        }
+        let parent = signals
+            .and_then(|s| s.parent_decision)
+            .and_then(|decision| {
+                (0..BINANCE)
+                    .find(|&i| {
+                        self.slots[i].as_ref().is_some_and(|o| {
+                            o.link.effective().decision == decision
+                                && o.stage == Stage::Live
+                                && o.filled == 0
+                                && o.side == -r.side
+                        })
+                    })
+                    .map(|i| (i, decision))
+            });
+        if r.purpose == Purpose::PreHedge
+            && (parent.is_none()
+                || x.risk.locks.blocked()
+                || signals.and_then(|s| s.fifo).is_none_or(|f| !f.allow))
+        {
+            return;
+        }
         let (d, ticket) = x.book.reserve(r);
         self.last_decision[v] = Some(d);
         let Some(ticket) = ticket else { return };
@@ -537,6 +973,8 @@ impl FairCrossStrategy {
         let id = (i64::from(self.id) << 32) | i64::from(self.counter);
         let (role, action_reason) = match r.purpose {
             Purpose::Entry => (Role::Entry, Reason::EntryEdge),
+            Purpose::Sweep => (Role::Entry, Reason::TakerFirst),
+            Purpose::PreHedge => (Role::Hedge, Reason::EarlyMaker),
             Purpose::Hedge => (Role::Hedge, Reason::PassiveHedge),
             Purpose::Protect | Purpose::PairExit => (Role::Protect, Reason::ProtectiveIoc),
         };
@@ -573,6 +1011,7 @@ impl FairCrossStrategy {
             return;
         };
         let side = if r.side == 1 { Side::Buy } else { Side::Sell };
+        let is_ioc = role == Role::Protect || r.purpose == Purpose::Sweep;
         let mut o = Order::new(
             VENUES[v],
             id,
@@ -584,18 +1023,23 @@ impl FairCrossStrategy {
             d.reduce_only,
             d.base_atoms as f64 / d.native_atoms as f64,
             Some(BinanceAccountMode::Unified),
-            role != Role::Protect,
+            !is_ioc,
         );
         o.set_quantity_qv(OrderQuantizedValue::new(d.native_atoms, -8, 1));
         x.orders.insert(o);
         // 只有实际的限价挂单可排队，IOC 不参加队列估计。
         let queue = self.quotes[v]
-            .filter(|_| role != Role::Protect)
+            .filter(|_| !is_ioc)
             .and_then(|q| QueueL1::join(r.price, q.level(r.side).1, q.top.source_us));
         if role == Role::Protect {
             self.last_ioc[v] = x.book.execution_top(self.asset, v).map(|q| q.source_us);
         }
         self.slots[v] = Some(Working {
+            is_ioc,
+            fifo: None,
+            parent,
+            started_us: x.now,
+            last_peer_us: 0,
             id,
             side: r.side,
             stage: Stage::New,
@@ -621,6 +1065,8 @@ impl FairCrossStrategy {
             test,
             queue,
             hedge_review,
+            signals,
+            execution,
         });
     }
 }

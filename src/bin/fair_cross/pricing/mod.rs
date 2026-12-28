@@ -27,6 +27,7 @@ struct Config {
     #[serde(default)]
     online: bool,
     basis_min_periods: Option<u8>,
+    spot_min_periods: Option<u8>,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -49,6 +50,7 @@ struct Spot {
 struct UsFiles {
     release: PathBuf,
     mapping: PathBuf,
+    baselines: Option<PathBuf>,
 }
 #[derive(Deserialize)]
 struct Seed {
@@ -103,7 +105,7 @@ fn validate_symbols<'a>(
 pub fn load(path: &Path, replay: bool, now: i64) -> Result<Engine> {
     let config: Config = read(path)?;
     ensure!(
-        config.online || config.basis_min_periods.is_none(),
+        config.online || (config.basis_min_periods.is_none() && config.spot_min_periods.is_none()),
         "basis_min_periods requires online pricing"
     );
     let root = path.parent().context("invalid pricing path")?;
@@ -120,6 +122,17 @@ pub fn load(path: &Path, replay: bool, now: i64) -> Result<Engine> {
     let peers = table.peers()?;
     validate_symbols(&table, config.targets.iter().map(|m| m.asset.as_str()))?;
     let assets: Vec<_> = table.assets.iter().map(|a| a.asset.clone()).collect();
+    // 盘前一次性读取。SIP 使用专用的 u16 特征副本，不覆盖 Online Ridge。
+    let mut sip_baselines: BTreeMap<String, Baseline> = match config.us.as_ref() {
+        Some(files) if config.online => {
+            let path = files
+                .baselines
+                .as_ref()
+                .context("online SIP needs baselines")?;
+            read(&root.join(path))?
+        }
+        _ => BTreeMap::new(),
+    };
     let mut targets: Vec<Option<Target>> = (0..assets.len()).map(|_| None).collect();
     ensure!(!config.targets.is_empty(), "empty pricing list");
     for m in config.targets {
@@ -158,10 +171,12 @@ pub fn load(path: &Path, replay: bool, now: i64) -> Result<Engine> {
             .map(|p| read::<Baseline>(&root.join(p)))
             .transpose();
         let mut pricing = if config.online {
-            match config.basis_min_periods {
-                Some(n) => Pricing::online_with_basis_min_periods(setup(), n)?,
-                None => Pricing::online(setup())?,
-            }
+            Pricing::online_with_inputs(
+                setup(),
+                config.basis_min_periods,
+                config.spot_min_periods,
+                sip_baselines.remove(&m.asset),
+            )?
         } else {
             match baseline.and_then(|b| Pricing::new(setup(), prior.as_ref(), b)) {
                 Ok(p) => p,
@@ -191,6 +206,10 @@ pub fn load(path: &Path, replay: bool, now: i64) -> Result<Engine> {
             m.spot.map(|s| symbol_bytes(&s.symbol)),
         ));
     }
+    ensure!(
+        sip_baselines.is_empty(),
+        "SIP baseline outside pricing targets"
+    );
     let us = config.us.and_then(|p| {
         let result = read(&root.join(p.release)).and_then(|release| {
             UsMarket::load(&config.day, &assets, release, read(&root.join(p.mapping))?)
@@ -203,6 +222,13 @@ pub fn load(path: &Path, replay: bool, now: i64) -> Result<Engine> {
             }
         }
     });
+    if config.online {
+        if let Some(m) = &us {
+            ensure!(targets.iter().enumerate().any(|(i,t)| m.eligible(i)
+                && t.as_ref().is_some_and(|t| t.has_sip_baseline())),
+                "no eligible SIP route with a matching baseline");
+        }
+    }
     Ok(Engine::new(day, table, peers, targets, us))
 }
 

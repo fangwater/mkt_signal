@@ -44,6 +44,12 @@ pub enum Reason {
     EntryEdge = 11,
     PassiveHedge = 12,
     ProtectiveIoc = 13,
+    PeerCancel = 14,
+    MakerValue = 15,
+    TakerFirst = 16,
+    EarlyMaker = 17,
+    ParentChanged = 18,
+    JointFill = 19,
 }
 impl Role {
     /// 这些位参与价格判定。其余诊断值不得解释为实际撤单原因。
@@ -57,7 +63,7 @@ impl Role {
         }
     }
 }
-pub const REASONS: [Reason; 14] = [
+pub const REASONS: [Reason; 20] = [
     Reason::RiskStop,
     Reason::FeedGap,
     Reason::PriceUnavailable,
@@ -72,6 +78,12 @@ pub const REASONS: [Reason; 14] = [
     Reason::EntryEdge,
     Reason::PassiveHedge,
     Reason::ProtectiveIoc,
+    Reason::PeerCancel,
+    Reason::MakerValue,
+    Reason::TakerFirst,
+    Reason::EarlyMaker,
+    Reason::ParentChanged,
+    Reason::JointFill,
 ];
 impl Reason {
     pub const fn bit(self) -> u32 {

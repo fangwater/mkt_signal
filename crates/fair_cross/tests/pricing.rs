@@ -424,3 +424,49 @@ fn online_matches_intraday_and_treats_a_reset_as_a_new_warmup() {
     assert!(p.fair_price_100ms.is_none() && p.fair_price_16ms.is_none());
     assert_eq!(live.coefficients(), Some([0.; 14]));
 }
+
+#[test]
+fn instant_quotes_preserve_one_last_training_origin_and_causal_labels() {
+    let mut p = pricing();
+    let t = time();
+    let initial = p.binance(t, book(t, 100.), Ok(inputs(1.)), None).unwrap();
+    let changed = p
+        .binance(t + 400, book(t, 101.), Ok(inputs(0.)), None)
+        .unwrap();
+    assert_eq!(initial.decision_us, t);
+    assert_eq!(changed.decision_us, t + 400);
+    assert_eq!(changed.fair_price_100ms.unwrap().fair, 101.);
+    assert_ne!(
+        initial.fair_price_100ms.unwrap().fair,
+        changed.fair_price_100ms.unwrap().fair
+    );
+    for i in 1..=5 {
+        let now = t + 400 + i * 10;
+        assert!(p.quote(Venue::Gate, now, book(now, 100. + i as f64)));
+        let r = p.reprice(now, None).unwrap();
+        assert_eq!(r.decision_us, now);
+        assert_eq!(r.bn.source_us, t);
+        assert_eq!(r.gate.unwrap().quote.unwrap().source_us, now);
+        assert!(r.gate.unwrap().transmission.is_none());
+        assert_eq!(r.fair_price_100ms.unwrap().fair, 101.);
+    }
+    let n = p.stats().fair_price_100ms.unwrap().0;
+    assert_eq!((n.started, n.pending, n.closed), (1, 1, 0));
+    let guard = p.reprice(t + 16_400, None).unwrap();
+    assert!(guard.fair_price_16ms.is_none() && guard.fair_price_100ms.is_some());
+    assert_eq!(
+        p.reprice(t + 100_400, None).unwrap().status,
+        "expired_prediction"
+    );
+    let u = t + 100_000;
+    p.binance(u + 900, book(u, 101.), Ok(inputs(1.)), None)
+        .unwrap();
+    assert_eq!(p.stats().fair_price_100ms.unwrap().0.closed, 0);
+    p.binance(u + 2000, book(u + 1000, 120.), Ok(inputs(1.)), None)
+        .unwrap();
+    let (n, s) = p.stats().fair_price_100ms.unwrap();
+    assert_eq!((n.started, n.closed, s.n), (3, 1, 1));
+    assert_eq!(s.online.sse, 0.);
+    p.reset();
+    assert!(p.reprice(u + 3000, None).is_none());
+}

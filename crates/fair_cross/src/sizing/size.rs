@@ -49,7 +49,10 @@ impl Check<'_> {
         let l = self.portfolio.limits;
         let current = self.asset.exposure(inv);
         let next = project(self.portfolio.total, self.asset.used, current);
-        let keep = if self.request.purpose == Purpose::Entry {
+        let keep = if matches!(
+            self.request.purpose,
+            Purpose::Entry | Purpose::Sweep | Purpose::PreHedge
+        ) {
             1. - l.entry_buffer
         } else {
             1.
@@ -99,8 +102,10 @@ impl Check<'_> {
                 return Err((Limit::ExitCost, None));
             }
         }
-        if self.request.purpose == Purpose::Entry
-            && next[BINANCE].net() > l.max_net_fraction * self.capital
+        if matches!(
+            self.request.purpose,
+            Purpose::Entry | Purpose::Sweep | Purpose::PreHedge
+        ) && next[BINANCE].net() > l.max_net_fraction * self.capital
         {
             return Err((Limit::NetExposure, None));
         }
@@ -258,7 +263,8 @@ impl Portfolio {
         let v = r.venue;
         let s = r.side;
         let pair_exit = r.purpose == Purpose::PairExit;
-        let entry = r.purpose == Purpose::Entry || pair_exit;
+        let entry = matches!(r.purpose, Purpose::Entry | Purpose::Sweep) || pair_exit;
+        let early = r.purpose == Purpose::PreHedge;
         if v > BINANCE
             || (entry && v == BINANCE && !(pair_exit && self.residual.is_some()))
             || !matches!(s, 1 | -1)
@@ -336,6 +342,23 @@ impl Portfolio {
         }
         let resting =
             self.residual.is_some() && matches!(trial, Trial::Existing(t) if t.filled > 0);
+        if early {
+            let parents = [inv.working[0][dir(-s)], inv.working[1][dir(-s)]];
+            if v != BINANCE
+                || inv.pos != [0; 3]
+                || inv.working[BINANCE] != [0; 2]
+                || inv.outstanding(s) != 0
+                || parents.iter().filter(|&&n| n > 0).count() != 1
+            {
+                return d.reject(Limit::HedgeFirst, None);
+            }
+            clamp(
+                &mut d,
+                parents[0].max(parents[1]) / 4,
+                Limit::EntryBudget,
+                Some(v),
+            );
+        }
         let carried = if entry && inv.net() != 0 {
             if pair_exit
                 || inv.outstanding(1) != 0
@@ -363,7 +386,7 @@ impl Portfolio {
             let slice = i64::from(d.slice_lots) - already;
             clamp(&mut d, slice, Limit::Slice, None);
             clamp(&mut d, budget, Limit::EntryBudget, None);
-        } else {
+        } else if !early {
             d.committed_lots = inv.outstanding(s);
             let signed = if matches!(trial, Trial::ClosingPair) {
                 inv.pos[v]
@@ -443,20 +466,43 @@ impl Portfolio {
                 Some(k),
             );
             // 首腿买入需要在 Binance 卖出，使用可成交的 bid_size。卖入方向对称。
-            let px = if k != v || r.purpose == Purpose::Protect || pair_exit {
-                let (depth, px) = if side == 1 {
-                    (t.ask_size, t.ask)
+            if early {
+                // 回补方向取另一侧的可吃量。提前买入若先成，必须能在 bid 卖回。
+                let depth = if side == 1 { t.bid_size } else { t.ask_size };
+                let maker = if side == 1 { t.bid } else { t.ask };
+                if maker != r.price || !local.reduce {
+                    return d.reject(Limit::Direction, Some(v));
+                }
+                clamp(
+                    &mut d,
+                    i64::from(lots(depth * l.depth_fraction, spec.base_atoms_per_lot)),
+                    Limit::Depth,
+                    Some(v),
+                );
+            }
+            if r.purpose == Purpose::Sweep
+                && (inv.pos != [0; 3]
+                    || inv.outstanding(1) != 0
+                    || inv.outstanding(-1) != 0
+                    || (k == v && r.price != if side == 1 { t.ask } else { t.bid }))
+            {
+                return d.reject(Limit::HedgeFirst, None);
+            }
+            let px =
+                if k != v || matches!(r.purpose, Purpose::Protect | Purpose::Sweep) || pair_exit {
+                    let (depth, px) = if side == 1 {
+                        (t.ask_size, t.ask)
+                    } else {
+                        (t.bid_size, t.bid)
+                    };
+                    let available =
+                        i64::from(lots(depth * l.depth_fraction, spec.base_atoms_per_lot)) - held;
+                    d.depth_left = available.max(0) as u32;
+                    clamp(&mut d, available, Limit::Depth, Some(k));
+                    px
                 } else {
-                    (t.bid_size, t.bid)
+                    r.price
                 };
-                let available =
-                    i64::from(lots(depth * l.depth_fraction, spec.base_atoms_per_lot)) - held;
-                d.depth_left = available.max(0) as u32;
-                clamp(&mut d, available, Limit::Depth, Some(k));
-                px
-            } else {
-                r.price
-            };
             let min =
                 (c.min_notional / (px * spec.base_atoms_per_lot as f64 / ATOMS as f64)).ceil();
             if min > f64::from(c.max_order_lots) {
@@ -522,7 +568,7 @@ impl Portfolio {
         if !resting && d.lots > 0 && d.lots < min_lots {
             return d.reject(Limit::MinOrder, Some(min_at));
         }
-        if r.purpose == Purpose::Entry && d.lots > 0 {
+        if matches!(r.purpose, Purpose::Entry | Purpose::Sweep) && d.lots > 0 {
             if let Some((cap, _)) = self.residual {
                 if a.book[v]
                     .zip(a.book[BINANCE])

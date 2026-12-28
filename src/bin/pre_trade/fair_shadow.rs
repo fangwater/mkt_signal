@@ -25,6 +25,8 @@ use std::{
 
 #[derive(clap::Args)]
 pub(super) struct Args {
+    #[command(flatten)]
+    execution: super::ExecutionArgs,
     #[arg(long)]
     plan: PathBuf,
     #[arg(long)]
@@ -129,6 +131,10 @@ fn audit(path: &Path, map: &[Mapping]) -> Result<BTreeMap<u16, u64>> {
 #[derive(Deserialize)]
 struct Record {
     asset: u16,
+    close: String,
+    trigger_source_us: Option<i64>,
+    bn_visible_us: Option<i64>,
+    bn_seq: Option<u64>,
     seq: u64,
     recv_us: i64,
     publish_us: i64,
@@ -173,8 +179,11 @@ struct RefPrice {
 }
 #[derive(Deserialize)]
 struct Leg {
+    transmission: Option<[Option<fair_cross::Forecast>; 7]>,
     quote: Option<Top>,
     basis_bp: Option<f64>,
+    slow_bp: Option<f64>,
+    intraday: Option<fair_cross::spread::Intraday>,
     status: String,
     fair_price: Option<f64>,
     decision_fair: Option<[RefPrice; 2]>,
@@ -258,7 +267,7 @@ impl Driver {
                 (a.price / tick - (a.price / tick).round()).abs() < 1e-6,
                 "off tick intent"
             );
-            let status = if a.key.action == Action::Cancel {
+            let status = if a.key.action == Action::Cancel || a.is_ioc() {
                 OrderStatus::Canceled
             } else {
                 OrderStatus::New
@@ -270,7 +279,11 @@ impl Driver {
                 a.key.order as i64,
                 order.side,
                 order.order_type,
-                TimeInForce::GTX,
+                if a.is_ioc() {
+                    TimeInForce::IOC
+                } else {
+                    TimeInForce::GTX
+                },
                 a.price,
                 order.quantity,
                 0.,
@@ -356,6 +369,7 @@ pub(super) fn run(args: Args) -> Result<()> {
     fees.apply(&mut spec.plan)?;
     let limits: RateLimits = read(&args.rate_limits)?;
     let risk = FairPortfolio::with_limits(spec.plan, args.run_id, 1, 100_000, limits)?;
+    args.execution.install(&risk)?;
     let mut mgr = StrategyManager::new();
     let n = spec.mapping.len();
     let ids = (0..n)
@@ -385,6 +399,8 @@ pub(super) fn run(args: Args) -> Result<()> {
     let mut expiry = 0;
     let mut clock = 0;
     let mut checked = 0;
+    let mut anchors = vec![None; n];
+    let mut inferred = vec![None; n];
     let mut frames = spec.frames.into_iter().peekable();
     for line in BufReader::new(File::open(args.prices)?).lines() {
         let r: Record = serde_json::from_str(&line?)?;
@@ -393,14 +409,46 @@ pub(super) fn run(args: Args) -> Result<()> {
         *left = left.checked_sub(1).context("surplus market record")?;
         let p = r.price;
         let t = p.decision_us;
+        let refresh = matches!(r.close.as_str(), "bitget" | "gate" | "spot");
+        let revision = r.close == "same_ms";
+        let raw = r.trigger_source_us.unwrap_or(p.bn.source_us);
+        let a = r.bn_visible_us.unwrap_or(r.visible_us);
+        let seq = r.bn_seq.unwrap_or(r.seq);
+        let this = (
+            seq,
+            a,
+            p.bn.source_us,
+            p.bn.bid,
+            p.bn.ask,
+            p.bn.bid_size,
+            p.bn.ask_size,
+        );
+        let valid = if refresh {
+            anchors[i] == Some(this)
+        } else {
+            let allowed = anchors[i].map_or(!revision, |(old, _, ts, _, _, _, _)| {
+                seq > old
+                    && if revision {
+                        p.bn.source_us == ts
+                    } else {
+                        p.bn.source_us > ts
+                    }
+            });
+            anchors[i] = Some(this);
+            allowed && raw == p.bn.source_us && a == r.visible_us
+        };
         ensure!(
             (start..stop).contains(&t)
                 && r.visible_us <= t
                 && last <= t
-                && p.bn.source_us <= r.recv_us
+                && valid
+                && p.bn.source_us <= a
+                && a <= r.visible_us
+                && raw > 0
+                && raw <= r.recv_us
                 && r.recv_us <= r.publish_us
                 && r.publish_us <= r.visible_us
-                && d.last[i].is_none_or(|e| e.seq < r.seq && e.bn.source_us < p.bn.source_us),
+                && d.last[i].is_none_or(|e| e.seq < r.seq && e.bn.source_us <= p.bn.source_us),
             "invalid decision clock"
         );
         last = t;
@@ -429,7 +477,20 @@ pub(super) fn run(args: Args) -> Result<()> {
                 "intraday mode cannot override released prices"
             );
             let input = x.filter(|_| ready && p.status == "missing_prior");
-            let [main, guard] = models[i].update(t, bn, input)?;
+            let [main, guard] = if refresh {
+                let cache = inferred[i].context("missing Binance origin")?;
+                let mut scores: [Option<fair_cross::Prediction>; 2] = cache;
+                for score in &mut scores {
+                    if score.is_some_and(|z| t - a >= z.horizon_ms * 1000 || !ready) {
+                        *score = None;
+                    }
+                }
+                scores
+            } else {
+                let h = models[i].mark(t, bn, input, revision)?;
+                inferred[i] = Some(h);
+                h
+            };
             terms = main.zip(input).map(|(_, z)| models[i].terms(z));
             (main.map(|p| p.fair), guard.is_some())
         } else {
@@ -444,6 +505,8 @@ pub(super) fn run(args: Args) -> Result<()> {
         };
         let mut quotes = [None; 3];
         let mut basis = [None; 2];
+        let mut slow = [fair_cross::spread::Center::default(); 2];
+        let mut transmission = [None; 2];
         let c = &mut d.stats[i];
         c.rows += 1;
         c.inputs += u64::from(x.is_some());
@@ -462,6 +525,13 @@ pub(super) fn run(args: Args) -> Result<()> {
             };
             let Some(b) = l.basis_bp else { continue };
             basis[v] = Some(b);
+            slow[v] = fair_cross::spread::Center {
+                slow_bp: l.slow_bp,
+                intraday: l.intraday,
+            };
+            if !args.intraday {
+                transmission[v] = l.transmission;
+            }
             c.basis[v] += 1;
             let (Some(fair), Some(q)) = (
                 center,
@@ -517,8 +587,20 @@ pub(super) fn run(args: Args) -> Result<()> {
         });
         d.mgr
             .fair_cross_mut(d.ids[i])
+            .context("missing owner")?
+            .set_action_terms(terms);
+        d.mgr
+            .fair_cross_mut(d.ids[i])
             .context("missing strategy")?
-            .handle_quotes(t, quotes);
+            .handle_quotes_with_spread(
+                t,
+                quotes,
+                std::array::from_fn(|v| fair_cross::execution_models::Observation {
+                    basis_bp: basis[v],
+                    transmission: transmission[v].as_ref().map(|s| s.as_slice()),
+                }),
+                slow,
+            );
         d.drain(t, Some(i), false)?;
     }
     ensure!(
@@ -544,15 +626,13 @@ pub(super) fn run(args: Args) -> Result<()> {
         .map(|(m, c)| (&m.asset, c))
         .collect();
     let (_, throttled) = d.risk.take_throttles();
-    writeln!(
-        d.out,
-        "{}",
-        json!({"mode":"shadow","complete":true,"intraday":args.intraday,"fee_as_of":spec.fee_as_of,
+    let mut report = json!({"mode":"shadow","complete":true,"intraday":args.intraday,"fee_as_of":spec.fee_as_of,
         "residual":d.risk.residual_stats(), "require_exit_grid":args.require_exit_grid, "grid_rejections":d.risk.grid_rejections(),
         "trial_seconds":args.trial_seconds,"trial_window_us":trial_window,
         "trial_max_entry":args.trial_seconds.map(|_|max_entry),"last_event_us":last,"limits_blocked":throttled,"run":args.run_id,"accounts_checked":checked,"by_asset":by_asset,
-        "peak_reserved":d.peak,"acks":d.acked,"final_reserved":d.risk.gross(),"fills":0,"trading":false})
-    )?;
+        "peak_reserved":d.peak,"acks":d.acked,"final_reserved":d.risk.gross(),"fills":0,"trading":false});
+    args.execution.report(&d.risk, &mut report);
+    writeln!(d.out, "{report}")?;
     d.out.flush()?;
     Ok(())
 }

@@ -119,9 +119,6 @@ pub(super) fn run(config: &Path, path: &Path, audit: super::AuditConfig) -> Resu
             visible_us: now,
             data,
         } = item?;
-        while let Some(row) = engine.due(now, true)? {
-            emit(&mut out, &row)?;
-        }
         match data {
             Data::Timer => engine.timer(now)?,
             Data::Sip {

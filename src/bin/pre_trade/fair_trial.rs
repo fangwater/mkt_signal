@@ -17,6 +17,7 @@ use mkt_parsers::msg::basic_account_msg::{
 };
 use mkt_signal::{
     fair_runtime::pricing::{self, feed::Row},
+    mkt_us_sip::msg::UsStockSipMsg,
     strategy::{
         fair_cross_strategy::{
             OpenLock, ResidualStats, RiskChange, TRIAL_LIQUIDATION_LINE, TRIAL_MAX_ENTRY,
@@ -41,6 +42,8 @@ use std::{
 use trade_engine::trade_request::{PreparedTradeRequest, TradeRequestIpcPayload};
 #[derive(clap::Args)]
 pub(super) struct Args {
+    #[command(flatten)]
+    execution: super::ExecutionArgs,
     #[arg(long)]
     directory: PathBuf,
     #[arg(long,default_value_t=900,value_parser=clap::value_parser!(u32).range(1..=900))]
@@ -56,6 +59,8 @@ struct Config {
     day: String,
     run: u64,
     fee_as_of: String,
+    #[serde(default)]
+    apply_execution_models: bool,
     plan: Plan,
     mapping: Vec<Mapping>,
 }
@@ -255,6 +260,11 @@ struct Counters {
     frames: u64,
     prices: u64,
     priced: u64,
+    kline_ready: [u64; 2],
+    public_trades: [u64; 2],
+    public_bbo: [u64; 2],
+    amplitude_ready: [u64; 2],
+    two_sided: [u64; 2],
     place: [u64; 3],
     amend: [u64; 3],
     cancel: [u64; 3],
@@ -401,6 +411,7 @@ struct Driver {
     health: State,
     counts: Counters,
     latency: Latency,
+    clock_audit: Option<Box<super::latency::ClockAudit>>,
     first_priced_us: Option<i64>,
     has_pair: bool,
     start: i64,
@@ -604,6 +615,39 @@ impl Driver {
         }
         Ok(())
     }
+    fn observe_flow(
+        &mut self,
+        asset: usize,
+        t: i64,
+        flow: Option<pricing::feed::PublicFlow>,
+    ) -> Result<()> {
+        use pricing::feed::PublicFlow;
+        if self.indexes.get(asset).is_some_and(Option::is_some) {
+            match flow {
+                Some(PublicFlow::Level(v, _)) => self.counts.public_bbo[v] += 1,
+                Some(PublicFlow::Print(v, ..)) => self.counts.public_trades[v] += 1,
+                _ => {}
+            }
+        }
+        let Some(i) = self.focus else { return Ok(()) };
+        if self.indexes.get(asset).copied().flatten() != Some(i) {
+            return Ok(());
+        }
+        let s = self
+            .mgr
+            .fair_cross_mut(self.ids[i])
+            .context("missing FIFO owner")?;
+        match flow {
+            Some(PublicFlow::Level(v, b)) => s.observe_level(v, b),
+            Some(PublicFlow::Print(v, at, side, px, qty)) => {
+                s.observe_trade(t, v, at, side, px, qty);
+                self.dispatch()?;
+            }
+            Some(PublicFlow::Reset) => s.reset_fifo(),
+            None => {}
+        }
+        Ok(())
+    }
     fn observe_market(&mut self, m: &TfMsg, t: i64) {
         if self.start > 0
             && t >= self.start
@@ -618,6 +662,7 @@ impl Driver {
         }
     }
     fn price(&mut self, row: Row) -> Result<()> {
+        let emitted = now();
         let t = row.price.decision_us;
         self.counts.prices += 1;
         let i = self
@@ -631,6 +676,22 @@ impl Driver {
                 .iter()
                 .flatten()
                 .any(|l| l.status == "ok" && l.fair_price.is_some());
+        for (v, leg) in [row.price.bitget.as_ref(), row.price.gate.as_ref()]
+            .into_iter()
+            .enumerate()
+        {
+            if let Some(l) = leg {
+                self.counts.kline_ready[v] += u64::from(l.slow_bp.is_some());
+                if let Some(day) = l.intraday {
+                    self.counts.amplitude_ready[v] += u64::from(day.width_bp.is_some());
+                    self.counts.two_sided[v] +=
+                        u64::from(day.regime() == fair_cross::spread::Regime::TwoSided);
+                }
+            }
+        }
+        if let Some(a) = &mut self.clock_audit {
+            a.price(&row, emitted, ready);
+        }
         if ready {
             if self.first_priced_us.is_none() {
                 self.first_priced_us = Some(t);
@@ -639,17 +700,29 @@ impl Driver {
                 }
             }
             self.counts.priced += 1;
-            if self.start > 0 && !self.halt && t < self.until {
+            if self.start > 0
+                && !self.halt
+                && t < self.until
+                && matches!(row.close, "binance" | "same_ms")
+            {
                 self.latency
                     .read_decision
-                    .add(t.saturating_sub(row.visible_us));
+                    .add(emitted.saturating_sub(row.visible_us));
                 self.latency
                     .match_decision
-                    .add(t.saturating_sub(row.price.bn.source_us));
+                    .add(emitted.saturating_sub(row.price.bn.source_us));
             }
         }
         if self.start == 0 && ready {
             self.refresh(t, true)?;
+        }
+        // 只读预热没有账户交易帧，也没有发布端，仅更新特征和可观察的评分。
+        if !self.execute && self.start == 0 {
+            self.mgr
+                .fair_cross_mut(self.ids[i])
+                .context("missing observer")?
+                .observe_signals(&row.price, row.signal_terms());
+            return Ok(());
         }
         if self.start == 0
             || (self.focus.is_some() && self.focus != Some(i))
@@ -662,7 +735,7 @@ impl Driver {
         self.mgr
             .fair_cross_mut(self.ids[i])
             .context("missing owner")?
-            .handle_price(&row.price);
+            .handle_row_price(&row.price, row.signal_terms());
         self.dispatch()
     }
     fn clock(&mut self, t: i64) -> Result<()> {
@@ -855,7 +928,6 @@ fn load(args: &Args, tx: rtrb::Producer<Trace>) -> Result<(Driver, pricing::feed
     let mut indexes = vec![None; engine.peers.len()];
     ensure!(
         engine.day == start
-            && engine.us.is_none()
             && n == c.plan.assets.len()
             && table.assets.len() == engine.peers.len()
             && n == (0..engine.peers.len())
@@ -902,7 +974,27 @@ fn load(args: &Args, tx: rtrb::Producer<Trace>) -> Result<(Driver, pricing::feed
             && c.plan.limits.slice_fraction <= 0.75,
         "unexpected trial limits"
     );
+    ensure!(
+        c.apply_execution_models == args.execution.apply_execution_models
+            && (!c.apply_execution_models
+                || args.execution.execution_models.as_ref()
+                    == Some(&dir.join("execution-models.json")))
+            && args.execution.decision_plan.as_ref()
+                == dir
+                    .join("decision-plan.json")
+                    .is_file()
+                    .then(|| dir.join("decision-plan.json"))
+                    .as_ref()
+            && args.execution.spread_plan.as_ref()
+                == dir
+                    .join("spread-plan.json")
+                    .is_file()
+                    .then(|| dir.join("spread-plan.json"))
+                    .as_ref(),
+        "execution models must match the dated trial package"
+    );
     let risk = FairPortfolio::with_limits(c.plan, c.run, 1, 100_000, limits)?;
+    args.execution.install(&risk)?;
     let mut mgr = StrategyManager::new();
     let ids = (0..n)
         .map(|i| risk.register(&mut mgr, i))
@@ -915,6 +1007,7 @@ fn load(args: &Args, tx: rtrb::Producer<Trace>) -> Result<(Driver, pricing::feed
         mgr,
         ids,
         map: c.mapping,
+        clock_audit: (!args.execute).then(Box::default),
         indexes,
         last: vec![None; n],
         writer: tx,
@@ -954,6 +1047,19 @@ pub(super) fn run(args: Args) -> Result<()> {
     let tx_init_us = args.execute.then(|| init.elapsed().as_micros() as u64);
     let bn = ports::subscribe::<TfMsg>("tf_mkt/bn", 8192)?;
     let cross = ports::subscribe::<TfMsg>("tf_mkt/cross", 8192)?;
+    // 仅盘前显式启用的 SIP 订阅现有发布端。缺路时继续使用 Binance 和 Spot。
+    let mut sip = if engine.us.is_some() {
+        match ports::subscribe::<UsStockSipMsg>("mkt_us_sip", 16384) {
+            Ok(sub) => Some(sub),
+            Err(e) => {
+                eprintln!("SIP unavailable: {e:#}");
+                engine.us = None;
+                None
+            }
+        }
+    } else {
+        None
+    };
     let directory = args.directory.clone();
     let writer = thread::Builder::new()
         .name("fair-report".into())
@@ -1019,11 +1125,7 @@ pub(super) fn run(args: Args) -> Result<()> {
                 last = t;
             }
             let mut data = false;
-            let t = now();
-            while let Some(row) = engine.due(t, false)? {
-                d.price(row)?;
-                data = true;
-            }
+            let generation = engine.fifo_generation;
             if let Some(s) = bn.receive()? {
                 engine.publisher(0, s.origin());
                 let read = now();
@@ -1036,9 +1138,40 @@ pub(super) fn run(args: Args) -> Result<()> {
             if let Some(s) = cross.receive()? {
                 engine.publisher(1, s.origin());
                 let read = now();
-                engine.tf(read, true, &s)?;
+                let row = engine.tf(read, true, &s)?;
+                if generation == engine.fifo_generation {
+                    d.observe_flow(s.asset as usize, read, engine.take_flow())?;
+                    if let Some(r) = row {
+                        d.price(r)?;
+                    }
+                }
                 d.observe_market(&s, read);
                 data = true;
+            }
+            if generation != engine.fifo_generation {
+                if let Some(i) = d.focus {
+                    d.mgr
+                        .fair_cross_mut(d.ids[i])
+                        .context("missing FIFO owner")?
+                        .reset_fifo();
+                }
+            }
+            // 单次轮询最多处理一帧 SIP，让报撤和私报始终先行。
+            if let Some(q) = &sip {
+                let failed = match q.receive() {
+                    Ok(Some(s)) => {
+                        engine.publisher(2, s.origin());
+                        engine.sip(now(), &s)?;
+                        data = true;
+                        false
+                    }
+                    Ok(None) => false,
+                    Err(_) => true,
+                };
+                if failed {
+                    sip = None;
+                    engine.us = None;
+                }
             }
             Ok(data)
         })();
@@ -1078,7 +1211,12 @@ pub(super) fn run(args: Args) -> Result<()> {
         };
     let ended = now();
     let latency_us = std::mem::take(&mut d.latency).finish();
-    let result = serde_json::json!({"pricing_begin_us":begin,"first_priced_us":d.first_priced_us,"tx_init_us":tx_init_us,"basis_min_periods":engine.basis_min_periods(),"latency_us":latency_us,"mode":"trial","trading":args.execute,"max_entry":TRIAL_MAX_ENTRY,"run":d.run,"complete":complete,"start":d.start,"until":d.until,"ended":ended,"health":d.health,"open_lock":d.risk.open_lock(),"counts":d.counts,"filled_increments":d.risk.fill_seq(),"final_reserved":d.risk.gross(),"flat_local":flat,"requires_query":d.risk.needs_reconciliation(),"residual_limit":TRIAL_RESIDUAL,"residual":d.risk.residual_stats(),"dry_verified":dry_verified});
+    let mut result = serde_json::json!({"pricing_begin_us":begin,"first_priced_us":d.first_priced_us,"tx_init_us":tx_init_us,"basis_min_periods":engine.basis_min_periods(),"latency_us":latency_us,"mode":"trial","trading":args.execute,"max_entry":TRIAL_MAX_ENTRY,"run":d.run,"complete":complete,"start":d.start,"until":d.until,"ended":ended,"health":d.health,"open_lock":d.risk.open_lock(),"counts":d.counts,"filled_increments":d.risk.fill_seq(),"final_reserved":d.risk.gross(),"flat_local":flat,"requires_query":d.risk.needs_reconciliation(),"residual_limit":TRIAL_RESIDUAL,"residual":d.risk.residual_stats(),"dry_verified":dry_verified});
+    if let Some(a) = d.clock_audit.take() {
+        result["clock_audit_us"] = a.finish();
+    }
+    result["optional_pricing"] = engine.optional_pricing();
+    args.execution.report(&d.risk, &mut result);
     drop(d);
     writer
         .join()

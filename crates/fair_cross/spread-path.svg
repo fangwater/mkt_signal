@@ -1,0 +1,86 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 468" role="img" aria-label="Gate SOXS 从相对折价到反向溢价的逐秒价差">
+<rect width="1000" height="468" rx="14" fill="#f3f8f9"/>
+<g fill="#15394a" font-family="system-ui,Noto Sans CJK SC,sans-serif" font-size="18">
+<text x="34" y="43" font-size="25" font-weight="700">Gate SOXS　相对 Binance Futures 的中价差</text>
+<text x="34" y="74" fill="#526c80">2026-09-04　10:12:00.500 ET 起　·　单位 bp　·　按秒观察</text>
+<path d="M72 360h832" stroke="#d4e1e6"/>
+<text x="54" y="366" text-anchor="end" fill="#48647a">0</text>
+<path d="M72 314h832" stroke="#d4e1e6"/>
+<text x="54" y="320" text-anchor="end" fill="#48647a">2</text>
+<path d="M72 268h832" stroke="#d4e1e6"/>
+<text x="54" y="274" text-anchor="end" fill="#48647a">4</text>
+<path d="M72 222h832" stroke="#d4e1e6"/>
+<text x="54" y="228" text-anchor="end" fill="#48647a">6</text>
+<path d="M72 176h832" stroke="#d4e1e6"/>
+<text x="54" y="182" text-anchor="end" fill="#48647a">8</text>
+<path d="M72 130h832" stroke="#d4e1e6"/>
+<text x="54" y="136" text-anchor="end" fill="#48647a">10</text>
+<text x="72" y="388" text-anchor="middle" fill="#48647a">0s</text>
+<text x="232" y="388" text-anchor="middle" fill="#48647a">5s</text>
+<text x="392" y="388" text-anchor="middle" fill="#48647a">10s</text>
+<text x="520" y="388" text-anchor="middle" fill="#48647a">14s</text>
+<text x="616" y="388" text-anchor="middle" fill="#48647a">17s</text>
+<text x="712" y="388" text-anchor="middle" fill="#48647a">20s</text>
+<text x="872" y="388" text-anchor="middle" fill="#48647a">25s</text>
+<path d="M72 212.8h832" stroke="#b35812" stroke-width="2" stroke-dasharray="7 6"/>
+<text x="92" y="202.8" fill="#b35812" font-weight="600">Basis  +6.40</text>
+<path d="M72 143.8h832" stroke="#176e9a" stroke-width="2" stroke-dasharray="7 6"/>
+<text x="92" y="133.8" fill="#176e9a" font-weight="600">反侧  +9.40</text>
+<circle cx="72" cy="311.0" r="4.6" fill="#078175"/>
+<path d="M72 311.0L104 237.8" stroke="#078175" stroke-width="3.4" fill="none"/>
+<circle cx="104" cy="237.8" r="4.6" fill="#078175"/>
+<path d="M104 237.8L136 237.8" stroke="#078175" stroke-width="3.4" fill="none"/>
+<circle cx="136" cy="237.8" r="4.6" fill="#078175"/>
+<path d="M136 237.8L168 237.8" stroke="#078175" stroke-width="3.4" fill="none"/>
+<circle cx="168" cy="237.8" r="4.6" fill="#078175"/>
+<path d="M168 237.8L200 262.2" stroke="#078175" stroke-width="3.4" fill="none"/>
+<circle cx="200" cy="262.2" r="4.6" fill="#078175"/>
+<path d="M200 262.2L232 237.8" stroke="#078175" stroke-width="3.4" fill="none"/>
+<circle cx="232" cy="237.8" r="4.6" fill="#078175"/>
+<path d="M232 237.8L264 262.3" stroke="#078175" stroke-width="3.4" fill="none"/>
+<circle cx="264" cy="262.3" r="4.6" fill="#078175"/>
+<path d="M264 262.3L296 237.9" stroke="#078175" stroke-width="3.4" fill="none"/>
+<circle cx="296" cy="237.9" r="4.6" fill="#078175"/>
+<path d="M296 237.9L328 262.3" stroke="#078175" stroke-width="3.4" fill="none"/>
+<circle cx="328" cy="262.3" r="4.6" fill="#078175"/>
+<path d="M328 262.3L360 237.9" stroke="#078175" stroke-width="3.4" fill="none"/>
+<circle cx="360" cy="237.9" r="4.6" fill="#078175"/>
+<path d="M360 237.9L392 237.9" stroke="#078175" stroke-width="3.4" fill="none"/>
+<circle cx="392" cy="237.9" r="4.6" fill="#078175"/>
+<path d="M392 237.9L424 213.5" stroke="#078175" stroke-width="3.4" fill="none"/>
+<circle cx="424" cy="213.5" r="4.6" fill="#078175"/>
+<path d="M424 213.5L456 213.6" stroke="#078175" stroke-width="3.4" fill="none"/>
+<circle cx="456" cy="213.6" r="4.6" fill="#078175"/>
+<path d="M456 213.6L488 213.6" stroke="#078175" stroke-width="3.4" fill="none"/>
+<circle cx="488" cy="213.6" r="4.6" fill="#078175"/>
+<path d="M488 213.6L520 189.3" stroke="#078175" stroke-width="3.4" fill="none"/>
+<circle cx="520" cy="189.3" r="4.6" fill="#078175"/>
+<path d="M520 189.3L552 238.0" stroke="#078175" stroke-width="3.4" fill="none"/>
+<circle cx="552" cy="238.0" r="4.6" fill="#078175"/>
+<path d="M552 238.0L584 213.6" stroke="#078175" stroke-width="3.4" fill="none"/>
+<circle cx="584" cy="213.6" r="4.6" fill="#078175"/>
+<circle cx="648" cy="238.0" r="4.6" fill="#078175"/>
+<path d="M648 238.0L680 164.8" stroke="#078175" stroke-width="3.4" fill="none"/>
+<circle cx="680" cy="164.8" r="4.6" fill="#078175"/>
+<path d="M680 164.8L712 140.5" stroke="#078175" stroke-width="3.4" fill="none"/>
+<circle cx="712" cy="140.5" r="4.6" fill="#078175"/>
+<path d="M712 140.5L744 213.6" stroke="#078175" stroke-width="3.4" fill="none"/>
+<circle cx="744" cy="213.6" r="4.6" fill="#078175"/>
+<path d="M744 213.6L776 213.7" stroke="#078175" stroke-width="3.4" fill="none"/>
+<circle cx="776" cy="213.7" r="4.6" fill="#078175"/>
+<path d="M776 213.7L808 140.5" stroke="#078175" stroke-width="3.4" fill="none"/>
+<circle cx="808" cy="140.5" r="4.6" fill="#078175"/>
+<path d="M808 140.5L840 213.7" stroke="#078175" stroke-width="3.4" fill="none"/>
+<circle cx="840" cy="213.7" r="4.6" fill="#078175"/>
+<path d="M840 213.7L872 164.8" stroke="#078175" stroke-width="3.4" fill="none"/>
+<circle cx="872" cy="164.8" r="4.6" fill="#078175"/>
+<path d="M872 164.8L904 140.5" stroke="#078175" stroke-width="3.4" fill="none"/>
+<circle cx="904" cy="140.5" r="4.6" fill="#078175"/>
+<circle cx="72" cy="311.0" r="7" stroke="white" stroke-width="2" fill="#064b49"/>
+<text x="84" y="329.0" font-weight="700" fill="#064b49">起点  +2.13</text>
+<circle cx="520" cy="189.3" r="7" stroke="white" stroke-width="2" fill="#064b49"/>
+<text x="424" y="170.3" font-weight="700" fill="#064b49">14s  过中心</text>
+<circle cx="712" cy="140.5" r="7" stroke="white" stroke-width="2" fill="#064b49"/>
+<text x="680" y="121.5" font-weight="700" fill="#064b49">20s  到反侧</text>
+<text x="34" y="434" fill="#455d71" font-size="19">起点价差仍为正，低于常态 4.27 bp。第 17 秒无新鲜双边报价，保留断点。</text>
+</g></svg>

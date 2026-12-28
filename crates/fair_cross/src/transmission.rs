@@ -3,11 +3,11 @@ use crate::{
     window::{Counts, Scores, Window},
     Top,
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 pub const HORIZONS: [i64; 7] = [5, 10, 16, 50, 100, 500, 1000];
 
-#[derive(Default, Debug, Clone, Copy, Serialize)]
+#[derive(Default, Debug, Clone, Copy, Serialize, Deserialize)]
 pub struct Coefficients {
     pub alpha: f64,
     pub phi: f64,
@@ -18,14 +18,14 @@ impl Coefficients {
         self.alpha + self.phi * x + self.gamma * z
     }
 }
-#[derive(Clone, Copy, Debug, Serialize)]
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 pub struct Touch {
     pub price: f64,
     pub online_bp: f64,
     pub reversion_only_bp: f64,
     pub coefficients: Coefficients,
 }
-#[derive(Clone, Copy, Debug, Serialize)]
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 pub struct Forecast {
     pub horizon_ms: i64,
     pub gap_bp: f64,

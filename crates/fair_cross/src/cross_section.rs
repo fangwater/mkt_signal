@@ -316,6 +316,16 @@ impl UsMarket {
             books,
         })
     }
+    pub fn eligible(&self, asset: usize) -> bool {
+        self.enabled
+            && self
+                .routes
+                .get(asset)
+                .and_then(Option::as_ref)
+                .is_some_and(|r| {
+                    r.reason == "eligible" && (!r.groups[1].is_empty() || !r.groups[2].is_empty())
+                })
+    }
     pub fn reset(&mut self) {
         self.latest.fill(0);
         for b in &mut self.books {

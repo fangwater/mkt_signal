@@ -1,6 +1,7 @@
 //! 同一交易方向内，先用费后信号决定值得占用多少库存，再交给共享账本审批。
 //! 方向固定为卫星所方向。Binance 持相反头寸，未成交对冲不抵扣库存。
 use super::*;
+use fair_cross::spread::{Exit, RoundTrip, Spread};
 
 pub const INVENTORY_SKEW_BP: f64 = 3.;
 
@@ -25,6 +26,10 @@ pub struct PairDecision {
     pub required_bp: f64,
     pub signal_cap: u32,
     pub open_lock: OpenLock,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub spread: Option<Spread>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub round_trip: Option<RoundTrip>,
 }
 
 impl Shared {
@@ -57,6 +62,8 @@ impl Shared {
             required_bp: test.buffer_bp,
             signal_cap: 0,
             open_lock: self.risk.locks,
+            spread: None,
+            round_trip: None,
         };
         if v == BINANCE {
             meta.action = if reducing {
@@ -103,6 +110,52 @@ impl Shared {
         }
         test.buffer_bp = meta.required_bp;
         test = test.at_price(side, test.touch);
+        if let Some(m) = self.models.as_ref() {
+            let history = m.calendar.as_ref().and_then(|h| h.get(asset, v, self.now));
+            meta.spread = Spread::from_center(
+                history,
+                m.centers[asset][v],
+                1e4 * (q.top.mid() / bn.top.mid() - 1.),
+            );
+            if reducing
+                && meta.signal_cap > 0
+                && !invalid
+                && c[v].funding.is_some()
+                && c[BINANCE].funding.is_some()
+                && [q.top, bn.top]
+                    .iter()
+                    .all(|t| t.valid() && t.fresh(self.now, fair_cross::MAX_AGE))
+            {
+                if let Some(entry) = m.costs[asset].entry(v, positions) {
+                    // 两腿按当前名义各自预留潜在应付，忽略未结算应收。保留基础利润缓冲。
+                    let dir = f64::from(side);
+                    let reserve = ((-dir * due(v)).max(0.) * q.top.mid()
+                        + (dir * due(BINANCE)).max(0.) * bn.top.mid())
+                        / test.touch;
+                    let spec = self.book.spec(asset).expect("registered asset");
+                    meta.round_trip = Exit {
+                        side,
+                        quantity: f64::from(meta.signal_cap) * spec.base_atoms_per_lot as f64
+                            / ATOMS as f64,
+                        sat_price: test.touch,
+                        rx: bn.top,
+                        sat_maker_bp: c[v].maker_fee_bp,
+                        rx_maker_bp: c[BINANCE].maker_fee_bp,
+                        rx_taker_bp: c[BINANCE].taker_fee_bp,
+                        funding_reserve_bp: reserve,
+                        buffer_bp: base,
+                    }
+                    .estimate(entry);
+                    if let Some(rt) = &mut meta.round_trip {
+                        // 整组价值仅可替代这一笔的裸跨所价差。方向、本地信号和风控仍须独立过关。
+                        if m.apply && rt.clears && test.failed == Reason::HedgeEdge.bit() {
+                            test.failed &= !Reason::HedgeEdge.bit();
+                            rt.applied = true;
+                        }
+                    }
+                }
+            }
+        }
         if meta.signal_cap == 0 && test.allowed() {
             test.failed |= Reason::RiskStop.bit();
         }
@@ -110,7 +163,7 @@ impl Shared {
     }
 }
 
-fn inventory_target(capacity: u32, excess_bp: f64) -> u64 {
+pub(super) fn inventory_target(capacity: u32, excess_bp: f64) -> u64 {
     // 接近整数时消除 sqrt 反解的浮点尾差。相等门槛不能多批一格。
     let target = f64::from(capacity) * (excess_bp / INVENTORY_SKEW_BP).sqrt().min(1.);
     (target - 8. * f64::EPSILON * target).ceil() as u64

@@ -150,3 +150,60 @@ mod tests {
         assert_eq!(result["bitget"]["trade"]["match_read"]["mean"], 22.0);
     }
 }
+
+// 只读核对单独测量价格输出。只在开始时分配直方图，退出时汇总。
+#[derive(Default)]
+struct Trigger {
+    quote: Hist,
+    ready: Hist,
+    end: Hist,
+    end_ready: Hist,
+    anchor_age: Hist,
+    expired: u64,
+}
+#[derive(Default)]
+pub(super) struct ClockAudit {
+    channels: [Trigger; 4],
+    same_ms: u64,
+}
+impl ClockAudit {
+    pub(super) fn price(
+        &mut self,
+        r: &mkt_signal::fair_runtime::pricing::feed::Row,
+        end: i64,
+        ready: bool,
+    ) {
+        let v = match r.close {
+            "binance" => 0,
+            "same_ms" => {
+                self.same_ms += 1;
+                0
+            }
+            "bitget" => 1,
+            "gate" => 2,
+            "spot" => 3,
+            _ => return,
+        };
+        let c = &mut self.channels[v];
+        c.quote.add(end - r.visible_us);
+        c.end.add(end - r.trigger_source_us);
+        c.anchor_age.add(r.visible_us - r.bn_visible_us);
+        c.expired += u64::from(r.price.status == "expired_prediction");
+        if ready {
+            c.ready.add(end - r.visible_us);
+            c.end_ready.add(end - r.trigger_source_us);
+        }
+    }
+    pub(super) fn finish(self) -> Value {
+        let mut out = json!({"same_ms":self.same_ms});
+        for (name, mut t) in ["binance", "bitget", "gate", "spot"]
+            .into_iter()
+            .zip(self.channels)
+        {
+            out[name] = json!({"read_price":t.quote.json_and_reset(),"read_ready":t.ready.json_and_reset(),
+                "source_price":t.end.json_and_reset(),"source_ready":t.end_ready.json_and_reset(),
+                "anchor_age":t.anchor_age.json_and_reset(),"expired":t.expired});
+        }
+        out
+    }
+}

@@ -252,8 +252,8 @@ impl Trace {
             _ => anyhow::bail!("unexpected audit action"),
         };
         let role = match o.purpose {
-            Purpose::Entry => Role::Entry,
-            Purpose::Hedge => Role::Hedge,
+            Purpose::Entry | Purpose::Sweep => Role::Entry,
+            Purpose::Hedge | Purpose::PreHedge => Role::Hedge,
             Purpose::Protect | Purpose::PairExit => Role::Protect,
         };
         let j = &mut self.journal;

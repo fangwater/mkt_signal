@@ -5,6 +5,7 @@ use super::*;
 #[serde(rename_all = "snake_case")]
 pub enum HedgeTrigger {
     Passive,
+    ImmediateRx,
     PairEdge,
     NoExecutableIoc,
     AdverseFair,
@@ -89,7 +90,7 @@ impl HedgeReview {
         match self.trigger {
             HedgeTrigger::Passive | HedgeTrigger::NoExecutableIoc => None,
             HedgeTrigger::AdverseFair => Some(Reason::FairReversed),
-            HedgeTrigger::PairEdge => Some(Reason::ProtectiveIoc),
+            HedgeTrigger::PairEdge | HedgeTrigger::ImmediateRx => Some(Reason::ProtectiveIoc),
             HedgeTrigger::NoBook => Some(Reason::FeedGap),
             HedgeTrigger::NoFair => Some(Reason::PriceUnavailable),
             _ => Some(Reason::RiskStop),
@@ -112,7 +113,7 @@ impl HedgeReview {
 }
 
 impl Quote {
-    fn fair(self, side: i8) -> f64 {
+    pub(super) fn fair(self, side: i8) -> f64 {
         if side == 1 {
             self.buy
         } else {
@@ -227,6 +228,8 @@ impl FairCrossStrategy {
             HedgeTrigger::PortfolioRisk
         } else if top.is_none() {
             HedgeTrigger::NoBook
+        } else if self.force_rx {
+            HedgeTrigger::ImmediateRx
         } else if fair.is_none() {
             HedgeTrigger::NoFair
         } else if self.lost_queue && pair_edge.is_some_and(|p| p > buffer_bp) {

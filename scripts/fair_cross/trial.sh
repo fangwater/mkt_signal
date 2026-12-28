@@ -20,6 +20,36 @@ case "$mode" in
     *) exit 2 ;;
 esac
 (cd "$d" && sha256sum -c SHA256SUMS >/dev/null)
+# SIP 模型与映射同包校验，包含模型与计划的提前启用检查。
+if grep -q '"us"[[:space:]]*:' "$d/online.json"; then
+    for part in release mapping baselines; do
+        grep -Eq "^[[:xdigit:]]{64} [ *](\./)?sip-$part\.json$" "$d/SHA256SUMS"
+    done
+fi
+# 只按已校验 session 选择模型。模型开关不决定 --execute、资金和交易权限。
+if [[ -f "$d/execution-models.json" ]]; then
+    grep -Eq '^[[:xdigit:]]{64} [ *](\./)?execution-models\.json$' "$d/SHA256SUMS"
+    args+=(--execution-models "$d/execution-models.json")
+fi
+grep -Eq '^[[:xdigit:]]{64} [ *](\./)?session\.json$' "$d/SHA256SUMS"
+apply=$(python3 -I -B -c 'import json,sys
+mode=json.load(open(sys.argv[1])).get("apply_execution_models",False)
+if type(mode) is not bool: raise ValueError("invalid execution mode")
+print(int(mode))' "$d/session.json")
+if [[ "$apply" == 1 ]]; then
+    [[ -f "$d/execution-models.json" ]]
+    args+=(--apply-execution-models)
+fi
+if [[ -f "$d/decision-plan.json" ]]; then
+    [[ -f "$d/execution-models.json" ]]
+    grep -Eq '^[[:xdigit:]]{64} [ *](\./)?decision-plan\.json$' "$d/SHA256SUMS"
+    args+=(--decision-plan "$d/decision-plan.json")
+fi
+if [[ -f "$d/spread-plan.json" ]]; then
+    [[ -f "$d/execution-models.json" ]]
+    grep -Eq '^[[:xdigit:]]{64} [ *](\./)?spread-plan\.json$' "$d/SHA256SUMS"
+    args+=(--spread-plan "$d/spread-plan.json")
+fi
 cmp -s "$d/symbols.json" "$HOME/tf_mkt/config/symbols.json"
 (cd "$HOME/cross_tradfi" && sha256sum -c SHA256SUMS >/dev/null)
 run=$(cat "$d/run.id")

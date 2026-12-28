@@ -20,7 +20,11 @@ REASONS = dict(
     other_filled_off_touch="另一首腿已成交，本单偏离一档", fair_reversed="FairPrice 未越过对侧一档",
     local_edge="本所费后优势不足", hedge_edge="Binance 对冲余量不足", touch_changed="一档变化且原信号仍通过",
     entry_edge="FairPrice 穿过对侧，且本所和对冲余量均达标", passive_hedge="有未覆盖敞口，在 Binance RX 本侧一档挂单配对",
-    protective_ioc="按触发原因在 RX 主动配对，或对已确认仓位紧急减仓")
+    protective_ioc="按触发原因在 RX 主动配对，或对已确认仓位紧急减仓",
+    peer_cancel="Binance 截面逆向且可挡成交损失达到门槛", maker_value="成交比例与逆向损耗使挂单价值非正",
+    taker_first="双腿扣费并扣除常态升贴水后，卫星所主动捕获价差",
+    early_maker="队前量接近耗尽，成交与增量价值达标，提前预挂 RX",
+    parent_changed="父单失效、实际净仓变化或提前对冲窗口结束", joint_fill="同向双成压力耗尽剩余边际")
 NAMES = ("imbalance cube micro_bps imb_pulse ofi8 ofi32 mid8 mid32 net_trades micro_move "
          "fast_pulse spread_imb bn_basket_imbalance bn_basket_momentum").split()
 LABELS = dict(place="报单", amend="改单", cancel="撤单", invalidate="数据失效", retain="保留原价",
@@ -149,7 +153,7 @@ def load(root):
     require(complete["bytes"] == {name: (root/name).stat().st_size for name in files}, "incomplete journal")
     require(manifest["mode"] in ("paper", "price_probe") and manifest["format"] == "FCK"
             and manifest["key_bytes"] == KEY.size and manifest["run"] > 0 and manifest["revision"] > 0
-            and manifest["venues"] == VENUES and manifest["reasons"] == list(REASONS)
+            and manifest["venues"] == VENUES and manifest["reasons"] in (list(REASONS),list(REASONS)[:14])
             and manifest["columns"] == NAMES[:12]+["peer_imbalance", "peer_move"], "manifest mismatch")
     origins = {}
     if paper:

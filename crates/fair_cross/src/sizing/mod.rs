@@ -121,6 +121,10 @@ pub struct Plan {
 #[serde(rename_all = "snake_case")]
 pub enum Purpose {
     Entry,
+    /// 在卫星所按对手一档 IOC，仍预留两腿开仓和 RX 深度。
+    Sweep,
+    /// 单一卫星父单的提前 RX PostOnly。单独审批，没有任何虚拟成交。
+    PreHedge,
     Hedge,
     Protect,
     /// 对已经配平的一对库存，先以卫星所 ReduceOnly IOC 减仓，终态后按真实净量减 Binance。

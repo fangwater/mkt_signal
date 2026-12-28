@@ -16,6 +16,7 @@ impl FairCrossStrategy {
             .context("no working order")?;
         ensure!(
             w.link.pending_key() == Some(a.key)
+                && w.is_ioc == a.is_ioc()
                 && w.desired == a.price
                 && a.remaining == w.lots - w.filled
                 && a.remaining != 0
@@ -56,7 +57,7 @@ impl FairCrossStrategy {
                 let req = order
                     .get_order_request_prepared()
                     .map_err(anyhow::Error::msg)?;
-                return if w.role == Role::Protect {
+                return if w.is_ioc {
                     req.into_limit_ioc().context("unsupported limit IOC")
                 } else {
                     Ok(req)

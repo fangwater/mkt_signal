@@ -77,6 +77,8 @@ pub struct LegPrice {
     pub status: &'static str,
     pub quote: Option<Top>,
     pub slow_bp: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub intraday: Option<crate::spread::Intraday>,
     pub basis_bp: Option<f64>,
     pub fair_price: Option<f64>,
     pub baseline_fair: Option<f64>,
@@ -99,6 +101,7 @@ pub struct Stats {
 struct Leg {
     book: Option<Top>,
     bars: Minutes,
+    excursions: crate::spread::Rolling,
     fast: Fast,
     windows: [Horizon; 7],
     last: Option<i64>,
@@ -109,6 +112,7 @@ impl Leg {
         Self {
             book: None,
             bars: Minutes::default(),
+            excursions: Default::default(),
             fast: Fast::default(),
             windows: HORIZONS.map(Horizon::new),
             last: None,
@@ -118,6 +122,7 @@ impl Leg {
     fn reset(&mut self) {
         self.book = None;
         self.bars.reset();
+        self.excursions = Default::default();
         self.fast = Fast::default();
         self.last = None;
         self.overlay.reset();
@@ -132,15 +137,22 @@ impl Leg {
         stop: i64,
         us: Option<&UsMarket>,
         asset: usize,
+        origin: bool,
     ) -> LegPrice {
         let now = p.decision_us;
         self.bars.anchor(p.bn);
         let slow = self.bars.slow(now);
         let basis = self.fast.update(now, slow, Some(p.bn), self.book);
+        let raw = self
+            .book
+            .filter(|q| q.fresh(now, MAX_AGE) && p.bn.fresh(now, MAX_AGE))
+            .map(|q| 1e4 * (q.mid() / p.bn.mid() - 1.));
+        let intraday = self.excursions.update(now, self.bars.closed(slow), raw);
         let mut r = LegPrice {
             status: "missing_l1",
             quote: self.book,
             slow_bp: slow,
+            intraday,
             basis_bp: basis,
             fair_price: None,
             baseline_fair: None,
@@ -190,7 +202,7 @@ impl Leg {
         if let Some(d) = p.fair_price_100ms {
             let z = d.online_bp;
             r.fair_price = Some(p.bn.mid() * (1. + 1e-4 * (z + b)));
-            if self.last.is_none_or(|t| now - t >= 50_000) {
+            if origin && self.last.is_none_or(|t| now - t >= 50_000) {
                 self.last = Some(now);
                 let x = b - 1e4 * (book.mid() / p.bn.mid() - 1.);
                 r.transmission = Some(
@@ -209,6 +221,16 @@ struct SpotState {
     book: Option<Top>,
     bars: Minutes,
 }
+// 一个标的共享一份 Binance 预测。卫星所和 Spot 触发即时复核，不产生中心训练样本。
+#[derive(Clone, Copy)]
+struct Anchor {
+    at: i64,
+    status: &'static str,
+    inputs: Option<Inputs>,
+    main: Option<Prediction>,
+    guard: Option<Prediction>,
+    baseline: Option<BasePrice>,
+}
 /// 每个标的独占一个实例。盘口与分钟预热不依赖于模型覆盖率。
 pub struct Pricing {
     asset: usize,
@@ -218,6 +240,7 @@ pub struct Pricing {
     online: bool,
     base: Option<Baseline>,
     prev: Option<Top>,
+    anchor: Option<Anchor>,
     legs: [Option<Leg>; 2],
     spot: Option<SpotState>,
     history: History,
@@ -229,11 +252,29 @@ impl Pricing {
     }
     /// 只改变卫星所 Slow Basis 的启动门槛。保留 15 分钟窗口、Spot 和定价标签检查。
     pub fn online_with_basis_min_periods(s: Setup<'_>, min_periods: u8) -> Result<Self> {
+        Self::online_with_inputs(s, Some(min_periods), None, None)
+    }
+    /// 两段 u16 系数仅复原 SIP 训练时的输入。100 ms、16 ms 定价始终从空矩阵开始。
+    pub fn online_with_inputs(
+        s: Setup<'_>,
+        min_periods: Option<u8>,
+        spot_min_periods: Option<u8>,
+        sip_base: Option<Baseline>,
+    ) -> Result<Self> {
+        let min_periods = min_periods.unwrap_or(basis::DEFAULT_MIN_PERIODS);
+        let spot_min = spot_min_periods.unwrap_or(basis::DEFAULT_MIN_PERIODS);
         ensure!(
-            (1..=15).contains(&min_periods),
-            "basis_min_periods must be in 1..=15"
+            (1..=15).contains(&min_periods) && (1..=15).contains(&spot_min),
+            "basis_min_periods and spot_min_periods must be in 1..=15"
         );
+        if let Some(b) = &sip_base {
+            b.check(s.day, s.asset, s.peers)?;
+        }
         let mut p = Self::new(s, None, None)?;
+        p.base = sip_base;
+        if let Some(spot) = &mut p.spot {
+            spot.bars = Minutes::new(spot_min);
+        }
         for leg in p.legs.iter_mut().flatten() {
             leg.bars = Minutes::new(min_periods);
         }
@@ -249,6 +290,9 @@ impl Pricing {
             .expect("configured execution venue")
             .bars
             .min_periods()
+    }
+    pub fn has_sip_baseline(&self) -> bool {
+        self.base.is_some()
     }
     pub fn is_online(&self) -> bool {
         self.online
@@ -293,6 +337,7 @@ impl Pricing {
             online: false,
             base,
             prev: None,
+            anchor: None,
             legs: [s.bitget.then(Leg::new), s.gate.then(Leg::new)],
             spot: s.spot_scale.map(|scale| SpotState {
                 scale,
@@ -309,7 +354,7 @@ impl Pricing {
                     leg.overlay.reset();
                 }
                 s.book = None;
-                s.bars = Minutes::default();
+                s.bars.reset();
             }
         } else if let Some(l) = &mut self.legs[v as usize] {
             l.reset();
@@ -332,6 +377,7 @@ impl Pricing {
     pub fn reset(&mut self) {
         self.history.clear();
         self.prev = None;
+        self.anchor = None;
         if let Some(cs) = &mut self.fair_price {
             for c in cs {
                 c.reset();
@@ -445,11 +491,12 @@ impl Pricing {
         if let Some(s) = &mut self.spot {
             s.bars.anchor(bn);
         }
+        self.anchor = None;
         self.history.push(now, Some(bn));
         self.prev = Some(bn);
         true
     }
-    /// 只在目标合约的源毫秒闭合后调用。缺少因子也可由完整 L1 确认旧起点。
+    /// Binance 合约 BBO 通过序号检查后立即调用。源时间严格越过标签终点才学习。
     pub fn binance(
         &mut self,
         now: i64,
@@ -459,9 +506,7 @@ impl Pricing {
     ) -> Option<Price> {
         if !bn.valid()
             || bn.source_us > now
-            || self
-                .prev
-                .is_some_and(|q| q.source_us / 1000 >= bn.source_us / 1000)
+            || self.prev.is_some_and(|q| q.source_us > bn.source_us)
         {
             self.reset();
             return None;
@@ -499,6 +544,58 @@ impl Pricing {
             .as_ref()
             .zip(x.as_ref())
             .map(|(b, x)| b.price(bn, x));
+        let a = Anchor {
+            at: now,
+            status,
+            inputs: inputs.ok(),
+            main: fair_price_100ms,
+            guard: fair_price_16ms,
+            baseline,
+        };
+        self.anchor = Some(a);
+        let origin = self
+            .prev
+            .is_none_or(|q| q.source_us / 1000 != bn.source_us / 1000);
+        let p = self.project(now, bn, a, us, origin);
+        self.history.push(now, bn.fresh(now, MAX_AGE).then_some(bn));
+        self.prev = Some(bn);
+        Some(p)
+    }
+    /// 复用可见的中心预测。行情年龄按原撮合时刻，预测有效期按原决策时刻。
+    pub fn reprice(&mut self, now: i64, us: Option<&UsMarket>) -> Option<Price> {
+        let bn = self.prev?;
+        let mut a = self.anchor?;
+        if now < a.at {
+            return None;
+        }
+        if now >= self.stop || !bn.fresh(now, MAX_AGE) {
+            a.status = if now >= self.stop {
+                "outside_session"
+            } else {
+                "stale_bn"
+            };
+            a.main = None;
+            a.guard = None;
+        } else {
+            if a.main.is_some_and(|d| now - a.at >= d.horizon_ms * 1000) {
+                a.status = "expired_prediction";
+                a.main = None;
+            }
+            if a.guard.is_some_and(|d| now - a.at >= d.horizon_ms * 1000) {
+                a.guard = None;
+            }
+        }
+        Some(self.project(now, bn, a, us, false))
+    }
+    fn project(
+        &mut self,
+        now: i64,
+        bn: Top,
+        a: Anchor,
+        us: Option<&UsMarket>,
+        origin: bool,
+    ) -> Price {
+        let fair_price_100ms = a.main;
         let spot = self.spot.as_mut().map(|s| {
             s.bars.anchor(bn);
             basis::spot(now, bn, s.book, &mut s.bars)
@@ -506,11 +603,11 @@ impl Pricing {
         let mut price = Price {
             decision_us: now,
             bn,
-            status,
-            inputs: inputs.ok(),
+            status: a.status,
+            inputs: a.inputs,
             fair_price_100ms,
-            fair_price_16ms,
-            baseline,
+            fair_price_16ms: a.guard,
+            baseline: a.baseline,
             spot,
             us: us.and_then(|u| u.features(self.asset, now, bn, &self.history)),
             bitget: None,
@@ -518,10 +615,10 @@ impl Pricing {
         };
         price.bitget = self.legs[0]
             .as_mut()
-            .map(|l| l.price(0, &price, self.stop, us, self.asset));
+            .map(|l| l.price(0, &price, self.stop, us, self.asset, origin));
         price.gate = self.legs[1]
             .as_mut()
-            .map(|l| l.price(1, &price, self.stop, us, self.asset));
+            .map(|l| l.price(1, &price, self.stop, us, self.asset, origin));
         for (leg, value) in self
             .legs
             .iter_mut()
@@ -536,12 +633,10 @@ impl Pricing {
                         [r.us_buy, r.us_sell],
                     )
                 });
-                r.decision_fair = l.overlay.tick(now, bn, self.prev, c);
+                r.decision_fair = l.overlay.tick(now, bn, self.prev, c, origin);
             }
         }
-        self.history.push(now, bn.fresh(now, MAX_AGE).then_some(bn));
-        self.prev = Some(bn);
-        Some(price)
+        price
     }
     pub fn stats(&self) -> Stats {
         let [bitget, gate] = self

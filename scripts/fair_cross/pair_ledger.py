@@ -56,7 +56,37 @@ def signal(row, session):
             detail = "风控可报量低于余量 · " + limit
         elif k["role"] == "entry" and a["remaining"] > pair["signal_cap"]:
             detail = "信号允许量低于挂单余量"
+    # 只取这一侧实际可见的价格增量。撤单若来自风控，保留观察值但不改写原因位。
+    references = leg.get("decision_fair")
+    overlay = {}
+    if references:
+        ref = references[0 if k["side"] == 1 else 1]
+        overlay = dict(overlay_sources=ref["sources"], overlay_labels=ref["labels"],
+                       overlay_ready=ref["weights"] is not None, spot_bp=ref["spot_bp"],
+                       sip_bp=ref["us_bp"], reference_fair=ref["fair"])
+    # 信号快照只记录事前条件。整组估值与交易所现金流分栏。
+    evidence = {}
+    for tag, fields in (("spread", ("intraday", "slow_bp", "deviation_bp", "regime", "width_bp", "selected")),
+                        ("round_trip", ("entry_bp", "close_maker_bp", "close_taker_bp",
+                                        "maker_bp", "taker_bp", "funding_reserve_bp",
+                                        "depth_ok", "clears", "applied"))):
+        values = pair.get(tag)
+        if values:
+            evidence.update({tag + "_" + name: values.get(name) for name in fields})
+    controls = a.get("signals") or {}
+    for group in ("factors", "maker", "fifo", "sweep"):
+        for name, value in (controls.get(group) or {}).items():
+            evidence[group + "_" + name] = value
+    if controls.get("parent_decision") is not None:
+        evidence["parent_decision"] = controls["parent_decision"]
+    execution = a.get("execution")
+    if detail is None and execution and execution["applied"] and k["action"] == "cancel":
+        detail = {"adverse_touch": "分所盘口预测耗尽首腿余量",
+                  "poor_coverage": "RX 配平后预计费后价差为负"}.get(execution["advice"])
     return dict(
+        **overlay,
+        **evidence,
+        **({"execution": execution} if execution is not None else {}),
         remaining=a.get("remaining"),
         limit=a["sizing"].get("limit"),
         risk_detail=detail,
@@ -98,11 +128,11 @@ def cash(row):
 
 def summarize(c, asset, positions):
     rows = c["fills"]
-    require(
-        rows and rows[0]["leg"] == "build", "cycle must start with a satellite entry"
-    )
-    v = rows[0]["venue"]
-    side = rows[0]["side"]
+    require(rows and (rows[0]["leg"] == "build" or rows[0].get("early_parent") is not None),
+            "cycle must start with a satellite entry or its RX prehedge")
+    first = rows[0]
+    v = first.get("early_parent", first["venue"])
+    side = -first["side"] if "early_parent" in first else first["side"]
     legs = defaultdict(list)
     for r in rows:
         x = r["leg"]
@@ -162,7 +192,12 @@ def summarize(c, asset, positions):
     gross = sum(map(cash, rows))
     entry, exit = matched("build", "hedge_open"), matched("unwind", "hedge_close")
     net = gross + rebate - fees if flat and funding_known and not rx_rebate else None
-    ref = notional / q
+    # 只有 RX 先成的孤腿也要入账。以已成交的 RX 开仓名义为分母，保留完整现金流。
+    if not q:
+        require("early_parent" in first and qty("hedge_open") > 0, "missing first fill")
+        notional = abs(sum(map(cash, legs["hedge_open"])))
+        status = "orphan_closed" if flat else "orphan_open"
+    ref = notional / (q or qty("hedge_open"))
     for p in c["curve"]:
         p["inventory"] = [float(x * ref / UNIT) for x in p["base_atoms"]]
         p["net"] = float(p["net_atoms"] * ref / UNIT)
@@ -308,6 +343,17 @@ def audit(session, events, fills):
             "invalid trade",
         )
         x = s["leg"]
+        early = {}
+        if s["primary"] == "early_maker":
+            parent = signals.get(s.get("parent_decision"))
+            require(parent and parent["venue"] in (0, 1) and parent["leg"] == "build"
+                    and parent["symbol"] == s["symbol"] and parent["side"] == -s["side"]
+                    and parent["delivered"] and parent["time_us"] <= s["time_us"]
+                    and parent["primary"] != "taker_first" and s["venue"] == 2
+                    and s["role"] == "hedge" and x == "hedge_open", "bad early pairing")
+            early["early_parent"] = parent["venue"]
+        sweep = s["primary"] == "taker_first"
+        require(not sweep or (x == "build" and s["venue"] < 2), "wrong IOC entry")
         require(
             (x in ("unwind", "hedge_close", "emergency_reduce")) == s["reduce"],
             "reduce-only violation",
@@ -317,7 +363,7 @@ def audit(session, events, fills):
                 s["venue"] != 2
                 and s["role"] == "entry"
                 and s["anchor_reduce"] == s["reduce"]
-                and r["liquidity"] == "maker",
+                and r["liquidity"] == ("taker" if sweep else "maker"),
                 "wrong satellite or liquidity",
             )
         elif x == "emergency_reduce":
@@ -327,7 +373,7 @@ def audit(session, events, fills):
                 s["venue"] == 2 and s["role"] in ("hedge", "protect"), "non-RX hedge"
             )
         require(
-            r["liquidity"] in (None, "maker" if s["role"] != "protect" else "taker"),
+            r["liquidity"] in (None, "taker" if sweep or s["role"] == "protect" else "maker"),
             "liquidity conflict",
         )
         facts[i].append(
@@ -347,6 +393,7 @@ def audit(session, events, fills):
                         "liquidity",
                     )
                 },
+                **early,
                 "leg": x,
                 "role": s["role"],
                 "trigger": s["trigger"],
@@ -405,6 +452,18 @@ def save(data, output):
     ]:
         with (output / (name + ".csv")).open("w", newline="") as stream:
             cols = [k for k in (rows[0] if rows else []) if k not in ("curve", "fills")]
+            if name == "signals" and any("overlay_sources" in r for r in rows):
+                for k in ("overlay_sources", "overlay_labels", "overlay_ready", "spot_bp",
+                          "sip_bp", "reference_fair"):
+                    if k not in cols:
+                        cols.append(k)
+            if name == "signals":
+                cols.extend(sorted({k for r in rows for k in r
+                                    if k.startswith(("round_trip_", "spread_")) and k not in cols}))
+            if name == "signals" and any("execution" in r for r in rows):
+                cols = [k for k in cols if k != "execution"] + ["execution"]
+                rows = [dict(r, execution=json.dumps(r["execution"], separators=(",", ":"), allow_nan=False))
+                        if "execution" in r else r for r in rows]
             writer = csv.DictWriter(stream, cols, extrasaction="ignore")
             writer.writeheader()
             writer.writerows(rows)

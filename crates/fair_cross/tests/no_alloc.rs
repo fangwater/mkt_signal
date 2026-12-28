@@ -56,9 +56,79 @@ fn no_heap_in_pricing_and_sizing_after_setup() {
         lots: 10,
         purpose: Purpose::Entry,
     };
+    use fair_cross::execution_models::{Context, Observation, Profile, State};
+    let profile: Profile = serde_json::from_str(include_str!(
+        "../../../scripts/fair_cross/execution-models.json"
+    ))
+    .unwrap();
+    let models = profile.prepare(start).unwrap();
+    let mut state = State::default();
+    use fair_cross::spread::{Exit, History, PairCosts, Schedule, Spread, Window};
+    let cal = Schedule {
+        day: DAY.into(),
+        history_days: [
+            "2026-09-23",
+            "2026-09-24",
+            "2026-09-25",
+            "2026-09-28",
+            "2026-09-29",
+        ]
+        .map(String::from),
+        windows: vec![Window {
+            symbol: "A".into(),
+            venue: 1,
+            start_us: start,
+            end_us: start + 60_000_000,
+            history: History {
+                days: 5,
+                starts: 100,
+                low: 4,
+                high: 5,
+                low_flip: 1,
+                high_flip: 1,
+                width_bp: Some(9.),
+                selected: true,
+            },
+        }],
+    }
+    .prepare(&["A"], start)
+    .unwrap();
+    let mut costs = PairCosts::default();
+    let mut raw: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../scripts/fair_cross/decision-prior.json"
+    ))
+    .unwrap();
+    raw["day"] = serde_json::json!("2026-12-28");
+    raw["opens"] = serde_json::json!([]);
+    raw["ivp"] = serde_json::json!([]);
+    let action_profile: fair_cross::order_value::Profile = serde_json::from_value(raw).unwrap();
+    let tables = action_profile
+        .prepare(&["XAUUSDT"], fair_cross::midnight("2026-12-28").unwrap())
+        .unwrap();
+    let mut hist = fair_cross::order_value::History::default();
     let before = ALLOCATIONS.load(Relaxed);
     for i in 0..10_000 {
         let ts = frame.ts_us + i;
+        let b = book(ts, 100.);
+        let f = hist.observe(&tables, 0, ts, b, Some([0.05, -0.1]));
+        let mut q = fair_cross::order_value::Fifo::join(b, 1, ts);
+        q.print(ts + 1, 3.);
+        std::hint::black_box(tables.ahead(1, q, 2., 1., false));
+        std::hint::black_box(tables.score(
+            f,
+            fair_cross::order_value::Candidate {
+                venue: 1,
+                side: 1,
+                width_bp: 1.,
+                cover_bp: 2.,
+                queue_ratio: 2.,
+                margin_bp: 2.,
+                buffer_bp: 0.4,
+                weight: 1.,
+                other_weight: 0.5,
+                review: true,
+            },
+        ));
         assert!(risk.advance(ts));
         assert!(risk.update_book(0, [Some(book(ts, 100.)); 3]));
         let (size, ticket) = risk.reserve(request);
@@ -85,8 +155,13 @@ fn no_heap_in_pricing_and_sizing_after_setup() {
                 Some(&us),
             )
             .unwrap();
+        let local = p.reprice(t + 10, Some(&us)).unwrap();
+        assert_eq!(local.decision_us, t + 10);
         if i % 5 == 0 {
-            assert!(p.revise_binance(t + 1_500, book(t, r.bn.mid())));
+            let same = p
+                .binance(t + 100, book(t, r.bn.mid()), Ok(inputs(0.)), Some(&us))
+                .unwrap();
+            assert_eq!(same.decision_us, t + 100);
         }
         active += usize::from(
             r.gate
@@ -102,6 +177,59 @@ fn no_heap_in_pricing_and_sizing_after_setup() {
             100.01,
             100.03,
         );
+        let leg = r.gate.unwrap();
+        state.update(
+            t,
+            models[GATE].horizon_ms(),
+            Observation {
+                basis_bp: Some(0.),
+                transmission: leg.transmission.as_ref().map(|h| h.as_slice()),
+            },
+        );
+        let score = models[GATE]
+            .score(
+                state,
+                Context {
+                    now_us: t,
+                    side: 1,
+                    sat: book(t, 100.01),
+                    bn: r.bn,
+                    qty: 1.,
+                    binance_bp: 0.5,
+                    test,
+                    taker_bp: 1.,
+                    funding_bp: Some(0.),
+                    unwind: i % 2 == 1,
+                    may_defer: true,
+                },
+            )
+            .unwrap();
+        std::hint::black_box(score);
+        costs.update(1, 1, [0, 1, 0], Some((99.9, -0.5)));
+        costs.update(2, -1, [0, 1, -1], Some((100., -0.2)));
+        let cash = costs.entry(1, [0, 1, -1]).unwrap();
+        std::hint::black_box(
+            Exit {
+                side: -1,
+                quantity: 1.,
+                sat_price: 99.99,
+                rx: r.bn,
+                sat_maker_bp: -0.5,
+                rx_maker_bp: -0.2,
+                rx_taker_bp: 0.88,
+                funding_reserve_bp: 0.,
+                buffer_bp: 0.4,
+            }
+            .estimate(cash)
+            .unwrap(),
+        );
+        std::hint::black_box(
+            Spread::observe(cal.get(0, 1, t), leg.slow_bp, 1.)
+                .unwrap()
+                .preference(-1),
+        );
+        costs.update(1, -1, [0, 0, -1], None);
+        costs.update(2, 1, [0; 3], None);
         let input = Review {
             run: 13,
             revision: 2,

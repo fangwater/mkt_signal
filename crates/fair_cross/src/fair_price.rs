@@ -145,17 +145,24 @@ impl Prior {
         // Test positive semidefiniteness separately from the penalised system.
         factor(self.gram, 0., 1e-6).context("indefinite Gram matrix")?;
         if let Some(z) = base {
-            ensure!(
-                z.symbol == asset
-                    && z.day == day
-                    && z.peers == *peers
-                    && z.status == "shadow"
-                    && z.horizon == "u16"
-                    && valid_history(&z.history, day)
-                    && z.local.iter().chain(&z.peer).all(|b| b.is_finite()),
-                "incompatible two-stage baseline"
-            );
+            z.check(day, asset, peers)?;
         }
+        Ok(())
+    }
+}
+impl Baseline {
+    pub(crate) fn check(&self, day: &str, asset: &str, peers: &BTreeMap<String, i8>) -> Result<()> {
+        let z = self;
+        ensure!(
+            z.symbol == asset
+                && z.day == day
+                && z.peers == *peers
+                && z.status == "shadow"
+                && z.horizon == "u16"
+                && valid_history(&z.history, day)
+                && z.local.iter().chain(&z.peer).all(|b| b.is_finite()),
+            "incompatible two-stage baseline"
+        );
         Ok(())
     }
 }
@@ -214,6 +221,7 @@ pub struct Prediction {
     pub labels_used: u64,
 }
 struct Pending {
+    source_ms: i64,
     mid: f64,
     x: Vector,
     d: Prediction,
@@ -298,6 +306,11 @@ impl FairPrice {
     ) -> Option<Prediction> {
         let end = now + self.horizon * 1000;
         self.window.expire(now);
+        let source_ms = book.source_us / 1000;
+        if prev.is_some_and(|b| b.source_us / 1000 == source_ms) {
+            // 报价到达即出分。同毫秒末帧替换未成熟的样本，终点从本帧到达算起。
+            self.window.withdraw_last(|p| p.source_ms == source_ms);
+        }
         let pred = if let Some(x) = x.filter(|_| end < stop) {
             if self.dirty {
                 self.beta = self.online.solve()?;
@@ -315,6 +328,7 @@ impl FairPrice {
             self.window.push(
                 end,
                 Pending {
+                    source_ms,
                     mid: book.mid(),
                     x: *x,
                     d,
@@ -343,7 +357,7 @@ impl FairPrice {
 }
 
 /// 仅限独立 Shadow 核对。没有五日先验的当日冷启动，不生成可发布的 Prior。
-/// 输入是同一标的按决策时刻排序的已闭合 Binance 更新。先预测再处理成熟标签。
+/// 输入是同标的按可见时刻排序的 Binance 更新。先预测再处理成熟标签。
 pub struct IntradayShadow {
     heads: [FairPrice; 2],
     last: Option<Top>,
@@ -368,12 +382,26 @@ impl IntradayShadow {
         top: Top,
         inputs: Option<crate::Inputs>,
     ) -> Result<[Option<Prediction>; 2]> {
+        self.mark(now, top, inputs, false)
+    }
+    /// 同源毫秒的新序号须由回放端核实。普通 update 仍拒绝重复行。
+    pub fn mark(
+        &mut self,
+        now: i64,
+        top: Top,
+        inputs: Option<crate::Inputs>,
+        revision: bool,
+    ) -> Result<[Option<Prediction>; 2]> {
         ensure!(
             (self.start..self.stop).contains(&now)
                 && now >= self.now
                 && top.valid()
                 && top.source_us <= now
-                && self.last.is_none_or(|q| q.source_us < top.source_us),
+                && self.last.map_or(!revision, |q| if revision {
+                    q.source_us == top.source_us
+                } else {
+                    q.source_us < top.source_us
+                }),
             "out of order or invalid shadow quote"
         );
         let x = inputs

@@ -85,19 +85,24 @@ $$
 
 | 决策 | 实际参与判断的条件 |
 |---|---|
+| 主动首腿 | `taker_first` 保存真实可吃价差、还原 Basis 后价差、IOC 门槛与费用 |
+| 提前预挂 | `early_maker` 关联父单，记录队前量、成交消耗、足量概率与收益误差。`parent_changed` 记录预挂撤回 |
+| 存续订单 | `peer_cancel`、`maker_value` 和 `joint_fill` 区分截面逆向、条件损耗与双成压力。查 `Intent.signals` 复算 |
 | 首腿 Maker | 穿价、两项费后余量、[库存和资金费门槛](PAIR.md)、双腿风控共同通过。限时运行同时一组 |
 | 复核首腿 | 最新一档、信号数量与状态均通过则保留，价格变化时申请改价。部分成交撤余量，合规的小额尾量可继续在原档排队 |
 | 被动对冲 Maker | 已确认净量扣除在途反向量，只在 Binance RX 复核本所余量和状态 |
 | 保护 IOC | 方向恶化、回吐、失去队列后的配对优势走 RX。紧急减险限已持仓所 ReduceOnly，单独归因 |
 | 行情失效 | 行情缺口、过期或参考价不可用单独记 `invalidate`，只读探针在下一次报价复核记录，不能当作成功撤单 |
 
-`price_checks` 记录角色使用的价格检查位。`test.failed` 保留全套价格诊断值，`key.reasons` 才是本次真实决策的原因。例子中被动对冲只用本所余量，不能把未参与的穿价条件解释为撤单原因。演练中的 `risk_stop` 来自显式 Protect 事件，尚无真实账户 UniMMR 输入。
+`price_checks` 记录角色使用的价格检查位。`test.failed` 记录实际价格判定，`test.hedge_bp` 保留即时跨所余量，`key.reasons` 才是本次真实决策的原因。例子中被动对冲只用本所余量，不能把未参与的穿价条件解释为撤单原因。演练中的 `risk_stop` 来自显式 Protect 事件，尚无真实账户 UniMMR 输入。
 
 ### 实单如何从原因追到盈亏
 
 [配对账本与页面](SERVERS.md)将每条 `from_key` 和 `intent.key` 对齐。初报决策号 `opened_by` 串联改撤和成交，库存事件的 `decision` 指向可归属的生效版本。每条 `intent.pair` 留下三所仓位、容量、已占用格数、使用率、资金成本、最低边际和信号允许量。`risk_stop` 是控制位。盘口超过有效期、风控允许量下降和信号允许量低于挂单余量分别看 `limit`、`lots` 和 `signal_cap`，不把撤单控制位一概解释为账户接近强平。
 
 `intent.pair.open_lock` 保存 `unimmr`、`no_margin` 和 `unknown` 三个原因。每个整数按位表示来源，1 为 Bitget、2 为 Gate、4 为 Binance RX，多所取按位并集。例如 `unimmr=2` 且 `no_margin=1` 表示 Gate 覆盖率触发禁开、Bitget 无可用保证金。`risk` 事件记录原生比率、时间、触发线、恢复线及硬风险标记。面板的 `risk_detail` 标明实际撤回原因，信号允许量为零可能由风控引起。对冲是否转 IOC 另查 `hedge_review.trigger`。
+
+`intent.pair.spread` 给出 `slow_bp`、`deviation_bp`、`width_bp`、`regime` 和五日表的 `selected`。`intraday` 标识冷启动窗口。`intent.pair.round_trip` 分解建对现金、反向两种 RX 成本、资金费预留、全组余量和深度。`clears` 表示两种情景均过线，`applied` 表示此次以整组检查替代单笔 `hedge_edge`。`round_trip_checked`、`round_trip_extra`、`round_trip_passed` 分别统计可估值、仅因整组具备追加资格和启用替代检查的候选次数。重复报价可多次命中，后续仍可能被风控或等待建议挡住。实际成功报单查 `delivered` 和账户回报。
 
 成交取交易所明细，私报与查询只推进累计水位。确认时点用于测量可感知的方向暴露，交易所时间用于核账。账本把跨所自然平仓、配平后紧急退出、停机后人工收尾、未配平退出、在持库存分开。跨资金费结算或 RX 存在未确认返佣时，保留分项并将净额留空。
 
