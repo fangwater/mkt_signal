@@ -413,6 +413,9 @@ impl Pricing {
     pub fn shared_stats(&self) -> Option<crate::shared::Stats> {
         self.shared.as_ref().map(|s| s.stats)
     }
+    pub fn has_leg(&self, v: Venue) -> bool {
+        self.legs.get(v as usize).is_some_and(Option::is_some)
+    }
     pub fn has_bybit(&self) -> bool {
         self.bybit.is_some()
     }

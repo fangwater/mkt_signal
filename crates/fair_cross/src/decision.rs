@@ -50,6 +50,7 @@ pub enum Reason {
     EarlyMaker = 17,
     ParentChanged = 18,
     JointFill = 19,
+    PriceThrough = 20,
 }
 impl Role {
     /// 这些位参与价格判定。其余诊断值不得解释为实际撤单原因。
@@ -63,7 +64,7 @@ impl Role {
         }
     }
 }
-pub const REASONS: [Reason; 20] = [
+pub const REASONS: [Reason; 21] = [
     Reason::RiskStop,
     Reason::FeedGap,
     Reason::PriceUnavailable,
@@ -84,6 +85,7 @@ pub const REASONS: [Reason; 20] = [
     Reason::EarlyMaker,
     Reason::ParentChanged,
     Reason::JointFill,
+    Reason::PriceThrough,
 ];
 impl Reason {
     pub const fn bit(self) -> u32 {

@@ -24,6 +24,9 @@ pub struct ActionStats {
     pub peer_alerts: [u64; 2],
     pub prints: [u64; 2],
     pub near: [u64; 2],
+    pub price_through: [u64; 2],
+    pub through_cancelling: [u64; 2],
+    pub through_sent: [u64; 2],
     pub early_allowed: [u64; 2],
     pub early_sent: [u64; 2],
     pub sweep_checks: [u64; 2],
@@ -163,9 +166,10 @@ impl FairCrossStrategy {
         self.clear_discovery(true);
         for o in self.slots.iter_mut().flatten() {
             o.fifo = None;
+            o.passage.gap();
         }
     }
-    pub fn observe_level(&mut self, v: usize, b: Top) {
+    pub(super) fn observe_level(&mut self, v: usize, b: Top) {
         let Some(w) = self.slots.get_mut(v).and_then(Option::as_mut) else {
             return;
         };
@@ -311,6 +315,7 @@ impl FairCrossStrategy {
         };
         self.place(&mut x, r, Some(target), None, None, Some(signals));
         if self.slots[BINANCE].is_some() {
+            self.slots[v].as_mut().unwrap().passage.used = true;
             x.models.as_mut().unwrap().actions.early_sent[v] += 1;
         }
     }

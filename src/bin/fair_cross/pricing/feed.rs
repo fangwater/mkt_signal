@@ -290,6 +290,12 @@ impl Engine {
             .is_online()
             .then(|| self.table.assets[i].bn.as_str())
     }
+    pub fn has_leg(&self, i: usize, venue: Venue) -> bool {
+        self.targets
+            .get(i)
+            .and_then(Option::as_ref)
+            .is_some_and(|t| t.pricing.has_leg(venue))
+    }
     pub fn with_audit(mut self, config: super::AuditConfig) -> Result<Self> {
         if let Some((path, id)) = config {
             let names = self.table.assets.iter().map(|a| a.asset.clone()).collect();
@@ -798,6 +804,10 @@ impl Engine {
             3 => Venue::Gate,
             _ => return Ok(None),
         };
+        // 订阅仍保留完整的原生序号。未核准的另一市场不能影响估值、排队或决策。
+        if v != Venue::Spot && !t.pricing.has_leg(v) {
+            return Ok(None);
+        }
         let ok = valid
             && t.cursor[v as usize].accept(m, source)
             && if m.kind == KIND_QUOTE {

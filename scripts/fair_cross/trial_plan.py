@@ -10,10 +10,12 @@ from pathlib import Path
 from datetime import date, timedelta
 from decision_plan import stamp, windows
 
+from listings import screen
 from shadow_plan import HERE, require, trial_budget, universe
 
 
 def prepare(day, symbols, fees, rules, run):
+    fees = screen(symbols, fees)
     cfg = trial_budget()
     # 账户快照的覆盖终点只在离线回放用。实盘由 AccountRisk、私报和查单驱动。
     cfg["limits"].pop("reconcile_ttl_us", None)

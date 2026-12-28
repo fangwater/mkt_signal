@@ -12,6 +12,7 @@ use fair_cross::spread::Center;
 pub use models::{ModelStats, Recommendation};
 mod actions;
 mod policy;
+mod through;
 pub use actions::ActionStats;
 use fair_cross::order_value::{
     Evidence as DecisionEvidence, Factors, Fifo, History as SignalHistory, Tables,
@@ -136,6 +137,7 @@ impl Intent {
 struct Working {
     is_ioc: bool,
     fifo: Option<Fifo>,
+    passage: through::Passage,
     parent: Option<(usize, u64)>,
     started_us: i64,
     last_peer_us: i64,

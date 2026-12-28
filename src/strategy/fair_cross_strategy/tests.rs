@@ -1949,6 +1949,92 @@ fn finish_fill(x: &FairPortfolio, s: &mut FairCrossStrategy, order: Intent) {
 }
 
 #[test]
+fn rx_late_unknown_cancel_needs_same_order_and_explicit_terminal() {
+    use crate::pre_trade::trade_eng_channel::decode_trade_response;
+    use order_common::{trade_error_code::ACTION_RESULT_UNKNOWN as UNKNOWN, TradeRequestType as K};
+    use symbol_utils::Exchange;
+
+    // RX 顺序为 NEW、发撤、成交累计满额、FILLED、撤回结果未知。中间的累计满额不算终态。
+    for status in [
+        OrderStatus::Filled,
+        OrderStatus::Canceled,
+        OrderStatus::Expired,
+    ] {
+        let (x, mut s) = small_lots(1, 5., 4.9);
+        s.handle_quotes(T, book(T));
+        finish_fill(&x, &mut s, x.pop().unwrap());
+        let hedge = x.pop().unwrap();
+        let id = hedge.key.order as i64;
+        assert_eq!(
+            (hedge.key.venue as usize, hedge.key.role),
+            (BINANCE, Role::Hedge)
+        );
+        s.prepare_intent(&hedge).unwrap();
+        let packet = |kind: K, code: i32, client: i64, ex_id: i64| {
+            let mut data = [0; 64];
+            data[..4].copy_from_slice(&(kind as u32).to_le_bytes());
+            data[4..12].copy_from_slice(&client.to_le_bytes());
+            data[12..16].copy_from_slice(&(Exchange::Binance as u32).to_le_bytes());
+            data[16..18].copy_from_slice(&503_u16.to_le_bytes());
+            data[18..22].copy_from_slice(&code.to_le_bytes());
+            data[22..30].copy_from_slice(&ex_id.to_le_bytes());
+            decode_trade_response(&data, false)
+        };
+        let late = packet(K::BinanceCancelUMOrder, UNKNOWN, id, 0);
+        s.apply_order_update(&update(&x, id, 0., OrderStatus::New));
+        let mut q = book(T + 1);
+        q[BINANCE].as_mut().unwrap().sell = 99.90;
+        s.handle_quotes(T + 1, q);
+        let cancel = x.pop().expect("cancel RX maker");
+        assert_eq!(
+            (cancel.key.action, cancel.key.order),
+            (Action::Cancel, hedge.key.order)
+        );
+        s.prepare_intent(&cancel).unwrap();
+        assert!(!x.confirmed_cancel_race(BINANCE, &late));
+        let qty = if status == OrderStatus::Filled {
+            let qty = x.order(id).unwrap().quantity;
+            s.apply_order_update(&update(&x, id, qty, OrderStatus::PartiallyFilled));
+            assert!(!x.confirmed_cancel_race(BINANCE, &late));
+            assert!(x.has_working() && x.needs_reconciliation());
+            qty
+        } else {
+            0.
+        };
+        s.apply_order_update(&update(&x, id, qty, status));
+        assert_eq!(
+            x.confirmed_cancel_race(BINANCE, &late),
+            status != OrderStatus::Expired
+        );
+        for code in [401018, 401019, 401116, 401117] {
+            assert_eq!(
+                x.confirmed_cancel_race(BINANCE, &packet(K::BinanceCancelUMOrder, code, id, 101)),
+                status != OrderStatus::Expired
+            );
+        }
+        assert!(!x.confirmed_cancel_race(0, &late));
+        for r in [
+            packet(K::BinanceCancelUMOrder, 401009, id, 101),
+            packet(K::BinanceCancelUMOrder, 401052, id, 101),
+            packet(K::BinanceCancelUMOrder, 2004, id, 101),
+            packet(K::BinanceCancelUMOrder, UNKNOWN, id + 1, 101),
+            packet(K::BinanceCancelUMOrder, UNKNOWN, id, 102),
+            packet(K::BinanceCancelUMOrder, -2011, id, 101),
+            packet(K::BinanceNewUMOrder, UNKNOWN, id, 101),
+            packet(K::BinanceModifyUMOrder, UNKNOWN, id, 101),
+        ] {
+            assert!(!x.confirmed_cancel_race(BINANCE, &r));
+        }
+        if status == OrderStatus::Filled {
+            assert_eq!(x.fill_seq(), 2);
+            assert_eq!(x.position_atoms(0).unwrap().iter().sum::<i64>(), 0);
+            assert!(!x.needs_reconciliation() && !x.locked());
+            assert!(x.pop().is_none());
+        }
+    }
+}
+
+#[test]
 fn rx_execution_before_order_terminal_credits_once_and_waits_for_final_state() {
     for delay in [32, 10_001] {
         let (x, mut s) = small_lots(1, 5., 4.9);

@@ -12,6 +12,8 @@ pub struct SymbolTable {
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct Asset {
+    #[serde(default)]
+    pub kind: String,
     pub asset: String,
     pub bn: String,
     #[serde(default)]

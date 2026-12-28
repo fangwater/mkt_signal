@@ -50,6 +50,9 @@ pub(super) struct Args {
     directory: PathBuf,
     #[arg(long,default_value_t=900,value_parser=clap::value_parser!(u32).range(1..=900))]
     seconds: u32,
+    /// 本次运行最多完成的配对归零次数，只允许缩小限时预算。
+    #[arg(long, default_value_t=3, value_parser=clap::value_parser!(u64).range(1..=3))]
+    max_episodes: u64,
     /// 用实时行情走相同策略，只在进程内模拟零成交 ACK，无订单或查询发布端。
     #[arg(long, conflicts_with = "execute")]
     preview: bool,
@@ -299,12 +302,17 @@ enum Trace {
         funding: funding::Snapshot,
         delivered: bool,
     },
+    PriceThrough {
+        evidence: fair_cross::order_value::Through,
+    },
     Response {
         at: i64,
         venue: usize,
         order: i64,
         action: Option<Action>,
         code: i32,
+        description: Option<&'static str>,
+        confirmed_race: bool,
         success: bool,
     },
     Private {
@@ -447,6 +455,7 @@ struct Driver {
     execute: bool,
     preview: Option<Preview>,
     seconds: u32,
+    max_episodes: u64,
     risk: FairPortfolio,
     mgr: StrategyManager,
     ids: Vec<i32>,
@@ -704,7 +713,7 @@ impl Driver {
         }
         if self.focus.is_some() && self.flat() {
             self.focus = None;
-            if self.counts.completed_episodes >= 3 {
+            if self.counts.completed_episodes >= self.max_episodes {
                 self.stop();
             }
         }
@@ -732,14 +741,22 @@ impl Driver {
             .mgr
             .fair_cross_mut(self.ids[i])
             .context("missing FIFO owner")?;
-        match flow {
-            Some(PublicFlow::Level(v, b)) => s.observe_level(v, b),
+        let evidence = match flow {
+            Some(PublicFlow::Level(v, b)) => s.observe_bbo(t, v, b),
             Some(PublicFlow::Print(v, at, side, px, qty)) => {
-                s.observe_trade(t, v, at, side, px, qty);
-                self.dispatch()?;
+                s.observe_print(t, v, at, side, px, qty)
             }
-            Some(PublicFlow::Reset) => s.reset_fifo(),
-            None => {}
+            Some(PublicFlow::Reset) => {
+                s.reset_fifo();
+                None
+            }
+            None => None,
+        };
+        if let Some(evidence) = evidence {
+            self.log(Trace::PriceThrough { evidence });
+        }
+        if evidence.is_some() || matches!(flow, Some(PublicFlow::Print(..))) {
+            self.dispatch()?;
         }
         Ok(())
     }
@@ -977,6 +994,8 @@ impl Driver {
                 ensure!(self.risk.advance(at), "response clock rollback");
                 reports::apply_transport(&self.risk, &mut self.mgr, r.payload())?;
                 self.counts.replies[i] += 1;
+                let confirmed_race =
+                    !response.is_request_success() && self.risk.confirmed_cancel_race(i, &response);
                 self.log(Trace::Response {
                     at,
                     venue: i,
@@ -988,10 +1007,21 @@ impl Driver {
                         TradeRequestKind::Other => None,
                     },
                     code: response.error_code(),
+                    description: (!response.is_request_success())
+                        .then(|| {
+                            response.exchange_enum().and_then(|ex| {
+                                order_common::trade_error_code::describe_trade_error_code(
+                                    ex,
+                                    response.error_code(),
+                                )
+                            })
+                        })
+                        .flatten(),
+                    confirmed_race,
                     success: response.is_request_success(),
                 });
                 if !response.is_request_success() {
-                    if self.risk.confirmed_cancel_race(i, &response) {
+                    if confirmed_race {
                         self.counts.confirmed_cancel_races += 1;
                     } else {
                         self.stop();
@@ -1073,6 +1103,17 @@ fn load(args: &Args, tx: rtrb::Producer<Trace>) -> Result<(Driver, pricing::feed
                 && source.bn == a.symbol
                 && source.peers == m.peers
                 && engine.online_asset(id) == Some(a.symbol.as_str())
+                && (!a.contracts[0].enabled
+                    || (source.bitget.as_deref() == Some(a.symbol.as_str())
+                        && engine.has_leg(id, fair_cross::Venue::Bitget)))
+                && (!a.contracts[1].enabled
+                    || (source
+                        .gate
+                        .as_ref()
+                        .is_some_and(|s| fair_cross::sizing::gate_symbol_matches(&a.symbol, s))
+                        && engine.has_leg(id, fair_cross::Venue::Gate)))
+                && a.contracts[2].enabled
+                && a.contracts[..2].iter().any(|v| v.enabled)
                 && (start..=t).contains(&a.valid_from_us)
                 && a.valid_until_us < start + DAY_US
                 && a.valid_until_us > t + 2_400_000_000
@@ -1127,6 +1168,7 @@ fn load(args: &Args, tx: rtrb::Producer<Trace>) -> Result<(Driver, pricing::feed
         execute: args.execute,
         preview: args.preview.then(Preview::default),
         seconds: args.seconds,
+        max_episodes: args.max_episodes,
         risk,
         mgr,
         ids,
@@ -1351,7 +1393,7 @@ pub(super) fn run(args: Args) -> Result<()> {
         && fault.is_none()
         && d.counts.errors == 0
         && if args.execute {
-            d.start > 0 && (now() >= d.until || d.counts.completed_episodes >= 3)
+            d.start > 0 && (now() >= d.until || d.counts.completed_episodes >= d.max_episodes)
         } else {
             dry_verified
                 && d.health.ready()
@@ -1364,7 +1406,7 @@ pub(super) fn run(args: Args) -> Result<()> {
         };
     let ended = now();
     let latency_us = std::mem::take(&mut d.latency).finish();
-    let mut result = serde_json::json!({"pricing_begin_us":begin,"first_priced_us":d.first_priced_us,"tx_init_us":tx_init_us,"basis_min_periods":engine.basis_min_periods(),"latency_us":latency_us,"mode":"trial","trading":args.execute,"max_entry":TRIAL_MAX_ENTRY,"run":d.run,"complete":complete,"start":d.start,"until":d.until,"ended":ended,"health":d.health,"open_lock":d.risk.open_lock(),"counts":d.counts,"filled_increments":d.risk.fill_seq(),"final_reserved":d.risk.gross(),"flat_local":flat,"requires_query":d.risk.needs_reconciliation(),"residual_limit":TRIAL_RESIDUAL,"residual":d.risk.residual_stats(),"dry_verified":dry_verified});
+    let mut result = serde_json::json!({"pricing_begin_us":begin,"first_priced_us":d.first_priced_us,"tx_init_us":tx_init_us,"basis_min_periods":engine.basis_min_periods(),"latency_us":latency_us,"mode":"trial","trading":args.execute,"max_entry":TRIAL_MAX_ENTRY,"max_episodes":d.max_episodes,"run":d.run,"complete":complete,"start":d.start,"until":d.until,"ended":ended,"health":d.health,"open_lock":d.risk.open_lock(),"counts":d.counts,"filled_increments":d.risk.fill_seq(),"final_reserved":d.risk.gross(),"flat_local":flat,"requires_query":d.risk.needs_reconciliation(),"residual_limit":TRIAL_RESIDUAL,"residual":d.risk.residual_stats(),"dry_verified":dry_verified});
     if let Some(preview) = &d.preview {
         result["preview"] = serde_json::to_value(preview)?;
     }
@@ -1442,6 +1484,18 @@ mod tests {
             panic!()
         };
         assert!(!a.execute && !a.preview);
+        assert_eq!((a.seconds, a.max_episodes), (900, 3));
+        for n in ["0", "4"] {
+            assert!(parse(&["--execute", "--max-episodes", n]).is_err());
+        }
+        let super::super::Mode::Trial(a) =
+            parse(&["--execute", "--seconds", "800", "--max-episodes", "2"])
+                .unwrap()
+                .command
+        else {
+            panic!()
+        };
+        assert_eq!((a.seconds, a.max_episodes), (800, 2));
     }
 
     #[test]

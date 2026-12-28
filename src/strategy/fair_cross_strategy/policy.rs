@@ -104,11 +104,18 @@ impl FairCrossStrategy {
                 .and_then(|o| o.parent)
                 .is_none_or(|(parent, version)| {
                     self.slots[parent].as_ref().is_some_and(|w| {
-                        w.stage == Stage::Live
-                            && !w.rate_deferred
+                        let through = self.slots[v].as_ref().is_some_and(|child| {
+                            child.link.effective().reasons & Reason::PriceThrough.bit() != 0
+                        });
+                        !w.rate_deferred
                             && w.filled == 0
                             && w.link.effective().decision == version
-                            && w.fifo.is_some()
+                            && if through {
+                                w.passage.crossed()
+                                    && matches!(w.stage, Stage::Live | Stage::Cancelling)
+                            } else {
+                                w.stage == Stage::Live && w.fifo.is_some()
+                            }
                     })
                 });
         let Some(o) = self.slots[v].as_mut() else {
@@ -132,7 +139,12 @@ impl FairCrossStrategy {
             });
         }
         let mut d = x.book.review(&o.ticket, p);
-        let mut constraints = 0;
+        // 盘口越过挂价后只能撤回核实，禁止把可能已成交的旧版本追改到新一档。
+        let mut constraints = if o.passage.crossed() {
+            Reason::PriceThrough.bit()
+        } else {
+            0
+        };
         if o.parent.is_some()
             && (!parent_ok
                 || x.risk.locks.blocked()
@@ -939,6 +951,7 @@ impl FairCrossStrategy {
                 ..Default::default()
             });
         }
+        let through = signals.and_then(|s| s.through);
         let parent = signals
             .and_then(|s| s.parent_decision)
             .and_then(|decision| {
@@ -946,7 +959,8 @@ impl FairCrossStrategy {
                     .find(|&i| {
                         self.slots[i].as_ref().is_some_and(|o| {
                             o.link.effective().decision == decision
-                                && o.stage == Stage::Live
+                                && (o.stage == Stage::Live
+                                    || (through.is_some() && o.stage == Stage::Cancelling))
                                 && o.filled == 0
                                 && o.side == -r.side
                         })
@@ -956,7 +970,7 @@ impl FairCrossStrategy {
         if r.purpose == Purpose::PreHedge
             && (parent.is_none()
                 || x.risk.locks.blocked()
-                || signals.and_then(|s| s.fifo).is_none_or(|f| !f.allow))
+                || (through.is_none() && signals.and_then(|s| s.fifo).is_none_or(|f| !f.allow)))
         {
             return;
         }
@@ -974,6 +988,7 @@ impl FairCrossStrategy {
         let (role, action_reason) = match r.purpose {
             Purpose::Entry => (Role::Entry, Reason::EntryEdge),
             Purpose::Sweep => (Role::Entry, Reason::TakerFirst),
+            Purpose::PreHedge if through.is_some() => (Role::Hedge, Reason::PriceThrough),
             Purpose::PreHedge => (Role::Hedge, Reason::EarlyMaker),
             Purpose::Hedge => (Role::Hedge, Reason::PassiveHedge),
             Purpose::Protect | Purpose::PairExit => (Role::Protect, Reason::ProtectiveIoc),
@@ -1037,6 +1052,7 @@ impl FairCrossStrategy {
         self.slots[v] = Some(Working {
             is_ioc,
             fifo: None,
+            passage: Default::default(),
             parent,
             started_us: x.now,
             last_peer_us: 0,

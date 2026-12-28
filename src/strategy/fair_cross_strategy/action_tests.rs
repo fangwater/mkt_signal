@@ -325,3 +325,135 @@ fn discovery_rechecks_live_maker_and_preserves_cancel_reason() {
     assert_eq!(value.waiting.unwrap().worse_bp, 8.);
     assert!(x.pop().is_none() && x.fill_seq() == 0);
 }
+
+fn worse(t: i64) -> Top {
+    let mut b = book(t)[0].unwrap().top;
+    b.bid -= 0.01;
+    b
+}
+#[test]
+fn price_through_uses_bbo_before_trade_and_private_but_never_books_it() {
+    let (x, mut s, id) = live_parent();
+    let now = T + 14_000;
+    let through = s.observe_bbo(now, 0, worse(now - 1000)).unwrap();
+    assert_eq!(through.outcome, "maker");
+    assert!(through.print_us.is_none() && through.cancel_us.is_none());
+    let child = x.pop().unwrap();
+    assert_eq!(child.key.primary, Reason::PriceThrough);
+    assert_eq!(Key::decode(&child.key.encode()), Some(child.key));
+    assert_eq!(child.key.side, -1);
+    assert!(child.remaining * 4 <= through.remaining && !child.is_ioc());
+    s.prepare_intent(&child).unwrap();
+    assert!(s.observe_bbo(now + 1, 0, worse(now)).is_none());
+    assert!(s.observe_print(now + 1, 0, now, -1, 99.96, 1.).is_none());
+    assert_eq!(x.fill_seq(), 0);
+    assert_eq!(x.position_atoms(0), Some([0; 3]));
+    s.handle_period_clock(now + 2);
+    let withdraw = x.pop().unwrap();
+    assert_eq!(
+        (withdraw.key.action, withdraw.key.order),
+        (Action::Cancel, id as u64)
+    );
+    assert_ne!(withdraw.key.reasons & Reason::PriceThrough.bit(), 0);
+    let h = child.key.order as i64;
+    s.apply_order_update(&update(&x, h, 0., OrderStatus::New));
+    assert!(x.pop().is_none());
+    let full = x.order(id).unwrap().quantity;
+    let part = x.order(h).unwrap().quantity;
+    s.apply_order_update(&update(&x, id, full, OrderStatus::Filled));
+    let c = x.pop().unwrap();
+    assert_eq!((c.key.action, c.key.order), (Action::Cancel, h as u64));
+    assert!(x.pop().is_none());
+    s.apply_order_update(&update(&x, h, part, OrderStatus::Filled));
+    let actual = x.pop().unwrap();
+    assert!((actual.sizing.base_atoms as f64 / ATOMS as f64 - (full - part)).abs() < 1e-8);
+    assert_eq!(x.fill_seq(), 2);
+    assert_eq!(x.action_stats().unwrap().through_sent, [1, 0]);
+}
+
+#[test]
+fn price_through_excludes_better_equal_gap_unacknowledged_stale_or_wrong_side() {
+    let (x, mut s, id) = live_parent();
+    let now = T + 20_000;
+    assert!(s.observe_bbo(now, 0, worse(T)).is_none());
+    assert!(s.observe_bbo(now, 0, worse(now + 1)).is_none());
+    assert!(s
+        .observe_bbo(now + fair_cross::MAX_AGE, 0, worse(now - 1))
+        .is_none());
+    assert!(s.observe_bbo(now, 1, worse(now - 1)).is_none());
+    let mut top = book(now - 2000)[0].unwrap().top;
+    assert!(s.observe_bbo(now, 0, top).is_none());
+    top.bid += 0.01;
+    top.source_us += 1;
+    assert!(s.observe_bbo(now, 0, top).is_none());
+    s.reset_fifo();
+    assert!(s.observe_bbo(now, 0, worse(now - 1)).is_none());
+    assert!(s.observe_print(now, 0, now - 1, 1, 99.96, 1.).is_none());
+    assert!(x.pop().is_none() && x.order(id).is_some());
+    let (x, mut s) = action_fixture(true, 0, 0.);
+    let mut b = book(T);
+    b[1] = None;
+    s.handle_quotes(T, b);
+    let _ = x.pop().unwrap();
+    assert!(s.observe_bbo(now, 0, worse(now - 1)).is_none());
+    assert!(x.pop().is_none());
+}
+#[test]
+fn price_through_sell_and_risk_locks() {
+    for stop in [false, true] {
+        let (x, mut s) = action_fixture(true, 0, 0.);
+        let mut b = book(T);
+        b[1] = None;
+        let local = b[0].as_mut().unwrap();
+        local.top.bid = 100.04;
+        local.top.ask = 100.06;
+        let mut top = local.top;
+        s.handle_quotes(T, b);
+        let a = x.pop().unwrap();
+        assert_eq!(a.key.side, -1);
+        s.apply_order_update(&update(&x, a.key.order as i64, 0., OrderStatus::New));
+        if stop {
+            x.stop();
+        }
+        top.source_us = T + 200;
+        top.ask += 0.01;
+        let e = s.observe_bbo(T + 400, 0, top).unwrap();
+        if stop {
+            assert_eq!(e.outcome, "risk_lock");
+        } else {
+            assert_eq!(e.outcome, "maker");
+            assert_eq!(x.pop().unwrap().key.side, 1);
+        }
+        assert!(x.pop().is_none() && x.fill_seq() == 0);
+    }
+}
+#[test]
+fn cancelling_price_through_requires_strictly_pre_cancel_print_in_either_delivery_order() {
+    for first in [true, false] {
+        for eligible in [true, false] {
+            let (x, mut s, _) = live_parent();
+            let mut b = book(T + 21_732);
+            b[0].as_mut().unwrap().buy = 99.;
+            s.handle_quotes(T + 21_732, b);
+            assert_eq!(x.pop().unwrap().key.action, Action::Cancel);
+            let now = T + 40_000;
+            let t = if eligible { T + 20_000 } else { T + 22_000 };
+            if first {
+                assert!(s.observe_print(now, 0, t, -1, 99.96, 1.).is_none());
+            }
+            let e = s.observe_bbo(now, 0, worse(T + 35_000)).unwrap();
+            if !first {
+                assert_eq!(e.outcome, "cancel_uncertain");
+                assert!(x.pop().is_none());
+                let next = s.observe_print(now + 1, 0, t, -1, 99.96, 1.);
+                assert_eq!(next.is_some(), eligible);
+            }
+            if eligible {
+                assert_eq!(x.pop().unwrap().key.primary, Reason::PriceThrough);
+            } else {
+                assert_eq!(e.outcome, "cancel_uncertain");
+            }
+            assert!(x.pop().is_none() && x.fill_seq() == 0);
+        }
+    }
+}

@@ -74,7 +74,7 @@ def signal(row, session):
         if values:
             evidence.update({tag + "_" + name: values.get(name) for name in fields})
     controls = a.get("signals") or {}
-    for group in ("factors", "maker", "fifo", "sweep"):
+    for group in ("factors", "maker", "fifo", "sweep", "through"):
         for name, value in (controls.get(group) or {}).items():
             if group == "maker" and name == "waiting":
                 evidence.update({"maker_wait_" + key: val for key, val in (value or {}).items()})
@@ -377,7 +377,7 @@ def audit(session, events, fills):
         )
         x = s["leg"]
         early = {}
-        if s["primary"] == "early_maker":
+        if s["primary"] in ("early_maker", "price_through") and s["role"] == "hedge":
             parent = signals.get(s.get("parent_decision"))
             require(parent and parent["venue"] in (0, 1) and parent["leg"] == "build"
                     and parent["symbol"] == s["symbol"] and parent["side"] == -s["side"]

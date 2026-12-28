@@ -162,6 +162,21 @@ pub struct Sweep {
     pub threshold_bp: f64,
     pub value_bp: f64,
 }
+/// 同侧盘口已越过有效挂单价。记录可见时点和证据，不代替私报。
+#[derive(Clone, Copy, Serialize, Debug)]
+pub struct Through {
+    pub venue: usize,
+    pub parent: u64,
+    pub version: u32,
+    pub order_price: f64,
+    pub touch: f64,
+    pub source_us: i64,
+    pub visible_us: i64,
+    pub print_us: Option<i64>,
+    pub cancel_us: Option<i64>,
+    pub remaining: u32,
+    pub outcome: &'static str,
+}
 #[derive(Clone, Copy, Serialize, Debug, Default)]
 pub struct Evidence {
     pub factors: Factors,
@@ -169,6 +184,8 @@ pub struct Evidence {
     pub maker: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fifo: Option<Ahead>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub through: Option<Through>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sweep: Option<Sweep>,
     #[serde(skip_serializing_if = "Option::is_none")]

@@ -1,6 +1,7 @@
 //! 只订阅已有公共行情。配置、模型校验、索引及内存分配均在接收循环之前。
 pub mod feed;
 mod ipc;
+mod listings;
 mod replay;
 
 use crate::tf_mkt::{msg::symbol_bytes, symbols::SymbolTable};
@@ -131,6 +132,7 @@ pub fn load(path: &Path, replay: bool, now: i64) -> Result<Engine> {
         "pricing input outside configured UTC day"
     );
     let table = SymbolTable::load(&root.join(config.symbols))?;
+    let listings = listings::load()?;
     ensure!(
         table.generated_ms > 0 && table.generated_ms <= now / 1000,
         "symbol snapshot unavailable at startup"
@@ -182,14 +184,16 @@ pub fn load(path: &Path, replay: bool, now: i64) -> Result<Engine> {
         if let Some(s) = &m.spot {
             ensure!(a.spot.contains(&s.symbol), "unmapped Spot for {}", m.asset)
         }
+        // 真实 IPC 要求名册命中，离线合成标的可使用文件内的独立数据。
+        let [bitget, gate, bybit] = listings::routes(&listings, a, replay)?;
         let setup = || Setup {
             day: &config.day,
             asset: &a.asset,
             instrument: &a.bn,
             peers: &basket,
             asset_id: id,
-            bitget: a.bitget.is_some(),
-            gate: a.gate.is_some(),
+            bitget,
+            gate,
             spot_scale: m.spot.as_ref().map(|s| s.scale),
             replay,
         };
@@ -224,7 +228,7 @@ pub fn load(path: &Path, replay: bool, now: i64) -> Result<Engine> {
             pricing.enable_discovery(discovery_open, discovery_release.as_ref())?;
         }
         if config.shared_price {
-            pricing.enable_shared(config.bybit_reference && a.bybit.is_some())?;
+            pricing.enable_shared(config.bybit_reference && bybit)?;
         }
         for seed in m.bars {
             let v = match seed.venue.as_str() {

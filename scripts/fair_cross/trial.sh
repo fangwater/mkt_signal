@@ -8,7 +8,7 @@ if [[ ${FAIR_TRIAL_ENV:-} != clean ]]; then
 fi
 cd "$(dirname "$0")/.."
 source ./env.sh
-[[ $# -eq 1 || $# -eq 2 ]] || exit 2
+[[ $# -eq 1 || $# -eq 2 || ( $# -eq 4 && $2 == --execute ) ]] || exit 2
 [[ $1 =~ ^run/trial\.[[:alnum:]]{8}$ ]] || exit 2
 d="$PWD/$1"
 [[ -O $d && ! -L $d && -x $d/pre_trade ]] || exit 2
@@ -17,7 +17,12 @@ case "$mode" in
     --dry-run) label=check; args=(--seconds 12); readonly_flag=1 ;;
     --check-warmup) label=warmup; args=(--seconds 150); readonly_flag=1 ;;
     --check-decisions) label=preview; args=(--seconds 180 --preview); readonly_flag=1 ;;
-    --execute) label=trial; args=(--seconds 900 --execute); readonly_flag=0 ;;
+    --execute)
+        # 可选参数只收紧本次预算。启动核空、文件校验和一次性消费均照常执行。
+        seconds=${3-900}
+        episodes=${4-3}
+        [[ $seconds =~ ^[1-9][0-9]{0,2}$ && $seconds -le 900 && $episodes =~ ^[1-3]$ ]] || exit 2
+        label=trial; args=(--seconds "$seconds" --max-episodes "$episodes" --execute); readonly_flag=0 ;;
     *) exit 2 ;;
 esac
 (cd "$d" && sha256sum -c SHA256SUMS >/dev/null)

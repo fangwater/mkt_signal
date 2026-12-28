@@ -1,5 +1,6 @@
 /// RapidX/LTP business error codes documented at
-/// https://apidocliquidity.readme.io/docs/error-codes (reviewed 2026-09-10).
+/// https://apidocliquidity.readme.io/docs/error-codes.md (reviewed 2026-12-28).
+/// Check the exact code sets with scripts/fair_cross/check_ltp_codes.py.
 ///
 /// Keep this table exact rather than inferring meaning from numeric ranges: the
 /// upstream families are intentionally sparse and non-contiguous.
@@ -7,9 +8,12 @@ pub const DOCUMENTED_ERROR_CODES: &[(i32, &str)] = &[
     (501, "Client error"),
     (1000, "Invalid parameter format"),
     (1001, "Missing required parameter"),
+    (1002, "Request parameter validation failed"),
     (2000, "API verification failed"),
     (2001, "IP address is not on the API key whitelist"),
     (2002, "API authorization invalid"),
+    (2003, "API key not permitted on endpoint"),
+    (2004, "Required API permission missing"),
     (4000, "Invalid login session"),
     (7000, "Nonce is invalid"),
     (100001, "User does not exist"),
@@ -342,6 +346,7 @@ pub const DOCUMENTED_ERROR_CODES: &[(i32, &str)] = &[
     (406021, "No outstanding loan balance to repay"),
     (406022, "Insufficient balance for repayment"),
     (406023, "Invalid loan amount or precision"),
+    (500003, "Input exceeds maximum length"),
     (601001, "Invalid WebSocket parameter"),
     (601002, "WebSocket instrument field is empty"),
     (601003, "WebSocket instrument value is invalid"),
@@ -359,6 +364,12 @@ pub const DOCUMENTED_ERROR_CODES: &[(i32, &str)] = &[
     (601017, "WebSocket login failed: nonce is empty"),
     (601018, "WebSocket login failed: signature is empty"),
 ];
+
+/// None of these replies confirms a fill, a cancel or even the remaining quantity.
+/// A strategy can resolve a cancel race only against the matching terminal order.
+pub fn cancel_needs_lifecycle(code: i32) -> bool {
+    matches!(code, 401018 | 401019 | 401116 | 401117)
+}
 
 pub fn describe_error_code(code: i32) -> Option<&'static str> {
     DOCUMENTED_ERROR_CODES
@@ -384,6 +395,22 @@ mod tests {
 
     #[test]
     fn table_is_sorted_unique_and_every_entry_resolves() {
+        assert_eq!(DOCUMENTED_ERROR_CODES.len(), 277);
+        for c in [401018, 401019, 401116, 401117] {
+            assert!(cancel_needs_lifecycle(c) && describe_error_code(c).is_some());
+        }
+        for c in [
+            401009,
+            401045,
+            401052,
+            400013,
+            2003,
+            2004,
+            429,
+            super::super::ACTION_RESULT_UNKNOWN,
+        ] {
+            assert!(!cancel_needs_lifecycle(c));
+        }
         for pair in DOCUMENTED_ERROR_CODES.windows(2) {
             assert!(pair[0].0 < pair[1].0, "RapidX error table is not sorted");
         }

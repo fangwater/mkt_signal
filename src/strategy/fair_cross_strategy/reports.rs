@@ -94,13 +94,22 @@ impl FairPortfolio {
             && r.order_id().is_none_or(|id| id == c.exchange_id)
     }
 
-    /// 已发撤且先收到同一订单的全成或撤成终态，才允许迟到的 Bitget 拒撤。不得据此推断成交。
+    /// 撤单请求的结果未知不改变先到的订单终态。限已发撤的同一单，不能据此推断成交。
     pub fn confirmed_cancel_race(&self, venue: usize, r: &dyn TradeEngineResponse) -> bool {
-        if venue != fair_cross::sizing::BITGET
-            || r.req_type() != Kind::BitgetCancelUMOrder as u32
-            || r.exchange() != Exchange::Bitget as u32
-            || r.error_code() != 25204
-        {
+        let code = r.error_code();
+        let (exchange, kind, matched) = match venue {
+            fair_cross::sizing::BITGET => {
+                (Exchange::Bitget, Kind::BitgetCancelUMOrder, code == 25204)
+            }
+            BINANCE => (
+                Exchange::Binance,
+                Kind::BinanceCancelUMOrder,
+                code == order_common::trade_error_code::ACTION_RESULT_UNKNOWN
+                    || order_common::trade_error_code::rapidx::cancel_needs_lifecycle(code),
+            ),
+            _ => return false,
+        };
+        if r.req_type() != kind as u32 || r.exchange() != exchange as u32 || !matched {
             return false;
         }
         self.closed(r.client_order_id()).is_some_and(|c| {
@@ -296,6 +305,7 @@ impl FairCrossStrategy {
                 && (o.stage == Stage::New || receipt.before.number != receipt.effective.number)
             {
                 o.started_us = x.now;
+                o.passage = through::Passage::accepted(x.now);
                 o.last_peer_us = 0;
                 o.fifo = self.quotes[v]
                     .filter(|b| {
