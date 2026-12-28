@@ -1,0 +1,179 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Top6 信号配置 · RX02</title>
+<style>
+:root{color-scheme:dark;--bg:#0b1221;--panel:#111c32;--border:#263855;--fg:#e4ecff;--muted:#9aaecb;--blue:#7dd3fc;--ok:#5ce6b5;--warn:#ffbb89}
+*{box-sizing:border-box}
+body{background:var(--bg);color:var(--fg);margin:0;font:14px/1.55 system-ui,"PingFang SC","Microsoft YaHei",sans-serif;font-variant-numeric:tabular-nums}
+main{width:min(1240px,100%);margin:auto;padding:26px 22px 42px}
+a{color:var(--blue);text-decoration:none}
+a:hover{text-decoration:underline}
+nav,.row,.controls,.actions{display:flex;align-items:center;flex-wrap:wrap;gap:12px}
+nav,.row{justify-content:space-between}
+h1{font-size:24px;letter-spacing:.02em;margin:14px 0 0}
+h2{font-size:16px;margin:0}
+p{margin:6px 0 0}
+small,nav,p,.muted,label{color:var(--muted);font-size:13px}
+section,form{background:var(--panel);border:1px solid var(--border);border-radius:12px;margin-top:18px;padding:18px}
+.controls{margin:16px 0;align-items:end;gap:14px}
+label{display:grid;gap:6px;flex:1 1 165px}
+input,select,button{font:inherit;color:inherit;background:#0d182d;border:1px solid #344965;border-radius:7px;padding:9px 13px}
+input,select{width:100%;min-width:0;color:var(--fg);font-size:14px}
+button{cursor:pointer;font-weight:550}
+button:hover{border-color:var(--blue)}
+button:disabled{cursor:default;opacity:.5}
+button[type=submit]{background:#64c7fa;color:#042c45;border-color:#64c7fa}
+[aria-pressed=true]{background:#173d58;color:var(--blue);border-color:#3b8dbb}
+#status{border-radius:20px;background:#16344a;padding:5px 12px;font-size:13px}
+.ok{color:var(--ok)}
+.warn{color:var(--warn)}
+.table{overflow-x:auto}
+table{width:100%;border-collapse:collapse;white-space:nowrap;font-size:13px;margin-top:12px}
+td,th{padding:10px 12px;text-align:right;border-bottom:1px solid var(--border)}
+td:first-child,th:first-child{text-align:left;padding-left:2px}
+th{font-weight:500;color:var(--muted)}
+tbody tr:last-child td{border-bottom:0}
+td:first-child{font-weight:600}
+tbody tr:hover{background:#132642}
+#factors td:first-child{font:12px/1.45 ui-monospace,monospace;white-space:normal;overflow-wrap:anywhere;min-width:200px}
+#symbol{width:auto;padding:6px 12px}
+#feedback,#notice{min-height:0}
+@media(max-width:680px){main{padding:16px 12px}section,form{padding:14px;margin-top:12px}h1{font-size:21px}.controls{align-items:stretch;flex-direction:column}label{flex:auto}.actions button{flex:1}td,th{padding:9px 8px}.table{margin-right:-6px}}
+</style>
+</head>
+<body>
+<main>
+<nav><a href="/manager/config/bindings/?source=binance_exec_lgq_rx02_27">← 返回 RX02 策略启用</a><span>Binance 永续 · lgq_cta_RX02</span></nav>
+<div class="row"><h1>Top6 信号配置</h1><span id="status" role="status">读取中</span></div>
+<p id="overview">cta-top6-bn-pos</p>
+<p id="notice" class="warn" role="alert"></p>
+<form id="settings">
+  <div class="row"><h2>仓位参数</h2><small id="active"></small></div>
+  <div class="controls">
+    <label>信号发布<select id="enabled" disabled><option value="true">开启</option><option value="false">暂停</option></select></label>
+    <label>每币目标系数为 1 时的金额（USDT）<input id="size" type="number" step="any" min="0" required disabled></label>
+    <label>最小调仓金额（USDT）<input id="minimum" type="number" step="any" min="0" required disabled></label>
+    <div class="actions"><button type="button" id="reload">重新加载</button><button type="submit" id="save" disabled>保存参数</button></div>
+  </div>
+  <p>参数保存后由信号进程自动读取。开启发布或调整金额可能触发实盘交易。暂停只停止发送新目标，已有目标和持仓会保留。需要平仓时请在「策略启用」中操作。</p>
+  <p id="feedback" role="status"></p>
+</form>
+<section>
+  <div class="row"><h2>各币种目标</h2><small id="last"></small></div>
+  <p>目标系数为该币种各因子仓位的等权平均。调仓差额未达到门槛时，策略保留上次下发的数量。数量单位为币。</p>
+  <div class="table"><table><thead><tr><th>币种</th><th>因子就绪</th><th>最新价格</th><th>目标系数</th><th>信号数量</th><th>名义金额（USDT）</th><th>计算截至（北京时间）</th></tr></thead><tbody id="positions"></tbody></table></div>
+</section>
+<section>
+  <div class="row"><h2>因子明细</h2><select id="symbol" aria-label="查看币种因子"></select></div>
+  <div class="table"><table><thead><tr><th>因子</th><th>特征值</th><th>原始仓位</th><th>波动调整后仓位</th></tr></thead><tbody id="factors"></tbody></table></div>
+</section>
+</main>
+<script>
+'use strict'
+const el = id => document.getElementById(id)
+const symbols = ['BTCUSDT','ETHUSDT','BNBUSDT','SOLUSDT','XRPUSDT','DOGEUSDT']
+for (const symbol of symbols) el('symbol').add(new Option(symbol, symbol))
+const number = (n,d=6) => Number.isFinite(n) ? n.toLocaleString('zh-CN',{maximumFractionDigits:d}) : '—'
+const time = ms => Number.isFinite(ms) && ms>0 ? new Date(ms).toLocaleString('zh-CN',{timeZone:'Asia/Shanghai',hour12:false}) : '—'
+function table(id, rows) {
+  el(id).replaceChildren(...rows.map(row => {
+    const tr = document.createElement('tr')
+    for (const value of row) tr.insertCell().textContent = value
+    return tr
+  }))
+}
+function same(a,b) {
+  return a && b && a.enabled===b.enabled && a.max_pos_u===b.max_pos_u && a.min_change_u===b.min_change_u
+}
+let baseline, latest, saving=false, generation=0
+function changes() {
+  return {enabled:el('enabled').value==='true',max_pos_u:el('size').valueAsNumber,min_change_u:el('minimum').valueAsNumber}
+}
+function dirty() { return baseline && !same(baseline.position,changes()) }
+function buttons() {
+  for (const name of ['enabled','size','minimum']) el(name).disabled = !baseline || saving
+  el('reload').disabled = saving
+  el('save').disabled = saving || !dirty() || !latest || baseline.revision!==latest.revision
+}
+function factors() {
+  const rows = latest?.state?.symbols?.[el('symbol').value]?.factors || []
+  table('factors',rows.map(r => [r?.factor || '待计算',number(r?.feature),number(r?.raw),number(r?.target)]))
+}
+el('symbol').onchange=factors
+function render(data,reset) {
+  latest=data
+  if (reset || !baseline) {
+    baseline=data
+    el('enabled').value=String(data.position.enabled)
+    el('size').value=data.position.max_pos_u
+    el('minimum').value=data.position.min_change_u
+  }
+  const s=data.state
+  const stale=!s?.updated_ms || Math.abs(Date.now()-s.updated_ms)>15000
+  const warnings=[]
+  if (baseline.revision!==data.revision) warnings.push('配置已被修改，请重新加载后再编辑')
+  if (s?.errors?.length) warnings.push('进程告警 '+s.errors.join('、'))
+  if (s?.publishing_error) warnings.push('目标发布失败')
+  if (s?.pending) warnings.push('有目标等待发送')
+  if (stale) warnings.push('缺少最新运行状态，请勿将历史信号当作实时仓位')
+  el('notice').textContent=warnings.join('。')
+  el('status').className=stale || warnings.length || !s?.live || !s?.position?.enabled ? 'warn' : 'ok'
+  el('status').textContent=stale?'状态不可用':!s.live?'数据预热中':!s.position?.enabled?'已暂停':warnings.length?'请检查告警':'发布已开启'
+  el('active').textContent=stale?'':same(s.position,data.position)?'运行参数与配置一致':'等待进程加载参数'
+  el('last').textContent='上次发布成功（北京时间） '+time(s?.last_success_ts_us/1000)
+  let count=0
+  table('positions',symbols.map(symbol=>{
+    const r=s?.symbols?.[symbol], qty=s?.holdings?.[symbol], fs=r?.factors
+    count+=fs?.length||0
+    return [symbol,fs?fs.filter(Boolean).length+' / '+fs.length:'—',number(r?.price,8),number(r?.target),number(qty,8),
+      number(qty==null || r?.price==null?null:qty*r.price,2),time(r?.calculated_to*1000)]
+  }))
+  el('overview').textContent=data.strategy+' · 6 个币种 · '+(count||'—')+' 个因子 · 状态更新时间 '+time(s?.updated_ms)
+  factors()
+  buttons()
+}
+async function load(reset=false,body) {
+  if (saving && !body) return
+  const seq=++generation
+  try {
+    const resp=await fetch('api/config',body?{method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)}:{cache:'no-store'})
+    if (seq!==generation) return
+    if (!resp.ok) throw new Error(({401:'请先登录 Manager',403:'需要 RX02 配置权限和同源访问',409:'配置已变化，请重新加载再编辑'})[resp.status] || '配置请求失败，HTTP '+resp.status)
+    const data=await resp.json()
+    if (seq!==generation) return
+    render(data,reset)
+    if(reset) el('feedback').textContent=body?'已保存，请核对进程加载状态。':''
+  } catch (err) {
+    if (seq!==generation) return
+    latest=undefined
+    el('status').className='warn'
+    el('status').textContent='请求失败'
+    el('notice').textContent=err.message
+    el('active').textContent=''
+    if(body) el('feedback').textContent='请重新加载并核对实际配置，系统不会自动重试保存。'
+    buttons()
+  }
+}
+el('settings').oninput=buttons
+el('reload').onclick=()=>{ if(!dirty() || confirm('放弃未保存的修改并重新加载？')) load(true) }
+el('settings').onsubmit=async event=>{
+  event.preventDefault()
+  if(el('save').disabled) return
+  const p=changes()
+  if (!(p.max_pos_u>0 && p.min_change_u>=0)) {el('feedback').textContent='每币金额必须大于零，最小调仓金额不能为负。';return}
+  if(!confirm('确认修改 RX02 实盘 Top6 参数？\n发布'+(p.enabled?'开启':'暂停')+'，每币金额 '+p.max_pos_u+' USDT，最小调仓 '+p.min_change_u+' USDT。')) return
+  saving=true
+  buttons()
+  el('feedback').textContent=''
+  await load(true,{expected_revision:baseline.revision,position:p})
+  saving=false
+  buttons()
+}
+load()
+setInterval(()=>{if(!document.hidden) load()},5000)
+</script>
+</body>
+</html>

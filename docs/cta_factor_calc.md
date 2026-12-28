@@ -1,6 +1,29 @@
 # CTA 因子计算与仓位表
 
-最后更新：2026-11-10（Spread01 四频段全量替换，取消券池）
+最后更新于 2026-12-28 UTC。
+
+## Top6 信号配置
+
+jp-meta 上的 `binance_exec_lgq_rx02_27` 只跟随一份 `cta-top6-bn-pos`。
+Prep03 的 1min、5min、15min、1h 四个发布开关都已关闭，原绑定保留为 0 份。
+Manager 从账户、总览和策略启用页进入 `/cta/cta-top6/config/`。
+该入口只接受具有 RX02 配置权限的 Manager 会话。它与共享 Prep、Spread
+和 Delist 编辑器使用不同的回环监听，两个方向均不能跨接口编辑。
+
+`cta-factor-config` 的 `--top6-config` 指定 Top6 的 TOML 文件。Prep 的
+`scripts/start_cta_factor_config.sh` 读取 `CTA_TOP6_CONFIG`，默认检查相邻的
+`cta-top6/config/cta_top6.toml`。配置服务在同一进程额外监听 `127.0.0.1:19226`，
+通过 `scripts/render_cta_factor_config_nginx.py` 的 `--top6` 选项生成 4191 网关入口。
+原有的 `--source-ids` 仍然只用于共享编辑器。
+
+页面读取进程的 `state.json`，展示各币种目标、因子值、计算时点和发布状态。
+目标数量来自 Top6 的信号，交易所实际持仓请查看执行监控。页面只改
+`[position]` 的 `enabled`、`max_pos_u`、`min_change_u`，使用完整文件的版本校验、
+原子替换和参数审计。审计日志单独写在参数审计根目录下的 `cta-top6/`，
+不进入仅识别 Prep 和 Spread 的 Delist 读取队列。
+每币金额按目标系数缩放，保存后由 Top6 自动读取。
+暂停发布保留已发送目标，账户停止并清仓仍从 Manager 的策略启用页操作。
+更新因子清单需要独立部署和预热。
 
 ## 券池维度
 

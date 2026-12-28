@@ -26,6 +26,8 @@ use std::{
 
 #[path = "cta_factor_config_account_risk.rs"]
 mod account_risk;
+#[path = "cta_factor_config_top6.rs"]
+mod top6;
 
 #[derive(Parser)]
 struct Args {
@@ -40,6 +42,11 @@ struct Args {
     /// Optional independent Spread catalog shown in the same configuration page.
     #[arg(long)]
     spread_config: Option<PathBuf>,
+    /// Serve Top6 on its own loopback listener to isolate RX02 permissions.
+    #[arg(long, conflicts_with = "spread")]
+    top6_config: Option<PathBuf>,
+    #[arg(long, default_value_t = 19226)]
+    top6_port: u16,
     /// Separate hourly Prep runtime, edited through this same catalog API.
     #[arg(long)]
     hourly_config: Option<PathBuf>,
@@ -627,6 +634,15 @@ async fn main() -> Result<()> {
         ),
     };
     let plan = app.plan(worker)?;
+    let top6 = args
+        .top6_config
+        .map(|path| {
+            top6::Panel::open(
+                path,
+                app.audit_dir.clone().context("missing audit directory")?,
+            )
+        })
+        .transpose()?;
     if args.check {
         println!(
             "{}",
@@ -635,6 +651,15 @@ async fn main() -> Result<()> {
         return Ok(());
     }
     let listener = tokio::net::TcpListener::bind(SocketAddr::new(args.bind, args.port)).await?;
-    axum::serve(listener, router(app)).await?;
+    let main = axum::serve(listener, router(app));
+    if let Some(panel) = top6 {
+        let local =
+            tokio::net::TcpListener::bind(SocketAddr::new(args.bind, args.top6_port)).await?;
+        tokio::try_join!(async { main.await }, async {
+            axum::serve(local, panel.router()).await
+        })?;
+    } else {
+        main.await?;
+    }
     Ok(())
 }

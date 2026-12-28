@@ -58,28 +58,31 @@ struct Args {
     dump_kafka: Option<PathBuf>,
 }
 
-#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-struct PositionConfig {
-    enabled: bool,
-    max_pos_u: f64,
-    min_change_u: f64,
+pub struct PositionConfig {
+    pub enabled: bool,
+    pub max_pos_u: f64,
+    pub min_change_u: f64,
 }
 
 #[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Config {
-    book: PathBuf,
-    history_dir: PathBuf,
-    strategy_name: String,
-    position: PositionConfig,
+pub struct Config {
+    pub book: PathBuf,
+    pub history_dir: PathBuf,
+    pub strategy_name: String,
+    pub position: PositionConfig,
     kafka: KafkaConsumerConfig,
 }
 
 impl Config {
     fn load(path: &Path) -> Result<Self> {
-        let mut config: Self =
-            toml::from_str(&fs::read_to_string(path)?).context("parse Top6 config")?;
+        Self::parse(path, &fs::read_to_string(path)?)
+    }
+
+    pub fn parse(path: &Path, text: &str) -> Result<Self> {
+        let mut config: Self = toml::from_str(text).context("parse Top6 config")?;
         let parent = path.parent().unwrap_or(Path::new("."));
         config.book = parent.join(&config.book);
         config.history_dir = parent.join(&config.history_dir);

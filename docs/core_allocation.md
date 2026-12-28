@@ -1,6 +1,13 @@
 # 隔离核心分配登记(jp-meta-elvpn / sg)
 
-最后更新于 2026-12-27 04:35 UTC。**部署、迁移、下线任何绑核进程时，请同步更新本表。**
+最后更新于 2026-12-28 UTC。**部署、迁移、下线任何绑核进程时，请同步更新本表。**
+
+2026-12-28 UTC，JP RX02（`binance_exec_lgq_rx02_27`）只保留一份
+`cta-top6-bn-pos`。Prep03 四个频段已停止发布，四个原绑定均为 0 份。
+`cta-top6` 使用 CPU 19，Prep 和 Spread 继续使用 CPU 17、18。
+Top6 配置入口与 Prep、Spread 共用配置服务进程，独立使用回环 19226，
+保持共享 CPU 0–5、48–95。交易和信号进程未重启。
+详见[配置说明](cta_factor_calc.md#top6-信号配置)。
 
 2026-12-27 04:35 UTC，JP 的 `cross_tradfi` 刷新 RX 无借贷配置，`cross_trade_engine` 与
 `cross_account_monitor` 的热线程分别留在 CPU 37 和 38。Gate、Bitget 仍共用这两个进程。
@@ -2595,9 +2602,9 @@ CPU 布局:`0-5` housekeeping(OS、SSH、PM2、系统服务),`6-47` 隔离
 | 14 | spread_pbs binance-futures market | 原 depth_pub binance-both 腾出；trade/incremental/derivatives |
 | 15 | persist_manager ×N | 原FR等及okex_exec_trade01/binance_exec_spread01持久化；新账户MM PID421889，旧MM alpha停止 |
 | 16 | 未分配 | 2026-12-24 下架 `spp_gate_bitget_futures_bbo`；部署目录保留。美股行情 `mkt_us_sip`（2026-12-25 部署）没有延迟要求，不绑核，运行在 CPU 0–5，见 `docs/tf_mkt.md` |
-| 17 | cta-prep-binance-futures | PID 2423209，694 项共享计算。Prep01 四频段与 Prep02 三券池共 13 张表启用发布。Prep03 的 1min、5min、15min、1h 均发布至 RX02。 |
+| 17 | cta-prep-binance-futures | PID 2423209，694 项共享计算。Prep01 四频段与 Prep02 三券池共 13 张表启用发布。Prep03 四个频段均已关闭发布。 |
 | 18 | cta-factor-spread | PID1140614，Spread01 和 Spread02 各四个频段发布开启，双侧各 1 份，小时项分别 109/109 和 130/130 就绪 |
-| 19 | 空闲 | RX03 旧因子/信号/页面已停止，Exec07 已清仓解绑并移除 Manager 入口 |
+| 19 | cta-top6 | 六个 Binance 永续品种、117 个因子，发布至 RX02。 |
 | 20 | exec_volatility_pub(exec_volatility_binance) | 共享Binance现货/永续Vol，PID2865016；独立于RX01生命周期 |
 | 21 | okex_exec_trade01 account_monitor | PID944519；UID577437828112804477（LTOKEx656） |
 | 22 | okex_exec_trade01 exec-pre-trade | PID1244465，Spread01/02 |

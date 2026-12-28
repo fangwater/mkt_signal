@@ -41,6 +41,10 @@ if [[ "$config_service" == 1 ]]; then
     if [[ -n "${CTA_PREP_HOURLY_CONFIG:-}" ]]; then
       process_args+=(--hourly-config "$CTA_PREP_HOURLY_CONFIG")
     fi
+    top6_config="${CTA_TOP6_CONFIG:-$BASE_DIR/../cta-top6/config/cta_top6.toml}"
+    if [[ -n "${CTA_TOP6_CONFIG:-}" || -f "$top6_config" ]]; then
+      process_args+=(--top6-config "$top6_config")
+    fi
     spread_config="${CTA_SPREAD_FACTOR_CONFIG:-$BASE_DIR/../cta-factor-spread/config/cta_factor_spread.toml}"
     if [[ -n "${CTA_SPREAD_FACTOR_CONFIG:-}" || -f "$spread_config" ]]; then
       process_args+=(--spread-config "$spread_config")

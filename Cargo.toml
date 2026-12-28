@@ -479,6 +479,8 @@ base64 = "0.21"
 lazy_static = "1.4"
 bincode = "1.3"
 toml = "0.8"
+toml_edit = "0.22"
+tempfile = "3"
 flate2 = "1.0"
 redis = { version = "0.27", features = ["tokio-comp", "connection-manager", "disable-client-setinfo"] }
 urlencoding = "2.1"
@@ -517,7 +519,6 @@ model-ort = ["dep:mkt_model_runtime"]
 
 [dev-dependencies]
 prost-cqg = { package = "prost", version = "0.14" }
-tempfile = "3"
 tokio = { version = "1.0", features = ["test-util"] }
 signal_common = { path = "crates/signal_common", features = ["test-utils"] }
 

@@ -257,6 +257,14 @@ async fn shared_catalog_round_trips_rows_and_signal_with_conflict_protection() {
         "config/cta_prep_binance_futures/binance-futures_15min.json",
     ))
     .unwrap();
+    // The production template changes when symbols retire. Duplicating it
+    // under a different strategy must still share every calculation.
+    let rule_count = combination.factor_rules.len();
+    let unique = Plan::merge([combination.clone()])
+        .unwrap()
+        .calculations
+        .len();
+    assert!(rule_count > 0 && unique > 0);
     combination.name = "one".into();
     mkt_signal::cta_factor_calc::runtime::atomic_json(&root.join("one.json"), &combination)
         .unwrap();
@@ -293,7 +301,7 @@ async fn shared_catalog_round_trips_rows_and_signal_with_conflict_protection() {
         .json()
         .await
         .unwrap();
-    assert_eq!(initial["unique_factor_count"], 180);
+    assert_eq!(initial["unique_factor_count"], unique);
     assert_eq!(
         initial["position_strategies"]["one"],
         "cta-prep01-bn-15min-pos"
@@ -307,7 +315,7 @@ async fn shared_catalog_round_trips_rows_and_signal_with_conflict_protection() {
             .as_array()
             .unwrap()
             .len(),
-        146
+        rule_count
     );
     assert!(initial["plan"]["combinations"]["one"]
         .get("factors")
@@ -325,7 +333,7 @@ async fn shared_catalog_round_trips_rows_and_signal_with_conflict_protection() {
         .json()
         .await
         .unwrap();
-    assert_eq!(preview["unique_factor_count"], 180);
+    assert_eq!(preview["unique_factor_count"], unique);
     assert_ne!(
         Combination::load(&root.join("one.json"))
             .unwrap()
@@ -390,7 +398,7 @@ async fn shared_catalog_round_trips_rows_and_signal_with_conflict_protection() {
         .unwrap();
     assert_eq!(retired.status(), StatusCode::OK);
     let retired: Value = retired.json().await.unwrap();
-    assert_eq!(retired["unique_factor_count"], 180);
+    assert_eq!(retired["unique_factor_count"], unique);
     assert!(Combination::load(&root.join("one.json"))
         .unwrap()
         .signal
@@ -403,7 +411,7 @@ async fn shared_catalog_round_trips_rows_and_signal_with_conflict_protection() {
         .unwrap();
     assert_eq!(deleted.status(), StatusCode::OK);
     let deleted: Value = deleted.json().await.unwrap();
-    assert_eq!(deleted["unique_factor_count"], 180);
+    assert_eq!(deleted["unique_factor_count"], unique);
     assert!(!root.join("one.json").exists());
     assert_eq!(std::fs::read(root.join("two.json")).unwrap(), untouched);
     let audit = parameter_audit::read_batch(&root.join("audit"), 0).unwrap();
