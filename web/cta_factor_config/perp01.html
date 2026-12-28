@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Perp01 信号验证 · RX01</title>
+<title>S41 信号验证</title>
 <style>
 :root{color-scheme:dark;--line:#293b54;--fg:#e7edfa;--muted:#a6b6ce;--blue:#83d8ff;--up:#66e3b3;--down:#ffae98}
 *{box-sizing:border-box}
@@ -36,8 +36,8 @@ tr:last-child td{border:0}
 </head>
 <body>
 <main>
-<nav><a href="/manager/">← 返回 CTA Manager</a><span>RX01　·　Binance USDT 永续</span></nav>
-<header><h1>Perp01 <small>　S41 信号验证</small></h1><span id="status" role="status">正在读取</span></header>
+<nav><a href="/manager/">← 返回 CTA Manager</a><span><span id="account"></span>　·　Binance USDT 永续</span></nav>
+<header><h1><span id="strategy"></span> <small>　S41 信号验证</small></h1><span id="status" role="status">正在读取</span></header>
 <p>只读模式，发布已关闭。每个品种独立计算，系数为全部因子在各自下一根 bar 的等权平均。实际仓位请查看执行监控。</p>
 <section>
 <div class="row"><h2>目标系数</h2><small id="stamp"></small></div>
@@ -55,6 +55,13 @@ tr:last-child td{border:0}
 <script>
 'use strict'
 const el = id => document.getElementById(id)
+const panel = {
+  '/cta/cta-perp01/config/': {name:'Perp01',account:'RX01',size:18,total:220},
+  '/cta/cta-perp02/config/': {name:'Perp02',account:'RX03',size:3,total:140,counts:{BTCUSDT:89,ETHUSDT:14,SOLUSDT:37}}
+}[location.pathname]
+document.title = panel.name + ' 信号验证 · ' + panel.account
+el('account').textContent = panel.account
+el('strategy').textContent = panel.name
 const stamp = ts => new Date(ts * 1000).toISOString().slice(5,16).replace('T',' ')
 const number = x => Number.isFinite(x) ? (x > 0 ? '+' : '') + x.toFixed(6) : '—'
 const color = x => x > 0 ? 'positive' : x < 0 ? 'negative' : ''
@@ -83,7 +90,7 @@ function select(symbol) {
   el('detail').hidden = false
 }
 function render(snapshot) {
-  if (!snapshot.signal_only || snapshot.strategy !== 'cta-perp01-bn-pos') throw new Error('信号来源不匹配')
+  if (!snapshot.signal_only || snapshot.strategy !== 'cta-' + panel.name.toLowerCase() + '-bn-pos') throw new Error('信号来源不匹配')
   const entries = Object.entries(snapshot.symbols)
   const last = Math.min(...entries.map(([,d]) => d.last_minute))
   const factors = entries.flatMap(([,d]) => d.factors)
@@ -92,11 +99,13 @@ function render(snapshot) {
   if (snapshot.errors.length) throw new Error('数据异常 · ' + snapshot.errors.join(' / '))
   if (!snapshot.live) throw new Error('正在接续实时行情')
   if (Date.now()/1000 - last > 180) throw new Error('行情已过期')
-  if (entries.length !== 18 || factors.length !== 220 || !entries.every(([,d]) => Number.isFinite(d.target)) ||
+  if (entries.length !== panel.size || factors.length !== panel.total ||
+      (panel.counts && !entries.every(([s,d]) => panel.counts[s] === d.factors.length)) ||
+      !entries.every(([,d]) => Number.isFinite(d.target)) ||
       !factors.every(f => f && [f.feature,f.raw,f.target].every(Number.isFinite))) throw new Error('因子尚未就绪')
   el('status').textContent = '实时计算中'
   el('status').className = 'ok'
-  el('notice').textContent = '18 个品种 · 220 条因子　选择品种查看明细'
+  el('notice').textContent = panel.size + ' 个品种 · ' + panel.total + ' 条因子　选择品种查看明细'
   const changed = entries.some(([s,d]) => d.calculated_to !== symbols[s]?.calculated_to)
   symbols = snapshot.symbols
   if (!changed) return
@@ -121,7 +130,7 @@ function render(snapshot) {
 async function refresh() {
   try {
     const response = await fetch('./signals.json',{cache:'no-store',signal:AbortSignal.timeout(8000)})
-    if (!response.ok) throw new Error([401,403].includes(response.status) ? '请登录并确认 RX01 配置权限' : '信号暂不可用')
+    if (!response.ok) throw new Error([401,403].includes(response.status) ? '请登录并确认 ' + panel.account + ' 配置权限' : '信号暂不可用')
     render(await response.json())
   } catch (e) {
     symbols = {}

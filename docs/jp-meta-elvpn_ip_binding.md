@@ -2,8 +2,8 @@
 
 最后更新于 2026-12-28 UTC。**分配、改写 `trade_engine.toml local_ips`、新开或下线任何用独立 source IP 的环境时，请同步更新本文件。**
 
-2026-12-28 UTC，`~/cta-perp01` 仅消费 Binance 永续 Kafka，复用 4191 网关
-展示 RX01 只读信号。无交易凭据、独立源 IP 或新增监听端口。
+2026-12-28 UTC，`~/cta-perp01` 和 `~/cta-perp02` 各自仅消费 Binance 永续 Kafka，复用 4191 网关
+分别展示 RX01 和 RX03 的只读信号。无交易凭据、独立源 IP 或新增监听端口。
 `binance_exec_rx01` 和 `binance_exec_rx03` 的交易源 IP、ENI 与 EIP 保持不变。
 
 2026-12-27 04:35 UTC，`cross_tradfi` 的两只服务仅对 Binance RX 启用无借贷配置。

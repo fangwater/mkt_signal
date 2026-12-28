@@ -2,10 +2,10 @@
 
 最后更新于 2026-12-28 UTC。
 
-## Perp01 信号验证
+## Perp01 和 Perp02 信号验证
 
 jp-meta 上 `binance_exec_rx01` 的 `cta-perp01-bn-pos` 由 lgq 创建，绑定 0 份。
-RX03 没有新绑定。原有 Prep01 单池 4 个组合、259 条规则和 Prep02 三个券池
+`binance_exec_rx03` 只绑定 0 份 `cta-perp02-bn-pos`。原有 Prep01 单池 4 个组合、259 条规则和 Prep02 三个券池
 9 个组合、197 条规则已停止、清仓并归档。退役组合保留原成交和信号身份。
 
 `config/cta_perp01/s41_symbol_deploy.json` 是 S41 清单，Python 参考程序为
@@ -24,6 +24,15 @@ RX03 没有新绑定。原有 Prep01 单池 4 个组合、259 条规则和 Prep0
 `--execute` 才执行。独立使用 `config/cta_perp01.toml` 及 `data/cta_perp01`。
 启动项 `signal_only = true` 要求关闭发布和零金额，运行中修改模式须重启。
 此模式不创建发布客户端或写入模拟持仓。使用 `--once` 可离线检查全部因子。
+
+RX03 用同一二进制，安装为 `~/cta-perp02/cta-perp02`。在源码根目录运行
+`python3 scripts/render_cta_perp02_book.py`，将输出保存到发布包的
+`config/s41_symbol_deploy.json`，与 `config/cta_perp02/cta_perp02.toml` 一起部署。
+清单只包含原始 BTCUSDT、ETHUSDT、SOLUSDT 三组，依次有 89、14、37 条因子，
+按 1h、15m、5m 分别有 40、49、51 条。Kafka 消费组、进程、锁和
+`data/cta_perp02` 均独立。只复制经逐日哈希和 UTC 连续性校验的三币原始分钟，
+从 Kafka 独立回放。启动前核对 176 天窗口、关闭发布和零金额，
+启动后与 RX01 同收盘时刻的每条因子和品种均值核对。
 
 网关生成器 `scripts/render_cta_factor_config_nginx.py` 的 `--perp01` 参数
 添加 `/cta/cta-perp01/config/`。仅持有 RX01 配置权限的用户可读页面和

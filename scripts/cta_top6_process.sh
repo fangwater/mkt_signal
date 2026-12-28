@@ -7,18 +7,25 @@ action="${1:-}"; execute="${2:-}"
 [[ "$action" == start || "$action" == stop ]] || { echo 'Usage: cta_top6_process.sh start|stop [--execute]' >&2; exit 1; }
 [[ -z "$execute" || "$execute" == --execute ]] || { echo "[ERROR] unknown option $execute" >&2; exit 1; }
 [[ ! -f "$BASE_DIR/env.sh" ]] || source "$BASE_DIR/env.sh"
-# Never use the Top6 supervisor slot for the separate Perp01 environment.
-if [[ "${BASE_DIR##*/}" == cta-perp01 ]]; then
-  name=cta-perp01
-  config=config/cta_perp01.toml
-  cpus="${CTA_PERP01_CPUS:-}"
-  unset CTA_MANAGER_API_URL CTA_MANAGER_API_URLS CTA_PUBLISH_TOKEN CTA_PUBLISH_TOKENS
-else
-  [[ ! -f "$BASE_DIR/config/cta_perp01.toml" ]] || { echo 'Perp01 requires a cta-perp01 environment' >&2; exit 1; }
-  name=cta-top6
-  config=config/cta_top6.toml
-  cpus="${CTA_TOP6_CPUS:-}"
-fi
+# Use an independent supervisor slot even for stop and dry-run.
+name="${BASE_DIR##*/}"
+case "$name" in
+  cta-perp01|cta-perp02)
+    config="config/${name/-/_}.toml"
+    if [[ "$name" == cta-perp01 ]]; then cpus="${CTA_PERP01_CPUS:-}"
+    else cpus="${CTA_PERP02_CPUS:-}"; fi
+    unset CTA_MANAGER_API_URL CTA_MANAGER_API_URLS CTA_PUBLISH_TOKEN CTA_PUBLISH_TOKENS
+    ;;
+  *)
+    if [[ "$name" == cta-perp* ]] || compgen -G "$BASE_DIR/config/cta_perp*.toml" >/dev/null; then
+      echo 'Perp workers require a cta-perp01 or cta-perp02 environment' >&2
+      exit 1
+    fi
+    name=cta-top6
+    config=config/cta_top6.toml
+    cpus="${CTA_TOP6_CPUS:-}"
+    ;;
+esac
 echo "[PLAN] env=$BASE_DIR process=$name config=$config cpus=${cpus:-inherited} action=$action"
 [[ "$execute" == --execute ]] || { echo '[DRY-RUN] no process changes'; exit 0; }
 cd "$BASE_DIR"
