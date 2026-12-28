@@ -34,9 +34,11 @@ RX03 用同一二进制，安装为 `~/cta-perp02/cta-perp02`。在源码根目�
 从 Kafka 独立回放。启动前核对 176 天窗口、关闭发布和零金额，
 启动后与 RX01 同收盘时刻的每条因子和品种均值核对。
 
-网关生成器 `scripts/render_cta_factor_config_nginx.py` 的 `--perp01` 参数
-添加 `/cta/cta-perp01/config/`。仅持有 RX01 配置权限的用户可读页面和
-`signals.json`。只展示系数、特征值、时间和错误类别，行情过期时隐藏旧值。
+网关生成器 `scripts/render_cta_factor_config_nginx.py` 的 `--perp01 --perp02`
+分别添加 `/cta/cta-perp01/config/` 和 `/cta/cta-perp02/config/`。
+两个环境独立安装 `web/cta_factor_config/perp01.html` 为 `web/index.html`。
+读取页面和 `signals.json` 分别要求 RX01 和 RX03 的配置权限。页面只展示系数、
+特征值、时间和错误类别，行情过期时隐藏旧值。
 
 ## Top6 信号配置
 
