@@ -2600,7 +2600,7 @@ CPU 布局:`0-5` housekeeping(OS、SSH、PM2、系统服务),`6-47` 隔离
 | 13 | depth_pub_general / Bybit depth_pub | Binance、OKX、Bitget、Gate 各两路 depth25 由 `dp_general` 发布，Bybit 两路由 `dp_bb_both` 发布 |
 | 14 | spread_pbs binance-futures market | 原 depth_pub binance-both 腾出；trade/incremental/derivatives |
 | 15 | persist_manager ×N | 原FR等及okex_exec_trade01/binance_exec_spread01持久化；新账户MM PID421889，旧MM alpha停止 |
-| 16 | cta-perp-s41-btc-eth-sol-bnb | RX03 独立发布，绑定 0 份，4 个品种、149 条因子。2026-12-24 下架 `spp_gate_bitget_futures_bbo`；部署目录保留。美股行情 `mkt_us_sip`（2026-12-25 部署）没有延迟要求，不绑核，运行在 CPU 0–5，见 `docs/tf_mkt.md` |
+| 16 | cta-perp-s41-btc-eth-sol-bnb | RX03 独立发布，绑定 0 份，4 个品种、149 条因子。2026-12-24 下架 `spp_gate_bitget_futures_bbo`；部署目录保留。美股行情 `mkt_us_sip`（2026-12-25 部署）没有延迟要求，不绑核，运行在 CPU 0–5，见 `docs/mkt_us_sip.md` |
 | 17 | cta-prep-binance-futures | Prep01 和 Prep02 共 13 张表已退役。Prep03 四个频段均已关闭发布。 |
 | 18 | cta-factor-spread | PID1140614，Spread01 和 Spread02 各四个频段发布开启，双侧各 1 份，小时项分别 109/109 和 130/130 就绪 |
 | 19 | cta-perp-top6 | 六个 Binance 永续品种、117 个因子，发布至 RX02。 |
@@ -2620,8 +2620,8 @@ CPU 布局:`0-5` housekeeping(OS、SSH、PM2、系统服务),`6-47` 隔离
 | 34 | spread_pbs bybit-both bookticker | 现货/永续 BBO |
 | 35 | crypto_nav_manager | PID 39425，含 MM83777 统计。原 binance-intra-arb02 已下线。 |
 | 36 | Manager 冷信号清理 | 定时任务 |
-| 37 | cross_trade_engine | 2026-12-24 部署，2026-12-27 Binance（RX）、Gate、Bitget **允许接单**；持续轮询，占用恒为 100%；见 `docs/cross_tradfi.md` |
-| 38 | cross_account_monitor | 2026-12-24 部署，2026-12-27 核验 Binance（RX）、Gate、Bitget；持续轮询，占用恒为 100% |
+| 37 | cross_trade_engine | 2026-12-24 部署，2026-12-25 起 Binance（RapidX）+ Gate + Bitget，2026-12-27 **允许接单**；持续轮询，占用恒为 100%；见 `docs/cross_tradfi.md` |
+| 38 | cross_account_monitor | 2026-12-24 部署，2026-12-25 起 Binance（RapidX）+ Gate + Bitget；持续轮询，占用恒为 100% |
 | 39 | paced_cdf_pbs ×2 | binance-futures PID 877405、okex-futures PID 877457，2026-12-24 08:09 UTC 启动 |
 | 40–41 | persist_manager RX01 / RX03 | PID 1200516 / 1202831 |
 | 42 | tf_mkt_bn | TradFi 行情：Binance 合约 + 现货，含基础因子；持续轮询，占用恒为 100%；见 `docs/tf_mkt.md` |

@@ -1,0 +1,52 @@
+// Value of topic `us-stock-sip`: zlib(UsStockSlice), one record per 3 seconds.
+// Field numbers 1-5 and trades agree with crates/period_pbs/proto/period.proto,
+// so a PeriodMessage reader still decodes the trades. SymbolInfo.incs (3) is unused.
+syntax = "proto3";
+
+package us_stock;
+
+message Trade {
+  int64 timestamp = 1;   // SIP time, microseconds
+  string side = 2;       // inferred: B, S, or N (off exchange, not a current price, unknown)
+  double price = 3;
+  double amount = 4;     // shares
+  string exchange = 5;   // SIP code, D = off exchange
+  uint32 flags = 6;      // 2 does not set the last price, 4 odd lot, 8 off exchange
+}
+
+// Changes of the displayed best quote at one price during the slice, in shares.
+message QuoteFlow {
+  double price = 1;
+  double add = 2;
+  double cancel = 3;     // positive; executed shares are not included
+  uint32 adds = 4;       // number of quote changes behind add / cancel
+  uint32 cancels = 5;
+}
+
+// Quote in force at the end of the slice.
+message Bbo {
+  int64 timestamp = 1;   // when it was quoted, microseconds; may be long before the slice
+  double bid = 2;
+  double bid_size = 3;   // shares
+  double ask = 4;
+  double ask_size = 5;
+  string bid_exchange = 6;
+  string ask_exchange = 7;
+}
+
+message Symbol {
+  string symbol = 1;
+  repeated Trade trades = 2;
+  repeated QuoteFlow bids = 4;
+  repeated QuoteFlow asks = 5;
+  Bbo bbo = 6;           // absent before the first quote of the session
+  uint32 quotes = 7;     // NBBO updates in the slice
+}
+
+message UsStockSlice {
+  int64 period = 1;      // (ts - 1704067200000) / 3000 - 1
+  int64 ts = 2;          // end of the slice (inclusive), milliseconds
+  int64 post_ts = 3;     // when it was built, milliseconds
+  string poster_id = 4;
+  repeated Symbol symbol_infos = 5;  // tickers with a known quote or a trade
+}

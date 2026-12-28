@@ -46,7 +46,10 @@ pub struct UsStockSipMsg {
     pub ask_exchange: u8,
     /// ASCII SIP condition codes as received, padded with zeros.
     pub conditions: [u8; 4],
-    pub reserved: [u8; 2],
+    /// Our estimate, see `side`: ASCII `B`, `S` or `N` (not judged); 0 for quotes.
+    pub inferred_side: u8,
+    /// ASCII `Q` by the quote, `T` by the previous trade price; 0 when not judged.
+    pub side_basis: u8,
 }
 
 pub const BYTES: usize = 96;
@@ -74,7 +77,8 @@ impl Default for UsStockSipMsg {
             bid_exchange: 0,
             ask_exchange: 0,
             conditions: [0; 4],
-            reserved: [0; 2],
+            inferred_side: 0,
+            side_basis: 0,
         }
     }
 }

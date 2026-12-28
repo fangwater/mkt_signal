@@ -20,6 +20,16 @@
 页面、快照及 WebSocket 握手使用既有 Delist 登录，未新增公网端口。
 没有新增 ENI、EIP、交易所连接或 `local_ips` 槽，原账户和交易引擎的出站源地址不变。
 
+2026-12-25 10:02 UTC，`~/cross_tradfi` 启用 Binance（RapidX 柜台）+ Gate + Bitget，仍为只读模式。
+`local_ips` 由 `172.31.46.92/172.31.46.93` 改为两槽 `172.31.35.228`（公网 `13.115.227.29`，与其他环境共用）。
+逐一实测本机 11 个地址的签名只读 REST，`.35.228` 是唯一三家 key 都接受的地址：
+
+- RapidX key 接受 `.35.228`、`.35.230`–`.35.234`，拒绝 `.35.229`、`.46.90`–`.46.93`（错误 2001）。
+- Gate key 接受 `.35.228`、`.46.90`–`.46.93`，拒绝 `.35.229`–`.35.234`。
+- Bitget key 全部接受。
+
+RapidX 私有 WS 登录不检查白名单，11 个地址都能登录，不能用来判断地址是否可用。
+
 2026-12-24，新部署 `~/cross_tradfi`（`cross_account_monitor`、`cross_trade_engine`，Gate + Bitget，只读模式）。
 `local_ips = ["172.31.46.92", "172.31.46.93"]`，账户流、交易连接和账户 REST 都从这两个地址出口。
 
@@ -1218,7 +1228,7 @@ curl --interface <private-ip> https://checkip.amazonaws.com
 `ens42` 没有策略 `local_ips` 引用；行情和 IPC 连接已使用这块网卡。
 2026-12-24 新增 `~/tf_mkt`：`tf_mkt_bn`（CPU42）、`tf_mkt_cross`（CPU43），
 主源 IP `172.31.46.92`，备源 IP `172.31.46.93`。同日下架下面的 `gate-bitget-futures-bbo`。
-2026-12-25 同目录新增 `mkt_us_sip`（CPU 0–5）：到 Alpaca 的一条连接，源 IP `172.31.46.92`；ZMQ PUB 监听 `127.0.0.1:6321`。
+2026-12-25 新增 `~/mkt_us_sip`，进程 `mkt_us_sip`（CPU 0–5）：到 Alpaca 的一条连接，源 IP `172.31.46.92`；ZMQ PUB 监听 `127.0.0.1:6321`。
 
 2026-12-24 08:09 UTC 新增 `~/paced_cdf/{binance-futures,okex-futures}` 成交采集（CPU44、45），
 primary 绑定 `172.31.46.90`、secondary 绑定 `172.31.46.91`。

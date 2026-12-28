@@ -177,6 +177,10 @@ name = "mkt_us_sip"
 path = "src/bin/mkt_us_sip.rs"
 
 [[bin]]
+name = "us_stock_slice"
+path = "src/bin/us_stock_slice.rs"
+
+[[bin]]
 name = "fair_cross"
 path = "src/bin/fair_cross.rs"
 

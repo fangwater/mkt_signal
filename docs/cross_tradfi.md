@@ -26,7 +26,7 @@ IPC 的服务名和消息格式与单交易所版本相同，pre-trade 和 persi
 
 2026-12-27 01:06 UTC，`jp-meta-elvpn` 的 `~/cross_tradfi` 已将 `TRADE_ENGINE_READ_ONLY` 切到 `0`。先按交易所原生口径核清三所合约仓位、普通单和条件单，再仅通过环境脚本重启 `cross_trade_engine`。三所交易连接登录成功，独立核验引擎运行值为 0。账户监听未重启。早先的人工减仓走交易所接口，这次没有通过引擎发送测试单。
 
-引擎可接受 IPC 委托。Fair Cross 自动报价和策略报单尚未接通。`~/fair_cross` 的账户观察仍强制只读，Gate 账户权益停更时可使用既有 Query 服务补查。旁路的 `trading=false` 不表示引擎的开关值。详见[面板与部署边界](../crates/fair_cross/SERVERS.md)。
+2026-12-28 06:18–06:21 UTC，JP 通过独立的 [Fair Cross 实时决策预览](../crates/fair_cross/TRIAL.md) 核对报撤路径。限时进程使用本地零成交 ACK，未创建交易或查询发布端，退出后没有常驻自动报价。引擎本身仍可接受 IPC 委托。`~/fair_cross` 的账户观察仍强制只读，Gate 账户权益停更时可使用既有 Query 服务补查。旁路的 `trading=false` 不表示引擎的开关值。详见[面板与部署边界](../crates/fair_cross/SERVERS.md)。
 
 ## 配置
 
@@ -62,11 +62,12 @@ monitor 默认不打印逐条账户事件，需要时设 `RUST_LOG=info,account_
 
 断网环境中，两个程序的启动、单家重试、绑核和 SIGTERM 退出已验证。
 
-2026-12-24 起部署在 jp-meta 的 `~/cross_tradfi`，只读模式，启用 Gate + Bitget，key 来自 `bitget-gate-cross-arb01`：
+2026-12-24 起部署在 jp-meta 的 `~/cross_tradfi`，只读模式，最初启用 Gate + Bitget，key 来自 `bitget-gate-cross-arb01`：
 
 - 两家的交易连接和账户流都登录、订阅成功，账户风险、余额事件正常转发。
 - 热线程一圈：engine p50 1.8µs、p99.9 2.6µs、最大约 30µs；monitor p50 1.0µs、p99.9 1.3µs、最大约 0.2ms（不含启动后的第一个 30 秒，启动时约 125ms）。
-- **未验证**：真实下单、成交推送、RapidX（等新 portfolio 的 key）。
+- 2026-12-25 10:02 UTC 起加入 Binance（RapidX），仍为只读；RapidX 的交易连接和账户流登录成功。`local_ips` 两槽都是 `172.31.35.228`，原因见 `docs/jp-meta-elvpn_ip_binding.md`。
+- 12 月 25 日的只读检查只覆盖连接与账户流，未测试实际报单和成交推送。
 
 ## 已知限制
 

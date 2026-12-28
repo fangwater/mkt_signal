@@ -103,6 +103,7 @@ fn frames_become_messages() {
             bid_exchange: b'D',
             ask_exchange: 0,
             conditions: *b" I\0\0",
+            inferred_side: b'N',
             ..common
         },
     ];
@@ -122,4 +123,36 @@ fn frames_become_messages() {
         .collect();
     assert_eq!(relayed(&all), wire);
     assert_eq!(relayed(&aapl), wire[1..3]);
+
+    // Trades are judged against the quote in force until it is withdrawn or the line drops.
+    let trade = |price: f64| {
+        let raw = format!(
+            r#"[{{"T":"t","S":"BRK.B","i":1,"x":"N","p":{price},"s":7,"c":[" "],"z":"A","t":"{t}"}}]"#
+        );
+        relay.on_frame(1, raw.as_bytes()).unwrap();
+        let m = subscriber.receive().unwrap().unwrap();
+        (m.inferred_side, m.side_basis)
+    };
+    assert_eq!(trade(500.5), (b'B', b'Q'));
+    assert_eq!(trade(500.0), (b'S', b'Q'));
+    assert_eq!(trade(500.25), (b'B', b'T'));
+    let empty = format!("[{}]", quote("BRK.B", 0.0, 0, 500.5, "R"));
+    relay.on_frame(1, empty.as_bytes()).unwrap();
+    assert_eq!(trade(500.5), (b'B', b'T'));
+    relay.on_disconnect();
+    assert_eq!(trade(400.0), (b'N', 0));
+
+    // The list changes on the fly: a kept ticker keeps its state, a removed one is silent.
+    assert_eq!(trade(401.0), (b'B', b'T'));
+    relay.set_tickers(&["BRK.B".into(), "XLF".into()]).unwrap();
+    assert_eq!(trade(401.0), (b'B', b'T'));
+    let two = format!(
+        "[{},{}]",
+        quote("AAPL", 1.0, 1, 2.0, "R"),
+        quote("XLF", 1.0, 1, 2.0, "R")
+    );
+    relay.on_frame(1, two.as_bytes()).unwrap();
+    let m = subscriber.receive().unwrap().unwrap();
+    assert_eq!(m.symbol, symbol_bytes(b"XLF").unwrap());
+    assert!(subscriber.receive().unwrap().is_none());
 }

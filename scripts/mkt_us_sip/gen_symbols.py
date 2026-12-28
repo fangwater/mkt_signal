@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Map tf_mkt assets to US tickers, verified by price.
+"""Ticker list of mkt_us_sip: US stocks with a Binance perpetual, verified by price.
 
 A ticker is accepted only when its hourly SIP closes agree with the Binance
 perpetual at the same hours; an equal name is never enough. Works at any time of
@@ -74,7 +74,7 @@ def bn_closes(symbol):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--symbols", required=True, help="table written by gen_symbols.py")
+    ap.add_argument("--symbols", required=True, help="table written by scripts/tf_mkt/gen_symbols.py")
     ap.add_argument("--out", required=True)
     ap.add_argument("--min-assets", type=int, default=150)
     args = ap.parse_args()

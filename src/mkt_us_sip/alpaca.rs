@@ -5,8 +5,11 @@
 
 use anyhow::{bail, Context, Result};
 use serde_json::{json, Value};
-use std::cell::Cell;
+use std::cell::RefCell;
+use std::collections::BTreeSet;
+use std::rc::Rc;
 use std::time::Duration;
+use tokio_tungstenite_v030::tungstenite::Message;
 
 use super::msg::{
     symbol_bytes, UsStockSipMsg, FLAG_IRREGULAR, FLAG_LOCKED, FLAG_ODD_LOT, FLAG_OFF_EXCHANGE,
@@ -15,10 +18,10 @@ use super::msg::{
 use crate::spread_pbs::adapter::{BboFrame, KeepaliveSpec, VenueAdapter};
 
 const URL: &str = "wss://stream.data.alpaca.markets/v2/sip";
-const KEY_ENV: [&str; 2] = ["APCA_API_KEY_ID", "APCA_API_SECRET_KEY"];
-/// Nights and weekends are silent. Repeating the subscription is harmless and always
-/// answered, so silence beyond `IDLE` means a dead connection.
-const KEEPALIVE: Duration = Duration::from_secs(30);
+pub const KEY_ENV: [&str; 2] = ["APCA_API_KEY_ID", "APCA_API_SECRET_KEY"];
+/// Also the pace of ticker changes. Nights and weekends are silent, but every keepalive
+/// is answered, so silence beyond `IDLE` means a dead connection.
+const KEEPALIVE: Duration = Duration::from_secs(10);
 pub const IDLE: Duration = Duration::from_secs(75);
 
 /// Trade conditions that do not set the last price, besides odd lots.
@@ -30,10 +33,10 @@ pub enum Event {
     /// Quote or trade; `seq` and `recv_us` are left to the publisher.
     Data(UsStockSipMsg),
     /// Quote with an empty side, or a trade without price or size.
-    Invalid,
+    Invalid(UsStockSipMsg),
     /// Correction or cancellation of an earlier trade.
     Revision,
-    /// Login, subscription or error message: hand the frame to `Control`.
+    /// Login, subscription or error message: hand the frame to `Subscription`.
     Control,
 }
 
@@ -201,19 +204,89 @@ pub fn scan(raw: &[u8], emit: &mut impl FnMut(Event)) -> Option<()> {
         return Some(());
     }
     loop {
-        emit(object(&mut c)?);
+        emit(object(&mut c, b"", [0; 16])?);
         if !c.more(b']')? {
             return Some(());
         }
     }
 }
 
-fn object(c: &mut Cursor) -> Option<Event> {
-    let mut m = UsStockSipMsg::default();
-    let (mut kind, mut time): (&[u8], &[u8]) = (b"", b"");
+/// One page of the history API, `{"quotes":{"AAPL":[..]},"next_page_token":".."}` (or
+/// `trades`). Returns the token of the next page, empty on the last one.
+pub fn scan_page(raw: &[u8], emit: &mut impl FnMut(Event)) -> Option<String> {
+    let mut c = Cursor { raw, at: 0 };
+    let mut token = String::new();
+    let mut found = false;
+    c.eat(b'{')?;
+    loop {
+        let key = c.string()?;
+        c.eat(b':')?;
+        let kind: &'static [u8] = match key {
+            b"quotes" => b"q",
+            b"trades" => b"t",
+            b"next_page_token" if c.peek()? == b'"' => {
+                token = std::str::from_utf8(c.string()?).ok()?.to_string();
+                b""
+            }
+            _ => {
+                c.skip()?;
+                b""
+            }
+        };
+        if !kind.is_empty() {
+            found = true;
+            tickers(&mut c, kind, emit)?;
+        }
+        if !c.more(b'}')? {
+            return found.then_some(token);
+        }
+    }
+}
+
+fn tickers(c: &mut Cursor, kind: &'static [u8], emit: &mut impl FnMut(Event)) -> Option<()> {
+    if c.peek()? != b'{' {
+        return c.skip(); // null
+    }
+    c.at += 1;
+    if c.peek()? == b'}' {
+        c.at += 1;
+        return Some(());
+    }
+    loop {
+        let symbol = symbol_bytes(c.string()?)?;
+        c.eat(b':')?;
+        if c.peek()? != b'[' {
+            c.skip()?;
+        } else {
+            c.at += 1;
+            if c.peek()? == b']' {
+                c.at += 1;
+            } else {
+                loop {
+                    emit(object(c, kind, symbol)?);
+                    if !c.more(b']')? {
+                        break;
+                    }
+                }
+            }
+        }
+        if !c.more(b'}')? {
+            return Some(());
+        }
+    }
+}
+
+/// `kind` and `symbol` apply unless the object names its own.
+fn object<'a>(c: &mut Cursor<'a>, mut kind: &'a [u8], symbol: [u8; 16]) -> Option<Event> {
+    let mut m = UsStockSipMsg {
+        symbol,
+        ..Default::default()
+    };
+    let mut time: &[u8] = b"";
     let mut conditions = 0;
     let mut not_last = false;
     let mut not_regular = false;
+    let mut revoked = false;
     let code = |s: &[u8]| s.first().copied().unwrap_or(0);
     c.eat(b'{')?;
     loop {
@@ -223,6 +296,10 @@ fn object(c: &mut Cursor) -> Option<Event> {
             b"T" => kind = c.string()?,
             b"S" => m.symbol = symbol_bytes(c.string()?)?,
             b"t" => time = c.string()?,
+            // History only: this trade was withdrawn later.
+            b"u" if c.peek()? == b'"' => {
+                revoked = matches!(c.string()?, b"canceled" | b"incorrect");
+            }
             b"bp" | b"p" => m.bid = decimal(c.number()?)?,
             b"bs" | b"s" => m.bid_size = decimal(c.number()?)?,
             b"ap" => m.ask = decimal(c.number()?)?,
@@ -267,16 +344,18 @@ fn object(c: &mut Cursor) -> Option<Event> {
         b"" => return None,
         _ => return Some(Event::Control),
     };
+    if revoked {
+        return Some(Event::Revision);
+    }
     m.sip_ns = rfc3339_ns(time)?;
+    m.kind = if quote { KIND_QUOTE } else { KIND_TRADE };
     if !(m.bid > 0.0 && m.bid_size > 0.0 && (!quote || m.ask > 0.0 && m.ask_size > 0.0)) {
-        return Some(Event::Invalid);
+        return Some(Event::Invalid(m));
     }
     let irregular = if quote {
-        m.kind = KIND_QUOTE;
         m.flags = if m.ask <= m.bid { FLAG_LOCKED } else { 0 };
         not_regular
     } else {
-        m.kind = KIND_TRADE;
         if m.bid_exchange == b'D' {
             m.flags |= FLAG_OFF_EXCHANGE;
         }
@@ -288,33 +367,73 @@ fn object(c: &mut Cursor) -> Option<Event> {
     Some(Event::Data(m))
 }
 
-/// Answers of the server outside market data.
-#[derive(Default)]
-pub struct Control {
-    confirmed: Cell<(usize, usize)>,
+/// Wanted tickers and what the server has confirmed. The keepalive carries the difference,
+/// so the list can change without a new connection.
+pub struct Subscription {
+    wanted: RefCell<BTreeSet<String>>,
+    /// Confirmed for quotes, for trades.
+    confirmed: RefCell<[BTreeSet<String>; 2]>,
 }
 
-impl Control {
+impl Subscription {
+    pub fn new(tickers: &[String]) -> Self {
+        Self {
+            wanted: RefCell::new(tickers.iter().cloned().collect()),
+            confirmed: Default::default(),
+        }
+    }
+
+    pub fn set_wanted(&self, tickers: &[String]) {
+        self.wanted.replace(tickers.iter().cloned().collect());
+    }
+
+    /// Drops what is no longer wanted, then adds what is missing. With nothing to
+    /// change it repeats one ticker, which is harmless and always answered.
+    pub fn next_message(&self) -> Value {
+        let wanted = self.wanted.borrow();
+        let confirmed = self.confirmed.borrow();
+        let [quotes, trades] = &*confirmed;
+        let extra: Vec<&String> = quotes
+            .union(trades)
+            .filter(|t| !wanted.contains(*t))
+            .collect();
+        if !extra.is_empty() {
+            log::info!("mkt_us_sip unsubscribing {extra:?}");
+            return json!({"action": "unsubscribe", "quotes": extra, "trades": extra});
+        }
+        let mut add: Vec<&String> = wanted
+            .iter()
+            .filter(|t| !(quotes.contains(*t) && trades.contains(*t)))
+            .collect();
+        if add.is_empty() {
+            add.extend(wanted.first());
+        } else {
+            log::info!("mkt_us_sip subscribing {add:?}");
+        }
+        json!({"action": "subscribe", "quotes": add, "trades": add})
+    }
+
     /// An error message ends the session; the caller reconnects with back-off.
-    pub fn on_frame(&self, raw: &[u8], wanted: usize) -> Result<()> {
+    pub fn on_frame(&self, raw: &[u8]) -> Result<()> {
         let messages: Vec<Value> = serde_json::from_slice(raw).context("Alpaca control frame")?;
         for m in &messages {
             match m["T"].as_str() {
                 Some("error") => bail!("Alpaca error {}: {}", m["code"], m["msg"]),
                 Some("success") => log::info!("mkt_us_sip Alpaca: {}", m["msg"]),
                 Some("subscription") => {
-                    let count = |k: &str| m[k].as_array().map_or(0, Vec::len);
-                    let now = (count("quotes"), count("trades"));
-                    // Repeated every keepalive; only changes are news.
-                    if self.confirmed.replace(now) != now {
+                    // Always the complete list, repeated every keepalive.
+                    let now = ["quotes", "trades"].map(|k| {
+                        let list = m[k].as_array().into_iter().flatten();
+                        list.filter_map(|t| t.as_str().map(String::from)).collect()
+                    });
+                    if *self.confirmed.borrow() != now {
                         log::info!(
-                            "mkt_us_sip subscription confirmed quotes={} trades={} of {wanted}",
-                            now.0,
-                            now.1
+                            "mkt_us_sip subscription confirmed quotes={} trades={} of {}",
+                            now[0].len(),
+                            now[1].len(),
+                            self.wanted.borrow().len()
                         );
-                    }
-                    if now != (wanted, wanted) {
-                        log::warn!("mkt_us_sip subscription incomplete: {now:?} of {wanted}");
+                        self.confirmed.replace(now);
                     }
                 }
                 _ => {}
@@ -328,7 +447,7 @@ pub struct AlpacaAdapter {
     url: String,
     /// Key id and secret.
     key: [String; 2],
-    keepalive: std::cell::RefCell<String>,
+    subscription: Rc<Subscription>,
 }
 
 fn subscribe(symbols: &[String]) -> Value {
@@ -337,13 +456,13 @@ fn subscribe(symbols: &[String]) -> Value {
 
 impl AlpacaAdapter {
     /// `ALPACA_STREAM_URL` selects another stream, e.g. `/v2/test` with symbol `FAKEPACA`.
-    pub fn from_env() -> Self {
+    pub fn from_env(subscription: Rc<Subscription>) -> Self {
         let value = |name: &str| std::env::var(name).unwrap_or_default().trim().to_string();
         let url = value("ALPACA_STREAM_URL");
         Self {
             url: if url.is_empty() { URL.into() } else { url },
             key: KEY_ENV.map(value),
-            keepalive: Default::default(),
+            subscription,
         }
     }
 
@@ -364,10 +483,6 @@ impl VenueAdapter for AlpacaAdapter {
     fn ws_url(&self) -> String {
         self.url.clone()
     }
-    fn seed_symbols(&self, symbols: &[String]) {
-        let first = &symbols[..symbols.len().min(1)];
-        self.keepalive.replace(subscribe(first).to_string());
-    }
     /// Quotes and trades together: the account allows a single connection. Login goes
     /// first as a message; unlike handshake headers, a bad key is then named as such.
     fn build_subscribe(&self, symbols: &[String]) -> Vec<Value> {
@@ -381,10 +496,10 @@ impl VenueAdapter for AlpacaAdapter {
         bail!("Alpaca frames are read by mkt_us_sip::alpaca::scan")
     }
     fn keepalive(&self) -> Option<KeepaliveSpec> {
-        Some(KeepaliveSpec::text(
-            KEEPALIVE,
-            self.keepalive.borrow().clone(),
-        ))
+        let subscription = self.subscription.clone();
+        Some(KeepaliveSpec::dynamic(KEEPALIVE, move || {
+            Message::Text(subscription.next_message().to_string().into())
+        }))
     }
 }
 
@@ -525,19 +640,63 @@ mod tests {
     }
 
     #[test]
-    fn control_messages() {
-        let c = Control::default();
+    fn history_pages() {
+        let page = |raw: &str| {
+            let mut out = Vec::new();
+            scan_page(raw.as_bytes(), &mut |e| out.push(e)).map(|t| (t, out))
+        };
+        let raw = r#"{"next_page_token":"abc=","trades":{"BRK.B":[{"c":["@"],"i":7,"p":1.5,"s":3,"t":"2026-01-01T00:00:00Z","x":"D","z":"C"},
+            {"c":[],"i":8,"p":1.5,"s":3,"t":"2026-01-01T00:00:00Z","u":"canceled","x":"Q","z":"C"}],"A":[]}}"#;
+        let (token, out) = page(raw).unwrap();
+        assert_eq!(token, "abc=");
+        let [Event::Data(m), Event::Revision] = out[..] else {
+            panic!("{out:?}")
+        };
+        assert_eq!((m.kind, m.trade_id, m.bid_size), (KIND_TRADE, 7, 3.0));
+        assert_eq!(m.symbol, symbol_bytes(b"BRK.B").unwrap());
+        assert_eq!(m.flags, FLAG_OFF_EXCHANGE);
         for raw in [
-            r#"[{"T":"success","msg":"authenticated"}]"#,
-            r#"[{"T":"subscription","trades":["A"],"quotes":["A"],"bars":[]}]"#,
+            r#"{"quotes":{},"next_page_token":null}"#,
+            r#"{"quotes":null,"next_page_token":null}"#,
         ] {
-            assert_eq!(events(raw).unwrap(), [Event::Control]);
-            c.on_frame(raw.as_bytes(), 1).unwrap();
+            assert_eq!(page(raw).unwrap(), (String::new(), vec![]));
         }
-        assert_eq!(c.confirmed.get(), (1, 1));
+        assert!(page(r#"{"message":"forbidden."}"#).is_none());
+        assert!(page(&raw[..100]).is_none());
+    }
+
+    #[test]
+    fn subscription_follows_the_list() {
+        let list = |t: &[&str]| t.iter().map(|t| t.to_string()).collect::<Vec<_>>();
+        let c = Subscription::new(&list(&["A", "B"]));
+        let ack = |quotes: &[&str], trades: &[&str]| {
+            let raw =
+                json!([{"T": "subscription", "quotes": quotes, "trades": trades, "bars": []}])
+                    .to_string();
+            assert_eq!(events(&raw).unwrap(), [Event::Control]);
+            c.on_frame(raw.as_bytes()).unwrap();
+        };
+        let expect = |action: &str, t: &[&str]| {
+            let want = json!({"action": action, "quotes": t, "trades": t});
+            assert_eq!(c.next_message(), want);
+        };
+        c.on_frame(br#"[{"T":"success","msg":"authenticated"}]"#)
+            .unwrap();
+        expect("subscribe", &["A", "B"]);
+        ack(&["A", "B"], &["A"]);
+        expect("subscribe", &["B"]);
+        ack(&["A", "B"], &["A", "B"]);
+        expect("subscribe", &["A"]); // plain keepalive
+        c.set_wanted(&list(&["B", "C"]));
+        expect("unsubscribe", &["A"]);
+        ack(&["B"], &["B"]);
+        expect("subscribe", &["C"]);
+        ack(&["B", "C"], &["B", "C"]);
+        expect("subscribe", &["B"]);
+
         let raw = r#"[{"T":"error","code":406,"msg":"connection limit exceeded"}]"#;
         assert_eq!(events(raw).unwrap(), [Event::Control]);
-        let err = c.on_frame(raw.as_bytes(), 1).unwrap_err().to_string();
+        let err = c.on_frame(raw.as_bytes()).unwrap_err().to_string();
         assert!(err.contains("406"), "{err}");
     }
 }

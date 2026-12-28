@@ -1,14 +1,13 @@
 # tf_mkt：TradFi 跨所行情
 
-三个只收行情的进程，不接账户、不下单。部署在 jp-meta 的 `~/tf_mkt`。
+两个只收公开行情的进程，不接账户、不下单。部署在 jp-meta 的 `~/tf_mkt`。美股行情是另一个进程，见 `docs/mkt_us_sip.md`。
 
 | 进程 | 核 | 数据 | IPC |
 |---|---|---|---|
 | `tf_mkt_bn` | 42 | Binance USDT 合约（JSON）、现货（SBE），并计算基础因子 | `tf_mkt/bn` |
 | `tf_mkt_cross` | 43 | Bitget、Gate（SBE）、Bybit（JSON）USDT 合约 | `tf_mkt/cross` |
-| `mkt_us_sip` | 0–5，不绑核 | 美股 SIP 全市场最优报价和成交（Alpaca），见下文 | `mkt_us_sip`，另有 ZMQ |
 
-- `tf_mkt_*` 每条流走两路连接，源 IP `172.31.46.92` / `.93`，按更新 id 去重，先到先发。
+- 每条流走两路连接，源 IP `172.31.46.92` / `.93`，按更新 id 去重，先到先发。
 - 消息是定长的 `TfMsg`（`src/tf_mkt/msg.rs`），报价和成交共用；数量已换算为标的数量。
 - 接收路径没有动态内存分配（`tests/tf_mkt_no_alloc.rs` 会检查），JSON 为手写字节扫描。
 - 日志由另一个线程格式化和写出，跑在 CPU 0–5。队列满时丢日志，不阻塞行情。
@@ -16,46 +15,13 @@
 ## 操作
 
 ```bash
-~/tf_mkt/scripts/start.sh [tf_mkt_bn|tf_mkt_cross|mkt_us_sip]   # 默认只启动前两个
-~/tf_mkt/scripts/stop.sh  [tf_mkt_bn|tf_mkt_cross|mkt_us_sip]
+~/tf_mkt/scripts/start.sh [tf_mkt_bn|tf_mkt_cross]   # 默认两个都启动
+~/tf_mkt/scripts/stop.sh  [tf_mkt_bn|tf_mkt_cross]
 ```
 
-三个都停止时，`start.sh` 会重新生成 `config/symbols.json`；生成失败则沿用旧表。
-`asset` 编号是该表中的位置，所以所有进程必须用同一份表；更新清单要一起重启。
+两个都停止时，`start.sh` 会重新生成 `config/symbols.json`；生成失败则沿用旧表。
+`asset` 编号是该表中的位置，所以两个进程必须用同一份表；更新清单要两个一起重启。
 运行参数在 `env.sh`（模板 `scripts/tf_mkt/env.sh.example`）。Binance 现货 SBE 的 key 只由 `run.sh` 读取，不写入 pmdaemon 配置。
-
-## 美股 `mkt_us_sip`
-
-- 数据来自 Alpaca `wss://stream.data.alpaca.markets/v2/sip`，消息仍是 `TfMsg`，`asset` 编号与另外两个进程相同，`venue=5`，`symbol` 为美股代码。
-- 只订阅 Binance 有合约的美股。代码表 `config/us_symbols.json` 由 `gen_us.py` 在每次启动时生成：最近 10 天逐小时收盘价与 Binance 合约对比，中位数偏差超过 2% 或共同小时不足 8 个的不收。
-- 每个账户通常只允许一条连接，因此没有双路，断线期间会缺数据；同一个 key 也不能在别处再连 SIP，否则报 406。
-- key 放在 `MKT_US_SIP_KEY_FILE`（权限 600），只由 `run.sh` 和 `start.sh` 读取。
-- 覆盖时段（美东）：04:00–20:00，以及 2026-12-06 起的夜盘 21:00–04:00；20:00–21:00 停。
-- 安静时段没有数据是正常的：每 30 秒重发一次订阅来确认连接，75 秒没有任何回应才重连。
-- 数量单位是股（Alpaca 2025-11-03 起由整手改为股，其流式文档仍写整手）。
-- `send_us` 为 Alpaca 的 `t`；文档没有说明是 SIP 时间还是交易所时间，所以 `match_us` 填 0。
-- 报价没有序号，`update_id` 填纳秒时间，不保证递增；成交的 `update_id` 是成交编号。`side` 恒为 0。
-- 一侧为空的报价不发布，计入 `invalid`。停牌（statuses）和涨跌停带（LULD）没有订阅。成交更正和撤销只计数（`revised`）。
-
-| `flags` | 含义 |
-|---|---|
-| 8 | 买一不低于卖一（锁定或交叉） |
-| 16 | 报价条件不是常规 `R`；或该成交不更新最新价（迟报、均价、官方开收盘价等） |
-| 32 | 不足一手的成交 |
-| 64 | 场外成交（FINRA 上报） |
-
-### ZMQ
-
-PUB 绑定 `tcp://$MKT_US_SIP_ZMQ_BIND_IP:$MKT_US_SIP_ZMQ_PORT`（默认 `127.0.0.1:6321`，IP 留空则不开）。没有鉴权，能连到该地址的人都能订阅。
-
-每条消息两帧：
-
-1. topic：`quote/AAPL/` 或 `trade/AAPL/`。订阅空串收全部，`trade/` 只收成交；结尾的 `/` 用来避免 `A` 匹配到 `AAPL`。
-2. `TfMsg` 原始内存，208 字节小端，与 IPC 完全相同。Python 格式 `<HHHBBiIQ16s5q4d24f`，示例见 `scripts/tf_mkt/us_sip_sub.py`。
-
-每个订阅者最多积压 20 万条，超过后丢给它的消息，不影响本进程。`seq` 是全部消息共用的计数：订阅全部时跳号就是丢了消息，进程重启后从 0 开始。
-
-联调用：`ALPACA_STREAM_URL=wss://stream.data.alpaca.markets/v2/test`，代码表写 `{"AAPL":"FAKEPACA"}`，加 `--test` 发布到 `mkt_us_sip_test`。
 
 ## 统计
 
