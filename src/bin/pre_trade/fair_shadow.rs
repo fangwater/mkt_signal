@@ -234,6 +234,49 @@ struct Driver {
     peak: f64,
     acked: u64,
 }
+/// 文件和实时 Shadow 只确认本地意图，不假设成交。真实订单不能进入本方法。
+pub(super) fn acknowledge_empty(
+    risk: &FairPortfolio,
+    mgr: &mut StrategyManager,
+    a: &super::Intent,
+    t: i64,
+) -> Result<()> {
+    ensure!(
+        a.key.source == 2 && risk.fill_seq() == 0,
+        "unexpected live order in shadow"
+    );
+    let order = risk.order(a.key.order as i64).context("unknown owner")?;
+    let status = if a.key.action == Action::Cancel || a.is_ioc() {
+        OrderStatus::Canceled
+    } else {
+        OrderStatus::New
+    };
+    let update = WsOrderUpdate::new(
+        t,
+        order.symbol.clone(),
+        a.key.order as i64,
+        a.key.order as i64,
+        order.side,
+        order.order_type,
+        if a.is_ioc() {
+            TimeInForce::IOC
+        } else {
+            TimeInForce::GTX
+        },
+        a.price,
+        order.quantity,
+        0.,
+        status,
+        order.venue,
+    );
+    let frame = super::reports::encode(&update)?;
+    super::reports::apply_private(risk, mgr, &frame, t)?;
+    ensure!(
+        !risk.needs_reconciliation(),
+        "shadow acknowledgement failed"
+    );
+    Ok(())
+}
 impl Driver {
     fn drain(&mut self, t: i64, from_book: Option<usize>, stop: bool) -> Result<()> {
         while let Some(a) = self.risk.pop() {
@@ -258,37 +301,10 @@ impl Driver {
                 Action::Cancel => c.cancel[v] += 1,
                 _ => anyhow::bail!("unexpected action"),
             };
-            let order = self
-                .risk
-                .order(a.key.order as i64)
-                .context("unknown owner")?;
             let tick = self.mapping[i].ticks[v].context("disabled venue")?;
             ensure!(
                 (a.price / tick - (a.price / tick).round()).abs() < 1e-6,
                 "off tick intent"
-            );
-            let status = if a.key.action == Action::Cancel || a.is_ioc() {
-                OrderStatus::Canceled
-            } else {
-                OrderStatus::New
-            };
-            let update = WsOrderUpdate::new(
-                t,
-                order.symbol.clone(),
-                a.key.order as i64,
-                a.key.order as i64,
-                order.side,
-                order.order_type,
-                if a.is_ioc() {
-                    TimeInForce::IOC
-                } else {
-                    TimeInForce::GTX
-                },
-                a.price,
-                order.quantity,
-                0.,
-                status,
-                order.venue,
             );
             let e = self.last[i].context("missing shadow source")?;
             let evidence = json!({
@@ -304,12 +320,7 @@ impl Driver {
                 "shutdown":stop,"simulated_ack":true,"fills":0})
             )?;
             self.peak = self.peak.max(self.risk.gross());
-            let frame = super::reports::encode(&update)?;
-            super::reports::apply_private(&self.risk, &mut self.mgr, &frame, t)?;
-            ensure!(
-                !self.risk.needs_reconciliation(),
-                "shadow acknowledgement failed"
-            );
+            acknowledge_empty(&self.risk, &mut self.mgr, &a, t)?;
             self.acked += 1;
         }
         Ok(())

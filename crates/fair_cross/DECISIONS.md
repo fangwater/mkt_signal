@@ -103,6 +103,6 @@ $$
 
 ### 参数发布与验收
 
-盘前使用 `fit_decisions.py` 选取此前五个完整归档日，再用 `decision_plan.py` 合并 IVP 和 UTC 日期。`--decision-plan` 需要同包的 `--execution-models`。`--apply-execution-models` 控制是否允许影响动作，交易权限独立。只读行情检查不创建订单发布端。
+盘前使用 `fit_decisions.py` 选取此前五个完整归档日，再用 `decision_plan.py` 合并 IVP 和 UTC 日期。`--decision-plan` 需要同包的 `--execution-models`。`--apply-execution-models` 控制是否允许影响动作，交易权限独立。只读行情检查不创建订单发布端。[实时决策检查](TRIAL.md#实时行情如何验收决策)使用相同的行情和策略，在本机模拟零成交 ACK。
 
 `from_key` 保持 64 字节。原因位 14 至 19 依次是 `peer_cancel`、`maker_value`、`taker_first`、`early_maker`、`parent_changed`、`joint_fill`。`Intent.signals` 记录因子、分格、支持数、风险、阈值和父单决策号。按同一订单版本关联实际私报与核账，不能把模型分数计作收益。

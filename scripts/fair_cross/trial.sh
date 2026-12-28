@@ -16,6 +16,7 @@ mode=${2:---dry-run}
 case "$mode" in
     --dry-run) label=check; args=(--seconds 12); readonly_flag=1 ;;
     --check-warmup) label=warmup; args=(--seconds 150); readonly_flag=1 ;;
+    --check-decisions) label=preview; args=(--seconds 180 --preview); readonly_flag=1 ;;
     --execute) label=trial; args=(--seconds 900 --execute); readonly_flag=0 ;;
     *) exit 2 ;;
 esac

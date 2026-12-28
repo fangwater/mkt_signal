@@ -69,6 +69,7 @@ flowchart TD
 | `pre_trade --fair-cross observe` | 面板用的只读账户旁路。面板的 `trading` 是该进程自身的权限，不能判断独立试跑是否开启 |
 | `pre_trade --fair-cross readiness` | 校验交易、查询和私报订阅，要求原有订单服务单接收者、零历史、无竞争发送者。不开委托发布端 |
 | `pre_trade --fair-cross shadow` | 历史时钟、模拟 ACK、零模拟成交。无交易权限 |
+| `pre_trade --fair-cross trial --preview` | 实时行情驱动完整报撤条件。复用 Shadow 的本机零成交 ACK，核验原生报文，不创建交易或查询发布端 |
 | `pre_trade --fair-cross trial` | 缺省检查真实账户核验、行情及 IPC，不发送委托。只有显式 `--execute` 且环境和新一轮核验都通过才可发送 |
 
 ## 定价与启动
@@ -76,6 +77,15 @@ flowchart TD
 每条有效 Binance 合约 BBO 都即时定价。同毫秒内新序号仍复核存续挂单，训练只保留末帧。Gate、Bitget 与已绑定的 Spot BBO 更新即调用 `reprice`，复用最近一次有效中心价，不等待 Binance 下一帧。失效的中心预测不用于新开仓。订单回报、公共成交与风控时钟各自驱动对应动作。只读 `clock_audit_us` 按触发来源统计读取到定价返回、撮合到定价返回及中心预测年龄。详见[策略讲义](DECISIONS.md)。
 
 [共享定价代码](../../src/fair_runtime.rs)将行情表原始序号映射到盘前组合。256 行行情表中有 154 个交易目标，不能把目标行号当成原始序号。每个预测头从空矩阵开始，先预测再结算已成熟标签，分别收满 256 条才输出。半衰期 30 分钟是历史权重的衰减速度。无需等满半小时，也不依赖五个交易日。断流重置需重新达到门槛。试跑以 Binance 合约和同伴合约定价，使用 Gate 和 Bitget 的 L1。Binance Spot 默认按映射接入，SIP 通过盘前文件独立启用，中心模型无需五日先验。
+
+### 实时行情如何验收决策
+
+在 JP 的独立试跑目录，使用环境脚本 `--check-decisions` 运行 180 秒，含预热。默认 `--dry-run` 只检查连接和输入，`--check-warmup` 核对 150 秒定价。三种检查都不向交易所发送指令。每轮独立核对启动和退出的三所空仓与未结单。
+
+- 第一个就绪价格出现后，`--preview` 以本次独立核空快照和可见的风险状态建立本地台账。单组、额度、库存、价格精度和限频沿用试跑计划。只读检查与 `--execute` 互斥，实单仍要求首个就绪价格之后的独立核空。
+- 策略使用当前信号和原生路由构造请求。`event=preview` 保留委托类型、`from_key`、报价、因子和模型证据。`source=2` 表示模拟，`delivered=false` 表示未发送。报改单立即模拟 ACK，撤单与 IOC 立即模拟零成交终态。Public Trades 可以触发 FIFO 观察和提前预挂，不能写入持仓。
+- 查 `preview.place`、`preview.amend`、`preview.cancel`、`preview.ioc` 和 `preview.acknowledgements` 核验意图。IOC 是新报子集。数组按 Bitget、Gate、Binance RX 排列。`counts.place` 等真实指令计数、私报成交增量与最终预留必须为零。实际队列、成交后保护、Holding Value 和四腿收益需要真实成交才能评价。
+- 预热和单组占用期间，其余标的仍更新短时动量、截面标准化和时段信号。未获得交易额度的标的不能借此新报。`decisions.peer_ready` 反映信号输入可用，`peer_checks` 统计模型复核，`peer_alerts` 统计触发。事件数可重复，不能当成订单数或收益。
 
 ### Spot 与 SIP 如何加入定价
 

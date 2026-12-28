@@ -48,7 +48,10 @@ pub(super) struct Args {
     directory: PathBuf,
     #[arg(long,default_value_t=900,value_parser=clap::value_parser!(u32).range(1..=900))]
     seconds: u32,
-    /// 明确授权发送。无此开关仅检查定价和账户输入，永不创建委托发布端。
+    /// 用实时行情走相同策略，只在进程内模拟零成交 ACK，无订单或查询发布端。
+    #[arg(long, conflicts_with = "execute")]
+    preview: bool,
+    /// 明确授权发送。无此开关永不创建委托发布端。
     #[arg(long)]
     execute: bool,
 }
@@ -282,6 +285,10 @@ struct Counters {
 #[derive(Serialize)]
 #[serde(tag = "event", rename_all = "snake_case")]
 enum Trace {
+    Preview {
+        intent: Intent,
+        evidence: Row,
+    },
     Intent {
         at: i64,
         intent: Intent,
@@ -359,6 +366,12 @@ fn journal(
                 }
             }
             match ev {
+                Trace::Preview { intent, evidence } => writeln!(
+                    w,
+                    "{}",
+                    serde_json::json!({"event":"preview","intent":intent,"evidence":evidence,
+                    "simulated_ack":true,"fills":0,"delivered":false,"from_key":hex::encode(intent.key.encode())})
+                )?,
                 Trace::Intent {
                     at,
                     intent,
@@ -395,9 +408,35 @@ fn journal(
         thread::sleep(Duration::from_millis(1));
     }
 }
+#[derive(Default, Serialize)]
+struct Preview {
+    place: [u64; 3],
+    amend: [u64; 3],
+    cancel: [u64; 3],
+    ioc: [u64; 3],
+    acknowledgements: u64,
+}
+impl Preview {
+    fn record(&mut self, a: &Intent) -> Result<()> {
+        let v = a.key.venue as usize;
+        ensure!(v < 3 && a.key.source == 2, "unbound preview intent");
+        match a.key.action {
+            Action::Place => {
+                self.place[v] += 1;
+                self.ioc[v] += u64::from(a.is_ioc());
+            }
+            Action::Amend => self.amend[v] += 1,
+            Action::Cancel => self.cancel[v] += 1,
+            _ => anyhow::bail!("unexpected preview action"),
+        }
+        self.acknowledgements += 1;
+        Ok(())
+    }
+}
 struct Driver {
     run: u64,
     execute: bool,
+    preview: Option<Preview>,
     seconds: u32,
     risk: FairPortfolio,
     mgr: StrategyManager,
@@ -558,15 +597,48 @@ impl Driver {
         });
         Ok(())
     }
+    /// 只读观察使用启动时的独立核空。真实发送仍须在首个可定价时刻后重新核空。
+    fn begin_preview(&mut self, t: i64) -> Result<()> {
+        ensure!(
+            self.preview.is_some() && !self.execute && self.tx.is_none() && self.start == 0,
+            "invalid preview mode"
+        );
+        if self.halt || t >= self.until || !self.flat() {
+            return Ok(());
+        }
+        let Some(f) = self
+            .fresh
+            .as_ref()
+            .filter(|a| a.pair.is_none())
+            .and_then(|a| a.frame(self.run, t, 0, self.health, 0))
+        else {
+            return Ok(());
+        };
+        self.risk.bound_trial(self.until, TRIAL_MAX_ENTRY)?;
+        self.risk.budget_residuals(false)?;
+        ensure!(
+            self.risk.refresh_flat_trial(t, f),
+            "preview missing flat account"
+        );
+        self.start = t;
+        self.counts.frames += 1;
+        Ok(())
+    }
     fn dispatch(&mut self) -> Result<()> {
         while let Some(a) = self.risk.pop() {
             let i = a.key.asset as usize;
             let v = a.key.venue as usize;
+            // 只有实单持有发送端。Shadow 和实单共用委托构造、价格网格与限额。
+            let bound = if self.execute {
+                a.key.source == 3 && self.tx.is_some() && self.preview.is_none()
+            } else {
+                a.key.source == 2 && self.tx.is_none() && self.preview.is_some()
+            };
             ensure!(
-                a.key.source == 3 && a.key.run == self.run && v < 3 && self.execute,
-                "unbound live decision"
+                bound && a.key.run == self.run && v < 3,
+                "unbound trial decision"
             );
-            let row = self.last[i].context("missing live price evidence")?;
+            let row = self.last[i].context("missing trial price evidence")?;
             let packet = self
                 .mgr
                 .fair_cross_mut(self.ids[i])
@@ -576,16 +648,28 @@ impl Driver {
                 let tick = self.map[i].ticks[v].context("unmapped order")?;
                 ensure!(
                     (a.price / tick - (a.price / tick).round()).abs() < 1e-6,
-                    "off-tick live price"
+                    "off-tick trial price"
                 );
                 if a.key.role == Role::Entry {
                     ensure!(
                         a.price * a.sizing.base_atoms as f64 <= TRIAL_MAX_ENTRY * ATOMS as f64
                             && a.key.time_us < self.until
                             && !self.halt,
-                        "unapproved live entry"
+                        "unapproved trial entry"
                     );
                 }
+            }
+            self.focus = Some(i);
+            if let Some(preview) = &mut self.preview {
+                // 原生报文只在本地解码核查，模拟 ACK 只回到当前进程的订单簿。
+                super::wire_check(&a, &packet)?;
+                super::shadow::acknowledge_empty(&self.risk, &mut self.mgr, &a, a.key.time_us)?;
+                preview.record(&a)?;
+                self.log(Trace::Preview {
+                    intent: a,
+                    evidence: row,
+                });
+                continue;
             }
             match a.key.action {
                 Action::Place => self.counts.place[v] += 1,
@@ -593,7 +677,6 @@ impl Driver {
                 Action::Cancel => self.counts.cancel[v] += 1,
                 _ => anyhow::bail!("unexpected action"),
             }
-            self.focus = Some(i);
             let at = now();
             let sent = self.tx.as_ref().context("missing order port")?[v].order(&packet);
             self.log(Trace::Intent {
@@ -714,20 +797,21 @@ impl Driver {
             }
         }
         if self.start == 0 && ready {
-            self.refresh(t, true)?;
+            if self.preview.is_some() {
+                self.begin_preview(t)?;
+            } else if self.execute {
+                self.refresh(t, true)?;
+            }
         }
-        // 只读预热没有账户交易帧，也没有发布端，仅更新特征和可观察的评分。
-        if !self.execute && self.start == 0 {
+        // 预热及单组占用期间，其他标的持续更新信号历史，不审批新单。
+        if self.start == 0 || self.focus.is_some_and(|active| active != i) {
             self.mgr
                 .fair_cross_mut(self.ids[i])
                 .context("missing observer")?
                 .observe_signals(&row.price, row.signal_terms());
             return Ok(());
         }
-        if self.start == 0
-            || (self.focus.is_some() && self.focus != Some(i))
-            || (self.halt && self.focus.is_none())
-        {
+        if self.halt && self.focus.is_none() {
             return Ok(());
         }
         let ahead = self.last.get_mut(i).context("unexpected target")?;
@@ -745,7 +829,7 @@ impl Driver {
         if t >= self.until {
             self.stop();
         }
-        if !self.halt {
+        if self.execute && !self.halt {
             self.refresh(t, false)?;
             // 仅净量归零且委托已终态时请求一次独立对账，不以 GET 成败控制持仓。
             if self.audit_pending && !self.risk.has_working() && !self.risk.needs_reconciliation() {
@@ -763,6 +847,10 @@ impl Driver {
                 .fair_cross_mut(self.ids[i])
                 .context("missing trial owner")?;
             s.handle_period_clock(t);
+            if !self.execute {
+                ensure!(!self.risk.needs_reconciliation(), "simulated ACK pending");
+                return self.dispatch();
+            }
             if let Some((name, packet)) = s.take_due_query()? {
                 let v = NAMES
                     .iter()
@@ -805,7 +893,7 @@ impl Driver {
                 }
                 return Ok(());
             }
-            if self.start == 0 {
+            if !self.execute || self.start == 0 {
                 return Ok(());
             }
             if k == Kind::OrderUpdate {
@@ -844,7 +932,7 @@ impl Driver {
                 let Some(r) = v.responses.receive()? else {
                     break;
                 };
-                if self.start == 0 {
+                if !self.execute || self.start == 0 {
                     continue;
                 }
                 let at = now();
@@ -882,7 +970,7 @@ impl Driver {
                 let Some(r) = v.queries.receive()? else { break };
                 let q = QueryEngineResponseMessage::from_payload(r.payload())?;
                 // 面板补查 Gate 权益共用 query_resps，不能按订单推进。
-                if self.start == 0 || q.client_query_id() <= 0 {
+                if !self.execute || self.start == 0 || q.client_query_id() <= 0 {
                     continue;
                 }
                 let at = now();
@@ -1002,6 +1090,7 @@ fn load(args: &Args, tx: rtrb::Producer<Trace>) -> Result<(Driver, pricing::feed
     let driver = Driver {
         run: c.run,
         execute: args.execute,
+        preview: args.preview.then(Preview::default),
         seconds: args.seconds,
         risk,
         mgr,
@@ -1035,6 +1124,10 @@ pub(super) fn run(args: Args) -> Result<()> {
             == Ok(if args.execute { "0" } else { "1" }),
         "trial permission mismatch"
     );
+    ensure!(
+        !(args.preview && args.execute),
+        "preview cannot send orders"
+    );
     let (tx, reader) = rtrb::RingBuffer::new(1024);
     let (feed, mut cold) = rtrb::RingBuffer::new(16);
     let (mut d, mut engine) = load(&args, tx)?;
@@ -1066,6 +1159,9 @@ pub(super) fn run(args: Args) -> Result<()> {
         .spawn(move || journal(&directory, reader, feed))?;
     let mut last = now();
     let begin = last;
+    if args.preview {
+        d.until = begin + i64::from(args.seconds) * 1_000_000;
+    }
     let mut log = last;
     let mut stopped_at = None;
     let mut fault = None;
@@ -1207,11 +1303,21 @@ pub(super) fn run(args: Args) -> Result<()> {
         && if args.execute {
             d.start > 0 && (now() >= d.until || d.counts.completed_episodes >= 3)
         } else {
-            dry_verified && d.health.ready() && d.counts.prices > 0
+            dry_verified
+                && d.health.ready()
+                && d.counts.prices > 0
+                && (!args.preview
+                    || (d.start > 0
+                        && d.tx.is_none()
+                        && d.risk.fill_seq() == 0
+                        && d.counts.queries == [0; 3]))
         };
     let ended = now();
     let latency_us = std::mem::take(&mut d.latency).finish();
     let mut result = serde_json::json!({"pricing_begin_us":begin,"first_priced_us":d.first_priced_us,"tx_init_us":tx_init_us,"basis_min_periods":engine.basis_min_periods(),"latency_us":latency_us,"mode":"trial","trading":args.execute,"max_entry":TRIAL_MAX_ENTRY,"run":d.run,"complete":complete,"start":d.start,"until":d.until,"ended":ended,"health":d.health,"open_lock":d.risk.open_lock(),"counts":d.counts,"filled_increments":d.risk.fill_seq(),"final_reserved":d.risk.gross(),"flat_local":flat,"requires_query":d.risk.needs_reconciliation(),"residual_limit":TRIAL_RESIDUAL,"residual":d.risk.residual_stats(),"dry_verified":dry_verified});
+    if let Some(preview) = &d.preview {
+        result["preview"] = serde_json::to_value(preview)?;
+    }
     if let Some(a) = d.clock_audit.take() {
         result["clock_audit_us"] = a.finish();
     }
@@ -1265,5 +1371,86 @@ mod tests {
         assert!(a.frame(12, 600_000_099, 0, h, 4).is_some());
         a.kind = "flat_shadow".into();
         assert!(a.frame(12, 110, 0, h, 4).is_none());
+    }
+    #[test]
+    fn preview_and_real_order_permissions_are_mutually_exclusive() {
+        use clap::Parser;
+        let parse = |options: &[&str]| {
+            super::super::Args::try_parse_from(
+                ["pre_trade", "--fair-cross", "trial", "--directory", "/tmp"]
+                    .into_iter()
+                    .chain(options.iter().copied()),
+            )
+        };
+        assert!(parse(&["--preview"]).is_ok());
+        assert_eq!(
+            parse(&["--preview", "--execute"]).err().unwrap().kind(),
+            clap::error::ErrorKind::ArgumentConflict
+        );
+        let super::super::Mode::Trial(a) = parse(&[]).unwrap().command else {
+            panic!()
+        };
+        assert!(!a.execute && !a.preview);
+    }
+
+    #[test]
+    fn preview_routes_only_local_acks_and_releases_all_reservations() {
+        use super::super::{shadow::acknowledge_empty, Quote, Top};
+        let plan: Plan =
+            serde_json::from_str(include_str!("../../../scripts/fair_cross/sizing_plan.json"))
+                .unwrap();
+        let row: serde_json::Value = serde_json::from_str(
+            include_str!("../../../scripts/fair_cross/sizing_tape.jsonl")
+                .lines()
+                .next()
+                .unwrap(),
+        )
+        .unwrap();
+        let f: Frame = serde_json::from_value(row["input"]["frame"].clone()).unwrap();
+        let t = f.ts_us;
+        let port = FairPortfolio::new(plan, 12, 1, 100_000).unwrap();
+        let mut mgr = StrategyManager::new();
+        let id = port.register(&mut mgr, 0).unwrap();
+        port.bound_trial(t + 1_000_000, TRIAL_MAX_ENTRY).unwrap();
+        port.budget_residuals(false).unwrap();
+        assert!(port.reconcile(t, f));
+        let quote = |bid, fair| {
+            Some(Quote {
+                top: Top {
+                    bid,
+                    ask: bid + 0.02,
+                    bid_size: 3.,
+                    ask_size: 3.,
+                    source_us: t,
+                },
+                buy: fair,
+                sell: fair,
+            })
+        };
+        mgr.fair_cross_mut(id)
+            .unwrap()
+            .handle_quotes(t, [quote(99.97, 100.), None, quote(100., 100.01)]);
+        let mut counts = Preview::default();
+        let a = port.pop().unwrap();
+        let mut live = a;
+        live.key.source = 3;
+        assert!(counts.record(&live).is_err());
+        assert!(acknowledge_empty(&port, &mut mgr, &live, t).is_err());
+        acknowledge_empty(&port, &mut mgr, &a, t).unwrap();
+        counts.record(&a).unwrap();
+        assert!(port.has_working() && port.fill_seq() == 0);
+        port.stop();
+        mgr.fair_cross_mut(id)
+            .unwrap()
+            .handle_period_clock(t + 1_000);
+        let cancel = port.pop().unwrap();
+        acknowledge_empty(&port, &mut mgr, &cancel, t + 1_000).unwrap();
+        counts.record(&cancel).unwrap();
+        assert_eq!(
+            (counts.place, counts.cancel, counts.acknowledgements),
+            ([1, 0, 0], [1, 0, 0], 2)
+        );
+        assert_eq!(port.position_atoms(0), Some([0; 3]));
+        assert!(!port.has_working() && port.gross() == 0. && port.fill_seq() == 0);
     }
 }
