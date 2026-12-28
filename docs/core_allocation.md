@@ -2589,6 +2589,7 @@ CPU 布局:`0-5` housekeeping(OS、SSH、PM2、系统服务),`6-47` 隔离
 | 核 | 进程 | 备注 |
 |----|------|------|
 | 0–5 | 四个 rolling_metrics | Binance、Bitget、Gate、Bybit 共用 housekeeping |
+| 0–5 | tf_mkt_cross 内的 tf_funding 线程 | 订阅 Bitget 和 Gate 资金费，补充 Gate 结算时间，读取 Binance IPC。盘口线程独占 CPU43 |
 | 5 | spread_bbo_zmq_pub(binance-futures) | 绑在 housekeeping 边缘核 |
 | 6 | fusion_factor_pub(binance-futures) | |
 | 7 | cta-perp-s41 | RX01 独立发布，绑定 0 份，18 个品种、220 条因子 |

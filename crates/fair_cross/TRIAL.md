@@ -23,6 +23,7 @@ flowchart TD
     L --> C
     C -->|开始计时| S["FairCrossStrategy · 单写线程"]
     L --> S
+    FR["tf_mkt_cross · tf_mkt/funding"] -->|两腿费率和结算时间| S
     K["三所 AccountRisk · UniMMR Open Lock"] -->|限制新增库存| A
     K -->|复核新增挂单| X
     K -->|正 MM 且覆盖率 ≤ 1.05| F
@@ -71,6 +72,14 @@ flowchart TD
 | `pre_trade --fair-cross shadow` | 历史时钟、模拟 ACK、零模拟成交。无交易权限 |
 | `pre_trade --fair-cross trial --preview` | 实时行情驱动完整报撤条件。复用 Shadow 的本机零成交 ACK，核验原生报文，不创建交易或查询发布端 |
 | `pre_trade --fair-cross trial` | 缺省检查真实账户核验、行情及 IPC，不发送委托。只有显式 `--execute` 且环境和新一轮核验都通过才可发送 |
+
+## Funding 输入
+
+[行情进程](../../docs/tf_mkt.md#funding-订阅)在 `tf_mkt/funding` 发布三所费率。启动时要求频道存在且只有一个发布者。盘前计划提供初值，之后按合约与场所分别更新。单写线程在已有的 1 ms 周期复核前最多消费 16 帧。BBO 仍按到达即时定价。过期、乱序、来自未来和映射不匹配的数据不会覆盖当前值。
+
+按[双腿资金费](PAIR.md)判断新开和存续单，独立检查卫星所与 RX 的结算时钟。费率变更可以触发存续建仓单撤回。消息中断时沿用本期最后值，到结算时间仍缺下一期则暂停相关路径开仓。补齐后可在后续信号重新评估。Funding 本身不下单、不强平，不代表实际资金费到账。
+
+每条 `preview`、`intent` 的 `funding` 数组按 Bitget、Gate、Binance RX 排列，未启用的槽位为空。`source` 为 0 表示计划初值，1 表示 WS 或 Binance 原生 IPC，2 表示 Gate 公开合约快照。`from_key` 长度保持 64 字节。退出摘要的 `funding_ipc` 中，`enabled` 是计划启用数，`from_ipc` 是已有盘中输入的合约数，`seen_live` 仅计收到过推送的合约。`changed` 和 `rolled` 统计实际变更及到期后更新，`expired` 是结束时已过结算时间的合约数。`out_of_plan` 统计未用于本次交易的公共表更新。
 
 ## 定价与启动
 

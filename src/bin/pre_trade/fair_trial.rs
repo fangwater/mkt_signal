@@ -6,6 +6,8 @@ use super::{
     reports, FairPortfolio, Frame, Intent, Plan, RateLimits, StrategyManager,
 };
 use anyhow::{ensure, Context, Result};
+#[path = "fair_funding.rs"]
+mod funding;
 use fair_cross::{
     decision::{Action, Role},
     sizing::{Account, FeeSnapshot, Native, ATOMS},
@@ -288,11 +290,13 @@ enum Trace {
     Preview {
         intent: Intent,
         evidence: Row,
+        funding: funding::Snapshot,
     },
     Intent {
         at: i64,
         intent: Intent,
         evidence: Row,
+        funding: funding::Snapshot,
         delivered: bool,
     },
     Response {
@@ -366,21 +370,26 @@ fn journal(
                 }
             }
             match ev {
-                Trace::Preview { intent, evidence } => writeln!(
+                Trace::Preview {
+                    intent,
+                    evidence,
+                    funding,
+                } => writeln!(
                     w,
                     "{}",
-                    serde_json::json!({"event":"preview","intent":intent,"evidence":evidence,
+                    serde_json::json!({"event":"preview","intent":intent,"evidence":evidence,"funding":funding,
                     "simulated_ack":true,"fills":0,"delivered":false,"from_key":hex::encode(intent.key.encode())})
                 )?,
                 Trace::Intent {
                     at,
                     intent,
                     evidence,
+                    funding,
                     delivered,
                 } => writeln!(
                     w,
                     "{}",
-                    serde_json::json!({"event":"intent","at":at,"intent":intent,"evidence":evidence,"delivered":delivered,"from_key":hex::encode(intent.key.encode())})
+                    serde_json::json!({"event":"intent","at":at,"intent":intent,"evidence":evidence,"funding":funding,"delivered":delivered,"from_key":hex::encode(intent.key.encode())})
                 )?,
                 _ => {
                     serde_json::to_writer(&mut w, &ev)?;
@@ -443,6 +452,7 @@ struct Driver {
     ids: Vec<i32>,
     map: Vec<Mapping>,
     indexes: Vec<Option<usize>>,
+    funding: funding::Inputs,
     last: Vec<Option<Row>>,
     writer: rtrb::Producer<Trace>,
     tx: Option<[Tx; 3]>,
@@ -668,6 +678,7 @@ impl Driver {
                 self.log(Trace::Preview {
                     intent: a,
                     evidence: row,
+                    funding: self.funding.snapshot(i),
                 });
                 continue;
             }
@@ -683,6 +694,7 @@ impl Driver {
                 at,
                 intent: a,
                 evidence: row,
+                funding: self.funding.snapshot(i),
                 delivered: sent.is_ok(),
             });
             if sent.is_err() {
@@ -1081,6 +1093,7 @@ fn load(args: &Args, tx: rtrb::Producer<Trace>) -> Result<(Driver, pricing::feed
                     .as_ref(),
         "execution models must match the dated trial package"
     );
+    let funding = funding::Inputs::new(&table, &c.plan)?;
     let risk = FairPortfolio::with_limits(c.plan, c.run, 1, 100_000, limits)?;
     args.execution.install(&risk)?;
     let mut mgr = StrategyManager::new();
@@ -1098,6 +1111,7 @@ fn load(args: &Args, tx: rtrb::Producer<Trace>) -> Result<(Driver, pricing::feed
         map: c.mapping,
         clock_audit: (!args.execute).then(Box::default),
         indexes,
+        funding,
         last: vec![None; n],
         writer: tx,
         tx: None,
@@ -1140,6 +1154,10 @@ pub(super) fn run(args: Args) -> Result<()> {
     let tx_init_us = args.execute.then(|| init.elapsed().as_micros() as u64);
     let bn = ports::subscribe::<TfMsg>("tf_mkt/bn", 8192)?;
     let cross = ports::subscribe::<TfMsg>("tf_mkt/cross", 8192)?;
+    let funding = ports::subscribe::<mkt_signal::tf_mkt::funding::FundingMsg>(
+        mkt_signal::tf_mkt::funding::SERVICE,
+        8192,
+    )?;
     // 仅盘前显式启用的 SIP 订阅现有发布端。缺路时继续使用 Binance 和 Spot。
     let mut sip = if engine.us.is_some() {
         match ports::subscribe::<UsStockSipMsg>("mkt_us_sip", 16384) {
@@ -1195,7 +1213,17 @@ pub(super) fn run(args: Args) -> Result<()> {
         }
         let step = (|| -> Result<bool> {
             d.incoming(&mut p)?;
-            let t = now();
+            // 费率仅在周期复核前有界消费。不能把一批结算更新插到每条 BBO 前。
+            let mut t = now();
+            if t - last >= 1000 {
+                for _ in 0..16 {
+                    let Some(sample) = funding.receive()? else {
+                        break;
+                    };
+                    d.funding.accept(&sample, now(), &d.indexes, &d.risk);
+                }
+                t = now();
+            }
             if t - health_tick >= 10_000 {
                 health_tick = t;
                 d.health = p.state()?;
@@ -1321,6 +1349,7 @@ pub(super) fn run(args: Args) -> Result<()> {
     if let Some(a) = d.clock_audit.take() {
         result["clock_audit_us"] = a.finish();
     }
+    result["funding_ipc"] = d.funding.report(ended);
     result["optional_pricing"] = engine.optional_pricing();
     args.execution.report(&d.risk, &mut result);
     drop(d);

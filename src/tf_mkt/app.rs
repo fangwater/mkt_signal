@@ -93,7 +93,7 @@ enum Poll {
 
 #[derive(Parser)]
 struct Args {
-    /// Isolated CPU for the only thread of this process.
+    /// Isolated CPU for the quote/trade thread.
     #[arg(long)]
     core: usize,
     /// Table written by scripts/tf_mkt/gen_symbols.py.
@@ -114,11 +114,29 @@ pub fn main(role: Role) -> Result<()> {
     let args = Args::parse();
     logging::start()?;
     servers::remember_cpus();
+    if args.primary_ip == args.secondary_ip {
+        bail!("primary and secondary source addresses must differ");
+    }
+    let table = SymbolTable::load(&args.symbols)?;
+    // Funding 和日志一样继承 housekeeping 核。与两路 BBO 共享同一份标的表。
+    let funding = if role == Role::Cross {
+        Some(super::funding::start(
+            &table,
+            args.primary_ip.parse()?,
+            args.secondary_ip.parse()?,
+            args.test,
+        )?)
+    } else {
+        None
+    };
     pin_to_core(args.core)?;
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
-    let result = tokio::task::LocalSet::new().block_on(&runtime, run(role, args));
+    let result = tokio::task::LocalSet::new().block_on(&runtime, run(role, args, table));
+    if let Some(worker) = funding {
+        worker.stop();
+    }
     logging::drain();
     result
 }
@@ -936,11 +954,7 @@ async fn follow_servers(lines: Vec<Rc<Line>>, mut ranking: watch::Receiver<serve
     }
 }
 
-async fn run(role: Role, args: Args) -> Result<()> {
-    if args.primary_ip == args.secondary_ip {
-        bail!("primary and secondary source addresses must differ");
-    }
-    let table = SymbolTable::load(&args.symbols)?;
+async fn run(role: Role, args: Args, table: SymbolTable) -> Result<()> {
     let root = if args.test { "tf_mkt_test" } else { "tf_mkt" };
     let service = format!("{root}/{}", if role == Role::Bn { "bn" } else { "cross" });
     let out = Rc::new(open_output(&service)?);

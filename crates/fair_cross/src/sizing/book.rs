@@ -83,6 +83,7 @@ pub(super) struct Asset {
     pub spec: Instrument,
     pub book: [Option<Top>; 3],
     watermarks: [i64; 3],
+    funding_us: [i64; 3],
     pub inv: Inventory,
     pub price: f64,
     pub used: [Load; 3],
@@ -260,6 +261,7 @@ impl Portfolio {
                 spec: s,
                 book: [None; 3],
                 watermarks: [0; 3],
+                funding_us: [0; 3],
                 used: [Load::default(); 3],
             };
             a.sync(&mut total);
@@ -331,6 +333,38 @@ impl Portfolio {
     }
     pub fn spec(&self, asset: usize) -> Option<&Instrument> {
         self.assets.get(asset).map(|a| &a.spec)
+    }
+    /// 单写者按标的和交易所接收费率。返回 None 表示拒绝，Some(true) 表示需复核。
+    /// 仅改资金费和结算时钟，不推进盘口、不修改账户风险状态。
+    pub fn update_funding(
+        &mut self,
+        asset: usize,
+        venue: usize,
+        at: i64,
+        source_us: i64,
+        next: Funding,
+    ) -> Option<bool> {
+        let a = self.assets.get_mut(asset)?;
+        let c = a.spec.contracts.get_mut(venue)?;
+        if !c.enabled
+            || at < self.now
+            || source_us <= a.funding_us[venue]
+            || source_us > at
+            || next.next_us <= at
+            || next.next_us - at > crate::DAY_US
+            || !next.rate_bp.is_finite()
+            || next.rate_bp.abs() >= 10_000.
+            || c.funding
+                .is_some_and(|old| old.next_us <= at && source_us < old.next_us)
+        {
+            return None;
+        }
+        let changed = c
+            .funding
+            .is_none_or(|f| f.next_us != next.next_us || f.rate_bp != next.rate_bp);
+        a.funding_us[venue] = source_us;
+        c.funding = Some(next);
+        Some(changed)
     }
     pub fn gross(&self) -> f64 {
         self.total.iter().map(|l| l.gross()).sum::<f64>()

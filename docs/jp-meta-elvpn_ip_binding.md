@@ -1228,6 +1228,7 @@ curl --interface <private-ip> https://checkip.amazonaws.com
 `ens42` 没有策略 `local_ips` 引用；行情和 IPC 连接已使用这块网卡。
 2026-12-24 新增 `~/tf_mkt`：`tf_mkt_bn`（CPU42）、`tf_mkt_cross`（CPU43），
 主源 IP `172.31.46.92`，备源 IP `172.31.46.93`。同日下架下面的 `gate-bitget-futures-bbo`。
+2026-12-28 `tf_mkt_cross` 同进程的 `tf_funding` 线程（CPU 0–5）使用 `TF_MKT_PRIMARY_IP` 连接 Bitget ticker，使用 `TF_MKT_SECONDARY_IP` 连接 Gate ticker 和公开合约接口。Binance 复用本机 derivatives IPC。沿用行情网卡和路由。
 2026-12-25 新增 `~/mkt_us_sip`，进程 `mkt_us_sip`（CPU 0–5）：到 Alpaca 的一条连接，源 IP `172.31.46.92`；ZMQ PUB 监听 `127.0.0.1:6321`。
 
 2026-12-24 08:09 UTC 新增 `~/paced_cdf/{binance-futures,okex-futures}` 成交采集（CPU44、45），

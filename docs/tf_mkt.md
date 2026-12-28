@@ -6,11 +6,26 @@
 |---|---|---|---|
 | `tf_mkt_bn` | 42 | Binance USDT 合约（JSON）、现货（SBE），并计算基础因子 | `tf_mkt/bn` |
 | `tf_mkt_cross` | 43 | Bitget、Gate（SBE）、Bybit（JSON）USDT 合约 | `tf_mkt/cross` |
+| 同进程 `tf_funding` 线程 | 0–5 | Bitget、Gate、Binance 合约资金费率和下次结算时间 | `tf_mkt/funding` |
 
-- 每条流走两路连接，源 IP `172.31.46.92` / `.93`，按更新 id 去重，先到先发。
-- 消息是定长的 `TfMsg`（`src/tf_mkt/msg.rs`），报价和成交共用；数量已换算为标的数量。
-- 接收路径没有动态内存分配（`tests/tf_mkt_no_alloc.rs` 会检查），JSON 为手写字节扫描。
+- 盘口和成交各走两路连接，源 IP `172.31.46.92` / `.93`，按更新 id 去重，先到先发。
+- 盘口和成交消息是定长的 `TfMsg`（`src/tf_mkt/msg.rs`），报价和成交共用；数量已换算为标的数量。
+- 盘口和成交接收路径没有动态内存分配（`tests/tf_mkt_no_alloc.rs` 会检查），JSON 为手写字节扫描。
 - 日志由另一个线程格式化和写出，跑在 CPU 0–5。队列满时丢日志，不阻塞行情。
+
+## Funding 订阅
+
+`tf_mkt_cross` 启动时按 `config/symbols.json` 中的原生合约代码订阅，包含 TradFi 和 Peer。Funding 与盘口共用标的表、进程和启停脚本。后台线程单独建连和解析，盘口线程无需解析 ticker、查询 HTTP 或等待费率。`--test` 发布到 `tf_mkt_test/funding`。
+
+| 数据源 | 订阅与字段 |
+|---|---|
+| Bitget | 复用 `BitgetAdapter` 的 V2 JSON `ticker`，每条连接最多 50 个合约。读取 `fundingRate` 和 `nextFundingTime`。盘口使用 V3 SBE |
+| Gate | 复用 `GateSbeAdapter` 的 `futures.tickers` 取费率。SBE 未提供结算时间，后台查询公开 USDT contracts 的 `funding_next_apply`。常规间隔 15 秒，结算前后 15 秒内间隔 2 秒。首次、换期或 15 秒内没有新 ticker 时可用同一响应的 `funding_rate` |
+| Binance | 读取本机 `dat_pbs/binance-futures/derivatives` 的 `FundingRateMsg`，不重复连接 Binance |
+
+[FundingMsg](../src/tf_mkt/funding.rs) 为 64 字节。`venue` 的 0、1、2 依次对应 Bitget、Gate、Binance，与 `TfMsg.venue` 的编号不同。`asset` 是公共表索引，必须同时校验原生合约名。`rate_bp` 是有符号 bp，`next_us`、`source_us` 为 UTC 微秒。Gate 的合约快照用本机收完响应的时刻，推送使用源消息时刻。相同来源、费率和结算时间在 1 秒内去重，变更立即发布。
+
+每 30 秒输出 `funding [mapped,live,valid]`。三个数分别是映射数、启动以来收到过实时推送的合约数、已获得未过结算时间的费率数。`send_errors` 统计 IPC 发布失败。策略实际覆盖用 [Fair Cross 试跑摘要](../crates/fair_cross/TRIAL.md#funding-输入) 核对。
 
 ## 操作
 

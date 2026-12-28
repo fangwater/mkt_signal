@@ -2859,3 +2859,65 @@ fn fair_lagged_spread_ranking_is_a_local_soft_preference() {
 
 #[path = "action_tests.rs"]
 mod action_tests;
+
+#[test]
+fn live_funding_rechecks_only_affected_builds_without_new_market_data() {
+    use fair_cross::sizing::Funding;
+    let (x, mut s, first, second) = start();
+    let rate = Funding {
+        rate_bp: 12.,
+        next_us: T + 10_000,
+    };
+    assert_eq!(x.update_funding(0, 0, T + 3, T + 2, rate), Some(true));
+    assert_eq!(
+        x.update_funding(
+            0,
+            0,
+            T + 4,
+            T + 1,
+            Funding {
+                rate_bp: -12.,
+                ..rate
+            }
+        ),
+        None
+    );
+    s.handle_period_clock(T + 5);
+    let a = x.pop().unwrap();
+    assert_eq!(a.key.action, Action::Cancel);
+    assert_eq!(a.key.order, first as u64);
+    assert!(x.pop().is_none() && x.order(second).is_some());
+    assert_eq!(x.fill_seq(), 0);
+    assert!(!x.locked());
+}
+
+#[test]
+fn funding_rollover_does_not_open_or_force_an_exit_by_itself() {
+    use fair_cross::sizing::Funding;
+    let x = fixture();
+    let mut s = FairCrossStrategy::new(8, 0, "XAUUSDT".into(), x.clone());
+    let due = Funding {
+        rate_bp: 6.,
+        next_us: T + 100,
+    };
+    let after = Funding {
+        rate_bp: -2.,
+        next_us: T + 3_600_000_000,
+    };
+    assert_eq!(x.update_funding(0, 0, T, T, due), Some(true));
+    assert_eq!(x.update_funding(0, 0, T + 1, T + 1, due), Some(false));
+    assert_eq!(x.update_funding(0, 0, T + 100, T + 99, after), None);
+    let check = |t| {
+        assert!(x.advance(t));
+        x.0.borrow()
+            .pair_test(0, 0, 1, book(t)[0].unwrap(), book(t)[2].unwrap(), 0)
+            .1
+    };
+    assert_eq!(check(T + 100).signal_cap, 0);
+    assert_eq!(x.update_funding(0, 0, T + 101, T + 101, after), Some(true));
+    assert!(check(T + 102).signal_cap > 0);
+    assert_eq!(x.update_funding(0, 0, T + 103, T + 104, due), None);
+    s.handle_period_clock(T + 104);
+    assert!(x.pop().is_none() && !x.locked());
+    assert_eq!(x.fill_seq(), 0);
+}

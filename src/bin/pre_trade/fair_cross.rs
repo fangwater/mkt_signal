@@ -165,6 +165,14 @@ impl Level {
 #[derive(Deserialize)]
 #[serde(tag = "event", rename_all = "snake_case", deny_unknown_fields)]
 enum Event {
+    Funding {
+        #[serde(default)]
+        asset: usize,
+        venue: usize,
+        source_us: i64,
+        next_us: i64,
+        rate_bp: f64,
+    },
     Risk {
         frame: Box<Frame>,
     },
@@ -396,6 +404,23 @@ pub(super) fn run() -> Result<()> {
                     serde_json::from_str(&line?).with_context(|| format!("bad event {}", n + 1))?;
                 ensure!(risk.advance(now_us), "time rollback");
                 match input {
+                    Event::Funding {
+                        asset,
+                        venue,
+                        source_us,
+                        next_us,
+                        rate_bp,
+                    } => {
+                        let update = fair_cross::sizing::Funding { next_us, rate_bp };
+                        if risk.update_funding(asset, venue, now_us, source_us, update)
+                            == Some(true)
+                        {
+                            use mkt_signal::strategy::Strategy;
+                            mgr.fair_cross_mut(ids[asset])
+                                .context("unknown funding owner")?
+                                .handle_period_clock(now_us);
+                        }
+                    }
                     Event::Risk { frame } => {
                         risk.reconcile(now_us, *frame);
                         mgr.handle_period_clock(now_us);

@@ -315,6 +315,19 @@ impl FairPortfolio {
     pub fn advance(&self, now: i64) -> bool {
         self.0.borrow_mut().advance(now)
     }
+    pub fn update_funding(
+        &self,
+        asset: usize,
+        venue: usize,
+        at: i64,
+        source_us: i64,
+        funding: fair_cross::sizing::Funding,
+    ) -> Option<bool> {
+        self.0
+            .borrow_mut()
+            .book
+            .update_funding(asset, venue, at, source_us, funding)
+    }
     pub fn reconcile(&self, now: i64, frame: Frame) -> bool {
         let mut x = self.0.borrow_mut();
         x.advance(now) && x.book.reconcile(frame)
