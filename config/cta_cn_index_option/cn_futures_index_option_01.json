@@ -18,11 +18,5 @@
   "redis_endpoint": "10.61.20.11:9380",
   "dominant_url": "http://127.0.0.1:18313/api/v1/dominant",
   "history_grpc": "http://127.0.0.1:18312",
-  "publication": {
-    "manager_url": "http://127.0.0.1:18211/api",
-    "source_id": "sh_dev_chuangyuan01_ctp",
-    "strategy_group": "cn-futures-index-option-01",
-    "token_env": "CN_INDEX_OPTION_01_PUBLISH_TOKEN",
-    "manager_login": "/home/u171/.config/cn-futures-cta-manager/admin-login.env"
-  }
+  "publication": null
 }

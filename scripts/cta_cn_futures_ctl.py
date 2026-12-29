@@ -482,6 +482,9 @@ def cmd_show(client: Client, args) -> int:
         )
         for rule in spec["rules"]:
             print(f"         {json.dumps(rule, ensure_ascii=False)}")
+        if frequency == "1min" and detail.get("option_votes"):
+            votes = detail["option_votes"]
+            print(f"         另有期权因子同权投票: {', '.join(votes['factors'])}（来自 {votes['url']}）")
     return 0
 
 

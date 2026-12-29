@@ -3948,6 +3948,74 @@ fn index_corr07_rule_files_hold_the_rounded_mean() {
     }
 }
 
+/// IM since 2026-12-29: the two option factors vote with the seven futures
+/// factors, and nothing moves before they have been received.
+#[test]
+fn option_factors_vote_like_the_products_own_minute_rules() {
+    let request: super::api::FactorsRequest = serde_json::from_str(include_str!(
+        "../../config/cta_cn_futures_rules/IM_corr07_1min.json"
+    ))
+    .unwrap();
+    let directory = tempfile::tempdir().unwrap();
+    let mut product = config().new_product("IM").unwrap();
+    product.history_days = 90;
+    let mut cfg = super::api::build(&product, &request.frequencies, true).unwrap();
+    cfg.data_directory = directory.path().to_path_buf();
+    let mut root = config();
+    root.data_directory = directory.path().to_path_buf();
+    cfg.attach_to(&root);
+    cfg.option_votes = Some(super::option_votes::Settings {
+        url: "http://127.0.0.1:19404/state".into(),
+        factors: vec!["qlib158_STD60".into(), "oi_corr60".into()],
+    });
+    cfg.aggregate.combination = serde_json::from_value(serde_json::json!({
+        "open_long":0.3,"open_short":-0.3,"close_long":0.1,"close_short":-0.1}))
+    .unwrap();
+    cfg.set_active(true);
+    cfg.validate().unwrap();
+    let minute = cfg.for_interval(crate::cta_factor_calc::config::Interval::Minute);
+    assert!(minute.option_votes.is_none());
+    // Five long, one short, one flat.
+    let flags: std::collections::BTreeMap<_, _> = minute
+        .rules
+        .iter()
+        .zip([1i8, 1, 1, -1, 1, 1, 0])
+        .map(|(rule, flag)| (rule.key().to_owned(), flag))
+        .collect();
+    let ledger = Ledger {
+        contract: "IM2703".into(),
+        flags,
+        ..Ledger::default()
+    };
+    let state = cfg.state_directory();
+    std::fs::create_dir_all(state).unwrap();
+    super::atomic(&state.join("positions_1min.json"), &ledger).unwrap();
+    let engine = Engine::new(&cfg, Ledger::default()).unwrap();
+    let mut extras = super::extras::Extras::new(&cfg).unwrap();
+    assert!(!super::summarize(&cfg, &engine, &mut extras, "IM2703").unwrap());
+    assert_eq!(extras.summary().target_lots(), 0);
+
+    let rule = |factor: &str, position: i8| {
+        serde_json::json!({"factor":factor,"sign":1,"position":position,
+            "raw":null,"z":null,"quantile":null})
+    };
+    let view = serde_json::from_value(serde_json::json!({"archive_day":20261229,
+        "trading_day":null,"minute":null,"error":null,"checked_ms":1,
+        "rules":[rule("qlib158_STD60", -1), rule("oi_corr60", 0)]}))
+    .unwrap();
+    extras.option.observe(Some(Ok(view)), 1).unwrap();
+    assert_eq!(super::summary::mean(&engine, &extras), Some(3.0 / 9.0));
+    assert!(super::summarize(&cfg, &engine, &mut extras, "IM2703").unwrap());
+    assert_eq!(extras.summary().target_lots(), 1);
+    // Report rows carry what Viz reads: the factor and its position.
+    let rules = extras.option.rules();
+    assert_eq!(rules[0]["factor"], "qlib158_STD60");
+    assert_eq!(rules[0]["flag"], -1);
+    // Off the roster nothing votes.
+    extras.set_active(false);
+    assert_eq!(super::summary::mean(&engine, &extras), None);
+}
+
 /// The bond list of 2026-12-25: three factors of T under twelve smoothings,
 /// each rule with its own ledger key.
 #[test]

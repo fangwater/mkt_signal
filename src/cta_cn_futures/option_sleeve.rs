@@ -970,6 +970,8 @@ struct Worker {
     market: Config,
     context: Option<live::Context>,
     base: Base,
+    /// The newest archived option day, with or without its futures day.
+    options_day: u32,
     dominant: Dominant,
     today: Option<Today>,
     record: Record,
@@ -1018,6 +1020,14 @@ impl Worker {
             "the archive ends on {} but the preceding trading day is {}",
             self.base.day,
             self.dominant.source_trading_day
+        );
+        // Both can lag together when the futures day job failed; the option
+        // archive then already holds a day the replay lacks.
+        ensure!(
+            self.options_day <= self.base.day || self.options_day >= day,
+            "the futures archive ends on {} but options exist for {}",
+            self.base.day,
+            self.options_day
         );
         let main = self.dominant.for_day(day)?;
         let mut locked = main.clone();
@@ -1397,6 +1407,7 @@ pub async fn run() -> Result<()> {
         context: None,
         sleeve: base.sleeve.clone(),
         base,
+        options_day: 0,
         dominant,
         today: None,
         record,
@@ -1491,14 +1502,15 @@ async fn refresh(worker: &mut Worker) -> Result<()> {
     if worker.context.is_none() {
         worker.context = Some(history::parameters(&worker.market).await?);
     }
-    let settled = {
+    let (settled, options_day) = {
         let archive = worker.cfg.archive.clone();
-        tokio::task::spawn_blocking(move || archive.days())
-            .await??
-            .last()
-            .copied()
-            .unwrap_or(0)
+        tokio::task::spawn_blocking(move || -> Result<_> {
+            let newest = days(&archive.options)?.last().copied().unwrap_or(0);
+            Ok((archive.days()?.last().copied().unwrap_or(0), newest))
+        })
+        .await??
     };
+    worker.options_day = options_day;
     let clock = chrono::Utc::now() + chrono::Duration::hours(8);
     // Never swap the history under a running day.
     let running = worker.today.is_some() && (9..16).contains(&clock.hour());
@@ -1687,6 +1699,7 @@ mod tests {
                 sleeve: sleeve.clone(),
                 expected: 4,
             },
+            options_day: 0,
             dominant,
             today: None,
             record: Record::default(),
@@ -1698,6 +1711,9 @@ mod tests {
             error: None,
             cfg,
         };
+        // An option day without its futures day: the replay has a hole.
+        worker.options_day = 20261224;
+        assert!(worker.open(20261225).is_err());
         worker.open(20261224).unwrap();
         worker
     }

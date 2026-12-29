@@ -51,6 +51,9 @@ pub struct Config {
     /// keyed by [`super::sectors::NAMES`].
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub sectors: BTreeMap<String, super::sectors::Sector>,
+    /// Factors a local process computes, voted on like 1-minute rules.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub option_votes: Option<super::option_votes::Settings>,
     #[serde(skip)]
     product_runtime: Option<ProductRuntime>,
     /// Runtime roster membership (`publication.products` of the group): a
@@ -336,6 +339,7 @@ impl Config {
         cfg.rules.clear();
         cfg.frequencies.clear();
         cfg.day = None;
+        cfg.option_votes = None;
         cfg.additional_products.clear();
         cfg.sectors.clear();
         cfg.publication = None;
@@ -448,6 +452,7 @@ impl Config {
         let mut cfg = self.clone();
         cfg.frequencies.clear();
         cfg.day = None;
+        cfg.option_votes = None;
         cfg.additional_products.clear();
         if interval == Interval::Hour {
             return cfg;
@@ -494,6 +499,10 @@ impl Config {
                 !day.enabled || cfg.summarizes(),
                 "day requires v3 aggregation"
             );
+        }
+        if let Some(votes) = &cfg.option_votes {
+            votes.validate()?;
+            ensure!(cfg.summarizes(), "option votes require product aggregation");
         }
         cn_futures_pbs::config::Redis {
             endpoint: cfg.redis_endpoint,

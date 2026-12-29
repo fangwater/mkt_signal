@@ -565,6 +565,7 @@ impl Group {
             "configured": configured.frequencies.keys().collect::<Vec<_>>(),
             "frequencies": frequencies,
             "aggregate": cfg.aggregate,
+            "option_votes": cfg.option_votes,
             "sector": super::sectors::of(&cfg.symbol),
             "sector_settings": cfg.sector(),
             "product_combination": cfg.product_combination(),

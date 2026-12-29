@@ -30,6 +30,7 @@ pub struct Extras {
     /// The v3 product position, formed from every frequency's factors.
     summary: super::summary::Summary,
     pub day: super::momentum::Daily,
+    pub option: super::option_votes::Votes,
 }
 impl Extras {
     pub(super) fn discard_partial_bars(&mut self) {
@@ -152,6 +153,10 @@ impl Extras {
             slots,
             summary: super::summary::Summary::new(root)?,
             day: Default::default(),
+            option: super::option_votes::Votes::new(
+                root.option_votes.as_ref(),
+                root.state_directory(),
+            )?,
         })
     }
     pub fn summary(&self) -> &super::summary::Summary {
@@ -166,6 +171,18 @@ impl Extras {
             .values()
             .flat_map(|slot| slot.engine.factor_positions())
             .collect()
+    }
+    /// Votes on the option factors, counted while the 1-minute rules trade.
+    pub fn option_positions(&self) -> Vec<i8> {
+        if self.trading(Interval::Minute) {
+            self.option.positions()
+        } else {
+            Vec::new()
+        }
+    }
+    /// Whether the option factors count but have never been received.
+    pub fn option_missing(&self) -> bool {
+        self.trading(Interval::Minute) && self.option.missing()
     }
     /// (decision time, contract) of each trading minute frequency.
     pub fn decided_contracts(&self) -> Vec<(i64, String)> {
@@ -329,11 +346,20 @@ impl Extras {
         Ok(())
     }
     pub fn views(&self, live_ready: bool) -> Value {
-        self.slots.iter().map(|(interval, slot)| (interval.name(), json!({
+        let mut views: Value = self.slots.iter().map(|(interval, slot)| (interval.name(), json!({
             "enabled":slot.config.enabled, "trading":slot.config.trading(), "factor_ready":slot.error.is_none() && slot.engine.ready(),
             "live_ready":live_ready && slot.error.is_none() && slot.engine.ready(), "last_bar_end_ms":slot.engine.last_end_ms,
             "error":slot.error,
             "rules":slot.engine.latest, "positions":slot.engine.targets(),
-        }))).collect()
+        }))).collect();
+        if self.option.configured() {
+            let minute = &mut views[Interval::Minute.name()];
+            // Empty until the warm-up has scored the product's own rules.
+            if let Some(rules) = minute["rules"].as_array_mut().filter(|r| !r.is_empty()) {
+                rules.extend(self.option.rules());
+            }
+            minute["option_votes"] = self.option.view();
+        }
+        views
     }
 }

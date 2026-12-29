@@ -42,6 +42,7 @@ pub fn mean(engine: &Engine, extras: &Extras) -> Option<f64> {
         .factor_positions()
         .into_iter()
         .chain(extras.factor_positions())
+        .chain(extras.option_positions())
         .collect();
     let mut sum = positions.iter().map(|&p| f64::from(p)).sum::<f64>();
     let mut count = positions.len();

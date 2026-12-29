@@ -11,7 +11,7 @@
 | `cn-futures-time-series-01` | `cta-cn-futures` | 19401 | `/cta-cn-futures/time-series/01/` | 创元实盘 `sh_dev_chuangyuan01_ctp` / `cn-futures-time-series-01-<品种>`，成员 `<组>-summary` |
 | `cn-futures-time-series-02` | `cta-cn-futures` | 19403 | `/cta-cn-futures/time-series/02/` | `cn-futures-paper02` / `cn-futures-time-series-02`（IF）与 `…-<品种>` |
 | `cn-futures-cross-sectional-01` | `cta-cn-linear` | 19402 | `/cta-cn-futures/cross-sectional/01/` | `cn-futures-paper01` / `cn-futures-cross-sectional-01`，成员 `<组>-<品种>` |
-| `cn-futures-index-option-01` | `cta-cn-index-option` | 19404（仅本机 `/state`） | 无 | 创元实盘 `sh_dev_chuangyuan01_ctp` / `cn-futures-index-option-01`，成员 `<组>-im` |
+| `cn-futures-index-option-01` | `cta-cn-index-option` | 19404（仅本机 `/state`） | 无 | 不发布；2 个因子由时序 01 的 IM 读取并投票（2026-12-29 起） |
 
 控制脚本 `scripts/cta_cn_futures_ctl.py -i time-series/01|time-series/02|cross-sectional/01`。
 
@@ -38,6 +38,22 @@
 - **核对**：与用户脚本 `index_corr07_calc.py` 加规格流程逐根比较，IC、IM 期货 1.8 万根、期权引导 17,779 根，
   原值误差在浮点精度内，仓位差异 0。重放命令：
   `cta-cn-index-option --config <配置> --replay out.csv [--through YYYYMMDD] [--vendor-file mdl_13_78_0.csv]`。
+
+### IM 期权因子并入 IM 投票（2026-12-29）
+
+用户要求把 2 个期权因子当成 IM 的普通因子：与 7 个期货因子一起等权，9 票合成一个均值，再过 IM 的开平阈值，只持一个仓位。
+上文“IM 期权”单独的袖子和 Manager 策略组 `cn-futures-index-option-01` 停用。
+
+- `cta-cn-index-option` 仍计算因子，配置 `publication` 为 `null`，不再推送目标；其 `/state` 里的 `target` 只是参考。
+- 时序 01 的 IM 配置增加 `option_votes`：`{"url":"http://127.0.0.1:19404/state","factors":["qlib158_STD60","oi_corr60"]}`。
+  只在 IM 的 1 分钟频段交易时计票。`/state` 的 1 分钟 `rules` 末尾列出这 2 个因子，Viz 因此显示 9 票，无需改动。
+- 期权票比分钟收盘晚约 4 至 9 秒到，票变化时立即重新合成；在此之前沿用上一分钟的票。
+- 期权进程停止、超过 60 秒不更新或缺少因子时，沿用最后一次的票（`data/products/IM/option_votes.json`）并写错误日志；
+  从未收到过票时 IM 保持原仓。期权进程日内重启，在它重算出当天分钟之前也沿用旧票。
+- **归档缺日检查**：12-28 的 `cn-daily` 因供应商文件不完整失败，期货归档和主力表一起停在 12-25，期权进程 12-29 少算了一天。
+  现在期权归档已有某日而期货归档没有时，期权进程报错并不再决策。
+- 切换 2026-12-29 16:00（收盘后）：9 票为 5 多 2 空 2 平，均值 3/9，目标 +1 手；旧策略组已在 Manager 停止并删除。
+  回滚文件在时序 01 的 `data/ops/im-option-votes-20261229T160022/`。
 
 ## 国债 T 1 分钟 12 条（2026-12-25）
 

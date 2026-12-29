@@ -11,6 +11,7 @@ mod live;
 mod momentum;
 mod newlib;
 pub mod option_sleeve;
+mod option_votes;
 pub(crate) mod order_limits;
 mod panel;
 mod publication;
@@ -113,6 +114,10 @@ fn summarize(
     contract: &str,
 ) -> Result<bool> {
     if !extras.summary().enabled() || (cfg.trades_day() && !extras.day.applicable()) {
+        return Ok(false);
+    }
+    // Without every factor the product keeps its position.
+    if extras.option_missing() {
         return Ok(false);
     }
     let mean = summary::mean(engine, extras);
@@ -652,6 +657,7 @@ impl Stream {
         // Intraday history repair and warm-up do not rebuild the daily tape.
         if let Some(current) = self.extras.as_mut() {
             rebuilt.day = std::mem::take(&mut current.day);
+            rebuilt.option = std::mem::take(&mut current.option);
         }
         self.extras = Some(rebuilt);
     }
@@ -1171,6 +1177,11 @@ async fn run_worker(worker: Worker) -> Result<()> {
         .with_context(|| format!("load dominant for {}/{}", cfg.exchange, cfg.symbol))?;
     // Unshifted REST row (with its secondary) for reuse on periodic refreshes.
     let mut source_dominant = current.clone();
+    let option_feed = cfg
+        .option_votes
+        .as_ref()
+        .map(option_votes::Feed::start)
+        .transpose()?;
     let mut stream = Stream {
         extras: Some(extras),
         ..Stream::default()
@@ -1656,7 +1667,11 @@ async fn run_worker(worker: Worker) -> Result<()> {
             extras.day.poll(&cfg, &current).await;
             let day_decided =
                 ready && extras.day.applicable() && std::mem::take(&mut extras.day.pending);
-            if ((ready && (minute_closed || frequency_decided || day_decided))
+            if let Some(feed) = &option_feed {
+                extras.option.observe(feed.latest(), now_ms)?;
+            }
+            let option_decided = ready && std::mem::take(&mut extras.option.pending);
+            if ((ready && (minute_closed || frequency_decided || day_decided || option_decided))
                 || saved_decision.is_some())
                 && summarize(&cfg, &engine, extras, &current.contract)?
                 && saved_decision.is_none()
