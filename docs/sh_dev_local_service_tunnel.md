@@ -1,6 +1,11 @@
 # sh_dev 常驻多服务穿透
 
-最后更新：2026-12-23
+最后更新：2026-12-25
+
+> **已迁移：** 2026-12-24 起，7 条隧道在 10.61.10.32（用户 `u171`）的
+> `/mnt/data/fanghaizhou/sh_dev_service_tunnel` 运行，由该机 PM2 管理。
+> 旧机器 172.16.30.38 上的 `/home/fanghaizhou/sh_dev_service_tunnel` 已于 2026-12-25 删除，不得在旧机器上重建或启动。
+> 下文的“本机”和路径是迁移前的记录，现行运维以 `market_replay` 仓库的 `docs/cn_production_host.md` 为准。
 
 本机主动建立到腾讯云 `sh_dev` 的反向 SSH TCP 连接，云上的服务通过
 `127.0.0.1` 访问本机或公司局域网内的已授权服务。按用户确认的范围，
