@@ -3,17 +3,18 @@
 //! `history_dir/minutes/{SYMBOL}/{day}.f64` holds raw rows of
 //! [`Minute::values`]. Kafka rebuilds the book from its first retained record;
 //! only minutes after the stored history are added, so a restart never changes
-//! rows that were already used.
+//! rows that were already used. Quantities are a function of those rows and the
+//! Redis parameters alone, so no position ledger is kept.
 use super::{
     bars::{Minute, DAY_SECS, MINUTE_SECS},
     config::Config,
-    factor_points, FactorBook, FactorRule, Frequency,
+    factor_targets,
+    params::{self, Params, Thresholds},
+    symbol_target, FactorBook, FactorRule, FactorTarget, Frequency,
 };
 use crate::{
     common::amount_threshold::AmountThreshold,
     cta_factor_calc::{
-        engine::FactorPoint,
-        positions::PerpPositions,
         runtime::{atomic_json, now_ms, FileLock},
         thresholds::load_binance_futures,
     },
@@ -25,12 +26,12 @@ use chrono::DateTime;
 use clap::Parser;
 use log::{info, warn};
 use mkt_parsers::msg::mkt_msg::Level;
-use order_common::TradingVenue;
 use period_pbs::{
     kafka::{decode_period_payload, KafkaConsumerConfig, RawKafkaConsumer},
     pb::{IncrementOrderBookInfo, PeriodMessage, SymbolInfo, TradeInfo},
     period::normalize_timestamp_ms,
 };
+use runtime_common::redis_client::RedisSettings;
 use runtime_common::symbol_util::normalize_symbol_for_internal;
 use serde_json::{json, Value};
 use std::{
@@ -40,7 +41,6 @@ use std::{
     path::{Path, PathBuf},
     time::{Duration, Instant},
 };
-use trade_signal::MktChannel;
 
 /// Levels per side in the snapshot that starts each Tardis day file.
 const DAILY_BOOK_LEVELS: usize = 1000;
@@ -49,12 +49,13 @@ const TOPIC: &str = "binance-futures";
 const LIVE_AGE_SECS: i64 = 90;
 /// Without new minutes for this long the last targets stay and an error shows.
 const STALE_SECS: i64 = 300;
+const PARAMS_INTERVAL: Duration = Duration::from_secs(2);
 
 #[derive(Parser)]
 struct Args {
     #[arg(long)]
     config: PathBuf,
-    /// Print only the latest closed factor scores. Never replay or publish positions.
+    /// Print the targets of the stored history and exit.
     #[arg(long)]
     once: bool,
     /// Write every minute rebuilt from Kafka to this directory and exit at the head.
@@ -221,12 +222,22 @@ struct Symbol {
     rules: Vec<FactorRule>,
     minutes: Vec<Minute>,
     stream: Stream,
-    points: BTreeMap<String, FactorPoint>,
-    /// End of the minute the scores were last updated for.
+    targets: Vec<Option<FactorTarget>>,
+    /// End of the minute the targets were last updated for.
     computed: i64,
+    thresholds: Thresholds,
 }
 
 impl Symbol {
+    /// New thresholds replay the rank engines over the stored history.
+    fn set_thresholds(&mut self, thresholds: Thresholds) {
+        if self.thresholds != thresholds {
+            self.thresholds = thresholds;
+            self.targets = vec![None; self.rules.len()];
+            self.computed = 0;
+        }
+    }
+
     fn next_minute(&self) -> i64 {
         self.minutes.last().map_or(0, |m| m.ts + MINUTE_SECS)
     }
@@ -253,42 +264,102 @@ impl Symbol {
     }
 
     /// Recalculate the factors whose bar just finished, or all of them at first.
-    fn calculate(&mut self, name: &str) -> Result<()> {
+    fn calculate(&mut self) -> Result<()> {
         let next = self.next_minute();
-        let due = self
-            .rules
-            .iter()
-            .filter(|r| self.points.is_empty() || finished(r.frequency, self.computed, next))
-            .cloned()
-            .collect::<Vec<_>>();
+        let first = self.targets.iter().any(Option::is_none);
+        let due: Vec<usize> = (0..self.rules.len())
+            .filter(|&i| first || finished(self.rules[i].frequency, self.computed, next))
+            .collect();
         if !due.is_empty() {
-            self.points
-                .extend(factor_points(name, &self.minutes, &due)?);
+            let rules: Vec<FactorRule> = due.iter().map(|&i| self.rules[i].clone()).collect();
+            for (i, target) in
+                due.into_iter()
+                    .zip(factor_targets(&self.minutes, &rules, &self.thresholds)?)
+            {
+                self.targets[i] = Some(target);
+            }
         }
         self.computed = next;
         Ok(())
     }
 
     fn due(&self) -> bool {
-        self.computed != self.next_minute()
-            && (self.points.is_empty()
-                || finished(Frequency::M5, self.computed, self.next_minute()))
+        let next = self.next_minute();
+        next != self.computed
+            && (self.targets.iter().any(Option::is_none)
+                || finished(Frequency::M5, self.computed, next))
+    }
+
+    /// Close of the last finished bar of this symbol's fastest factor, so a
+    /// mid-bar restart yields the same quantity as a running worker.
+    fn price(&self) -> f64 {
+        let width = self
+            .rules
+            .iter()
+            .map(|r| r.frequency.minutes())
+            .min()
+            .unwrap_or(1);
+        let partial = (self.next_minute() / MINUTE_SECS).rem_euclid(width as i64);
+        self.minutes
+            .iter()
+            .rev()
+            .nth(partial as usize)
+            .map_or(f64::NAN, |m| m.close)
+    }
+
+    /// Mean of the positions all factors currently hold.
+    fn target(&self) -> Option<f64> {
+        let factors = self.targets.iter().cloned().collect::<Option<Vec<_>>>()?;
+        Some(symbol_target(&factors))
+    }
+
+    fn quantity(&self, symbol_max_pos_u: f64) -> Option<f64> {
+        let price = self.price();
+        let finite = self.targets.iter().all(|t| {
+            t.as_ref()
+                .is_some_and(|t| t.feature.is_finite() && t.target.is_finite())
+        });
+        (finite && price.is_finite() && price > 0.0)
+            .then(|| self.target())
+            .flatten()
+            .map(|target| target * symbol_max_pos_u / price)
+    }
+
+    fn current(&self, now: i64) -> bool {
+        (0..=LIVE_AGE_SECS).contains(&(now - self.next_minute()))
+            && self.computed.div_euclid(300) == now.div_euclid(300)
     }
 }
 
-fn payload(strategy: &str, totals: &BTreeMap<String, f64>) -> Value {
-    let targets = totals
+/// Quantities of the complete strategy, or `None` while any symbol is not
+/// current. A partial set is never published.
+fn quantities(
+    symbols: &BTreeMap<String, Symbol>,
+    params: &Params,
+    now: i64,
+) -> Option<BTreeMap<String, f64>> {
+    symbols
         .iter()
-        .map(|(symbol, &qty)| {
-            let qty = if qty == 0.0 {
+        .map(|(name, s)| {
+            let quantity = s.quantity(*params.symbol_max_pos_u.get(name)?)?;
+            s.current(now).then(|| (name.clone(), quantity))
+        })
+        .collect()
+}
+
+fn payload(strategy: &str, quantities: &BTreeMap<String, f64>) -> Value {
+    let targets: BTreeMap<&String, Value> = quantities
+        .iter()
+        .map(|(symbol, qty)| {
+            let value = if *qty == 0.0 {
                 json!("clear")
             } else {
                 json!(qty)
             };
-            (symbol, json!({"qty":qty,"signal":0}))
+            (symbol, json!({"qty": value, "signal": 0}))
         })
-        .collect::<BTreeMap<_, _>>();
-    json!({"strategy_name":strategy,"targets":targets})
+        .collect();
+    json!({"strategy_name": strategy, "targets": targets})
 }
 
 fn threshold_for(thresholds: &BTreeMap<String, [f64; 2]>, symbol: &str) -> Result<AmountThreshold> {
@@ -351,7 +422,7 @@ fn calculate_all(symbols: &mut BTreeMap<String, Symbol>) -> Result<Vec<String>> 
     std::thread::scope(|scope| {
         let jobs: Vec<_> = due
             .into_iter()
-            .map(|(name, symbol)| (name, scope.spawn(move || symbol.calculate(name))))
+            .map(|(name, symbol)| (name, scope.spawn(move || symbol.calculate())))
             .collect();
         jobs.into_iter()
             .map(|(name, job)| {
@@ -373,11 +444,12 @@ fn summary(symbols: &BTreeMap<String, Symbol>) -> Value {
             (
                 name.clone(),
                 json!({
+                    "target": s.target(),
                     "minutes": s.minutes.len(),
                     "last_minute": last.map(|m| m.ts),
-                    "price": last.map(|m| m.close),
+                    "price": s.price(),
                     "calculated_to": s.computed,
-                    "points":s.points,
+                    "factors": s.targets,
                 }),
             )
         })
@@ -387,52 +459,44 @@ fn summary(symbols: &BTreeMap<String, Symbol>) -> Value {
 
 // Only these acknowledgement fields may reach the browser. The private
 // state.json contains Manager URLs and raw error messages.
-fn public_delivery(status: &[EndpointStatus], enabled: bool) -> Value {
+fn public_delivery(status: &[EndpointStatus]) -> Value {
     json!({
-        "enabled":enabled,
         "pending": status.iter().any(|s| !s.pending_strategies.is_empty()),
         "failed": status.is_empty() || status.iter().any(|s| s.error.is_some()),
         "last_success_ts_us": status.iter().map(|s| s.last_success_ts_us).min().flatten(),
     })
 }
 
-fn inputs_current(symbols: &BTreeMap<String, Symbol>, now: i64) -> bool {
-    !symbols.is_empty()
-        && symbols.values().all(|s| {
-            (0..=LIVE_AGE_SECS).contains(&(now - s.next_minute()))
-                && s.computed.div_euclid(300) == now.div_euclid(300)
-                && !s.points.is_empty()
-        })
-}
-
 pub async fn main() -> Result<()> {
     env_logger::init();
     let args = Args::parse();
     let config = Config::load(&args.config)?;
-    let base = config.base_book()?;
-    config.combinations(&base)?;
+    let environment = config.profile()?.environment;
+    let book = config.load_book()?;
     if let Some(root) = &args.dump_kafka {
-        return dump_kafka(&config, &base, root);
+        return dump_kafka(&config, &book, root);
     }
     let minutes_root = config.history_dir.join("minutes");
     let history_days = config.history_days;
     let mut symbols: BTreeMap<String, Symbol> = std::thread::scope(|scope| {
-        let jobs: Vec<_> = base
+        let jobs: Vec<_> = book
             .symbols
-            .iter()
+            .into_iter()
             .map(|(name, rules)| {
                 let root = &minutes_root;
                 scope.spawn(move || -> Result<(String, Symbol)> {
-                    let minutes = load_minutes(root, name, history_days)?;
+                    let minutes = load_minutes(root, &name, history_days)?;
+                    let targets = vec![None; rules.factors.len()];
                     let symbol = Symbol {
                         history_days,
-                        rules: rules.factors.clone(),
+                        rules: rules.factors,
                         minutes,
                         stream: Stream::new(),
-                        points: BTreeMap::new(),
+                        targets,
                         computed: 0,
+                        thresholds: Thresholds::default(),
                     };
-                    Ok((name.clone(), symbol))
+                    Ok((name, symbol))
                 })
             })
             .collect();
@@ -448,11 +512,7 @@ pub async fn main() -> Result<()> {
         println!("{}", serde_json::to_string(&summary(&symbols))?);
         return Ok(());
     }
-    // The existing BBO subscription is thread-local, just as in the
-    // shared CTA worker. Keep it draining while features are computed.
-    tokio::task::LocalSet::new()
-        .run_until(run(&args.config, config, symbols, &minutes_root, base))
-        .await
+    run(config, environment, symbols, &minutes_root).await
 }
 
 fn dump_kafka(config: &Config, book: &FactorBook, root: &Path) -> Result<()> {
@@ -485,11 +545,10 @@ fn dump_kafka(config: &Config, book: &FactorBook, root: &Path) -> Result<()> {
 }
 
 async fn run(
-    config_path: &Path,
-    mut config: Config,
+    config: Config,
+    environment: &str,
     mut symbols: BTreeMap<String, Symbol>,
     minutes_root: &Path,
-    base: FactorBook,
 ) -> Result<()> {
     let _lock = FileLock::acquire(&config.history_dir.join(".worker.lock"))?;
     let mut thresholds = load_binance_futures()?;
@@ -497,9 +556,9 @@ async fn run(
         threshold_for(&thresholds, name)?;
     }
     let mut thresholds_at = Instant::now();
-    let mut positions = PerpPositions::load(&config, &base, now_ms())?;
-    let mut bbo_ready = false;
-    let mut pending_bar = false;
+    let redis = RedisSettings::default();
+    let mut params: Option<Params> = None;
+    let mut params_at: Option<Instant> = None;
     let mut publisher = PositionPublisher::from_env()?;
     ensure!(
         !publisher.is_empty(),
@@ -515,8 +574,9 @@ async fn run(
     let mut errors: BTreeMap<&str, String> = BTreeMap::new();
     let mut status_at = Instant::now();
     loop {
-        match feed.poll(0) {
-            Ok(None) => tokio::time::sleep(Duration::from_millis(10)).await,
+        let polled = tokio::task::block_in_place(|| feed.poll(200));
+        match polled {
+            Ok(None) => {}
             Err(e) => {
                 let message = format!("{e:#}");
                 if errors.get("kafka") != Some(&message) {
@@ -526,7 +586,6 @@ async fn run(
                 tokio::time::sleep(Duration::from_secs(1)).await;
             }
             Ok(Some((at, period))) => {
-                tokio::task::yield_now().await;
                 replayed |= at >= feed.head;
                 errors.remove("kafka");
                 for info in &period.symbol_infos {
@@ -546,21 +605,38 @@ async fn run(
         let now = now_ms() / 1000;
         let oldest = symbols.values().map(Symbol::next_minute).min().unwrap_or(0);
         if !live && replayed && now - oldest <= LIVE_AGE_SECS {
-            positions.start_live(now_ms());
             live = true;
             info!("Perp caught up with Kafka");
         }
+        if params_at.is_none_or(|at| at.elapsed() >= PARAMS_INTERVAL) {
+            params_at = Some(Instant::now());
+            let loaded = tokio::task::block_in_place(|| {
+                params::read(&mut params::connect(&redis)?, environment)?.parse(symbols.keys())
+            });
+            match loaded {
+                Ok(next) => {
+                    errors.remove("params");
+                    if params.as_ref() != Some(&next) {
+                        info!("parameters changed: {next:?}");
+                        for symbol in symbols.values_mut() {
+                            symbol.set_thresholds(next.thresholds);
+                        }
+                        params = Some(next);
+                    }
+                }
+                // Publication pauses, so the Manager keeps the last targets.
+                Err(e) => {
+                    let message = format!("{e:#}");
+                    if errors.get("params") != Some(&message) {
+                        warn!("{message}");
+                    }
+                    errors.insert("params", message);
+                }
+            }
+        }
         if live && symbols.values().any(Symbol::due) {
             let started = Instant::now();
-            let (calculated, updated) = tokio::task::spawn_blocking(move || {
-                let updated = calculate_all(&mut symbols);
-                (symbols, updated)
-            })
-            .await
-            .context("Perp feature task failed")?;
-            symbols = calculated;
-            let updated = updated?;
-            pending_bar = true;
+            let updated = tokio::task::block_in_place(|| calculate_all(&mut symbols))?;
             info!("calculated {updated:?} in {:?}", started.elapsed());
             status_at -= Duration::from_secs(1);
         }
@@ -568,36 +644,6 @@ async fn run(
             continue;
         }
         status_at = Instant::now();
-        match Config::load(config_path).and_then(|next| {
-            ensure!(
-                next.strategy_name == config.strategy_name
-                    && next.book == config.book
-                    && next.history_dir == config.history_dir
-                    && next.history_days == config.history_days,
-                "mode, history or strategy change requires restart"
-            );
-            if next.signals != config.signals || next.factor_rules != config.factor_rules {
-                positions.configure(&next, &base, now_ms())?;
-            }
-            Ok(next)
-        }) {
-            Ok(next) => {
-                errors.remove("config");
-                config = next;
-            }
-            Err(e) => {
-                errors.insert("config", format!("{e:#}"));
-            }
-        }
-        let enabled = config.signals.values().any(|s| s.enabled);
-        if enabled && !bbo_ready {
-            MktChannel::init_bbo_singleton_readonly(
-                TradingVenue::BinanceFutures,
-                TradingVenue::BinanceFutures,
-            )
-            .context("initialize position sizing BBO")?;
-            bbo_ready = true;
-        }
         if thresholds_at.elapsed() >= Duration::from_secs(180) {
             thresholds_at = Instant::now();
             let loaded = load_binance_futures().and_then(|next| {
@@ -621,22 +667,17 @@ async fn run(
         } else {
             errors.remove("data");
         }
-        let now = now_ms();
-        let ready = live && errors.is_empty() && inputs_current(&symbols, now / 1000);
-        if ready && pending_bar {
-            let points = symbols.values().flat_map(|s| s.points.clone()).collect();
-            positions.observe(&base, &points, now * 1000, &|s, v| {
-                MktChannel::instance().get_quote(s, v)
-            })?;
-            pending_bar = false;
-        }
-        let totals = positions.totals(&base)?;
-        positions.save(&config.history_dir, now * 1000)?;
-        if ready && enabled {
+        let holdings = params
+            .as_ref()
+            .filter(|_| live)
+            .and_then(|p| quantities(&symbols, p, now_ms() / 1000));
+        let publishable = holdings.as_ref().filter(|_| errors.is_empty());
+        let ready = publishable.is_some();
+        if let Some(quantities) = publishable {
             publisher.submit(BTreeMap::from([(
                 config.strategy_name.clone(),
                 Publication {
-                    payload: payload(&config.strategy_name, &totals),
+                    payload: payload(&config.strategy_name, quantities),
                     context: json!({}),
                 },
             )]));
@@ -663,10 +704,9 @@ async fn run(
                 "live": live,
                 "ready": ready,
                 "strategy": config.strategy_name,
-                "publication":public_delivery(&statuses,enabled),
-                "signals":config.signals,
-                "holdings":totals,
-                "observations":positions.observations(),
+                "publication": public_delivery(&statuses),
+                "params": params,
+                "holdings": holdings,
                 "manager": statuses,
                 "errors": errors,
                 "symbols": snapshot,
@@ -679,6 +719,76 @@ async fn run(
 mod tests {
     use super::*;
 
+    fn symbol(now: i64) -> Symbol {
+        let mut book = FactorBook::parse(include_str!(
+            "../../../config/cta_perp/s41_symbol_deploy.json"
+        ))
+        .unwrap();
+        let rules = book.symbols.remove("BTCUSDT").unwrap().factors;
+        let targets = rules
+            .iter()
+            .map(|r| {
+                Some(FactorTarget {
+                    factor: r.name.clone(),
+                    feature: 1.,
+                    raw: -0.25,
+                    target: -0.5,
+                })
+            })
+            .collect();
+        let minutes = (0..now / 60)
+            .map(|i| {
+                let mut values = vec![1.; Minute::columns().len()];
+                values[0] = i as f64 * 60.;
+                let mut m = Minute::from_values(&values).unwrap();
+                m.close = 100. + i as f64;
+                m
+            })
+            .collect();
+        Symbol {
+            history_days: 176,
+            rules,
+            targets,
+            minutes,
+            stream: Stream::new(),
+            computed: now,
+            thresholds: Thresholds::default(),
+        }
+    }
+
+    #[test]
+    fn quantity_uses_the_closed_bar_and_requires_every_symbol_to_be_current() {
+        let mut symbols = BTreeMap::from([("BTCUSDT".to_owned(), symbol(1020))]);
+        let mut params = Params {
+            symbol_max_pos_u: BTreeMap::from([("BTCUSDT".into(), 1000.)]),
+            thresholds: Thresholds::default(),
+        };
+        // 17 minutes are stored; the last finished 5m bar closed at minute 14.
+        let expected = BTreeMap::from([("BTCUSDT".to_owned(), -0.5 * 1000. / 114.)]);
+        assert_eq!(quantities(&symbols, &params, 1021), Some(expected.clone()));
+        assert_eq!(
+            payload("s", &expected)["targets"]["BTCUSDT"]["qty"],
+            expected["BTCUSDT"]
+        );
+        assert_eq!(quantities(&symbols, &params, 1111), None);
+        params.symbol_max_pos_u.insert("BTCUSDT".into(), 0.);
+        let closed = quantities(&symbols, &params, 1021).unwrap();
+        assert_eq!(payload("s", &closed)["targets"]["BTCUSDT"]["qty"], "clear");
+        params.symbol_max_pos_u.clear();
+        assert_eq!(quantities(&symbols, &params, 1021), None);
+        params.symbol_max_pos_u.insert("BTCUSDT".into(), 1.);
+
+        let s = symbols.get_mut("BTCUSDT").unwrap();
+        s.set_thresholds(Thresholds::default());
+        assert!(!s.due());
+        s.set_thresholds(Thresholds {
+            open_long: 0.8,
+            ..Thresholds::default()
+        });
+        assert!(s.due() && s.target().is_none());
+        assert_eq!(quantities(&symbols, &params, 1021), None);
+    }
+
     #[test]
     fn public_ack_never_includes_urls_or_error_details() {
         let mut endpoint = EndpointStatus {
@@ -687,16 +797,13 @@ mod tests {
             last_success_ts_us: Some(456),
             pending_strategies: vec!["s".into()],
         };
-        let value = public_delivery(std::slice::from_ref(&endpoint), true);
+        let value = public_delivery(std::slice::from_ref(&endpoint));
         assert!(!value.to_string().contains("private"));
         assert_eq!(value["pending"], true);
         assert_eq!(value["failed"], true);
         endpoint.error = None;
-        assert_eq!(
-            public_delivery(&[endpoint], true)["last_success_ts_us"],
-            456
-        );
-        assert_eq!(public_delivery(&[], true)["failed"], true);
+        assert_eq!(public_delivery(&[endpoint])["last_success_ts_us"], 456);
+        assert_eq!(public_delivery(&[])["failed"], true);
     }
 
     #[test]

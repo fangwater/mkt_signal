@@ -255,10 +255,13 @@ async fn save(
 }
 
 #[cfg(test)]
+pub(super) use tests::fixture as test_redis;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
-    struct Fixture {
+    pub struct Fixture {
         root: PathBuf,
         process: std::process::Child,
         settings: Settings,
@@ -270,7 +273,12 @@ mod tests {
             let _ = std::fs::remove_dir_all(&self.root);
         }
     }
-    fn fixture() -> Fixture {
+    impl Fixture {
+        pub fn settings(&self) -> RedisSettings {
+            self.settings.redis.clone()
+        }
+    }
+    pub fn fixture() -> Fixture {
         let root = std::env::temp_dir().join(format!("exec-risk-ui-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir(&root).unwrap();
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();

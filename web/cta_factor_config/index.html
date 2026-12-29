@@ -113,7 +113,6 @@
 <script>
 'use strict';
 const $=id=>document.getElementById(id),clone=value=>JSON.parse(JSON.stringify(value));
-const perpMode=document.body.dataset.perp==='true';
 const nativeMode=document.body.dataset.nativeFutures==='true';
 // Native pages live at <instance root>/ or <instance root>/products/<p>/; public roots are
 // /cta-cn-futures/<time-series|cross-sectional>/<NN>/.
@@ -128,7 +127,7 @@ const plain=v=>v==null?'—':Number(v).toLocaleString('zh-CN',{maximumFractionDi
 const instanceName=id=>'cn-futures-'+(nativeKind??'time-series')+'-'+id;
 const accessKey='cta-cn-futures-panel-access:'+nativeBase;
 if(nativeMode){const access=new URLSearchParams(location.hash.slice(1)).get('access');if(access&&/^[a-f0-9]{64}$/.test(access)){localStorage.setItem(accessKey,access);history.replaceState(null,'',location.pathname+location.search);}prepareNative();}
-const prepIntervals=perpMode?['5min','15min','1h']:['1min','5min','15min','1h'];
+const prepIntervals=['1min','5min','15min','1h'];
 let catalog=null,draft=null,dirty=false,groupsDirty=false,busy=true,selectedWorker=nativeMode?'cta-cn-futures':new URL(location.href).searchParams.get('worker')||'cta-prep-binance-futures';
 let nativeFrequency='1h';
 let accountRisk=[],riskDirty=false,riskBusy=false;
@@ -190,38 +189,6 @@ async function saveAccountRisk(account,input){
   finally{riskBusy=false;for(const el of $('account-risk').querySelectorAll('input,button'))el.disabled=busy;}
 }
 $('reload-account-risk').onclick=()=>loadAccountRisk();
-// Perp profiles have a fixed, separately authorized universe.
-if(perpMode){
-  document.querySelector('main>details').hidden=true;
-  $('factor-json').closest('section').after($('factor-status'));
-}
-let readingSignals=false;
-async function refreshPerp(){
-  if(readingSignals||!catalog||document.hidden)return;
-  readingSignals=true;
-  try{
-    const state=await api('status');
-    const p=state.publication;
-    if(state.strategy!==catalog.strategy||!state.live||!Number.isFinite(state.updated_ms)||Date.now()-state.updated_ms>90000||state.errors?.length){
-      renderFactorStatus({title:'等待实时数据',columns:[]});return;
-    }
-    const label=draft?.signal?.enabled===false?'当前频段已关闭':!p?'等待发布状态':!p.enabled?'发布已暂停':p.failed?'发布失败':!state.ready?'等待行情':p.pending||!p.last_success_ts_us?'等待 Manager 确认':'Manager 已确认';
-    const ack=p?.last_success_ts_us?' · '+new Date(p.last_success_ts_us/1000).toISOString().slice(5,19).replace('T',' ')+' UTC':'';
-    if(!draft)return;
-    const rows=draft.factor_rules.map(rule=>{
-      const symbol=rule['标的'],factor=rule['因子'];
-      const id=['binance-futures',symbol.toLowerCase(),draft.interval,factor.toLowerCase()].join('-');
-      const point=state.symbols?.[symbol]?.points?.[id],field=point?.fields?.value;
-      const value=field?.ready?field.quantile:null;
-      const corrected=Number.isFinite(value)?(rule['符号']<0?1-value:value):null;
-      return [symbol,factor,Number.isFinite(field?.raw)?plain(field.raw):null,corrected===null?null:corrected.toFixed(4),
-        point?.ts_ms?new Date(point.ts_ms).toISOString().slice(5,19).replace('T',' '):null];
-    });
-    renderFactorStatus({title:draft.interval+' · '+label+ack,columns:['标的','因子','原始特征','方向修正后分位','收盘时间（UTC）'],rows});
-  }catch{renderFactorStatus({title:'实时状态暂不可用',columns:[]});}
-  finally{readingSignals=false;}
-}
-if(perpMode)setInterval(refreshPerp,10000);
 function factorRows(doc){
   if(nativeMode)return doc.rules.map(row=>({'标的':row.symbol,nq:row.NQ,'符号':row.sign,'因子':row.factor,...(row.id?{id:row.id}:{})}));
   return doc.factor_rules.map(row=>({'标的':row['标的'].replace(/USDT$/i,''),nq:row.nq,'符号':row['符号'],'因子':row['因子']}));
@@ -275,10 +242,6 @@ function show(doc){
   $('spread-settings').hidden=!doc.reference_venue;$('factor-json').value=JSON.stringify(factorRows(doc),null,2);updateCount(doc.factor_rules);
   $('factor-hint').textContent='每项只填「标的、nq、符号、因子」，标的为字符串。频率统一使用上方选择的 '+doc.interval+'。nq 填「0.50」「0.2/0.8」或「关闭」。'+(doc.reference_venue?' 因子与 NQ 来源：'+({'okex-futures':'OKX 永续','binance-futures':'Binance 永续'}[factorSourceMarket(doc)]||factorSourceMarket(doc))+'。':'');
   $('symbol-members').textContent=doc.symbol_group?'券池 '+doc.symbol_group+'：'+(catalog.plan.symbol_groups[doc.symbol_group]||[]).join(', '):'all：当前配置未限定券池。';
-  if(perpMode){
-    $('symbol-members').textContent='当前标的　'+catalog.symbols.join('、');
-    refreshPerp();
-  }
   renderTabs();const url=new URL(location.href);url.searchParams.set('worker',selectedWorker);url.hash=doc.name;history.replaceState(null,'',url);
 }
 function scopeDoc(interval){
@@ -306,13 +269,10 @@ function renderTabs(){
 }
 function renderCatalog(preferred){
   if(nativeMode){showNative(nativeDoc(nativeFrequency));return;}
-  selectedWorker=catalog.worker;$('strategy-type').replaceChildren();for(const worker of catalog.workers||[catalog.worker])$('strategy-type').append(new Option(perpMode?'Perp':worker==='cta-factor-spread'?'Spread':'Prep',worker));$('strategy-type').value=selectedWorker;
+  selectedWorker=catalog.worker;$('strategy-type').replaceChildren();for(const worker of catalog.workers||[catalog.worker])$('strategy-type').append(new Option(worker==='cta-factor-spread'?'Spread':'Prep',worker));$('strategy-type').value=selectedWorker;
   const groups=[...new Set(Object.values(catalog.plan.combinations).map(doc=>doc.strategy_group))].sort();$('strategy-group').replaceChildren();for(const group of groups)$('strategy-group').append(new Option(group,group));
-  $('symbol-group').replaceChildren(new Option(perpMode?'全部（'+catalog.symbols.length+' 个品种）':'all（未限定券池）',''));for(const group of Object.keys(catalog.plan.symbol_groups||{}))$('symbol-group').append(new Option(group,group));
+  $('symbol-group').replaceChildren(new Option('all（未限定券池）',''));for(const group of Object.keys(catalog.plan.symbol_groups||{}))$('symbol-group').append(new Option(group,group));
   groupsDirty=false;$('symbol-groups-json').value=JSON.stringify(catalog.plan.symbol_groups||{},null,2);
-  if(perpMode){
-    $('strategy-group').options[0].text=catalog.label;
-  }
   const doc=catalog.plan.combinations[preferred]||Object.values(catalog.plan.combinations).find(doc=>doc.interval==='1min')||Object.values(catalog.plan.combinations)[0];
   if(doc)show(doc);else{draft=null;$('factor-json').value='[]';$('frequency-tabs').replaceChildren();$('strategy-settings').hidden=true;message('尚无该策略的频段配置');}
 }
@@ -326,7 +286,7 @@ async function action(save){
   if(busy||!draft)return;if(groupsDirty){message('请先保存券池定义，再保存或校验当前规则',true);return;}setBusy(true);
   try{const combination=collect(),result=await api(save?'combinations':'preview',{method:'POST',body:JSON.stringify({worker:selectedWorker,combination,expected_revision:catalog.revision})});
     const filtered=result.plan.combinations[combination.name],excluded=result.excluded_symbols||[],notice=excluded.length?'\n已过滤非交易标的：'+excluded.map(row=>row.symbol+'（'+row.status+'，'+row.removed_rules+' 条）').join('、'):'';
-    if(save){catalog=result;renderCatalog(combination.name);message('已保存 '+(perpMode?catalog.label:filtered.strategy_group+' · '+(filtered.symbol_group||'all'))+' · '+filtered.interval+notice);}
+    if(save){catalog=result;renderCatalog(combination.name);message('已保存 '+filtered.strategy_group+' · '+(filtered.symbol_group||'all')+' · '+filtered.interval+notice);}
     else{if(excluded.length){$('factor-json').value=JSON.stringify(factorRows(filtered),null,2);changed();}updateCount(filtered.factor_rules);message('JSON 校验通过：'+filtered.factor_rules.length+' 条规则'+notice);}
   }catch(error){message(error.message,true);}finally{setBusy(false);}
 }

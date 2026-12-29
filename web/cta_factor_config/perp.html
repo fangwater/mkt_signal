@@ -1,0 +1,146 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>CTA 配置中心 · Perp</title>
+  <style>
+    :root{color-scheme:dark;--bg:#0b1221;--panel:#111a33;--border:#223259;--muted:#94a3b8;--text:#e4ecff;--accent:#38bdf8;--accent-2:#2563eb;--danger:#ef4444;--ok:#34d399}
+    *{box-sizing:border-box}[hidden]{display:none!important}
+    body{margin:0;font-family:"Segoe UI","PingFang SC","Helvetica Neue",sans-serif;background:var(--bg);color:var(--text)}
+    header{padding:18px 20px;background:linear-gradient(180deg,#0f1830,#0b1221);border-bottom:1px solid var(--border);display:flex;flex-wrap:wrap;gap:12px;align-items:center}
+    h1{margin:0 auto 0 0;font-size:20px;font-weight:650}h2{margin:0;font-size:16px}main{padding:20px;max-width:1200px;margin:auto}
+    label,.hint{font-size:12px;color:var(--muted);line-height:1.6}
+    input,button{padding:8px 10px;border-radius:8px;border:1px solid #2f4066;background:#0f1c3b;color:var(--text);font:13px "Segoe UI","PingFang SC",sans-serif}
+    button{cursor:pointer;border-color:var(--accent-2);background:linear-gradient(90deg,var(--accent-2),var(--accent));color:white;font-weight:650}
+    button.ghost{background:transparent;border-color:#2f4066;color:#cbd5f5}:disabled{opacity:.6;cursor:not-allowed}
+    nav{display:flex;gap:10px;margin-bottom:16px}nav a{color:#cbd5f5;text-decoration:none;padding:6px 14px;border:1px solid #26375b;border-radius:999px;font-size:12px}
+    .panel{background:var(--panel);border:1px solid var(--border);border-radius:12px;padding:16px;margin-bottom:18px}
+    .fields{display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:12px;margin-top:12px}.fields label{display:flex;flex-direction:column;gap:6px}
+    .scroll{overflow-x:auto;margin-top:12px}table{border-collapse:collapse;width:100%;font-size:13px;font-variant-numeric:tabular-nums}
+    th,td{border-bottom:1px solid var(--border);padding:7px 10px;text-align:right;white-space:nowrap}th{color:var(--muted);font-weight:400}th:first-child,td:first-child{text-align:left}
+    td input{width:120px;text-align:right}.pos{color:var(--ok)}.neg{color:var(--danger)}
+    .status{font-size:12px;color:var(--muted);min-height:18px;margin:10px 0;line-height:1.6}.status.ok{color:var(--ok)}.status.err{color:var(--danger)}
+  </style>
+</head>
+<body>
+<header>
+  <h1 id="title">CTA 配置中心</h1>
+  <span id="dirty" class="hint"></span>
+  <button id="reload" class="ghost" type="button">读取</button>
+  <button id="save" type="button" disabled>保存</button>
+</header>
+<main>
+  <nav aria-label="页面导航"><a href="/delist/">返回 Delist</a><a href="/manager/">CTA Manager ↗</a></nav>
+  <div id="message" class="status" role="status" aria-live="polite">正在读取…</div>
+  <section class="panel">
+    <h2>开平仓阈值</h2>
+    <p class="hint">用于 RA2、RA3 因子的滚动分位，严格比较，先平后开。C14、C30 是连续仓位，不使用阈值。保存后按新阈值重放历史，立即更新目标。</p>
+    <div class="fields">
+      <label>开多：分位高于<input id="open_long" type="number" min="0" max="1" step="any"></label>
+      <label>开空：分位低于<input id="open_short" type="number" min="0" max="1" step="any"></label>
+      <label>平多：分位低于<input id="close_long" type="number" min="0" max="1" step="any"></label>
+      <label>平空：分位高于<input id="close_short" type="number" min="0" max="1" step="any"></label>
+    </div>
+    <p id="defaults" class="hint"></p>
+  </section>
+  <section class="panel">
+    <h2>品种金额</h2>
+    <p class="hint">目标金额 = 目标系数 × symbol_max_pos_u。系数是该品种全部因子仓位的等权平均，含波动缩放，绝对值最大 1.8。填 0 表示平掉该品种。</p>
+    <p id="live" class="hint"></p>
+    <div class="scroll"><table>
+      <thead><tr><th>品种</th><th>因子数</th><th>symbol_max_pos_u（USDT）</th><th>目标系数</th><th>目标数量</th><th>计价</th><th>目标金额（USDT）</th></tr></thead>
+      <tbody id="symbols"></tbody>
+    </table></div>
+  </section>
+  <section class="panel">
+    <h2>账户风控</h2>
+    <p class="hint">最大杠杆按账户净权益的倍数设置，0 表示关闭。超限仍允许减仓。</p>
+    <div id="risk" class="fields"></div>
+    <div id="risk-message" class="status" role="status" aria-live="polite"></div>
+  </section>
+</main>
+<script>
+'use strict';
+const $=id=>document.getElementById(id),limits=['open_long','open_short','close_long','close_short'];
+let catalog=null,dirty=false,busy=false;
+function say(id,text,error=false){$(id).textContent=text;$(id).className='status '+(error?'err':'ok');}
+function setDirty(value){dirty=value;$('dirty').textContent=value?'有未保存修改':'';}
+function setBusy(value){busy=value;for(const el of document.querySelectorAll('input,button'))el.disabled=value;if(!catalog)$('save').disabled=true;}
+async function api(path,body){
+  const response=await fetch(new URL('api/'+path,location.href.split('#')[0]),{...(body?{method:'POST',body:JSON.stringify(body)}:{}),headers:{'Content-Type':'application/json'},credentials:'same-origin',cache:'no-store'});
+  let result;try{result=await response.json();}catch{throw Error('请求失败，请检查登录状态');}
+  if(!response.ok)throw Error(result.error||'请求失败');return result;
+}
+function number(input,label){const value=Number(input.value);if(!input.value.trim()||!Number.isFinite(value))throw Error('请填写有效数值：'+label);return value;}
+function render(){
+  $('title').textContent='CTA 配置中心 · '+catalog.label;
+  const defaults=catalog.default_thresholds,thresholds=catalog.params?.thresholds||defaults;
+  for(const id of limits)$(id).value=thresholds[id];
+  $('defaults').textContent='研究默认值：开多 '+defaults.open_long+'，开空 '+defaults.open_short+'，平多 '+defaults.close_long+'，平空 '+defaults.close_short;
+  $('symbols').replaceChildren(...catalog.symbols.map(({symbol,factors})=>{
+    const row=document.createElement('tr');row.dataset.symbol=symbol;
+    for(let i=0;i<7;i++)row.insertCell();
+    row.cells[0].textContent=symbol;row.cells[1].textContent=factors;
+    const input=document.createElement('input');input.type='number';input.min='0';input.step='any';
+    input.value=catalog.params?.symbol_max_pos_u[symbol]??'';input.setAttribute('aria-label',symbol+' symbol_max_pos_u');
+    row.cells[2].append(input);return row;
+  }));
+  setDirty(false);
+}
+async function load(){
+  if(busy||(dirty&&!confirm('放弃未保存修改，重新读取？')))return;
+  setBusy(true);
+  try{catalog=await api('config');render();say('message',catalog.error?catalog.error+'；配置完整前不发布目标':'读取完成',!!catalog.error);}
+  catch(error){say('message',error.message,true);}finally{setBusy(false);}
+  refresh();
+}
+async function save(){
+  if(busy||!catalog)return;
+  let params;
+  try{params={symbol_max_pos_u:Object.fromEntries([...$('symbols').rows].map(row=>[row.dataset.symbol,number(row.querySelector('input'),row.dataset.symbol)])),
+    thresholds:Object.fromEntries(limits.map(id=>[id,number($(id),$(id).parentElement.firstChild.textContent)]))};}
+  catch(error){say('message',error.message,true);return;}
+  setBusy(true);
+  try{catalog=await api('params',{expected_revision:catalog.revision,params});render();say('message','已保存，信号进程会自动加载');}
+  catch(error){say('message',error.message,true);}finally{setBusy(false);}
+  refresh();
+}
+const format=(value,digits)=>Number.isFinite(value)?value.toLocaleString('zh-CN',{maximumFractionDigits:digits}):'—';
+async function refresh(){
+  if(!catalog||document.hidden)return;
+  let state;try{state=await api('status');}catch{state={live:false};}
+  const fresh=state.live&&Date.now()-state.updated_ms<90000,p=state.publication;
+  const ack=p?.last_success_ts_us?'，最近确认 '+new Date(p.last_success_ts_us/1000).toISOString().slice(5,19).replace('T',' ')+' UTC':'';
+  $('live').textContent=!fresh?'等待实时数据':(state.errors?.length?'发布暂停：'+state.errors.join('、'):!state.ready?'等待行情':p?.failed?'发布失败':p?.pending||!p?.last_success_ts_us?'等待 Manager 确认':'Manager 已确认')+ack;
+  for(const row of $('symbols').rows){
+    const item=fresh?state.symbols?.[row.dataset.symbol]:null,quantity=fresh?state.holdings?.[row.dataset.symbol]:null;
+    const target=item?.target??NaN,qty=quantity??NaN,price=item?.price??NaN;
+    row.cells[3].textContent=format(target,4);row.cells[3].className=target>0?'pos':target<0?'neg':'';
+    row.cells[4].textContent=format(qty,6);row.cells[5].textContent=format(price,8);row.cells[6].textContent=format(qty*price,2);
+  }
+}
+async function loadRisk(){
+  try{
+    const {accounts}=await api('account-risk');
+    $('risk').replaceChildren(...accounts.map(account=>{
+      const label=document.createElement('label'),input=document.createElement('input'),button=document.createElement('button');
+      input.type='number';input.min='0';input.step='any';input.value=account.max_leverage??'';
+      button.type='button';button.textContent='保存最大杠杆';
+      button.onclick=async()=>{
+        if(busy)return;setBusy(true);
+        try{const value=number(input,'最大杠杆');Object.assign(account,(await api('account-risk',{source_id:account.source_id,max_leverage:value,expected_value:account.expected_value})).account);say('risk-message',account.alias+' 已保存');}
+        catch(error){say('risk-message',error.message,true);}finally{setBusy(false);}
+      };
+      label.append(account.alias+' · '+account.venue+' 最大杠杆（倍）',input,button);return label;
+    }));
+    say('risk-message',accounts.length?'':'当前没有可配置的执行账户');
+  }catch(error){say('risk-message',error.message,true);}
+}
+for(const id of [...limits,'symbols'])$(id).addEventListener('input',()=>setDirty(true));
+$('reload').onclick=load;$('save').onclick=save;
+window.addEventListener('beforeunload',event=>{if(dirty){event.preventDefault();event.returnValue='';}});
+setInterval(refresh,10000);load();loadRisk();
+</script>
+</body>
+</html>

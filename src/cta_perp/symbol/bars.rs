@@ -314,6 +314,8 @@ pub struct BarSide {
 #[derive(Debug, Clone, Default)]
 pub struct Bar {
     pub day: i64,
+    pub close: f64,
+    pub ret: f64,
     pub side: [BarSide; 2],
     pub ltau_diff_med: f64,
     pub trade_hl_med: f64,
@@ -384,10 +386,17 @@ pub fn fold(minutes: &[Minute], width: usize) -> Vec<Bar> {
             .iter()
             .map(|m| [shell(&m.book[0]), shell(&m.book[1])])
             .collect();
+        let close = block[width - 1].close;
         let mut bar = Bar {
             day: block[0].ts.div_euclid(DAY_SECS),
+            close,
             ..Default::default()
         };
+        if let Some(previous) = bars.last().map(|b| b.close) {
+            if close > 0.0 && previous > 0.0 && close.is_finite() && previous.is_finite() {
+                bar.ret = close / previous.max(1e-9) - 1.0;
+            }
+        }
         for s in 0..2 {
             let side = side_bar(block, &shells, s);
             let end = (

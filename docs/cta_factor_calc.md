@@ -1,12 +1,11 @@
 # CTA 因子计算与仓位表
 
-最后更新于 2026-12-28 UTC。
+最后更新于 2026-12-29 UTC。
 
 ## Perp 信号配置
 
-jp-meta 使用一个 `cta-perp` 程序、一个 `cta-factor-config` 服务和原有的
-`web/cta_factor_config/index.html` 配置中心。各账户分开运行，独立保存参数、分钟数据、
-持仓、回执和审计。原有仓位与历史成交保留原始标识。配置目录为 `config/cta_perp/`。
+jp-meta 使用一个 `cta-perp` 程序和一个 `cta-factor-config` 服务。各账户分开运行，独立保存参数、
+分钟数据、回执和审计。原有仓位与历史成交保留原始标识。配置目录为 `config/cta_perp/`。
 
 | 账户 | 目录和进程 | Manager 策略 | 份数 | 5m / 15m / 1h | 本机配置端口 |
 | --- | --- | --- | ---: | --- | ---: |
@@ -17,8 +16,10 @@ jp-meta 使用一个 `cta-perp` 程序、一个 `cta-factor-config` 服务和原
 S41 的 18 个品种共 220 条因子。RX03 按清单选取 BTC 89、ETH 14、SOL 37 和 BNB 9，
 共 149 条。两套部署从同一份 `s41_symbol_deploy.json` 读取因子，各自独立计算。
 Top6 沿用原有 `top6_symbol_deploy.json`、Manager 标识、持仓和 Kafka 配置。
-三个策略按品种将各因子下一根完整 bar 的持仓系数等权平均。连续引擎取当根
-波动缩放，RA 取下一根缩放。参考计算见 `docs/reference/` 下的两个单品种脚本。
+三个策略固定使用仓位算法 v4，不能切换：每条因子按清单指定的 C14、C30、RA2 或 RA3 算出仓位，
+乘波动缩放 `clip(0.5/vol, 0.3, 1.8)`，再按品种跨 5m、15m、1h 等权平均。连续引擎取当根缩放，
+RA 取下一根缩放。参考计算见 `docs/reference/` 下的两个单品种脚本。其中 S41 脚本的 `mode` 只在缓存
+未命中时更新，跨 UTC 日后的第一根 bar 会让部分 RA 因子用错日收益口径；实现按每条因子自己的库取值。
 
 S41 从 2021-01-01 UTC 读 H5 和逐日文件至 2026-12-24，在线保留 176 个完整 UTC 日和当日分钟，
 12 月 25、26 日用 Binance Tardis 逐笔成交和增量盘口补齐，成交分档用 11 月整月阈值。
@@ -31,17 +32,25 @@ Top6 使用已核验的 110 天窗口。部署前核对历史文件哈希、UTC 
 `scripts/cta_perp_process.sh start` 预演，核验后加 `--execute`。使用
 `--config config/<profile>.toml --once` 可在独立分钟快照上离线验算。
 只从当前环境读取发布地址和权限，地址限定为本机 4191 的 Manager API。
-S41 默认每个品种每单位系数 1 USDT，最小调仓金额 0，按当前品种最短因子周期的
-最近完整收盘价换算币数。RX02 保持原有每品种 1000 USDT、调仓门槛 20 USDT 和分钟定价。
-0 份只保存模板，调高份数前应核对金额。
+
+可调参数只有两项，存在本机 Redis，信号进程每 2 秒读取，`<env>` 是 TOML 里的 Kafka `group_id`
+（`cta-perp-s41`、`cta-top6`、`cta-perp-s41-btc-eth-sol-bnb`）：
+
+- `<env>:cta_v4:symbol_max_pos_u`：`{"BTCUSDT":1000,...}`，目标系数为 1 时该品种持有的 USDT。必须包含本策略
+  全部品种，0 表示平掉该品种。系数绝对值最大 1.8，Exec 的单品种上限要按 1.8 倍留足。
+- `<env>:cta_v4:thresholds`：`{"open_long":0.9,"open_short":0.1,"close_long":0.3,"close_short":0.7}`，
+  RA2、RA3 的开平分位，严格比较，先平后开。不存在时用这组研究默认值。C14、C30 没有阈值。
+
+目标数量 = 系数 × `symbol_max_pos_u` / 该品种最短因子周期的最近完整收盘价。信号端没有最小调仓金额，小额差异由
+Exec 的 `target_tolerance_usdt` 和交易所最小下单量处理。参数缺失、无效或 Redis 不可用时暂停发布，
+Manager 保留上次目标。数量只由分钟历史和参数决定，进程不保存持仓账本；旧的 `positions.json`、
+`holdings.json` 不再读取。
 
 按环境名访问 `/cta/<环境名>/config/`。网关生成器的 `--perp` 为每个账户配置独立的
 Manager configure 鉴权。服务用重复的 `--perp-config` 加载各自的 TOML。
-配置中心显示账户风控、策略参数、因子 JSON 和信号状态。保存按同源、配置版本、品种和
-因子清单校验。可按频段编辑标的、因子和符号，省略的因子从等权组合排除，每个品种至少保留
-一条。配置只记录相对清单的变更，恢复原规则即移除覆盖。发布开关、单份金额和调仓门槛在
-同一策略内跨频段生效。关闭发布保留上次 Manager 模板，清仓使用 Manager 的停止并清仓操作。
-配置变更经过参数审计并原子写入，信号进程热加载，因子变更从完整分钟重新计算。
+页面 `web/cta_factor_config/perp.html` 只能修改 `symbol_max_pos_u`、四个阈值和账户最大杠杆，并显示各品种的
+系数、目标数量和发布状态。两个 Redis 值一起写入，保存时校验版本并记录参数审计。因子清单随版本发布，
+不能在线修改。停止策略使用 Manager 的份数和停止并清仓操作。
 
 ## 券池维度
 

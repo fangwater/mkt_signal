@@ -636,6 +636,7 @@ async fn main() -> Result<()> {
         let panel = perp::Panel::open(
             path,
             app.audit_dir.clone().context("missing audit directory")?,
+            Default::default(),
         )?;
         let profile = panel.profile;
         ensure!(ports.insert(profile.port), "duplicate Perp listener");

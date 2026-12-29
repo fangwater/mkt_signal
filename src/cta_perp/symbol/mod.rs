@@ -1,22 +1,25 @@
-//! Depth-book features for the original CTA per-factor position engine.
-//! Rules have independent identities even when they share a raw feature.
+//! Top6 and S41 per-symbol target positions (position algorithm v4).
+//!
+//! Every factor turns completed bars into the position to hold during the next
+//! bar of its own frequency; a symbol target is the equal-weight mean of its
+//! factors. Values are in units of the per-symbol notional, before sizing.
+//! Python references live in `docs/reference/{top6,s41}_symbol_calc.py`.
 pub mod bars;
 pub mod config;
 mod features;
 pub mod live;
+pub mod params;
 mod stats;
 
-use crate::cta_factor_calc::{
-    config::{Interval, Parameters},
-    engine::{FactorPoint, Field, Nq, Transform},
-};
 use anyhow::{ensure, Context, Result};
-use bars::{fold, Minute, DAY_SECS, MINUTE_SECS};
-use features::Features;
+use bars::{fold, Bar, Minute, DAY_SECS, MINUTE_SECS};
+use features::{day_ranges, Features};
+use params::Thresholds;
 use serde::Deserialize;
+use stats::{ewm_mean, rolling_mean, rolling_percentiles, rolling_std};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-/// Original Top6 minute history. S41 profiles set their own longer lookback.
+/// Verified equal to 171 days of history for every configured factor.
 pub const HISTORY_DAYS: usize = 110;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Deserialize)]
@@ -37,14 +40,27 @@ impl Frequency {
             Self::H1 => 60,
         }
     }
+}
 
-    pub fn interval(self) -> Interval {
-        match self {
-            Self::M5 => Interval::FiveMinutes,
-            Self::M15 => Interval::FifteenMinutes,
-            Self::H1 => Interval::Hour,
-        }
-    }
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+pub enum Engine {
+    C14,
+    C30,
+    RA2,
+    RA3,
+}
+
+/// Selects how the volatility scale measures a day's return.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Deserialize)]
+pub enum Library {
+    /// Close-to-close.
+    #[serde(rename = "1408")]
+    Book,
+    /// Sum of bar returns.
+    #[serde(rename = "720")]
+    Trade,
+    #[serde(rename = "740")]
+    FiveMinute,
 }
 
 #[derive(Debug, Clone, Deserialize, PartialEq)]
@@ -55,8 +71,10 @@ pub struct FactorRule {
     pub sign: i8,
     #[serde(rename = "频率")]
     pub frequency: Frequency,
-    #[serde(default)]
-    pub nq: Option<String>,
+    #[serde(rename = "库")]
+    pub library: Library,
+    #[serde(rename = "引擎")]
+    pub engine: Engine,
     #[serde(rename = "特征")]
     pub feature: String,
 }
@@ -86,57 +104,39 @@ impl FactorBook {
             let mut names = BTreeSet::new();
             for rule in &rules.factors {
                 ensure!(
-                    !rule.feature.is_empty() && names.insert(rule.name.to_ascii_lowercase()),
-                    "{symbol}: invalid or duplicate rule {}",
+                    names.insert(&rule.name),
+                    "{symbol}: duplicate rule {}",
                     rule.name
                 );
-                ensure!(
-                    matches!(rule.sign, -1 | 1),
-                    "{symbol} {}: invalid sign",
-                    rule.name
-                );
+                ensure!(rule.sign.abs() == 1, "{symbol} {}: invalid sign", rule.name);
             }
         }
         Ok(book)
     }
 }
 
-fn field(values: &[f64], interval: Interval) -> Field {
-    let params = Parameters::for_interval(interval, false);
-    let mut transform = Transform::new(&params, interval);
-    // A dense trailing window determines all ranked scores. With gaps,
-    // replay the full input to preserve the normalizer's last valid score.
-    let tail = &values[values
-        .len()
-        .saturating_sub(params.normalize_window + params.rank_window)..];
-    let input = if tail.iter().all(|x| x.is_finite()) {
-        tail
-    } else {
-        values
-    };
-    let mut last = Field::default();
-    for &v in input {
-        last = transform.observe(v.is_finite().then_some(v), true);
-    }
-    last
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct FactorTarget {
+    pub factor: String,
+    /// Latest feature value.
+    pub feature: f64,
+    /// Signed engine position before the volatility scale.
+    pub raw: f64,
+    /// Position to hold from the next bar.
+    pub target: f64,
 }
 
-fn point_id(symbol: &str, interval: Interval, factor: &str) -> String {
-    format!(
-        "binance-futures-{}-{}-{}",
-        symbol.to_ascii_lowercase(),
-        interval.name(),
-        factor.to_ascii_lowercase()
-    )
+pub fn symbol_target(factors: &[FactorTarget]) -> f64 {
+    factors.iter().map(|f| f.target).sum::<f64>() / factors.len() as f64
 }
 
-/// Only the latest closed bar is observable. Warm-up feeds the feature and
-/// percentile windows, never the trading state machine.
-fn factor_points(
-    symbol: &str,
+/// Compute all factors of one symbol from filled, contiguous minutes that start
+/// at a UTC day boundary. Each frequency uses its latest completed bar.
+pub fn factor_targets(
     minutes: &[Minute],
     rules: &[FactorRule],
-) -> Result<BTreeMap<String, FactorPoint>> {
+    thresholds: &Thresholds,
+) -> Result<Vec<FactorTarget>> {
     let first = minutes.first().context("no Perp minutes")?;
     ensure!(
         first.ts.rem_euclid(DAY_SECS) == 0,
@@ -146,56 +146,198 @@ fn factor_points(
         minutes.windows(2).all(|w| w[1].ts - w[0].ts == MINUTE_SECS),
         "Perp minutes are not contiguous"
     );
-
-    let mut out = BTreeMap::new();
+    let mut out: Vec<Option<FactorTarget>> = vec![None; rules.len()];
     for frequency in [Frequency::M5, Frequency::M15, Frequency::H1] {
         if !rules.iter().any(|r| r.frequency == frequency) {
             continue;
         }
-        let interval = frequency.interval();
         let width = frequency.minutes();
         let bars = fold(minutes, width);
         ensure!(!bars.is_empty(), "no completed Perp {width}m bar");
-        let ts_ms = (first.ts + (bars.len() * width) as i64 * MINUTE_SECS) * 1000;
+        let next_start = first.ts + (bars.len() * width) as i64 * MINUTE_SECS;
+        let next_day = next_start.div_euclid(DAY_SECS);
         let mut features = Features::new(&bars, width);
-        let mut fields = HashMap::new();
-        for rule in rules.iter().filter(|r| r.frequency == frequency) {
-            let value = match fields.entry(rule.feature.as_str()) {
-                std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
-                std::collections::hash_map::Entry::Vacant(entry) => {
-                    entry.insert(field(&features.series(&rule.feature)?, interval))
-                }
+        let mut series: HashMap<&str, Vec<f64>> = HashMap::new();
+        for (slot, rule) in out.iter_mut().zip(rules) {
+            if rule.frequency != frequency {
+                continue;
+            }
+            if !series.contains_key(rule.feature.as_str()) {
+                series.insert(&rule.feature, features.series(&rule.feature)?);
+            }
+            let x = &series[rule.feature.as_str()];
+            let (current, next) = scales(&bars, rule.library, next_day);
+            let (raw, scale) = match rule.engine {
+                Engine::C14 => (continuous(x, width, 4, 14, 12), current),
+                Engine::C30 => (continuous(x, width, 12, 30, 24), current),
+                Engine::RA2 => (ranked(x, width, 14, 30, rule.sign > 0, thresholds), next),
+                Engine::RA3 => (ranked(x, width, 30, 60, rule.sign > 0, thresholds), next),
             };
-            let factor_id = point_id(symbol, interval, &rule.name);
-            out.insert(
-                factor_id.clone(),
-                FactorPoint {
-                    factor_id,
-                    ts_ms,
-                    fields: BTreeMap::from([("value".into(), value.clone())]),
-                },
-            );
+            // Rank engines already apply the sign by selecting the percentile side.
+            let raw = match rule.engine {
+                Engine::C14 | Engine::C30 => raw * f64::from(rule.sign),
+                Engine::RA2 | Engine::RA3 => raw,
+            };
+            *slot = Some(FactorTarget {
+                factor: rule.name.clone(),
+                feature: x[x.len() - 1],
+                raw,
+                target: raw * scale,
+            });
         }
-        // Keep the same-bar NQ available for edits, independent of factor signs.
-        let params = Parameters::for_interval(interval, true);
-        let mut nq = Nq::new(&params);
-        let mut fields = BTreeMap::new();
-        for block in minutes.chunks_exact(width) {
-            let [bid, ask] = block[width - 1].book.map(|b| b.touch);
-            let mid = (bid > 0.0 && ask >= bid).then_some((bid + ask) * 0.5);
-            fields = nq.observe(mid);
-        }
-        let factor_id = point_id(symbol, interval, "nq");
-        out.insert(
-            factor_id.clone(),
-            FactorPoint {
-                factor_id,
-                ts_ms,
-                fields,
-            },
-        );
     }
-    Ok(out)
+    out.into_iter()
+        .map(|v| v.context("Perp factor was not computed"))
+        .collect()
+}
+
+fn continuous(
+    x: &[f64],
+    width: usize,
+    smooth_hours: usize,
+    z_days: usize,
+    halflife_hours: usize,
+) -> f64 {
+    let per_hour = 60 / width;
+    let smooth = smooth_hours * per_hour;
+    let window = z_days * 24 * per_hour;
+    let x = rolling_mean(x, smooth, (smooth / 4).max(1));
+    let mean = rolling_mean(&x, window, (window / 4).max(8));
+    let std = rolling_std(&x, window, (window / 4).max(8));
+    let z: Vec<f64> = (0..x.len())
+        .map(|i| {
+            if std[i] > 1e-12 {
+                ((x[i] - mean[i]) / std[i]).clamp(-3.0, 3.0)
+            } else {
+                f64::NAN
+            }
+        })
+        .collect();
+    let smoothed = ewm_mean(&z, (halflife_hours * per_hour) as f64);
+    match smoothed.last() {
+        Some(v) if !v.is_nan() => (v / 1.5).tanh(),
+        _ => 0.0,
+    }
+}
+
+/// Rank engine advanced to the bar after the latest completed one.
+fn ranked(
+    x: &[f64],
+    width: usize,
+    z_days: usize,
+    rank_days: usize,
+    positive: bool,
+    limits: &Thresholds,
+) -> f64 {
+    let per_hour = 60 / width;
+    let smooth = 12 * per_hour;
+    let window = z_days * 24 * per_hour;
+    let min_z = ((window * 2) as f64 / 3.0).round_ties_even() as usize;
+    let rank_window = rank_days * 24 * per_hour;
+    // Shift by one bar, carrying the last finite value forward.
+    let mut lagged = vec![f64::NAN];
+    for value in rolling_mean(x, smooth, (smooth / 4).max(1)) {
+        let value = f64::from(value as f32);
+        let previous = lagged[lagged.len() - 1];
+        lagged.push(if value.is_finite() { value } else { previous });
+    }
+    let z = clipped_zscore(&lagged, window, min_z.max(16));
+    let ranks = rolling_percentiles(&z, rank_window, (rank_window / 2).max(12));
+    let side = ranks
+        .into_iter()
+        .map(|(up, down)| if positive { up } else { down });
+    hysteresis(side, limits)
+}
+
+fn hysteresis(percentiles: impl Iterator<Item = f64>, limits: &Thresholds) -> f64 {
+    let mut position = 0.0;
+    for q in percentiles.filter(|q| !q.is_nan()) {
+        if (position == 1.0 && q < limits.close_long)
+            || (position == -1.0 && q > limits.close_short)
+        {
+            position = 0.0;
+        }
+        if position == 0.0 {
+            if q > limits.open_long {
+                position = 1.0;
+            } else if q < limits.open_short {
+                position = -1.0;
+            }
+        }
+    }
+    position
+}
+
+/// Clip to three rolling deviations, standardize again and carry forward.
+fn clipped_zscore(x: &[f64], window: usize, min_periods: usize) -> Vec<f64> {
+    let mean = rolling_mean(x, window, min_periods);
+    let std = rolling_std(x, window, min_periods);
+    let clipped: Vec<f64> = (0..x.len())
+        .map(|i| {
+            if x[i].is_nan() || mean[i].is_nan() || std[i].is_nan() {
+                f64::NAN
+            } else {
+                x[i].max(mean[i] - 3.0 * std[i]).min(mean[i] + 3.0 * std[i])
+            }
+        })
+        .collect();
+    let mean = rolling_mean(&clipped, window, min_periods);
+    let std = rolling_std(&clipped, window, min_periods);
+    let mut last = f64::NAN;
+    (0..x.len())
+        .map(|i| {
+            let z = if std[i] <= 1e-12 {
+                0.0
+            } else {
+                (clipped[i] - mean[i]) / std[i]
+            };
+            if !z.is_nan() {
+                last = z;
+            }
+            last
+        })
+        .collect()
+}
+
+/// Volatility scales of the latest completed bar and of the bar that follows.
+fn scales(bars: &[Bar], library: Library, next_day: i64) -> (f64, f64) {
+    let days = day_ranges(bars);
+    let returns: Vec<f64> = (0..days.len())
+        .map(|i| {
+            if i == 0 {
+                return f64::NAN;
+            }
+            match library {
+                Library::Book => {
+                    let close = bars[days[i].end - 1].close;
+                    let previous = bars[days[i - 1].end - 1].close;
+                    if close > 0.0 && previous > 0.0 {
+                        close / previous - 1.0
+                    } else {
+                        f64::NAN
+                    }
+                }
+                Library::Trade | Library::FiveMinute => {
+                    bars[days[i].clone()].iter().map(|b| b.ret).sum()
+                }
+            }
+        })
+        .collect();
+    let deviation = rolling_std(&returns, 30, 10);
+    let scale = |std: Option<&f64>| {
+        let volatility = std
+            .copied()
+            .filter(|v| v.is_finite())
+            .map_or(0.60, |v| v * 365f64.sqrt());
+        (0.50 / volatility.max(0.18)).clamp(0.30, 1.80)
+    };
+    let current = scale(deviation.len().checked_sub(2).map(|i| &deviation[i]));
+    let next = if bars[bars.len() - 1].day == next_day {
+        current
+    } else {
+        scale(deviation.last())
+    };
+    (current, next)
 }
 
 #[cfg(test)]
@@ -254,18 +396,16 @@ mod tests {
         let counts: Vec<_> = book.symbols.values().map(|s| s.count).collect();
         assert_eq!(counts.iter().sum::<usize>(), 117);
         let minutes = synthetic(35);
-        for (name, rules) in book.symbols {
-            let points = factor_points(&name, &minutes, &rules.factors).unwrap();
-            for r in rules.factors {
-                let p = &points[&point_id(&name, r.frequency.interval(), &r.name)];
-                assert!(p.ready(), "{name} {} has no score", r.name);
-                assert!(p.fields["value"].raw.is_some());
+        for rules in book.symbols.values() {
+            for f in factor_targets(&minutes, &rules.factors, &Thresholds::default()).unwrap() {
+                assert!(f.feature.is_finite(), "{} has no value", f.factor);
+                assert!(f.target.abs() <= 1.8);
             }
         }
     }
 
     #[test]
-    fn s41_resolves_each_rule_before_sign_and_shares_only_raw_calculation() {
+    fn s41_book_resolves_every_feature_in_original_order() {
         let book = FactorBook::parse(include_str!(
             "../../../config/cta_perp/s41_symbol_deploy.json"
         ))
@@ -274,57 +414,44 @@ mod tests {
         assert_eq!(book.symbols.values().map(|r| r.count).sum::<usize>(), 220);
         let minutes = synthetic(34);
         for (name, rules) in book.symbols {
-            let actual = factor_points(&name, &minutes, &rules.factors).unwrap();
-            for r in &rules.factors {
-                let p = &actual[&point_id(&name, r.frequency.interval(), &r.name)];
-                assert!(p.ready(), "{name} {} has no score", r.name);
-                assert_eq!(p.ts_ms, 34 * DAY_SECS * 1000);
-                for other in rules.factors.iter().filter(|b| {
-                    b.feature == r.feature && b.frequency == r.frequency && b.name != r.name
-                }) {
-                    let q = &actual[&point_id(&name, r.frequency.interval(), &other.name)];
-                    assert_ne!(p.factor_id, q.factor_id);
-                    assert_eq!(p.fields, q.fields);
-                }
+            let actual = factor_targets(&minutes, &rules.factors, &Thresholds::default()).unwrap();
+            assert_eq!(actual.len(), rules.count);
+            for (f, r) in actual.iter().zip(&rules.factors) {
+                assert_eq!(f.factor, r.name);
+                assert!(
+                    f.feature.is_finite() && f.target.abs() <= 1.8,
+                    "{name} {}",
+                    f.factor
+                );
             }
         }
     }
 
     #[test]
-    fn rank_matches_original_transform_and_incomplete_bars_are_excluded() {
-        let book = FactorBook::parse(BOOK).unwrap();
-        let mut rule = book.symbols["BTCUSDT"].factors[0].clone();
-        let w = rule.frequency.minutes();
-        let i = rule.frequency.interval();
-        let minutes = synthetic(35);
-        let bars = fold(&minutes, w);
-        let series = Features::new(&bars, w).series(&rule.feature).unwrap();
-        let mut normalizer = Transform::new(&Parameters::for_interval(i, false), i);
-        let mut expected = Field::default();
-        for &raw in &series {
-            expected = normalizer.observe(raw.is_finite().then_some(raw), true);
-        }
-        let id = point_id("BTCUSDT", i, &rule.name);
-        let run = |rows: &[Minute], r: &FactorRule| {
-            factor_points("BTCUSDT", rows, std::slice::from_ref(r)).unwrap()[&id].clone()
+    fn thresholds_are_strict_and_can_reverse_in_one_bar() {
+        let limits = Thresholds::default();
+        let run = |q: &[f64], limits: &Thresholds| hysteresis(q.iter().copied(), limits);
+        assert_eq!(run(&[0.90], &limits), 0.0);
+        assert_eq!(run(&[0.91, f64::NAN, 0.30], &limits), 1.0);
+        assert_eq!(run(&[0.91, 0.29], &limits), 0.0);
+        assert_eq!(run(&[0.91, 0.09], &limits), -1.0);
+        assert_eq!(run(&[0.09, 0.70], &limits), -1.0);
+        assert_eq!(run(&[0.09, 0.71], &limits), 0.0);
+        let wider = Thresholds {
+            open_long: 0.80,
+            ..limits
         };
-        let point = run(&minutes, &rule);
-        assert_eq!(expected, point.fields["value"]);
-        rule.sign = -rule.sign;
-        assert_eq!(run(&minutes, &rule), point);
-        assert_eq!(
-            run(&minutes[..minutes.len() - 1], &rule),
-            run(&minutes[..minutes.len() - w], &rule)
-        );
+        assert_eq!(run(&[0.85], &limits), 0.0);
+        assert_eq!(run(&[0.85], &wider), 1.0);
     }
 
     #[test]
     fn gaps_and_unaligned_history_are_rejected() {
         let rules = &FactorBook::parse(BOOK).unwrap().symbols["SOLUSDT"].factors;
         let mut minutes = synthetic(1);
-        assert!(factor_points("SOLUSDT", &minutes[1..], rules).is_err());
+        assert!(factor_targets(&minutes[1..], rules, &Thresholds::default()).is_err());
         minutes.remove(100);
-        assert!(factor_points("SOLUSDT", &minutes, rules).is_err());
+        assert!(factor_targets(&minutes, rules, &Thresholds::default()).is_err());
     }
 
     #[test]
@@ -341,5 +468,28 @@ mod tests {
         assert_eq!(current.book[0].bps_to[1], previous.book[0].bps_to[1]);
         assert_eq!(current.book[1].outer[14].0, previous.book[1].outer[14].0);
         assert_eq!((current.book[0].add, current.trade[1].large), (0.0, 0.0));
+    }
+
+    #[test]
+    fn next_scale_uses_the_day_that_just_finished() {
+        let bar = |day: i64, close: f64, ret: f64| Bar {
+            day,
+            close,
+            ret,
+            ..Default::default()
+        };
+        let mut close = 100.0;
+        let bars: Vec<Bar> = (0..12)
+            .map(|d| {
+                let ret = if d % 2 == 0 { 0.03 } else { -0.03 };
+                close *= 1.0 + ret;
+                bar(d, close, ret)
+            })
+            .collect();
+        let (current, same_day) = scales(&bars, Library::Trade, 11);
+        assert_eq!(current, same_day);
+        assert_ne!(scales(&bars, Library::Trade, 12).1, current);
+        // Fewer than ten completed daily returns fall back to 60% volatility.
+        assert_eq!(scales(&bars[..5], Library::Book, 5).1, 0.50 / 0.60);
     }
 }

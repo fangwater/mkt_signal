@@ -1,22 +1,13 @@
-//! Perp profiles share the original CTA rule and signal schema. Only the
-//! manifest supplies the mapping from a rule name to its raw feature.
+//! Deployment files of the Perp S41 and Top6 strategies. The combination
+//! method is fixed (v4); operators edit only the Redis values in `params`.
 use super::{FactorBook, HISTORY_DAYS};
-use crate::cta_factor_calc::config::{Combination, FactorRule, Interval, Market, SignalParameters};
-use crate::cta_perp::config::{CtaPerpConfig, FactorNqRule, PositionAlgorithm};
 use anyhow::{ensure, Context, Result};
 use period_pbs::kafka::KafkaConsumerConfig;
 use serde::Deserialize;
 use std::{
-    collections::BTreeMap,
     fs,
     path::{Path, PathBuf},
 };
-
-pub const INTERVALS: [Interval; 3] = [
-    Interval::FiveMinutes,
-    Interval::FifteenMinutes,
-    Interval::Hour,
-];
 
 #[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -26,10 +17,6 @@ pub struct Config {
     pub strategy_name: String,
     #[serde(default = "default_history_days")]
     pub(super) history_days: usize,
-    pub signals: BTreeMap<Interval, SignalParameters>,
-    /// Only edited frequencies need a rule list in addition to the original book.
-    #[serde(default)]
-    pub factor_rules: BTreeMap<Interval, Vec<FactorRule>>,
     pub(super) kafka: KafkaConsumerConfig,
 }
 
@@ -93,7 +80,7 @@ impl Config {
             .context("unknown Perp publisher")
     }
 
-    pub fn base_book(&self) -> Result<FactorBook> {
+    pub fn load_book(&self) -> Result<FactorBook> {
         let profile = self.profile()?;
         let mut book = FactorBook::parse(&fs::read_to_string(&self.book)?)?;
         ensure!(
@@ -111,12 +98,9 @@ impl Config {
         Ok(book)
     }
 
-    pub(super) fn load(path: &Path) -> Result<Self> {
-        Self::parse(path, &fs::read_to_string(path)?)
-    }
-
-    pub fn parse(path: &Path, text: &str) -> Result<Self> {
-        let mut config: Self = toml::from_str(text).context("parse Perp config")?;
+    pub fn load(path: &Path) -> Result<Self> {
+        let mut config: Self =
+            toml::from_str(&fs::read_to_string(path)?).context("parse Perp config")?;
         let parent = path.parent().unwrap_or(Path::new("."));
         config.book = parent.join(&config.book);
         config.history_dir = parent.join(&config.history_dir);
@@ -130,119 +114,37 @@ impl Config {
                 && config.kafka.client_id == profile.environment,
             "Perp Kafka identity mismatch"
         );
-        ensure!(
-            config.signals.keys().copied().eq(INTERVALS)
-                && config.factor_rules.keys().all(|i| INTERVALS.contains(i)),
-            "Perp requires the 5min, 15min and 1h signals"
-        );
         Ok(config)
-    }
-
-    pub fn combinations(&self, book: &FactorBook) -> Result<BTreeMap<String, Combination>> {
-        let profile = self.profile()?;
-        let group = profile.environment[4..].replace('-', "_");
-        let mut output = BTreeMap::new();
-        for (&interval, signal) in &self.signals {
-            let name = format!("{group}_binance-futures_{}", interval.name());
-            let combination = Combination {
-                name: name.clone(),
-                strategy_group: group.clone(),
-                symbol_group: None,
-                venue: Market::BinanceFutures,
-                interval,
-                reference_venue: None,
-                factor_rules: self
-                    .factor_rules
-                    .get(&interval)
-                    .cloned()
-                    .unwrap_or_else(|| book.rules(interval)),
-                parameters: BTreeMap::new(),
-                signal: Some(signal.clone()),
-            };
-            book.position_config(&combination)?;
-            output.insert(name, combination);
-        }
-        Ok(output)
-    }
-
-    pub fn replace(&mut self, book: &FactorBook, edited: Combination) -> Result<()> {
-        let mut previous = self
-            .combinations(book)?
-            .remove(&edited.name)
-            .context("未知频段配置")?;
-        previous.factor_rules.clone_from(&edited.factor_rules);
-        previous.signal.clone_from(&edited.signal);
-        ensure!(previous == edited, "不可修改本策略的品种范围、频率或市场");
-        book.position_config(&edited)?;
-        let i = edited.interval;
-        self.signals
-            .insert(i, edited.signal.context("缺少信号配置")?);
-        if edited.factor_rules == book.rules(i) {
-            self.factor_rules.remove(&i);
-        } else {
-            self.factor_rules.insert(i, edited.factor_rules);
-        }
-        Ok(())
     }
 }
 
-impl FactorBook {
-    fn rules(&self, interval: Interval) -> Vec<FactorRule> {
-        let mut rows = Vec::new();
-        for (symbol, rules) in &self.symbols {
-            for r in rules
-                .factors
-                .iter()
-                .filter(|r| r.frequency.interval() == interval)
-            {
-                rows.push(FactorRule {
-                    symbol: symbol.clone(),
-                    nq: r.nq.clone().unwrap_or_else(|| "关闭".into()),
-                    weight: f64::from(r.sign),
-                    factor: r.name.clone(),
-                    venue: None,
-                    interval: None,
-                    reference_venue: None,
-                });
-            }
-        }
-        rows
-    }
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-    /// The legacy baseline evaluator cannot resolve depth-book feature IDs.
-    /// Validate them against the scoped book, then use the same v0 controls.
-    pub(crate) fn position_config(&self, combination: &Combination) -> Result<CtaPerpConfig> {
-        let signal = combination.signal.as_ref().context("缺少策略参数")?;
-        ensure!(
-            signal.position_algorithm == PositionAlgorithm::V0
-                && signal.spread.is_none()
-                && signal
-                    .symbol_overrides
-                    .keys()
-                    .all(|s| self.symbols.contains_key(s)),
-            "只支持当前策略范围内的逐因子开平仓"
-        );
-        let mut rules = Vec::new();
-        for row in &combination.factor_rules {
-            ensure!(
-                row.venue.is_none()
-                    && row.interval.is_none()
-                    && row.reference_venue.is_none()
-                    && row.weight.abs() == 1.0,
-                "只接受标的、nq、符号（1 或 -1）和因子"
+    #[test]
+    fn profiles_have_isolated_state_and_accept_no_algorithm_setting() {
+        let mut paths = std::collections::BTreeSet::new();
+        for (profile, (symbols, factors)) in
+            PROFILES.into_iter().zip([(18, 220), (6, 117), (4, 149)])
+        {
+            let path = Path::new("config/cta_perp")
+                .join(format!("{}.toml", profile.environment.replace('-', "_")));
+            let cfg = Config::load(&path).unwrap();
+            assert_eq!(cfg.strategy_name, profile.strategy);
+            assert_eq!(cfg.history_days, profile.history_days);
+            assert!(paths.insert(cfg.history_dir.clone()));
+            let book = cfg.load_book().unwrap();
+            assert_eq!(book.symbols.len(), symbols);
+            assert_eq!(
+                book.symbols.values().map(|r| r.count).sum::<usize>(),
+                factors
             );
-            let source = self.symbols.get(&row.symbol).context("标的不属于该策略")?;
-            ensure!(source.factors.iter().any(|r| r.frequency.interval()==combination.interval && r.name==row.factor),
-                "因子不属于所选品种和频段");
-            rules.push(FactorNqRule {
-                symbol: row.symbol.clone(),
-                nq: row.nq.clone(),
-                sign: row.weight as i8,
-                factor: row.factor.clone(),
-            });
+            let dir = tempfile::tempdir().unwrap();
+            let edited = dir.path().join("c.toml");
+            let text = fs::read_to_string(&path).unwrap();
+            fs::write(&edited, format!("algorithm = \"v0\"\n{text}")).unwrap();
+            assert!(Config::load(&edited).is_err());
         }
-        let config = signal.position_config(combination.interval, rules);
-        config.validate_position_rules()?;
-        Ok(config)
     }
 }

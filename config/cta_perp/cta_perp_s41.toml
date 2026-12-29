@@ -1,28 +1,10 @@
-# Perp S41 independent factor positions. Relative paths start at this file.
+# Perp S41 per-symbol positions (v4). Relative paths start at this file.
 book = "s41_symbol_deploy.json"
 history_dir = "../data/cta_perp_s41"
 strategy_name = "cta-perp-s41-bn-pos"
 history_days = 176
 
-# Independent entry size per rule. Changes apply to future entries only.
-[signals.5min]
-enabled = true
-max_pos_u = 100.0
-entry = { factor_long_quantile = 0.9, factor_short_quantile = 0.1 }
-execution = { factor_exit_quantile_long = 0.3, factor_exit_quantile_short = 0.7 }
-
-[signals.15min]
-enabled = true
-max_pos_u = 100.0
-entry = { factor_long_quantile = 0.9, factor_short_quantile = 0.1 }
-execution = { factor_exit_quantile_long = 0.3, factor_exit_quantile_short = 0.7 }
-
-[signals.1h]
-enabled = true
-max_pos_u = 100.0
-entry = { factor_long_quantile = 0.9, factor_short_quantile = 0.1 }
-execution = { factor_exit_quantile_long = 0.3, factor_exit_quantile_short = 0.7 }
-
+# symbol_max_pos_u and thresholds live in Redis: <group_id>:cta_v4:{symbol_max_pos_u,thresholds}
 [kafka]
 group_id = "cta-perp-s41"
 client_id = "cta-perp-s41"

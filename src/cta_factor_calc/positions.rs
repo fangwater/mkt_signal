@@ -31,9 +31,6 @@ type SpreadRows = BTreeMap<String, BTreeMap<String, SpreadPosition>>;
 #[path = "migration.rs"]
 pub mod migration;
 
-mod perp;
-pub(crate) use perp::PerpPositions;
-
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", content = "rows", rename_all = "snake_case")]
 enum Ledger {
