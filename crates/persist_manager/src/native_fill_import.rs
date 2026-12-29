@@ -19,6 +19,8 @@ use std::{
 const REPAIRS: &str = "native_fill_repairs";
 /// Maximum lag of a terminal order report event time behind the signed REST updateTime.
 const TERMINAL_EVENT_LAG_US: i64 = 10_000;
+const UUID_ACCOUNT: &str = "external_account_fill:uuid";
+const PACED_ACCOUNT: &str = "account_only:paced";
 const FROZEN_FULL: &str = "frozen_full_new";
 const UNASSIGNED_NATIVE: &str = "external_account_fill:binance_usdm_unassigned";
 const JP_META_TRADE03_ROOT: &str = "/home/ubuntu/binance_exec_trade03";
@@ -123,7 +125,18 @@ fn positive(v: &Value, key: &str) -> Result<f64> {
     ensure!(n > 0.0, "nonpositive {key}");
     Ok(n)
 }
-// A mobile client ID is not an Exec numeric ID. Match the existing exchange-owned
+fn uuid_client(text: &str) -> bool {
+    text.len() == 36
+        && text.bytes().enumerate().all(|(i, b)| {
+            if matches!(i, 8 | 13 | 18 | 23) {
+                b == b'-'
+            } else {
+                b.is_ascii_hexdigit()
+            }
+        })
+}
+
+// An external client ID is not an Exec numeric ID. Match the existing exchange-owned
 // event convention (-exchange order ID), retaining the exact original string in
 // the audit. Never manufacture a positive Exec/strategy identity.
 fn client_identity(order: &Value) -> Result<(i64, bool)> {
@@ -131,6 +144,18 @@ fn client_identity(order: &Value) -> Result<(i64, bool)> {
     if let Ok(client) = text.parse::<i64>() {
         ensure!(client > 0, "nonpositive native client ID");
         return Ok((client, false));
+    }
+    if uuid_client(text) {
+        let id = integer(order, "orderId")?;
+        ensure!(
+            id > 0
+                && order["positionSide"] == "BOTH"
+                && order["timeInForce"] == "GTC"
+                && order["reduceOnly"] == false
+                && order["closePosition"] == false,
+            "unsupported UUID order"
+        );
+        return Ok((-id, true));
     }
     ensure!(
         text.starts_with("ios_")
@@ -153,11 +178,11 @@ fn client_identity(order: &Value) -> Result<(i64, bool)> {
         true,
     ))
 }
-fn fill_liquidity(market: bool) -> FillLiquidity {
-    if market {
-        FillLiquidity::Taker
-    } else {
+fn fill_liquidity(maker: bool) -> FillLiquidity {
+    if maker {
         FillLiquidity::Maker
+    } else {
+        FillLiquidity::Taker
     }
 }
 
@@ -489,6 +514,57 @@ fn frozen_new(facts: &Value) -> Result<Option<(&str, Vec<u8>)>> {
     Ok(Some((key, bytes)))
 }
 
+// A completed physical order is distinct from the strategy allocations already
+// saved by Exec. Pin both the frozen NEW and the sole unmatched full execution.
+fn paced_new(facts: &Value) -> Result<Option<(&str, Vec<u8>)>> {
+    let row = &facts["manifest_row"];
+    if row["inferred_original_from_key"] != PACED_ACCOUNT {
+        return Ok(None);
+    }
+    let o = &facts["exchange_order"];
+    let t = &facts["exchange_trade"];
+    let (key, bytes) = pinned_raw_bytes(&row["paced_new_record"], "uniform_orders")?;
+    let u = decode_uniform_order_record(&bytes)?;
+    let legs = row["frozen_plan"]
+        .as_array()
+        .context("missing frozen legs")?;
+    let raw = &row["existing_raw_trade_records"];
+    ensure!(
+        raw.as_array().is_some_and(|refs| refs.len() == 1)
+            && raw[0]["cf"] == "trade_updates_unmatched"
+            && o["status"] == "FILLED"
+            && o["type"] == "LIMIT"
+            && o["timeInForce"] == "GTX"
+            && decimal(o, "origQty")? == decimal(t, "qty")?
+            && u.status == "NEW"
+            && u.amount_update == 0.0
+            && u.amount_init == positive(o, "origQty")?
+            && u.client_order_id == client_identity(o)?.0
+            && u.symbol == string(o, "symbol")?
+            && u.side == string(o, "side")?
+            && u.trading_venue == TradingVenue::BinanceFutures.as_str()
+            && u.order_type == order_common::OrderType::Limit.as_str()
+            && legs.len() >= 2
+            && legs
+                .iter()
+                .all(|leg| leg.as_array().is_some_and(|v| v.len() == 4)
+                    && leg[0]
+                        .as_str()
+                        .is_some_and(|s| s.starts_with("batch_exec:"))
+                    && leg[1].as_i64().is_some_and(|v| v > 0)
+                    && leg[2].as_i64().is_some_and(|v| v > 0)
+                    && leg[3] == 0)
+            && u.from_key == format!("paced_exec:{}", row["frozen_plan"]),
+        "shared order does not match original frozen NEW or full unmatched fill"
+    );
+    let (_, report) = pinned_raw_bytes(&raw[0], "trade_updates_unmatched")?;
+    ensure!(
+        decode_trade_record(&report)?.order_status.as_deref() == Some("FILLED"),
+        "shared execution is not final"
+    );
+    Ok(Some((key, bytes)))
+}
+
 fn verify_fill_rows(rows: &[Mutation], facts: &Value) -> Result<()> {
     let preserved = preserved_raw(facts)?;
     let reuse = !preserved.is_empty();
@@ -518,6 +594,7 @@ fn verify_fill_rows(rows: &[Mutation], facts: &Value) -> Result<()> {
     };
     let (client, _external) = client_identity(o)?;
     let market = o["type"] == "MARKET";
+    let maker = trade["maker"].as_bool().context("maker missing")?;
     ensure!(
         u.client_order_id == client
             && t.client_order_id == client
@@ -569,8 +646,8 @@ fn verify_fill_rows(rows: &[Mutation], facts: &Value) -> Result<()> {
     );
     ensure!(
         u.from_key == string(&facts["manifest_row"], "inferred_original_from_key")?
-            && u.fill_liquidity == Some(fill_liquidity(market))
-            && t.is_maker == !market
+            && u.fill_liquidity == Some(fill_liquidity(maker))
+            && t.is_maker == maker
             && u.status == status.as_str()
             && (reuse || t.order_status.as_deref() == Some(status.as_str())),
         "audit native attribution/role/status mismatch"
@@ -627,6 +704,7 @@ impl Inputs {
         let mut facts = BTreeMap::new();
         let mut ids = BTreeSet::new();
         let mut clients = BTreeSet::new();
+        let mut uuids = BTreeSet::new();
         let mut total = BigDecimal::from(0);
         let mut commissions = BTreeMap::<String, BigDecimal>::new();
         let mut attribution_counts = BTreeMap::<String, usize>::new();
@@ -640,18 +718,26 @@ impl Inputs {
             );
             let (client, external) = client_identity(o)?;
             let market = o["type"] == "MARKET";
+            let uuid = uuid_client(string(o, "clientOrderId")?);
+            ensure!(
+                !uuid
+                    || (manifest["allow_uuid_account_fills"] == true
+                        && uuids.insert(string(o, "clientOrderId")?.to_ascii_lowercase())),
+                "unapproved or duplicate UUID"
+            );
             ensure!(clients.insert(client), "nonpositive/duplicate client ID");
             ensure!(
                 ((market && o["origType"] == "MARKET" && o["timeInForce"] == "GTC")
                     || (!market
                         && o["type"] == "LIMIT"
                         && o["origType"] == "LIMIT"
-                        && o["timeInForce"] == "GTX"))
+                        && (uuid || o["timeInForce"] == "GTX")))
                     && o["positionSide"] == "BOTH",
                 "unsupported ordinary order kind"
             );
             ensure!(
-                matches!(string(o, "status")?, "FILLED" | "CANCELED"),
+                matches!(string(o, "status")?, "FILLED" | "CANCELED")
+                    || (uuid && !market && o["status"] == "EXPIRED_IN_MATCH"),
                 "unsupported final status"
             );
             ensure!(
@@ -690,12 +776,13 @@ impl Inputs {
             for t in ordered {
                 let trade_id = integer(t, "id")?;
                 ensure!(trade_id > 0, "invalid trade ID");
+                let maker = t["maker"].as_bool().context("missing signed maker flag")?;
                 ensure!(
                     integer(t, "orderId")? == order_id
                         && t["symbol"] == o["symbol"]
                         && t["side"] == o["side"]
                         && t["positionSide"] == "BOTH"
-                        && t["maker"] == !market,
+                        && (if market { !maker } else { uuid || maker }),
                     "trade/order kind or liquidity mismatch"
                 );
                 ensure!(
@@ -748,7 +835,7 @@ impl Inputs {
                 ensure!(
                     r["client_order_id"] == o["clientOrderId"]
                         && r["side"] == o["side"]
-                        && r["maker"] == !market
+                        && r["maker"] == maker
                         && r["exchange_trade_time_ms"] == t["time"]
                         && r["order_create_time_ms"] == o["time"]
                         && r["order_update_time_ms"] == o["updateTime"]
@@ -765,11 +852,22 @@ impl Inputs {
                     && from == UNASSIGNED_NATIVE
                     && manifest["allow_unassigned_native"] == true
                     && r["attribution_kind"] == "signed_account_unassigned";
+                let paced = !external
+                    && from == PACED_ACCOUNT
+                    && manifest["allow_paced_account_completion"] == true
+                    && r["attribution_kind"] == "paced_account_only"
+                    && r["native_client_order_id"] == client;
                 ensure!(
                     (frozen
                         || (!external && named_exec_owner(from))
                         || unassigned
+                        || paced
+                        || (uuid
+                            && from == UUID_ACCOUNT
+                            && r["attribution_kind"] == "uuid_account_only"
+                            && r["native_client_order_id"] == client)
                         || (external
+                            && !uuid
                             && from == "external_account_fill:ios"
                             && r["attribution_kind"] == "external_account"
                             && r["native_client_order_id"] == client))
@@ -788,9 +886,17 @@ impl Inputs {
                     facts_value["provenance"] = json!(
                         "REST mobile reduce-only MARKET fill; no Exec strategy identity; native negative order-ID placeholder; original client string preserved in audit; no synthetic WS event"
                     );
+                    if uuid {
+                        facts_value["provenance"]=json!("Signed REST UUID account fill; negative order-ID placeholder, original client string and role preserved; no strategy or WS attribution");
+                    }
                 } else if frozen {
                     frozen_new(&facts_value)?;
                     facts_value["provenance"] = json!("Full maker fill from signed REST and original unmatched report. Attribution verified against the pinned NEW. No Exec allocation replay.");
+                } else if paced {
+                    facts_value["native_client_identity"] = json!({"value":client,"scheme":"original_exchange_client_id",
+                        "original_exchange_client_id":o["clientOrderId"],"strategy_identity":null});
+                    facts_value["provenance"]=json!("Account-only physical completion. Original frozen NEW and unmatched report retained. No replay of Exec allocations.");
+                    paced_new(&facts_value)?;
                 } else if unassigned {
                     facts_value["native_client_identity"] = json!({"value":client,
                         "scheme":"original_exchange_client_id", "original_exchange_client_id":o["clientOrderId"],
@@ -934,15 +1040,18 @@ impl Inputs {
     }
     fn plan(&self, db: &DB, received: i64) -> Result<Plan> {
         let mut reviewed = BTreeSet::new();
-        let mut frozen_clients = BTreeMap::new();
         let mut recorded = BTreeSet::new();
+        let mut frozen_clients = BTreeMap::new();
         for (id, facts) in &self.facts {
-            if let Some((key, bytes)) = frozen_new(facts)? {
+            if facts["manifest_row"]["attribution_kind"] == FROZEN_FULL {
                 let client = client_identity(&facts["exchange_order"])?.0;
+                let key = string(&facts["manifest_row"]["original_new_record"], "key")?;
                 ensure!(
                     frozen_clients.insert(client, key).is_none(),
                     "duplicate frozen client"
                 );
+            }
+            if let Some((key, bytes)) = frozen_new(facts)?.or(paced_new(facts)?) {
                 ensure!(
                     db.get_cf(
                         db.cf_handle("uniform_orders")
@@ -974,6 +1083,8 @@ impl Inputs {
         }
         let mut present = 0;
         let mut known = BTreeSet::new();
+        // Re-reading a multi-megabyte batch once per fill makes verification quadratic in I/O.
+        let mut batches = BTreeMap::new();
         let mut missing = Vec::new();
         for (id, facts) in &self.facts {
             let old = if let Some(cf) = db.cf_handle(REPAIRS) {
@@ -992,10 +1103,15 @@ impl Inputs {
                 ensure!(audit.facts == *facts, "identity conflict {id}");
                 verify_fill_rows(&audit.rows, facts)?;
                 let batch_key = format!("batch:{}", audit.batch_id);
-                let batch: BatchAudit = serde_json::from_slice(
-                    &db.get_cf(db.cf_handle(REPAIRS).unwrap(), batch_key)?
-                        .context("fill batch audit missing")?,
-                )?;
+                let batch = match batches.entry(batch_key) {
+                    std::collections::btree_map::Entry::Occupied(e) => e.into_mut(),
+                    std::collections::btree_map::Entry::Vacant(e) => {
+                        let data = db
+                            .get_cf(db.cf_handle(REPAIRS).unwrap(), e.key())?
+                            .context("fill batch audit missing")?;
+                        e.insert(serde_json::from_slice::<BatchAudit>(&data)?)
+                    }
+                };
                 ensure!(
                     batch.status == "committed" && batch.input_sha256 == self.input_sha256,
                     "fill batch not committed for these inputs"
@@ -1069,7 +1185,7 @@ impl Inputs {
                             ensure!(key == *original, "conflicting frozen client history");
                         }
                         ensure!(
-                            r.amount_update == 0.0
+                            (r.amount_update == 0.0 && r.client_order_id > 0)
                                 || reviewed.contains(&(name.to_owned(), key.to_owned())),
                             "native positive fill exists without repair identity: {name}/{key}"
                         );
@@ -1108,7 +1224,8 @@ impl Inputs {
                     let by_order = target_orders.contains(&(symbol.as_str(), order));
                     if targets.contains_key(&client) || by_order {
                         ensure!(
-                            qty == 0.0 || reviewed.contains(&(name.to_owned(), key.to_owned())),
+                            (qty == 0.0 && client > 0)
+                                || reviewed.contains(&(name.to_owned(), key.to_owned())),
                             "native cumulative fill exists without repair identity: {name}/{key}"
                         );
                         ensure!(
@@ -1170,7 +1287,11 @@ impl Inputs {
             let (client, external) = client_identity(o)?;
             let market = o["type"] == "MARKET";
             let from = string(&facts["manifest_row"], "inferred_original_from_key")?;
-            if !external && facts["manifest_row"]["attribution_kind"] != FROZEN_FULL {
+            let maker = t["maker"].as_bool().context("maker missing")?;
+            if !external
+                && from != PACED_ACCOUNT
+                && facts["manifest_row"]["attribution_kind"] != FROZEN_FULL
+            {
                 let observed = attribution.get(&(symbol.to_owned(), client >> 32));
                 if from == UNASSIGNED_NATIVE {
                     ensure!(
@@ -1222,14 +1343,14 @@ impl Inputs {
                 from_key_len: from.len().try_into()?,
                 from_key: from.as_bytes().to_vec(),
                 signal_bbo: None,
-                fill_liquidity: fill_liquidity(market),
+                fill_liquidity: fill_liquidity(maker),
                 extension: None,
             };
             let raw = RestTrade {
                 symbol: symbol.into(),
                 order_id: integer(o, "orderId")?,
                 client,
-                maker: !market,
+                maker,
                 side,
                 price: record.price,
                 time: record.update_ts,
@@ -1265,7 +1386,7 @@ impl Inputs {
                     let r = decode_uniform_order_record(&payload)?;
                     ensure!(
                         r.amount_update == record.amount_update
-                            && r.fill_liquidity == Some(fill_liquidity(market))
+                            && r.fill_liquidity == Some(fill_liquidity(maker))
                             && r.from_key == from
                             && r.client_order_id == client
                             && r.status == status.as_str(),
@@ -1275,7 +1396,7 @@ impl Inputs {
                     let r = decode_trade_record(&payload)?;
                     ensure!(
                         r.order_id == raw.order_id
-                            && r.is_maker == !market
+                            && r.is_maker == maker
                             && r.cumulative_filled_quantity == cumulative,
                         "trade codec verification failed"
                     );
@@ -1289,6 +1410,7 @@ impl Inputs {
                 });
                 next = next.checked_add(1).context("receive time overflow")?;
             }
+            verify_fill_rows(&owned, facts)?;
             rows.extend(owned.clone());
             identities.push((id.clone(), facts.clone(), owned));
         }
@@ -2337,6 +2459,100 @@ mod tests {
     }
 
     #[test]
+    fn uuid_gtc_limit_keeps_factual_liquidity_and_requires_unassigned_review() {
+        let f = fixture();
+        let mut m = f.input.manifest.clone();
+        let mut c = f.input.checklist.clone();
+        let mut counts = BTreeMap::<String, usize>::new();
+        for (i, order) in c["orders"].as_array_mut().unwrap().iter_mut().enumerate() {
+            let id = integer(order, "exchange_order_id").unwrap();
+            let o = &mut order["exchange_order"];
+            let old = o["clientOrderId"].clone();
+            let uuid = format!("12345678-abcd-1234-5678-{i:012x}");
+            o["clientOrderId"] = json!(uuid);
+            o["timeInForce"] = json!("GTC");
+            o["reduceOnly"] = json!(false);
+            o["closePosition"] = json!(false);
+            if o["status"] == "CANCELED" {
+                o["status"] = json!("EXPIRED_IN_MATCH");
+            }
+            let status = o["status"].clone();
+            order["client_order_id"] = json!(-id);
+            for (j, t) in order["exchange_trades"]
+                .as_array_mut()
+                .unwrap()
+                .iter_mut()
+                .enumerate()
+            {
+                t["maker"] = json!(j == 0);
+                let row = m["rows"]
+                    .as_array_mut()
+                    .unwrap()
+                    .iter_mut()
+                    .find(|r| {
+                        r["client_order_id"] == old && r["identity"][4] == t["id"].to_string()
+                    })
+                    .unwrap();
+                row["client_order_id"] = json!(uuid);
+                row["native_client_order_id"] = json!(-id);
+                row["inferred_original_from_key"] = json!(UUID_ACCOUNT);
+                row["attribution_kind"] = json!("uuid_account_only");
+                row["maker"] = t["maker"].clone();
+                row["order_final_status"] = status.clone();
+                *counts.entry(UUID_ACCOUNT.into()).or_default() += 1;
+            }
+        }
+        m["from_key_counts"] = json!(counts);
+        let parse = |m: &Value| {
+            Inputs::from_bytes(
+                &serde_json::to_vec(&f.input.binding).unwrap(),
+                &serde_json::to_vec(m).unwrap(),
+                &serde_json::to_vec(&c).unwrap(),
+            )
+        };
+        assert!(parse(&m).is_err());
+        m["allow_uuid_account_fills"] = json!(true);
+        let input = parse(&m).unwrap();
+        let result = input.run(true, Some(&f.root.join("uuid-copy"))).unwrap();
+        assert_eq!(result.trade_rows, 24);
+        assert_eq!(input.run(false, None).unwrap().present_fills, 24);
+        let db = input.open(false).unwrap();
+        let mut takers = 0;
+        for (key, fact) in &input.facts {
+            let a: FillAudit = serde_json::from_slice(
+                &db.get_cf(db.cf_handle(REPAIRS).unwrap(), key)
+                    .unwrap()
+                    .unwrap(),
+            )
+            .unwrap();
+            let u = decode_uniform_order_record(&mutation_bytes(&a.rows[0]).unwrap()).unwrap();
+            assert_eq!(u.from_key, UUID_ACCOUNT);
+            assert_eq!(
+                u.client_order_id,
+                -integer(&fact["exchange_order"], "orderId").unwrap()
+            );
+            assert!(a.facts["native_client_identity"]["strategy_identity"].is_null());
+            assert_eq!(
+                a.facts["native_client_identity"]["original_exchange_client_id"],
+                fact["exchange_order"]["clientOrderId"]
+            );
+            if fact["exchange_trade"]["maker"] == false {
+                assert_eq!(u.fill_liquidity, Some(FillLiquidity::Taker));
+                takers += 1;
+            }
+        }
+        assert_eq!(takers, 2);
+        m["rows"][0]["inferred_original_from_key"] = json!("batch_exec:example");
+        assert!(parse(&m).is_err());
+        assert!(!uuid_client("12345678-abcd-1234-5678-123456789abz"));
+    }
+
+    #[test]
+    fn paced_account_only_requires_both_originals_and_preserves_them() {
+        check_paced_completion(false);
+    }
+
+    #[test]
     fn frozen_grid_requires_exact_decimal_lots_and_native_value() {
         let qty = BigDecimal::from_str("0.3").unwrap();
         let step = BigDecimal::from_str("0.1").unwrap();
@@ -2351,6 +2567,10 @@ mod tests {
 
     #[test]
     fn complete_frozen_new_keeps_exact_legs_and_rejects_changed_owners() {
+        check_paced_completion(true);
+    }
+
+    fn check_paced_completion(frozen: bool) {
         let f = fixture();
         let mut m = f.input.manifest.clone();
         let c = &f.input.checklist;
@@ -2403,7 +2623,7 @@ mod tests {
             &rb,
         )
         .unwrap();
-        {
+        if frozen {
             // Other orders in this sender's sequence can be solo BatchExec orders.
             let index = m["rows"]
                 .as_array()
@@ -2433,14 +2653,20 @@ mod tests {
             .iter_mut()
             .find(|r| r["client_order_id"] == o["clientOrderId"])
             .unwrap();
+        row["inferred_original_from_key"] = json!(PACED_ACCOUNT);
+        row["attribution_kind"] = json!("paced_account_only");
         row["native_client_order_id"] = json!(client);
+        row["frozen_plan"] = legs;
         row["existing_raw_trade_records"] = json!([pin("trade_updates_unmatched", 51, &rb)]);
-        row["inferred_original_from_key"] =
-            json!(r#"paced_exec:[["batch_exec:a",10,285,285],["batch_exec:b",11,285,285]]"#);
-        row["attribution_kind"] = json!(FROZEN_FULL);
-        row["stepSize"] = json!("1");
-        row["tickSize"] = json!("0.00001");
-        row["original_new_record"] = pin("uniform_orders", 50, &ub);
+        row["paced_new_record"] = pin("uniform_orders", 50, &ub);
+        if frozen {
+            row["inferred_original_from_key"] =
+                json!(r#"paced_exec:[["batch_exec:a",10,285,285],["batch_exec:b",11,285,285]]"#);
+            row["attribution_kind"] = json!(FROZEN_FULL);
+            row["stepSize"] = json!("1");
+            row["tickSize"] = json!("0.00001");
+            row["original_new_record"] = row["paced_new_record"].take();
+        }
         let mut counts = BTreeMap::<String, usize>::new();
         for r in m["rows"].as_array().unwrap() {
             *counts
@@ -2456,27 +2682,31 @@ mod tests {
             )
         };
         assert!(parse(&m).is_err());
-        m["allow_frozen_full_completion"] = json!(true);
-        for replacement in [
-            r#"paced_exec:[["batch_exec:b",10,285,285],["batch_exec:a",11,285,285]]"#,
-            r#"paced_exec:[["batch_exec:a",10,285,284],["batch_exec:b",11,285,285]]"#,
-            r#"paced_exec:[["batch_exec:a",10,285,285],["batch_exec:b",12,285,285]]"#,
-            "batch_exec:a",
-        ] {
-            let mut bad = m.clone();
-            let r = bad["rows"]
-                .as_array_mut()
-                .unwrap()
-                .iter_mut()
-                .find(|r| r["attribution_kind"] == FROZEN_FULL)
-                .unwrap();
-            r["inferred_original_from_key"] = json!(replacement);
-            assert!(
-                matches!(parse(&bad), Err(e) if e.to_string().contains("completed allocation differs"))
-            );
+        if frozen {
+            m["allow_frozen_full_completion"] = json!(true);
+            for replacement in [
+                r#"paced_exec:[["batch_exec:b",10,285,285],["batch_exec:a",11,285,285]]"#,
+                r#"paced_exec:[["batch_exec:a",10,285,284],["batch_exec:b",11,285,285]]"#,
+                r#"paced_exec:[["batch_exec:a",10,285,285],["batch_exec:b",12,285,285]]"#,
+                "batch_exec:a",
+            ] {
+                let mut bad = m.clone();
+                let r = bad["rows"]
+                    .as_array_mut()
+                    .unwrap()
+                    .iter_mut()
+                    .find(|r| r["attribution_kind"] == FROZEN_FULL)
+                    .unwrap();
+                r["inferred_original_from_key"] = json!(replacement);
+                assert!(
+                    matches!(parse(&bad), Err(e) if e.to_string().contains("completed allocation differs"))
+                );
+            }
+        } else {
+            m["allow_paced_account_completion"] = json!(true);
         }
         let input = parse(&m).unwrap();
-        {
+        if frozen {
             let key = format!("{:020}", 52);
             let insert = |bytes: &[u8]| {
                 let db = input.open(true).unwrap();
@@ -2513,7 +2743,11 @@ mod tests {
             .iter_mut()
             .find(|r| r["client_order_id"] == o["clientOrderId"])
             .unwrap();
-        row["original_new_record"]["value_sha256"] = json!("0".repeat(64));
+        if frozen {
+            row["original_new_record"]["value_sha256"] = json!("0".repeat(64));
+        } else {
+            row["frozen_plan"][0][2] = json!(999);
+        }
         assert!(parse(&m).is_err());
     }
 

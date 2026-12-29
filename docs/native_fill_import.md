@@ -191,3 +191,27 @@ That check does not supply the allocation. The exact original NEW supplies it.
 The importer adds only one physical uniform fill per order plus repair audit
 records. It leaves raw reports, Redis allocations and journal receipts intact.
 Check the resulting account and every strategy leg with a separate reader.
+
+### Explicit account-only imports
+
+For a reviewed Binance USD-M UUID checklist, set `allow_uuid_account_fills`
+in the manifest. Each row requires `attribution_kind=uuid_account_only`,
+`inferred_original_from_key=external_account_fill:uuid` and
+`native_client_order_id=-exchange_order_id`. Keep the exact exchange UUID
+in the order, manifest and repair audit. The negative value is an integer
+codec placeholder only. UUID reuse, existing client/order evidence and
+named strategy labels are rejected. These are non-reduce-only BOTH GTC
+orders. MARKET must be taker. LIMIT takes the signed maker flag per trade,
+including mixed roles, and may have terminal EXPIRED_IN_MATCH. The audit
+retains the actual final status separately from each incremental fill.
+
+When the operator explicitly requests account-only completion of a shared
+order whose allocation Exec has already settled, use
+`allow_paced_account_completion`, `attribution_kind=paced_account_only`,
+`inferred_original_from_key=account_only:paced` and the original positive
+`native_client_order_id`. Pin the zero-fill `paced_new_record` with its
+`frozen_plan` and one full FILLED `trade_updates_unmatched` report under
+`existing_raw_trade_records`. Both records must match their original bytes.
+Only a single physical uniform fill is added. The frozen names are evidence
+only. No strategy legs, Redis mutations or journal receipts are generated.
+Neither option authorizes general attribution of another client's orders.
