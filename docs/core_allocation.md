@@ -31,7 +31,8 @@ arb02 因此中断约 2 分钟，arb03、arb04 各约 15 秒；三套当时都�
 
 2026-12-29 06:54–06:55 UTC，JP `binance_exec_lgq_rx02_27` 成对更换 `rapidx_account_monitor`（PID 1720348，SHA-256 前缀
 `c35650488d`）和 `persist_manager`（PID 1718737，`70684a3891`），源码为 `a22d22ab` 加 429 退避补丁，仍用共享 CPU 0–5。
-`exec-pre-trade`、`trade_engine` 未重启。中断 57 秒，前后均无挂单。切换后首批成交尚待核对，RX01、RX03 未更换。
+中断 57 秒，前后均无挂单。07:19 UTC 再将 `exec-pre-trade` 换成 `42e8485e`（PID 1995324，`7491c834c4`，CPU 0–5），
+重启后持仓归属与交易所一致。`trade_engine` 未重启。切换后首批成交尚待核对，RX01、RX03 未更换。
 旧二进制和脚本在 `~/cta-audits/rx-monitor-persist-20261229/`。
 
 2026-12-27 04:35 UTC，JP 的 `cross_tradfi` 刷新 RX 无借贷配置，`cross_trade_engine` 与
@@ -154,7 +155,7 @@ rx03、sbh12 保持 1000 ms 配置刷新，其余保持 30000 ms。
 | `binance_exec_rx03` | 991623 | 993177 | `0-5,48-95` |
 | `binance_exec_sbh11` | 991537 | 993153 | `0-5,48-95` |
 | `binance_exec_sbh12` | 991580 | 993408 | `0-5,48-95` |
-| `binance_exec_lgq_rx02_27` | 1009216 | 1011325 | `0-5,48-95` |
+| `binance_exec_lgq_rx02_27` | 1995324 | 1011325 | `0-5,48-95` |
 | `binance_exec_spread01` | 1009294 | 1011298 | `26` |
 | `okex_exec_trade01` | 1009257 | 1011293 | `22` |
 | `binance_exec_trade03` | 1021036 | 1023051 | `0-5,48-95` |
