@@ -35,6 +35,9 @@ struct Args {
     /// Stop after this many hours; for quick comparisons.
     #[arg(long)]
     hours: Option<i64>,
+    /// Merge Tardis snapshots into the held book instead of restarting it.
+    #[arg(long)]
+    merge_book_snapshots: bool,
     #[arg(long)]
     output: PathBuf,
 }
@@ -81,6 +84,9 @@ fn main() -> Result<()> {
 
     let mut aggregator = LocalBaselineAggregator::new();
     aggregator.enable_full_depth();
+    if !args.merge_book_snapshots {
+        aggregator.replace_book_on_snapshot();
+    }
     let mut out = BufWriter::new(File::create_new(&args.output)?);
     writeln!(out, "{}", Minute::columns().join(","))?;
     let mut rows = 0;

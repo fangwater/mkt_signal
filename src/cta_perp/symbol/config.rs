@@ -17,6 +17,10 @@ pub struct Config {
     pub strategy_name: String,
     #[serde(default = "default_history_days")]
     pub(super) history_days: usize,
+    /// Merge book snapshots into the held levels. By default a snapshot
+    /// restarts the book, like the lgq research data.
+    #[serde(default)]
+    pub(super) merge_book_snapshots: bool,
     pub(super) kafka: KafkaConsumerConfig,
 }
 

@@ -73,6 +73,10 @@ name = "cta-perp-minutes"
 path = "src/bin/cta_perp_minutes.rs"
 
 [[bin]]
+name = "lgq_backtest_verify"
+path = "src/bin/lgq_backtest_verify.rs"
+
+[[bin]]
 name = "cta_baseline_seed"
 path = "src/bin/cta_baseline_seed.rs"
 

@@ -10,7 +10,7 @@ jp-meta 使用一个 `cta-perp` 程序和一个 `cta-factor-config` 服务。各
 | 账户 | 目录和进程 | Manager 策略 | 份数 | 5m / 15m / 1h | 本机配置端口 |
 | --- | --- | --- | ---: | --- | ---: |
 | RX01 | `cta-perp-s41` | `cta-perp-s41-bn-pos` | 0 | 68 / 63 / 89 | 19227 |
-| RX02 | `cta-perp-top6` | `cta-top6-bn-pos` | 1 | 39 / 44 / 34 | 19226 |
+| RX02 | `cta-perp-top6` | `cta-top6-bn-pos` | 0 | 39 / 44 / 34 | 19226 |
 | RX03 | `cta-perp-s41-btc-eth-sol-bnb` | `cta-perp-s41-btc-eth-sol-bnb-bn-pos` | 0 | 53 / 52 / 44 | 19228 |
 
 S41 的 18 个品种共 220 条因子。RX03 按清单选取 BTC 89、ETH 14、SOL 37 和 BNB 9，
@@ -22,7 +22,7 @@ RA 取下一根缩放。参考计算见 `docs/reference/` 下的两个单品种�
 未命中时更新，跨 UTC 日后的第一根 bar 会让部分 RA 因子用错日收益口径；实现按每条因子自己的库取值。
 
 S41 从 2021-01-01 UTC 读 H5 和逐日文件至 2026-12-24，在线保留 176 个完整 UTC 日和当日分钟，
-12 月 25、26 日用 Binance Tardis 逐笔成交和增量盘口补齐，成交分档用 11 月整月阈值。
+12 月 25 至 27 日用 Binance Tardis 逐笔成交和增量盘口按清空口径补齐，成交分档用 11 月整月阈值。
 Top6 使用已核验的 110 天窗口。部署前核对历史文件哈希、UTC 连续分钟、行情接续和各频段因子。
 运行时从 Kafka 重放盘口，跳过已落盘分钟，断档即报错。追上启动时的末端、全部品种已计算完
 当前收盘边界且行情新鲜时才按开关发布。预热期间不会发送历史目标。
@@ -51,6 +51,31 @@ Manager configure 鉴权。服务用重复的 `--perp-config` 加载各自的 TO
 页面 `web/cta_factor_config/perp.html` 只能修改 `symbol_max_pos_u`、四个阈值和账户最大杠杆，并显示各品种的
 系数、目标数量和发布状态。两个 Redis 值一起写入，保存时校验版本并记录参数审计。因子清单随版本发布，
 不能在线修改。停止策略使用 Manager 的份数和停止并清仓操作。
+
+### 用 Tardis 校对成交
+
+`lgq_backtest_verify` 从 Tardis 逐笔成交和增量盘口重建分钟，用线上 v4 引擎和额度算目标，按信号 bar 收盘后
+3 分钟 VWAP 成交，输出汇总、分频段、分品种三张 PnL 图（`report.html`）和 CSV。手续费默认单边 0.0002。
+`--live-config` 目录放 `<环境名>.json`（两个 Redis 值和 Exec 的 `target_tolerance_usdt`）、`market_rules.json`
+和 `amount_thresholds.json`。S41 预热从回放起点前 134 天起结果不再变化，110 天不够。
+
+### 盘口快照口径
+
+Perp 默认与 lgq 的研究数据一致：收到完整快照（任一侧超过 20 档）就清空旧盘口再写入。`cta-perp` 的 TOML 写
+`merge_book_snapshots = true`、`cta-perp-minutes` 和 `lgq_backtest_verify` 加 `--merge-book-snapshots`，
+可切回只合并。Prep 和 Spread 不受影响，仍然合并。2026-12-02 的 18 个品种，清空口径的全深度金额和档数与
+lgq 分钟文件完全相同。
+
+线上 Kafka 目前不带快照：2026-12-27、28 日抽查约 27 小时、3.6 亿条盘口更新，`is_snapshot` 全为 false。
+因此这个默认值暂时不改变实时结果，实时盘口仍只在 UTC 零点截到每侧 1000 档。2026-12-01 至 27 日按实盘额度回放
+的净收益（USDT）：
+
+| 分钟历史 | S41 | Top6 | S41 四品种 |
+| --- | ---: | ---: | ---: |
+| 全部清空口径（lgq） | 1203 | 272 | 170 |
+| 当天合并，之前清空 | 1212 | 232 | 172 |
+| 当天和前一天合并，之前清空 | 1207 | 247 | 169 |
+| 12 月全部合并 | 1041 | 89 | 179 |
 
 ## 券池维度
 

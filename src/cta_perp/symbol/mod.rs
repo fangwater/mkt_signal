@@ -126,6 +126,15 @@ pub struct FactorTarget {
     pub target: f64,
 }
 
+/// One factor on every bar of its own frequency. `target[i]` is known when bar
+/// `i` closes and is held from then until the next bar closes.
+#[derive(Debug, Clone)]
+pub struct FactorSeries {
+    pub feature: Vec<f64>,
+    pub raw: Vec<f64>,
+    pub target: Vec<f64>,
+}
+
 pub fn symbol_target(factors: &[FactorTarget]) -> f64 {
     factors.iter().map(|f| f.target).sum::<f64>() / factors.len() as f64
 }
@@ -137,6 +146,27 @@ pub fn factor_targets(
     rules: &[FactorRule],
     thresholds: &Thresholds,
 ) -> Result<Vec<FactorTarget>> {
+    let last = |values: &[f64]| values.last().copied().context("no completed Perp bar");
+    factor_series(minutes, rules, thresholds)?
+        .iter()
+        .zip(rules)
+        .map(|(series, rule)| {
+            Ok(FactorTarget {
+                factor: rule.name.clone(),
+                feature: last(&series.feature)?,
+                raw: last(&series.raw)?,
+                target: last(&series.target)?,
+            })
+        })
+        .collect()
+}
+
+/// [`factor_targets`] at every completed bar of the same minutes.
+pub fn factor_series(
+    minutes: &[Minute],
+    rules: &[FactorRule],
+    thresholds: &Thresholds,
+) -> Result<Vec<FactorSeries>> {
     let first = minutes.first().context("no Perp minutes")?;
     ensure!(
         first.ts.rem_euclid(DAY_SECS) == 0,
@@ -146,7 +176,7 @@ pub fn factor_targets(
         minutes.windows(2).all(|w| w[1].ts - w[0].ts == MINUTE_SECS),
         "Perp minutes are not contiguous"
     );
-    let mut out: Vec<Option<FactorTarget>> = vec![None; rules.len()];
+    let mut out: Vec<Option<FactorSeries>> = vec![None; rules.len()];
     for frequency in [Frequency::M5, Frequency::M15, Frequency::H1] {
         if !rules.iter().any(|r| r.frequency == frequency) {
             continue;
@@ -166,23 +196,21 @@ pub fn factor_targets(
                 series.insert(&rule.feature, features.series(&rule.feature)?);
             }
             let x = &series[rule.feature.as_str()];
-            let (current, next) = scales(&bars, rule.library, next_day);
-            let (raw, scale) = match rule.engine {
-                Engine::C14 => (continuous(x, width, 4, 14, 12), current),
-                Engine::C30 => (continuous(x, width, 12, 30, 24), current),
-                Engine::RA2 => (ranked(x, width, 14, 30, rule.sign > 0, thresholds), next),
-                Engine::RA3 => (ranked(x, width, 30, 60, rule.sign > 0, thresholds), next),
-            };
+            // Entry `i` scales bar `i`; the last entry scales the bar to come.
+            let scale = scales(&bars, rule.library, next_day);
+            let positive = rule.sign > 0;
+            let sign = f64::from(rule.sign);
             // Rank engines already apply the sign by selecting the percentile side.
-            let raw = match rule.engine {
-                Engine::C14 | Engine::C30 => raw * f64::from(rule.sign),
-                Engine::RA2 | Engine::RA3 => raw,
+            let (raw, scale): (Vec<f64>, &[f64]) = match rule.engine {
+                Engine::C14 => (continuous(x, width, 4, 14, 12, sign), &scale),
+                Engine::C30 => (continuous(x, width, 12, 30, 24, sign), &scale),
+                Engine::RA2 => (ranked(x, width, 14, 30, positive, thresholds), &scale[1..]),
+                Engine::RA3 => (ranked(x, width, 30, 60, positive, thresholds), &scale[1..]),
             };
-            *slot = Some(FactorTarget {
-                factor: rule.name.clone(),
-                feature: x[x.len() - 1],
+            *slot = Some(FactorSeries {
+                feature: x.clone(),
+                target: raw.iter().zip(scale).map(|(r, s)| r * s).collect(),
                 raw,
-                target: raw * scale,
             });
         }
     }
@@ -197,7 +225,8 @@ fn continuous(
     smooth_hours: usize,
     z_days: usize,
     halflife_hours: usize,
-) -> f64 {
+    sign: f64,
+) -> Vec<f64> {
     let per_hour = 60 / width;
     let smooth = smooth_hours * per_hour;
     let window = z_days * 24 * per_hour;
@@ -213,14 +242,19 @@ fn continuous(
             }
         })
         .collect();
-    let smoothed = ewm_mean(&z, (halflife_hours * per_hour) as f64);
-    match smoothed.last() {
-        Some(v) if !v.is_nan() => (v / 1.5).tanh(),
-        _ => 0.0,
-    }
+    ewm_mean(&z, (halflife_hours * per_hour) as f64)
+        .into_iter()
+        .map(|v| {
+            if v.is_nan() {
+                0.0
+            } else {
+                (v / 1.5).tanh() * sign
+            }
+        })
+        .collect()
 }
 
-/// Rank engine advanced to the bar after the latest completed one.
+/// Rank engine; entry `i` is the position for bar `i + 1`.
 fn ranked(
     x: &[f64],
     width: usize,
@@ -228,7 +262,7 @@ fn ranked(
     rank_days: usize,
     positive: bool,
     limits: &Thresholds,
-) -> f64 {
+) -> Vec<f64> {
     let per_hour = 60 / width;
     let smooth = 12 * per_hour;
     let window = z_days * 24 * per_hour;
@@ -245,27 +279,31 @@ fn ranked(
     let ranks = rolling_percentiles(&z, rank_window, (rank_window / 2).max(12));
     let side = ranks
         .into_iter()
+        .skip(1)
         .map(|(up, down)| if positive { up } else { down });
     hysteresis(side, limits)
 }
 
-fn hysteresis(percentiles: impl Iterator<Item = f64>, limits: &Thresholds) -> f64 {
+fn hysteresis(percentiles: impl Iterator<Item = f64>, limits: &Thresholds) -> Vec<f64> {
     let mut position = 0.0;
-    for q in percentiles.filter(|q| !q.is_nan()) {
-        if (position == 1.0 && q < limits.close_long)
-            || (position == -1.0 && q > limits.close_short)
-        {
-            position = 0.0;
-        }
-        if position == 0.0 {
-            if q > limits.open_long {
-                position = 1.0;
-            } else if q < limits.open_short {
-                position = -1.0;
+    percentiles
+        .map(|q| {
+            // Comparisons with a missing percentile are false and keep the position.
+            if (position == 1.0 && q < limits.close_long)
+                || (position == -1.0 && q > limits.close_short)
+            {
+                position = 0.0;
             }
-        }
-    }
-    position
+            if position == 0.0 {
+                if q > limits.open_long {
+                    position = 1.0;
+                } else if q < limits.open_short {
+                    position = -1.0;
+                }
+            }
+            position
+        })
+        .collect()
 }
 
 /// Clip to three rolling deviations, standardize again and carry forward.
@@ -299,8 +337,9 @@ fn clipped_zscore(x: &[f64], window: usize, min_periods: usize) -> Vec<f64> {
         .collect()
 }
 
-/// Volatility scales of the latest completed bar and of the bar that follows.
-fn scales(bars: &[Bar], library: Library, next_day: i64) -> (f64, f64) {
+/// Volatility scale of every bar and, last, of the bar that follows them.
+/// A day is scaled by the daily returns up to the day before it.
+fn scales(bars: &[Bar], library: Library, next_day: i64) -> Vec<f64> {
     let days = day_ranges(bars);
     let returns: Vec<f64> = (0..days.len())
         .map(|i| {
@@ -324,20 +363,21 @@ fn scales(bars: &[Bar], library: Library, next_day: i64) -> (f64, f64) {
         })
         .collect();
     let deviation = rolling_std(&returns, 30, 10);
-    let scale = |std: Option<&f64>| {
-        let volatility = std
-            .copied()
+    let scale = |day: usize| {
+        let volatility = day
+            .checked_sub(1)
+            .map(|previous| deviation[previous])
             .filter(|v| v.is_finite())
             .map_or(0.60, |v| v * 365f64.sqrt());
         (0.50 / volatility.max(0.18)).clamp(0.30, 1.80)
     };
-    let current = scale(deviation.len().checked_sub(2).map(|i| &deviation[i]));
-    let next = if bars[bars.len() - 1].day == next_day {
-        current
-    } else {
-        scale(deviation.last())
-    };
-    (current, next)
+    let mut out = Vec::with_capacity(bars.len() + 1);
+    for (day, range) in days.iter().enumerate() {
+        out.resize(range.end, scale(day));
+    }
+    let same_day = bars[bars.len() - 1].day == next_day;
+    out.push(scale(days.len() - usize::from(same_day)));
+    out
 }
 
 #[cfg(test)]
@@ -427,10 +467,40 @@ mod tests {
         }
     }
 
+    /// A replay may read any bar of the series only if later minutes cannot
+    /// change it.
+    #[test]
+    fn series_equal_the_targets_known_at_each_bar() {
+        let book = FactorBook::parse(BOOK).unwrap();
+        let minutes = synthetic(36);
+        let limits = Thresholds::default();
+        let check = |rules: &SymbolRules| {
+            let series = factor_series(&minutes, &rules.factors, &limits).unwrap();
+            for cut in [34 * 1440, 34 * 1440 + 725, 35 * 1440 + 60] {
+                let known = factor_targets(&minutes[..cut], &rules.factors, &limits).unwrap();
+                for ((s, k), r) in series.iter().zip(known).zip(&rules.factors) {
+                    let bar = cut / r.frequency.minutes() - 1;
+                    assert_eq!(
+                        (s.raw[bar], s.target[bar]),
+                        (k.raw, k.target),
+                        "{}",
+                        k.factor
+                    );
+                }
+            }
+        };
+        std::thread::scope(|scope| {
+            for rules in book.symbols.values() {
+                scope.spawn(|| check(rules));
+            }
+        });
+    }
+
     #[test]
     fn thresholds_are_strict_and_can_reverse_in_one_bar() {
         let limits = Thresholds::default();
-        let run = |q: &[f64], limits: &Thresholds| hysteresis(q.iter().copied(), limits);
+        let run =
+            |q: &[f64], limits: &Thresholds| hysteresis(q.iter().copied(), limits)[q.len() - 1];
         assert_eq!(run(&[0.90], &limits), 0.0);
         assert_eq!(run(&[0.91, f64::NAN, 0.30], &limits), 1.0);
         assert_eq!(run(&[0.91, 0.29], &limits), 0.0);
@@ -486,10 +556,11 @@ mod tests {
                 bar(d, close, ret)
             })
             .collect();
-        let (current, same_day) = scales(&bars, Library::Trade, 11);
-        assert_eq!(current, same_day);
-        assert_ne!(scales(&bars, Library::Trade, 12).1, current);
+        let same_day = scales(&bars, Library::Trade, 11);
+        assert_eq!(same_day.len(), 13);
+        assert_eq!(same_day[11], same_day[12]);
+        assert_ne!(scales(&bars, Library::Trade, 12)[12], same_day[11]);
         // Fewer than ten completed daily returns fall back to 60% volatility.
-        assert_eq!(scales(&bars[..5], Library::Book, 5).1, 0.50 / 0.60);
+        assert_eq!(scales(&bars[..5], Library::Book, 5)[5], 0.50 / 0.60);
     }
 }

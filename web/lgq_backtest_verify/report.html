@@ -1,0 +1,97 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Perp 12 月校对</title>
+<style>
+:root{color-scheme:light;--page:#f6f6f5;--surface:#fff;--ink:#191919;--ink2:#666;--grid:#e8e8e6;--axis:#bbb;--s1:#257de0;--s2:#f47230;--s3:#00b894}
+@media (prefers-color-scheme:dark){:root{color-scheme:dark;--page:#101010;--surface:#191919;--ink:#efefef;--ink2:#9c9c9c;--grid:#2c2c2c;--axis:#555;--s1:#338ced;--s2:#e76624;--s3:#00a888}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--page);color:var(--ink);font:14px/1.5 system-ui,"PingFang SC","Microsoft YaHei","Noto Sans CJK SC",sans-serif}
+main{max-width:1120px;margin:0 auto;padding:24px 20px 48px}
+h1{font-size:22px;margin:0}h2{font-size:16px;margin:0}p{margin:4px 0;color:var(--ink2)}
+nav{display:flex;flex-wrap:wrap;gap:8px;margin:18px 0}
+button{font:inherit;color:var(--ink);background:var(--surface);border:1px solid var(--axis);border-radius:6px;padding:6px 14px;cursor:pointer}
+button[aria-pressed=true]{border-color:var(--s1);box-shadow:inset 0 0 0 1px var(--s1);font-weight:600}
+.tiles{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:12px;margin-bottom:12px}
+.tiles div,section{background:var(--surface);border-radius:8px;padding:14px 16px}
+.tiles b{display:block;font-size:22px;font-weight:600}.tiles span{color:var(--ink2);font-size:13px}
+section{margin-top:12px}
+.legend{display:flex;flex-wrap:wrap;gap:4px 18px;margin:6px 0;color:var(--ink2)}
+.legend i{display:inline-block;width:16px;height:3px;border-radius:2px;margin-right:6px;vertical-align:middle}
+svg{display:block;width:100%;height:auto;touch-action:pan-y}
+svg text{fill:var(--ink2);font-size:12px;font-variant-numeric:tabular-nums}svg text.name{fill:var(--ink);font-weight:600}
+.small{display:grid;grid-template-columns:repeat(auto-fill,minmax(240px,1fr));gap:14px 18px;margin-top:10px}
+.small header{display:flex;justify-content:space-between}.small header b{font-weight:600}
+.small header span{font-variant-numeric:tabular-nums}
+details{margin-top:10px}summary{cursor:pointer;color:var(--ink2)}
+.scroll{overflow-x:auto}table{border-collapse:collapse;width:100%;font-variant-numeric:tabular-nums}
+th,td{text-align:right;padding:5px 8px;border-bottom:1px solid var(--grid);white-space:nowrap}th{color:var(--ink2);font-weight:500}
+th:first-child,td:first-child{text-align:left}
+#tip{position:fixed;pointer-events:none;display:none;background:var(--surface);border:1px solid var(--axis);border-radius:6px;padding:6px 10px;font-size:13px;font-variant-numeric:tabular-nums;z-index:2}
+#tip i{display:inline-block;width:10px;height:3px;margin-right:6px;vertical-align:middle}
+</style>
+</head>
+<body>
+<main>
+<h1>Perp 交易校对</h1>
+<p id="scope"></p>
+<p>作者拟合时已用到这段数据，所以结果只能核对计算与成交假设，不能证明策略在新数据上有效。</p>
+<nav id="pick" aria-label="策略"></nav>
+<div class="tiles" id="tiles"></div>
+<section><h2>汇总 PnL</h2><div id="total"></div></section>
+<section><h2>分频段 PnL</h2><p>品种仓位是各因子的平均，按因子频率拆成三部分，三条线相加等于汇总。</p><div id="freq"></div></section>
+<section><h2>分品种 PnL</h2><p>按净收益从高到低排列，所有小图用同一纵轴。</p><div id="symbols"></div></section>
+</main>
+<div id="tip" role="status"></div>
+<script>
+const D=/*REPORT_DATA*/null;
+const $=id=>document.getElementById(id),NS='http://www.w3.org/2000/svg';
+const num=(v,d=1)=>(Math.abs(v)<.5*10**-d?0:v).toLocaleString('en-US',{minimumFractionDigits:d,maximumFractionDigits:d}).replace('-','−');
+const signed=(v,d=1)=>(v>=.5*10**-d?'+':'')+num(v,d);
+const when=t=>new Date(t*1000).toISOString().slice(5,16).replace('T',' ');
+const last=a=>a[a.length-1];
+function el(parent,tag,attrs={},text){const n=document.createElementNS(NS,tag);for(const k in attrs)n.setAttribute(k,attrs[k]);if(text!=null)n.textContent=text;parent.append(n);return n}
+function html(parent,tag,text,cls){const n=document.createElement(tag);if(text!=null)n.textContent=text;if(cls)n.className=cls;parent.append(n);return n}
+function ticks(lo,hi,n){const raw=(hi-lo)/n,p=10**Math.floor(Math.log10(raw)),s=[1,2,5,10].find(m=>m*p>=raw)*p,out=[];for(let v=Math.ceil(lo/s)*s;v<=hi+s*1e-9;v+=s)out.push(Math.abs(v)<s*1e-9?0:v);return out}
+function range(series){let lo=0,hi=0;for(const s of series)for(const v of s.values){lo=Math.min(lo,v);hi=Math.max(hi,v)}const pad=(hi-lo||1)*.06;return[lo-pad,hi+pad]}
+// Lines share one time axis; `names` labels line ends, which are spread apart.
+function chart(host,series,{w,h,m,domain,names,step}){
+  const svg=el(host,'svg',{viewBox:`0 0 ${w} ${h}`,role:'img','aria-label':series.map(s=>`${s.name} ${signed(last(s.values))} USDT`).join('，')});
+  const T=D.times,[lo,hi]=domain||range(series),x=i=>m.l+(w-m.l-m.r)*i/(T.length-1),y=v=>m.t+(h-m.t-m.b)*(hi-v)/(hi-lo);
+  for(const v of ticks(lo,hi,names?5:3)){el(svg,'line',{x1:m.l,x2:w-m.r,y1:y(v),y2:y(v),stroke:v?'var(--grid)':'var(--axis)'});el(svg,'text',{x:m.l-6,y:y(v)+4,'text-anchor':'end'},num(v,Math.abs(hi-lo)<5?1:0))}
+  for(let i=0;i<T.length;i+=24*step)el(svg,'text',{x:x(i),y:h-6,'text-anchor':i+24*step<T.length||names?'middle':'end'},when(T[i]).slice(0,5));
+  for(const s of [...series].reverse())el(svg,'path',{d:s.values.map((v,i)=>(i?'L':'M')+x(i).toFixed(1)+' '+y(v).toFixed(1)).join(''),fill:'none',stroke:s.color,'stroke-width':2,'stroke-linejoin':'round'});
+  if(names){const ends=series.map(s=>({s,at:y(last(s.values))})).sort((a,b)=>a.at-b.at);ends.forEach((e,i)=>{if(i)e.at=Math.max(e.at,ends[i-1].at+18)});const over=ends.length?last(ends).at-(h-m.b):0;if(over>0)ends.forEach(e=>e.at-=over);
+    for(const e of ends){el(svg,'circle',{cx:w-m.r,cy:y(last(e.s.values)),r:4,fill:e.s.color,stroke:'var(--surface)','stroke-width':2});const t=el(svg,'text',{x:w-m.r+10,y:e.at+4,class:'name'},`${e.s.short||e.s.name} ${signed(last(e.s.values))}`)}}
+  const cross=el(svg,'line',{y1:m.t,y2:h-m.b,stroke:'var(--axis)',visibility:'hidden'}),hit=el(svg,'rect',{x:m.l,y:0,width:w-m.l-m.r,height:h,fill:'transparent'});
+  hit.onpointermove=e=>{const b=hit.getBoundingClientRect(),i=Math.max(0,Math.min(T.length-1,Math.round((e.clientX-b.left)/b.width*(T.length-1))));cross.setAttribute('x1',x(i));cross.setAttribute('x2',x(i));cross.setAttribute('visibility','visible');
+    const tip=$('tip');tip.replaceChildren();html(tip,'div',when(T[i])+' UTC');for(const s of series){const r=html(tip,'div');html(r,'i').style.background=s.color;r.append(`${s.name} ${signed(s.values[i])} USDT`)}tip.style.display='block';
+    tip.style.left=Math.min(e.clientX+14,innerWidth-tip.offsetWidth-8)+'px';tip.style.top=Math.max(8,e.clientY-tip.offsetHeight-12)+'px'};
+  hit.onpointerleave=()=>{cross.setAttribute('visibility','hidden');$('tip').style.display='none'};
+}
+function legend(host,series){const n=html(host,'div',null,'legend');for(const s of series){const r=html(n,'span');html(r,'i').style.background=s.color;r.append(s.name)}}
+function table(host,head,rows){const d=html(host,'details');html(d,'summary','数据表');const t=html(html(d,'div',null,'scroll'),'table'),r=html(t,'tr');head.forEach(h=>html(r,'th',h));for(const row of rows){const r=html(t,'tr');row.forEach(c=>html(r,'td',c))}}
+const WIDE={w:1060,h:320,m:{l:52,r:170,t:12,b:26},names:true,step:3};
+function show(k){
+  const S=D.strategies[k],sum=(f,a=S.symbols)=>a.reduce((t,s)=>t+f(s),0),total=D.times.map((_,i)=>sum(s=>s.net[i])),turnover=sum(s=>s.turnover),gross=sum(s=>s.gross),fee=sum(s=>s.fee),funding=sum(s=>s.funding);
+  [...$('pick').children].forEach((b,i)=>b.setAttribute('aria-pressed',i===k));
+  $('tiles').replaceChildren();
+  for(const[v,l]of[[signed(last(total)),`净收益 USDT，占总额度 ${signed(last(total)/S.limit*100,2)}%`],[signed(gross),'扣费前收益'],[num(fee),`手续费（单边 ${num(D.fee_rate*1e4)} bp）`],[signed(-funding),'资金费收支'],[num(S.drawdown),'最大回撤'],[num(turnover,0),`成交额，盈亏平衡费率 ${num((gross-funding)/turnover*1e4,2)} bp`]]){const t=html($('tiles'),'div');html(t,'b',v);html(t,'span',l)}
+  const draw=(id,series)=>{const h=$(id);h.replaceChildren();legend(h,series);chart(h,series,WIDE);return h};
+  const daily=D.times.map((_,i)=>i).filter(i=>i%24===0);
+  let h=draw('total',[{name:`${D.vwap_minutes} 分钟 VWAP 成交`,short:'VWAP',color:'var(--s1)',values:total},{name:'按信号收盘价成交（研究口径）',short:'收盘价',color:'var(--s2)',values:S.at_close}]);
+  table(h,['UTC','VWAP 成交','信号收盘价成交'],daily.map(i=>[when(D.times[i]),signed(total[i]),signed(S.at_close[i])]));
+  h=draw('freq',S.frequencies.map((f,i)=>({name:`${f.name}（${f.factors} 条因子）`,short:f.name,color:`var(--s${i+1})`,values:f.net})));
+  table(h,['频段','因子','扣费前','手续费','资金费收支','净收益'],S.frequencies.map(f=>[f.name,f.factors,signed(f.gross),num(f.fee),signed(-f.funding),signed(last(f.net))]));
+  h=$('symbols');h.replaceChildren();const grid=html(h,'div',null,'small'),order=[...S.symbols].sort((a,b)=>last(b.net)-last(a.net)),domain=range(order.map(s=>({values:s.net})));
+  for(const s of order){const c=html(grid,'div'),t=html(c,'header');html(t,'b',s.name.replace(/USDT$/,''));html(t,'span',signed(last(s.net)));chart(c,[{name:s.name,color:'var(--s1)',values:s.net}],{w:260,h:120,m:{l:40,r:12,t:8,b:22},domain,step:9})}
+  table(h,['品种','额度','成交笔数','成交额','扣费前','手续费','资金费收支','净收益'],order.map(s=>[s.name,num(s.max_pos_u,0),s.trades,num(s.turnover,0),signed(s.gross),num(s.fee),signed(-s.funding),signed(last(s.net))]));
+}
+$('scope').textContent=`${D.start} 至 ${D.end}（UTC），行情 ${D.source}；信号 bar 收盘后 ${D.vwap_minutes} 分钟 VWAP 成交，额度、阈值、调仓容差与交易所步长取实盘配置；期初空仓。`;
+D.strategies.forEach((s,i)=>html($('pick'),'button',s.label).onclick=()=>show(i));
+show(Math.min(D.strategies.length-1,Number(location.hash.slice(1))||0));
+</script>
+</body>
+</html>

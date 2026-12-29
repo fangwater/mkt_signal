@@ -10,6 +10,8 @@ use mkt_parsers::msg::trade_flow_feature_msg::{TradeFlowFeatureMsg, TRADE_FLOW_F
 use rolling_common::kll_quantile::{FrozenKllSketch, StreamingKllSketch};
 
 pub const BASELINE_BAR_MS: i64 = 5_000;
+/// Largest book `period_pbs` publishes as a periodic partial snapshot.
+const PARTIAL_SNAPSHOT_LEVELS: usize = 20;
 pub const RESAMPLED_BAR_MS: [i64; 2] = [10_000, 60_000];
 pub const HOUR_MS: i64 = 3_600_000;
 pub const BASELINE_DEPTH_LEVELS: usize = 20;
@@ -535,6 +537,8 @@ pub struct LocalBaselineAggregator {
     period_watermark_ms: Option<i64>,
     /// Levels per side kept at the first book update of each UTC day.
     daily_book_levels: Option<usize>,
+    /// Drop the previous book when a snapshot arrives instead of merging into it.
+    snapshot_replaces_book: bool,
     book_day: Option<i64>,
 }
 
@@ -558,6 +562,7 @@ impl LocalBaselineAggregator {
             depth_flow: None,
             period_watermark_ms: None,
             daily_book_levels: None,
+            snapshot_replaces_book: false,
             book_day: None,
         }
     }
@@ -567,6 +572,19 @@ impl LocalBaselineAggregator {
     /// depth and level counts in research data are rebuilt from it each day.
     pub fn restart_book_daily(&mut self, levels: usize) {
         self.daily_book_levels = Some(levels);
+    }
+
+    /// Restart the book from every complete snapshot, as the lgq research data
+    /// does, instead of merging the snapshot into the levels already held.
+    pub fn replace_book_on_snapshot(&mut self) {
+        self.snapshot_replaces_book = true;
+    }
+
+    /// `period_pbs` can attach top-20 snapshots, which must not erase the rest.
+    fn restart_from_snapshot(&mut self, bids: usize, asks: usize) {
+        if self.snapshot_replaces_book && bids.max(asks) > PARTIAL_SNAPSHOT_LEVELS {
+            self.orderbook = Default::default();
+        }
     }
 
     /// Aggregate one native bar directly from period events. Empty intervals
@@ -641,6 +659,7 @@ impl LocalBaselineAggregator {
             }
         }
         if is_snapshot {
+            self.restart_from_snapshot(bids.len(), asks.len());
             self.orderbook
                 .apply_snapshot(&bid_updates, &ask_updates, update_id, timestamp_us);
             self.book_initialized = true;
@@ -721,6 +740,9 @@ impl LocalBaselineAggregator {
             if let Some(flow) = &mut self.depth_flow {
                 flow.observe(&self.orderbook, bids, asks);
             }
+        }
+        if is_snapshot {
+            self.restart_from_snapshot(bids.len(), asks.len());
         }
         self.orderbook
             .apply_update(&bid_updates, &ask_updates, update_id, timestamp_us);
@@ -1009,6 +1031,42 @@ mod tests {
         // The last minute of the old day still sees the complete book.
         let bars = run(true);
         assert_eq!(bars[bars.len() - 2], (3.0, 3.0));
+    }
+
+    #[test]
+    fn a_complete_snapshot_restarts_the_book_only_when_enabled() {
+        let side = |from: f64, step: f64, n: usize| -> Vec<_> {
+            (0..n)
+                .map(|i| {
+                    let price = from + step * i as f64;
+                    mkt_parsers::msg::mkt_msg::Level::from_values(price, 1.0)
+                })
+                .collect()
+        };
+        // Bid levels held after a 40-level book meets a snapshot of `n` levels.
+        let run = |replace: bool, retained: bool, n: usize| {
+            let mut agg = super::LocalBaselineAggregator::new();
+            agg.enable_full_depth();
+            if replace {
+                agg.replace_book_on_snapshot();
+            }
+            for (ts, from, n) in [(1, 90.0, 40), (1_000_000, 99.0, n)] {
+                let (bids, asks) = (side(from, -0.5, n), side(101.0, 0.5, n));
+                if retained {
+                    agg.on_retained_book(ts, true, &bids, &asks);
+                } else {
+                    agg.on_book(ts, true, &bids, &asks);
+                }
+            }
+            let bars = agg.flush();
+            bars[0].full_depth.as_ref().unwrap().depth_n_bid
+        };
+        for retained in [false, true] {
+            assert_eq!(run(true, retained, 30), 30.0);
+            assert_eq!(run(false, retained, 30), 58.0);
+            // The periodic top-20 snapshot merges either way.
+            assert_eq!(run(true, retained, 10), 50.0);
+        }
     }
 
     #[test]

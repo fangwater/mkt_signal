@@ -140,9 +140,12 @@ struct Stream {
 }
 
 impl Stream {
-    fn new() -> Self {
+    fn new(merge_book_snapshots: bool) -> Self {
         let mut aggregator = LocalBaselineAggregator::new();
         aggregator.enable_full_depth();
+        if !merge_book_snapshots {
+            aggregator.replace_book_on_snapshot();
+        }
         aggregator.restart_book_daily(DAILY_BOOK_LEVELS);
         Self {
             aggregator,
@@ -478,6 +481,7 @@ pub async fn main() -> Result<()> {
     }
     let minutes_root = config.history_dir.join("minutes");
     let history_days = config.history_days;
+    let merge_book_snapshots = config.merge_book_snapshots;
     let mut symbols: BTreeMap<String, Symbol> = std::thread::scope(|scope| {
         let jobs: Vec<_> = book
             .symbols
@@ -491,7 +495,7 @@ pub async fn main() -> Result<()> {
                         history_days,
                         rules: rules.factors,
                         minutes,
-                        stream: Stream::new(),
+                        stream: Stream::new(merge_book_snapshots),
                         targets,
                         computed: 0,
                         thresholds: Thresholds::default(),
@@ -522,7 +526,10 @@ fn dump_kafka(config: &Config, book: &FactorBook, root: &Path) -> Result<()> {
     for name in book.symbols.keys() {
         streams.insert(
             name.clone(),
-            (Stream::new(), threshold_for(&thresholds, name)?),
+            (
+                Stream::new(config.merge_book_snapshots),
+                threshold_for(&thresholds, name)?,
+            ),
         );
     }
     let feed = Feed::open(&config.kafka)?;
@@ -750,7 +757,7 @@ mod tests {
             rules,
             targets,
             minutes,
-            stream: Stream::new(),
+            stream: Stream::new(false),
             computed: now,
             thresholds: Thresholds::default(),
         }

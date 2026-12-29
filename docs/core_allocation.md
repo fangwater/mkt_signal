@@ -1,12 +1,23 @@
 # 隔离核心分配登记(jp-meta-elvpn / sg)
 
-最后更新于 2026-12-28 UTC。**部署、迁移、下线任何绑核进程时，请同步更新本表。**
+最后更新于 2026-12-29 UTC。**部署、迁移、下线任何绑核进程时，请同步更新本表。**
 
 2026-12-28 UTC，JP 三个 Binance 永续环境共用 `cta-perp` 程序和配置中心。
 `cta-perp-s41` 使用 CPU 7，`cta-perp-top6` 使用 CPU 19，
 `cta-perp-s41-btc-eth-sol-bnb` 使用 CPU 16。各环境通过 `CTA_PERP_CPUS` 和
 `scripts/cta_perp_process.sh` 独立启停。配置服务使用 CPU 0–5。
 RX02 保留原有 Top6 策略 1 份，两个 S41 绑定各 0 份。详见[配置说明](cta_factor_calc.md#perp-信号配置)。
+
+2026-12-29 UTC，三个环境先后切到 v4（提交 `b86767ce`），CPU 不变：`cta-perp-s41-btc-eth-sol-bnb`
+（PID 3137704）、`cta-perp-s41`（PID 3163805）、`cta-perp-top6`（PID 3341097，03:18 恢复发布）。
+`cta-prep-binance-futures-config` 同步更新（PID 3349026）。额度沿用旧值：两套 S41 每品种 1000 USDT，
+Top6 每品种 400 USDT。旧二进制、配置和状态在 `~/cta-audits/perp-v4-20261229/backup/`。
+
+2026-12-29 05:04 UTC，三套 Perp 换成快照清空口径并重启，CPU 不变：`cta-perp-top6`（PID 475791）、
+`cta-perp-s41`（PID 477759）、`cta-perp-s41-btc-eth-sol-bnb`（PID 479286）；配置服务 PID 479888。
+12 月 25、26、27 日分钟历史换成 Tardis 清空口径重建版，28 日起为 Kafka 实时数据。
+Manager 中 RX02 `cta-top6-bn-pos` 份数由 1 改为 0 并已平仓，三套现均为 0 份，待操作者恢复。
+备份、部署脚本和源码补丁在 `~/cta-audits/perp-clear-20261229/`。
 
 2026-12-27 04:35 UTC，JP 的 `cross_tradfi` 刷新 RX 无借贷配置，`cross_trade_engine` 与
 `cross_account_monitor` 的热线程分别留在 CPU 37 和 38。Gate、Bitget 仍共用这两个进程。
