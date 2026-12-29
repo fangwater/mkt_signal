@@ -2332,6 +2332,16 @@ impl HedgeOrderReconcileCommon for ChaseExecStrategy {
         code_desc: &str,
         client_order_id: i64,
     ) {
+        if response.is_open_rate_limited() {
+            if let Some(pause_us) =
+                OrderRateLimiter::note_exec_exchange_rate_limited(get_timestamp_us())
+            {
+                warn!(
+                    "ChaseExecStrategy: exchange rate limit hit by strategy_id={} symbol={}; all Exec orders pause for {}ms",
+                    self.strategy_id, self.symbol, pause_us / 1000
+                );
+            }
+        }
         if self.children.contains_key(&client_order_id) {
             crate::pre_trade::leverage_guard::binance_fallback::report_cap_rejection(
                 self.exec_venue,

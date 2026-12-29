@@ -16,8 +16,23 @@ Top6 每品种 400 USDT。旧二进制、配置和状态在 `~/cta-audits/perp-v
 2026-12-29 05:04 UTC，三套 Perp 换成快照清空口径并重启，CPU 不变：`cta-perp-top6`（PID 475791）、
 `cta-perp-s41`（PID 477759）、`cta-perp-s41-btc-eth-sol-bnb`（PID 479286）；配置服务 PID 479888。
 12 月 25、26、27 日分钟历史换成 Tardis 清空口径重建版，28 日起为 Kafka 实时数据。
-Manager 中 RX02 `cta-top6-bn-pos` 份数由 1 改为 0 并已平仓，三套现均为 0 份，待操作者恢复。
+部署前 RX02 `cta-top6-bn-pos` 份数归零并平仓。05:37 UTC 额度改为 Top6 每品种 200 USDT、两套 S41 每品种 500 USDT，
+06:00 UTC 三套份数均设为 1，开始交易。
 备份、部署脚本和源码补丁在 `~/cta-audits/perp-clear-20261229/`。
+
+2026-12-29 06:42–06:45 UTC，JP `binance_fr_arb02`、`arb03`、`arb04` 的 `account_monitor` 换成 arb01/05 已在用的
+`341407c1` 制品（SHA-256 前缀 `68804b451d`），PID 1587420、1600164、1606044，仍用共享 CPU 0–5，其他进程未重启。
+三套旧 monitor 的 iceoryx 节点登记早已丢失，停止后 publisher 名额不会自动释放，新旧版本都会报
+`ExceedsMaxSupportedPublishers`。处理办法：确认旧 PID 已退出，用 `iceoryx_remove_node_from_service` 按 node ID 移除，再启动。
+重启前可用同一工具的 `--dry-run` 查看，列表里没有正在运行的 monitor 就属于这种情况。
+arb02 因此中断约 2 分钟，arb03、arb04 各约 15 秒；三套当时都无挂单，中断期间 USD-M 无成交手续费记录。
+旧二进制和脚本在 `~/cta-audits/fr-account-monitor-20261229/`；三套旧 monitor 的日志都已丢失：
+`pmdaemon delete` 会删除日志文件，要保留须在执行停止脚本之前复制。
+
+2026-12-29 06:54–06:55 UTC，JP `binance_exec_lgq_rx02_27` 成对更换 `rapidx_account_monitor`（PID 1720348，SHA-256 前缀
+`c35650488d`）和 `persist_manager`（PID 1718737，`70684a3891`），源码为 `a22d22ab` 加 429 退避补丁，仍用共享 CPU 0–5。
+`exec-pre-trade`、`trade_engine` 未重启。中断 57 秒，前后均无挂单。切换后首批成交尚待核对，RX01、RX03 未更换。
+旧二进制和脚本在 `~/cta-audits/rx-monitor-persist-20261229/`。
 
 2026-12-27 04:35 UTC，JP 的 `cross_tradfi` 刷新 RX 无借贷配置，`cross_trade_engine` 与
 `cross_account_monitor` 的热线程分别留在 CPU 37 和 38。Gate、Bitget 仍共用这两个进程。

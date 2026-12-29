@@ -3805,6 +3805,16 @@ impl HedgeOrderReconcileCommon for BatchExecStrategy {
                 i64::from(response.error_code()),
             );
         }
+        if response.is_open_rate_limited() {
+            if let Some(pause_us) =
+                OrderRateLimiter::note_exec_exchange_rate_limited(get_timestamp_us())
+            {
+                warn!(
+                    "BatchExecStrategy: exchange rate limit hit by strategy_id={} symbol={}; all Exec orders pause for {}ms",
+                    self.strategy_id, self.symbol, pause_us / 1000
+                );
+            }
+        }
         let retry_post_only_immediately = response.is_post_only_rejected();
         let borrow_unavailable = response.is_rapidx_borrow_unavailable()
             && self.child_orders.contains_key(&client_order_id);
@@ -5678,6 +5688,11 @@ mod tests {
             strategy.batches.get(&1).unwrap().phase,
             BatchPhase::ReadyToSubmit
         );
+        // Another strategy of the same account waits too, then may submit again.
+        let mut other = live_sibling_strategy();
+        let now = get_timestamp_us();
+        assert!(other.check_order_rate(now, 0, 0));
+        assert!(!other.check_order_rate(now + 1_000_000, 0, 0));
     }
 
     #[test]

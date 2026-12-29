@@ -4,6 +4,11 @@ use std::collections::{HashMap, VecDeque};
 
 const ORDER_RATE_WINDOW_10S_US: i64 = 10_000_000;
 const ORDER_RATE_WINDOW_1M_US: i64 = 60_000_000;
+/// First pause after the exchange itself answers "too many requests".
+const EXCHANGE_HOLD_MIN_US: i64 = 1_000_000;
+const EXCHANGE_HOLD_MAX_US: i64 = 8_000_000;
+/// A quiet period this long after a pause ends starts the next one from the minimum.
+const EXCHANGE_HOLD_RESET_US: i64 = 10_000_000;
 const OKEX_MODIFY_WINDOW_US: i64 = 2_000_000;
 const OKEX_MODIFY_LIMIT: usize = 60;
 
@@ -168,7 +173,33 @@ impl RequestWindow {
 }
 
 #[derive(Default)]
+struct ExchangeHold {
+    until_us: i64,
+    pause_us: i64,
+}
+
+impl ExchangeHold {
+    /// Returns the new pause, or `None` when the rejection belongs to a burst already paused.
+    fn note(&mut self, now_us: i64) -> Option<i64> {
+        if now_us < self.until_us {
+            return None;
+        }
+        self.pause_us = if self.pause_us == 0
+            || now_us.saturating_sub(self.until_us) >= EXCHANGE_HOLD_RESET_US
+        {
+            EXCHANGE_HOLD_MIN_US
+        } else {
+            (self.pause_us * 2).min(EXCHANGE_HOLD_MAX_US)
+        };
+        self.until_us = now_us.saturating_add(self.pause_us);
+        Some(self.pause_us)
+    }
+}
+
+#[derive(Default)]
 struct OrderRateState {
+    /// The exchange counts requests per account, so one rejection pauses every Exec strategy.
+    exec_hold: ExchangeHold,
     open_orders: RollingRateWindow,
     arb_open_orders: RollingRateWindow,
     hedge_orders: RollingRateWindow,
@@ -220,6 +251,9 @@ impl OrderRateLimiter {
         now_us: i64,
     ) -> Result<OrderRateStats, String> {
         let stats = Self::stats_at(bucket, now_us);
+        if now_us < Self::exchange_hold_until_us(bucket) {
+            return Err(format!("{} 交易所限流(429)，暂停报单", bucket.as_str()));
+        }
         if limit_10s > 0 && stats.count_10s >= limit_10s as usize {
             return Err(format!(
                 "{} 近10秒下单数={}，达到上限 {}",
@@ -237,6 +271,20 @@ impl OrderRateLimiter {
             ));
         }
         Ok(stats)
+    }
+
+    /// Pauses new Exec orders after an exchange rate-limit rejection. Cancels are not gated.
+    pub fn note_exec_exchange_rate_limited(now_us: i64) -> Option<i64> {
+        ORDER_RATE_STATE.with(|state| state.borrow_mut().exec_hold.note(now_us))
+    }
+
+    fn exchange_hold_until_us(bucket: OrderRateBucket) -> i64 {
+        match bucket {
+            OrderRateBucket::Exec => {
+                ORDER_RATE_STATE.with(|state| state.borrow().exec_hold.until_us)
+            }
+            _ => 0,
+        }
     }
 
     pub fn record(bucket: OrderRateBucket, client_order_id: i64, now_us: i64) -> OrderRateStats {
@@ -260,14 +308,15 @@ impl OrderRateLimiter {
         limit_10s: i32,
         now_us: i64,
     ) -> i64 {
-        ORDER_RATE_STATE.with(|state| {
+        let window_at_us = ORDER_RATE_STATE.with(|state| {
             let mut state = state.borrow_mut();
             Self::bucket_window_mut(&mut state, bucket).next_available_at_us(
                 now_us,
                 limit_per_min.max(0) as usize,
                 limit_10s.max(0) as usize,
             )
-        })
+        });
+        window_at_us.max(Self::exchange_hold_until_us(bucket))
     }
 
     pub fn check_strategy_limit(
@@ -372,6 +421,7 @@ impl OrderRateLimiter {
             state.hedge_orders.clear();
             state.arb_hedge_orders.clear();
             state.exec_orders.clear();
+            state.exec_hold = ExchangeHold::default();
             state.strategy_orders.clear();
         });
     }
@@ -576,6 +626,31 @@ mod tests {
             OrderRateLimiter::next_available_at_us(OrderRateBucket::Exec, 2, 0, 300),
             100 + ORDER_RATE_WINDOW_1M_US
         );
+        OrderRateLimiter::clear();
+    }
+
+    #[test]
+    fn exchange_rate_limit_pauses_all_exec_orders_with_bounded_growth() {
+        OrderRateLimiter::clear();
+        let exec = OrderRateBucket::Exec;
+        let note = OrderRateLimiter::note_exec_exchange_rate_limited;
+        assert_eq!(note(1_000_000), Some(1_000_000));
+        // The rest of the same burst must not lengthen the pause.
+        assert_eq!(note(1_999_999), None);
+        assert!(OrderRateLimiter::check_limit(exec, 0, 0, 1_999_999).is_err());
+        assert!(OrderRateLimiter::check_limit(OrderRateBucket::MmHedge, 0, 0, 1_999_999).is_ok());
+        assert_eq!(
+            OrderRateLimiter::next_available_at_us(exec, 0, 0, 1_500_000),
+            2_000_000
+        );
+        assert!(OrderRateLimiter::check_limit(exec, 0, 0, 2_000_000).is_ok());
+
+        assert_eq!(note(2_000_000), Some(2_000_000));
+        assert_eq!(note(4_000_000), Some(4_000_000));
+        assert_eq!(note(8_000_000), Some(8_000_000));
+        assert_eq!(note(16_000_000), Some(8_000_000));
+        // Ten quiet seconds after the pause ended at 24s start over.
+        assert_eq!(note(34_000_000), Some(1_000_000));
         OrderRateLimiter::clear();
     }
 

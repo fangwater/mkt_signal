@@ -11,13 +11,14 @@
 //! - 还款：`POST rapidxLoan/loan/repay`（`exchange` / `coin` / `amount` / `clientOrderId`）。
 
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::{anyhow, Result};
 use async_trait::async_trait;
 use log::{info, warn};
 use prettytable::{Cell, Row};
 use serde_json::Value;
-use trade_engine::ltp_rest::{LtpLoanRepayRequest, LtpRestClient};
+use trade_engine::ltp_rest::{LtpBorrowingNotPermitted, LtpLoanRepayRequest, LtpRestClient};
 
 use crate::pre_trade::auto_repay::build_three_line_table;
 use crate::pre_trade::auto_repay_service::Repayer;
@@ -26,6 +27,8 @@ pub struct RapidXRepayer {
     client: LtpRestClient,
     exchange: &'static str,
     name: String,
+    /// The account has no margin-borrowing permission; reported once, not on every tick.
+    borrowing_denied: AtomicBool,
 }
 
 impl RapidXRepayer {
@@ -34,6 +37,7 @@ impl RapidXRepayer {
             client,
             exchange,
             name: format!("rapidx-{}", exchange.to_ascii_lowercase()),
+            borrowing_denied: AtomicBool::new(false),
         }
     }
 }
@@ -74,6 +78,15 @@ impl Repayer for RapidXRepayer {
                     BTreeMap::new()
                 });
                 (status, debts)
+            }
+            Err(e) if e.is::<LtpBorrowingNotPermitted>() => {
+                if !self.borrowing_denied.swap(true, Ordering::Relaxed) {
+                    info!(
+                        "{} auto-repay: 账户未开通保证金借币，loan/info 不可用，只用资产快照（仅提示一次）",
+                        self.name
+                    );
+                }
+                ("-".to_string(), BTreeMap::new())
             }
             Err(e) => {
                 warn!(

@@ -210,6 +210,12 @@ pub trait TradeEngineResponse {
             && matches!(self.error_code(), 401126 | 406017)
     }
 
+    /// The exchange or broker refused a new order because the account sends too many requests.
+    fn is_open_rate_limited(&self) -> bool {
+        self.is_open_rejected()
+            && (self.status() == 429 || matches!(self.error_code(), 429 | 100429))
+    }
+
     /// The Hyperliquid action may have reached the exchange, but its WS acknowledgement was not
     /// usable. The local order must remain non-terminal until orderStatus reconciliation completes.
     fn is_hyperliquid_action_ambiguous(&self) -> bool {

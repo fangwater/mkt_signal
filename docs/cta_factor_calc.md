@@ -9,9 +9,9 @@ jp-meta 使用一个 `cta-perp` 程序和一个 `cta-factor-config` 服务。各
 
 | 账户 | 目录和进程 | Manager 策略 | 份数 | 5m / 15m / 1h | 本机配置端口 |
 | --- | --- | --- | ---: | --- | ---: |
-| RX01 | `cta-perp-s41` | `cta-perp-s41-bn-pos` | 0 | 68 / 63 / 89 | 19227 |
-| RX02 | `cta-perp-top6` | `cta-top6-bn-pos` | 0 | 39 / 44 / 34 | 19226 |
-| RX03 | `cta-perp-s41-btc-eth-sol-bnb` | `cta-perp-s41-btc-eth-sol-bnb-bn-pos` | 0 | 53 / 52 / 44 | 19228 |
+| RX01 | `cta-perp-s41` | `cta-perp-s41-bn-pos` | 1 | 68 / 63 / 89 | 19227 |
+| RX02 | `cta-perp-top6` | `cta-top6-bn-pos` | 1 | 39 / 44 / 34 | 19226 |
+| RX03 | `cta-perp-s41-btc-eth-sol-bnb` | `cta-perp-s41-btc-eth-sol-bnb-bn-pos` | 1 | 53 / 52 / 44 | 19228 |
 
 S41 的 18 个品种共 220 条因子。RX03 按清单选取 BTC 89、ETH 14、SOL 37 和 BNB 9，
 共 149 条。两套部署从同一份 `s41_symbol_deploy.json` 读取因子，各自独立计算。

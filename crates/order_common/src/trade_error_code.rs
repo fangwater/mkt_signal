@@ -45,7 +45,8 @@ pub fn describe_trade_error_code(exchange: Exchange, code: i32) -> Option<&'stat
         _ => None,
     };
     native.or_else(|| match exchange {
-        Exchange::Binance | Exchange::Okex => rapidx::describe_error_code(code),
+        Exchange::Binance | Exchange::Okex => rapidx::describe_error_code(code)
+            .or_else(|| (code == 429).then_some("Too many requests")),
         _ => None,
     })
 }
@@ -66,6 +67,10 @@ mod tests {
 
     #[test]
     fn maps_known_codes() {
+        assert_eq!(
+            describe_trade_error_code(Exchange::Binance, 429),
+            Some("Too many requests")
+        );
         assert_eq!(
             describe_trade_error_code(Exchange::Binance, -2011),
             Some("Cancel rejected")
