@@ -8,13 +8,39 @@ import unittest
 from pathlib import Path
 
 from shadow_account import verify
-from shadow_plan import build, frame, trial_budget
+from shadow_plan import build, frame, instrument, rx_small_ioc, trial_budget
 
 HERE = Path(__file__).resolve().parent
 BIN = os.environ.get("PRE_TRADE_BIN", HERE.parents[1] / "target/release/pre_trade")
 
 
 class TestShadow(unittest.TestCase):
+    def test_rx_small_ioc_matches_only_verified_contract(self):
+        spec = dict(
+            sym="BINANCE_PERP_XAU_USDT", originalSymbol="XAUUSDT", contractSize="1",
+            lotSize="0.001", minSize="0.0010", tickSize="0.010", minNotional="5",
+        )
+        self.assertEqual(rx_small_ioc(spec), "long")
+        gate = dict(name="XAU_USDT", status="trading", is_pre_market=False,
+                    in_delisting=False, quanto_multiplier="0.0001", order_size_min=1,
+                    enable_decimal=False, order_size_max=100000, order_price_round="0.01",
+                    mark_price="3605.22", maintenance_rate=0.05)
+        asset, ticks = instrument(
+            dict(asset="XAU", bn="XAUUSDT", gate=gate["name"], gate_size="0.0001"),
+            ({}, {gate["name"]: gate}, {spec["sym"]: dict(spec, state="live", maxLimitSize=100)}),
+            dict(gate={"symbol": gate["name"]}, binance_rx={"symbol": spec["sym"]}),
+            trial_budget(), 1, 2,
+        )
+        self.assertEqual((asset["rx_small_ioc"], ticks[2]), ("long", 0.01))
+        self.assertEqual(asset["contracts"][2]["min_lots"], 10)
+        self.assertEqual(asset["contracts"][2]["min_notional"], 5.0)
+        for k, v in dict(
+            sym="BINANCE_PERP_XAG_USDT", originalSymbol="GOLDUSDT", contractSize="10",
+            lotSize="0.0001", minSize="0.002", tickSize="0.1", minNotional="10",
+        ).items():
+            with self.subTest(field=k):
+                self.assertEqual(rx_small_ioc({**spec, k: v}), "disabled")
+
     def setUp(self):
         self.tape = [
             json.loads(s) for s in (HERE / "sizing_tape.jsonl").read_text().splitlines()

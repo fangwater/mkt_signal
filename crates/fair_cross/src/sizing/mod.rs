@@ -5,6 +5,7 @@ mod book;
 mod fees;
 mod grid;
 pub use fees::{gate_canonical, gate_order_symbol, gate_symbol_matches, FeeSnapshot};
+pub use grid::{PreHedgeBlock, PreHedgeSize, RxSmallIoc};
 mod size;
 
 pub use account::{Account, Balance, Frame, Native};
@@ -93,6 +94,9 @@ pub struct Contract {
 #[serde(deny_unknown_fields)]
 pub struct Instrument {
     pub symbol: String,
+    /// 按合约、持仓方向核验的 RX 整仓 ReduceOnly 限价 IOC 能力。旧计划默认关闭。
+    #[serde(default)]
+    pub rx_small_ioc: RxSmallIoc,
     pub base_atoms_per_lot: i64,
     /// 盘前 ERC 数量（标的单位）以及同一批次的原组合 Gross 预算。
     pub base_quantity: f64,
@@ -190,6 +194,8 @@ pub struct Decision {
     pub base_atoms: i64,
     pub native_atoms: i64,
     pub reduce_only: bool,
+    /// 本次确实使用了 RX 整仓 IOC 最低名义豁免，供下单校验及逐单归因。
+    pub rx_small_ioc: bool,
     pub anchor_reduce_only: bool,
     pub limit: Limit,
     pub limited_at: Option<usize>,
@@ -216,6 +222,7 @@ impl Decision {
             base_atoms: 0,
             native_atoms: 0,
             reduce_only: false,
+            rx_small_ioc: false,
             anchor_reduce_only: false,
             limit: Limit::Invalid,
             limited_at: None,
@@ -231,6 +238,7 @@ impl Decision {
         self.limit = reason;
         self.limited_at = venue;
         self.lots = 0;
+        self.rx_small_ioc = false;
         self.base_atoms = 0;
         self.native_atoms = 0;
         self.gross_after = self.gross_before;

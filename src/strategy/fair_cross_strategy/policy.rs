@@ -90,7 +90,13 @@ impl FairCrossStrategy {
         }
     }
 
-    fn review(&mut self, x: &mut Shared, v: usize, fresh: bool, exposure: Option<HedgeReview>) {
+    pub(super) fn review(
+        &mut self,
+        x: &mut Shared,
+        v: usize,
+        fresh: bool,
+        exposure: Option<HedgeReview>,
+    ) {
         let sibling = if v < BINANCE {
             self.slots[1 - v]
                 .as_ref()
@@ -368,6 +374,9 @@ impl FairCrossStrategy {
         };
         o.desired = proposed.unwrap_or(p);
         o.sent_us = x.now;
+        if v < BINANCE && proposed.is_some() {
+            self.entry_buffers[v].start(x.now, o.desired, o.side, self.quotes[v].map(|q| q.top));
+        }
         if v < BINANCE && reasons & Reason::PeerCancel.bit() != 0 {
             self.withdrawn[v] = Some((o.side, p));
         }
@@ -970,13 +979,21 @@ impl FairCrossStrategy {
         if r.purpose == Purpose::PreHedge
             && (parent.is_none()
                 || x.risk.locks.blocked()
-                || (through.is_none() && signals.and_then(|s| s.fifo).is_none_or(|f| !f.allow)))
+                || (through.is_none()
+                    && signals
+                        .and_then(|s| s.fifo)
+                        .is_none_or(|f| !f.allow || !f.size.matches(r))))
         {
             return;
         }
         let (d, ticket) = x.book.reserve(r);
         self.last_decision[v] = Some(d);
         let Some(ticket) = ticket else { return };
+        if d.rx_small_ioc {
+            if let Some(m) = &mut x.models {
+                m.actions.rx_small_ioc_sent += 1;
+            }
+        }
         if r.purpose == Purpose::Entry && d.portfolio_net_lots != 0 {
             if let Some(t) = &mut x.trial {
                 t.residual.carry_orders[v] += 1;
@@ -1046,6 +1063,9 @@ impl FairCrossStrategy {
         let queue = self.quotes[v]
             .filter(|_| !is_ioc)
             .and_then(|q| QueueL1::join(r.price, q.level(r.side).1, q.top.source_us));
+        if v < BINANCE && !is_ioc {
+            self.entry_buffers[v].start(x.now, r.price, r.side, self.quotes[v].map(|q| q.top));
+        }
         if role == Role::Protect {
             self.last_ioc[v] = x.book.execution_top(self.asset, v).map(|q| q.source_us);
         }

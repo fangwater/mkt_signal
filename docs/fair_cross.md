@@ -1,5 +1,7 @@
 # fair_cross 三所套利
 
+[模型与成交决策全图](../crates/fair_cross/MODELS.md)串起共同定价、常态基差、做市状态、深度、排队、报撤、配平和库存。实盘规则与离线实验分别标明。
+
 **Gate 或 Bitget 在 L1 挂 Maker，Binance RX 承接反向净量。** 配平时保留库存，原卫星所反向信号驱动两腿只减仓。经济性 IOC 走 RX，紧急减险仅能减少真实仓位。见[配对、资金费、库存与收益](../crates/fair_cross/PAIR.md)。
 
 [两个只读服务与报单量计算](../crates/fair_cross/SERVERS.md) 包含本机启动、快照协议、Trade 与 Uniform 核对，以及盘前数量和实际委托量的区别。
@@ -55,7 +57,7 @@ flowchart TB
 |---|---|---|
 | [FairCrossStrategy](../src/strategy/fair_cross_strategy.rs) | [TfMsg](../src/tf_mkt/msg.rs)、[SIP](../src/mkt_us_sip/msg.rs)、[paper 状态机](../src/bin/fair_cross/paper.rs) | 管理标的行情、订单槽和回报。组合持有共享仓位。累计成交只记新增量。超时与接管进入核账 |
 | [pricing.rs](../crates/fair_cross/src/pricing.rs) | [已有因子](../src/tf_mkt/factors.rs) 和 [发布逻辑](../src/tf_mkt/app.rs) | `micro_trend` 与 `cross_section` 提供两组输入，`fair_price` 联合拟合，各所独立计算 `basis`、`transmission`。执行回放基准分开记录 |
-| [queue.rs](../crates/fair_cross/src/queue.rs) | 同侧最优价、显示量和源时钟 | 纯 L1 更新三种假设的队前量，失档未知。Public Trades 不进入队列 |
+| [queue.rs](../crates/fair_cross/src/queue.rs) | 同侧最优价、显示量和源时钟 | QueueL1 只用 BBO 记录三种假设，失档未知。实际 FIFO 路径另用 [order_value.rs](../crates/fair_cross/src/order_value.rs) 接收同价反向 Public Trades，分首次和状态推进[复核动作](../crates/fair_cross/DECISIONS.md) |
 | [lifecycle.rs](../crates/fair_cross/src/lifecycle.rs) | 原始报价键、在途动作与确认价 | 订单槽独占生效版本。成交回报保留生效报价键及独立撤单号，无法定版时保留空值 |
 | [decision.rs](../crates/fair_cross/src/decision.rs) | 买卖方向、分所价格、一档、费用与缓冲 | 记录实际判断、报价版本、最后一次通过的值与全部命中原因，单独标明行情失效 |
 | [Portfolio](../crates/fair_cross/src/sizing/book.rs) | 三所单向仓、活单、在途和杠杆。[AccountRisk](../src/strategy/fair_cross_strategy/account.rs) 复用 [Intra Open Lock](../src/pre_trade/unimmr_open_lock.rs) 的滞回判断 | 先更新风险许可，再核对首腿和 Binance 承接。分配唯一预留，禁止穿零反开与在途资金提前入账 |

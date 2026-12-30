@@ -43,7 +43,7 @@ fn fixture_plan(p: Plan) -> FairPortfolio {
 fn update(x: &FairPortfolio, id: i64, filled: f64, status: OrderStatus) -> WsOrderUpdate {
     let o = x.order(id).unwrap();
     WsOrderUpdate::new(
-        T + 1,
+        x.0.borrow().now,
         o.symbol,
         101,
         id,
@@ -2853,12 +2853,15 @@ fn fair_unwind_reprices_then_cancels_if_stress_value_disappears() {
     let a = x.pop().unwrap();
     let id = a.key.order as i64;
     s.apply_order_update(&update(&x, id, 0., OrderStatus::New));
+    let first = s.take_queue_window(0).unwrap();
+    assert_eq!(first.version, 1);
     let mut q = reverse_book(0, 1, T + 11);
     q[0].as_mut().unwrap().top.ask = 99.97;
     s.handle_quotes(T + 11, q);
     let amend = x.pop().unwrap();
     assert_eq!(amend.key.action, Action::Amend);
     assert!(amend.pair.round_trip.unwrap().applied);
+    assert!(x.advance(T + 12));
     let o = x.order(id).unwrap();
     s.apply_order_amendment_result(&WsOrderUpdate::new(
         T + 12,
@@ -2874,6 +2877,12 @@ fn fair_unwind_reprices_then_cancels_if_stress_value_disappears() {
         OrderStatus::New,
         o.venue,
     ));
+    let moved = s.take_queue_window(0).unwrap();
+    assert_eq!(
+        (moved.version, moved.key.decision, moved.window.price),
+        (2, amend.key.decision, amend.price)
+    );
+    assert_eq!(moved.window.sent_us, amend.key.time_us);
     let mut q = reverse_book(0, 1, T + 13);
     q[2].as_mut().unwrap().top.ask = 100.16;
     s.handle_quotes(T + 13, q);

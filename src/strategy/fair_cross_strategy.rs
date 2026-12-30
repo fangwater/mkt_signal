@@ -13,7 +13,7 @@ pub use models::{ModelStats, Recommendation};
 mod actions;
 mod policy;
 mod through;
-pub use actions::ActionStats;
+pub use actions::{ActionStats, FillCheck, QueueCheck};
 use fair_cross::order_value::{
     Evidence as DecisionEvidence, Factors, Fifo, History as SignalHistory, Tables,
 };
@@ -507,6 +507,23 @@ impl FairPortfolio {
     }
 }
 
+/// 与生效订单版本绑定的一段原始行情。索引由策略槽解析，不能跨标的使用。
+#[derive(Clone, Copy, Debug, Serialize)]
+pub struct QueueWindow {
+    pub key: Key,
+    pub version: u32,
+    pub window: fair_cross::queue::Window,
+}
+impl QueueWindow {
+    fn new(o: &Working, window: fair_cross::queue::Window) -> Self {
+        Self {
+            key: o.link.effective(),
+            version: o.link.version().number,
+            window,
+        }
+    }
+}
+
 pub struct FairCrossStrategy {
     id: i32,
     asset: usize,
@@ -514,6 +531,8 @@ pub struct FairCrossStrategy {
     portfolio: FairPortfolio,
     // 每所只允许一个实际在途或存续订单，过渡期不把旧单当成已撤。
     slots: [Option<Working>; 3],
+    entry_buffers: [fair_cross::queue::EntryBuffer; 2],
+    entry_windows: [Option<QueueWindow>; 2],
     quotes: [Option<Quote>; 3],
     execution_state: [State; 2],
     history: SignalHistory,
@@ -538,6 +557,8 @@ impl FairCrossStrategy {
             symbol,
             portfolio,
             slots: Default::default(),
+            entry_buffers: Default::default(),
+            entry_windows: [None; 2],
             quotes: [None; 3],
             execution_state: Default::default(),
             history: Default::default(),
@@ -554,6 +575,22 @@ impl FairCrossStrategy {
             last_decision: [None; 3],
             last_fill_key: None,
         }
+    }
+    /// 每条私报或 BBO 处理完即可取走，不能等待后续行情来重写上一个决策。
+    pub fn take_queue_window(&mut self, v: usize) -> Option<QueueWindow> {
+        self.entry_windows.get_mut(v)?.take()
+    }
+    pub fn queue_event(
+        &self,
+        window: &QueueWindow,
+        i: usize,
+    ) -> Option<fair_cross::queue::EntryEvent> {
+        if usize::from(window.key.asset) != self.asset {
+            return None;
+        }
+        self.entry_buffers
+            .get(usize::from(window.key.venue))?
+            .event(window.window, i)
     }
     fn order_symbol(&self, v: usize) -> &str {
         if v == fair_cross::sizing::GATE {
@@ -677,6 +714,12 @@ impl FairCrossStrategy {
         centers: [Center; 2],
         discovery: Option<&fair_cross::discovery::Snapshot>,
     ) {
+        // 文件演练直接输入盘口。实盘走 observe_bbo，其他场所唤醒的重定价不算本所新事件。
+        for (v, quote) in quotes[..BINANCE].iter().enumerate() {
+            if let Some(b) = quote.filter(|b| b.top.fresh(now, fair_cross::MAX_AGE)) {
+                self.observe_level(now, v, b.top);
+            }
+        }
         self.refresh(
             discovery,
             now,
@@ -771,13 +814,13 @@ impl Strategy for FairCrossStrategy {
     // 与 MMOpen view 路径相同，使用类型化入口，旧双腿信号不能触发三所订单。
     fn handle_signal(&mut self, _signal: &TradeSignal) {}
     fn apply_order_update(&mut self, u: &dyn OrderUpdate) {
-        self.on_update(u, false);
+        self.on_update(u, reports::UpdateSource::Private);
     }
     fn apply_order_amendment_result(&mut self, u: &dyn OrderUpdate) {
-        self.on_update(u, true);
+        self.on_update(u, reports::UpdateSource::Amendment);
     }
     fn apply_live_order_query(&mut self, u: &dyn OrderUpdate, _advanced: bool) -> bool {
-        self.on_update(u, true)
+        self.on_update(u, reports::UpdateSource::Query)
     }
     fn apply_trade_update(&mut self, _t: &dyn TradeUpdate) {}
     fn apply_trade_engine_response(&mut self, r: &dyn TradeEngineResponse) {

@@ -172,6 +172,35 @@ fn two_venues_one_anchor_and_separate_transmission_labels() {
     assert!(p.stats().bitget.unwrap()[4].counts.pending > 0);
 }
 #[test]
+fn local_confirmation_requires_both_ends_and_tracks_the_visible_clock() {
+    let mut p = pricing();
+    p.enable_discovery(Some(time()), None).unwrap();
+    let mut us = market();
+    let t = time() + 10_000_000;
+    let then = t - 100_000;
+    us.quote("A", then - 1, Some(book(then - 1, 100.)));
+    p.quote(Venue::Gate, then, book(then, 100.));
+    let start = p
+        .binance(then, book(then, 100.), Ok(inputs(0.)), Some(&us))
+        .unwrap();
+    assert!(start.discovery.unwrap().us_move_bp.is_none());
+    us.quote("A", t - 1, Some(book(t - 1, 100.01)));
+    us.quote("A", t, None);
+    p.quote(Venue::Gate, t, book(t, 99.99));
+    let at = p
+        .binance(t, book(t, 100.), Ok(inputs(0.)), Some(&us))
+        .unwrap()
+        .discovery
+        .unwrap();
+    assert!((at.us_move_bp.unwrap() - 1.).abs() < 0.001);
+    assert!((at.pairs[1].unwrap().venue_move_bp.unwrap() + 1.).abs() < 0.001);
+    p.reset_leg(Venue::Gate);
+    p.quote(Venue::Gate, t + 1, book(t + 1, 99.99));
+    let next = p.reprice(t + 1, Some(&us)).unwrap().discovery.unwrap();
+    assert!(next.us_move_bp.is_none() && next.pairs[1].unwrap().venue_move_bp.is_none());
+}
+
+#[test]
 fn us_signed_once_strict_prior_and_missing_members() {
     let mut p = pricing();
     let mut us = market();

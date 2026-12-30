@@ -54,6 +54,19 @@ impl FairCrossStrategy {
                         && order.price == a.price,
                     "order does not match risk approval"
                 );
+                if a.sizing.rx_small_ioc {
+                    ensure!(
+                        v == BINANCE
+                            && w.role == Role::Protect
+                            && w.is_ioc
+                            && order.reduce_only
+                            && spec.rx_small_ioc.allows(-w.side)
+                            && self.slots[..BINANCE].iter().all(Option::is_none)
+                            && shared.book.positions(self.asset)
+                                == Some([0, 0, -i64::from(w.side) * i64::from(w.lots)]),
+                        "RX small IOC must close the entire isolated position"
+                    );
+                }
                 let req = order
                     .get_order_request_prepared()
                     .map_err(anyhow::Error::msg)?;

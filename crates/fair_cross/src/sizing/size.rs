@@ -20,7 +20,7 @@ fn clamp(d: &mut Decision, bound: i64, why: Limit, venue: Option<usize>) {
         d.limited_at = venue;
     }
 }
-fn lots(base: f64, atoms: i64) -> u32 {
+pub(super) fn lots(base: f64, atoms: i64) -> u32 {
     (base * ATOMS as f64 / atoms as f64).floor() as u32
 }
 fn project(total: [Load; 3], old: [Load; 3], new: [Load; 3]) -> [Load; 3] {
@@ -176,6 +176,20 @@ impl Portfolio {
         }
         (a.inv.pos, n, used.max(a.inv.pos[BINANCE].unsigned_abs()))
     }
+    /// 盘中只使用本次组合计划的深度比例。过期的行情不能进入打分。
+    pub fn rx_prehedge(
+        &self,
+        asset: usize,
+        parent: u32,
+        side: i8,
+    ) -> Option<Result<PreHedgeSize, PreHedgeBlock>> {
+        let top = self.execution_top(asset, BINANCE)?;
+        Some(
+            self.spec(asset)?
+                .rx_prehedge(parent, side, top, self.limits.depth_fraction),
+        )
+    }
+
     /// 预览不改变额度。发单必须调用 reserve 在同一单写者内复核并提交。
     pub fn preview(&self, r: Request) -> Decision {
         self.quote(r, Trial::New)
@@ -410,6 +424,7 @@ impl Portfolio {
         };
         let mut min_lots = 1;
         let mut min_at = v;
+        let mut waive_rx_notional = false;
         for (k, side) in [(v, s), (BINANCE, -s)]
             .into_iter()
             .take(if entry { 2 } else { 1 })
@@ -468,17 +483,16 @@ impl Portfolio {
             // 首腿买入需要在 Binance 卖出，使用可成交的 bid_size。卖入方向对称。
             if early {
                 // 回补方向取另一侧的可吃量。提前买入若先成，必须能在 bid 卖回。
-                let depth = if side == 1 { t.bid_size } else { t.ask_size };
                 let maker = if side == 1 { t.bid } else { t.ask };
                 if maker != r.price || !local.reduce {
                     return d.reject(Limit::Direction, Some(v));
                 }
-                clamp(
-                    &mut d,
-                    i64::from(lots(depth * l.depth_fraction, spec.base_atoms_per_lot)),
-                    Limit::Depth,
-                    Some(v),
-                );
+                if !spec.rx_can_return_step(side, t.bid) {
+                    return d.reject(Limit::MinOrder, Some(v));
+                }
+                let depth_lots = spec.rx_depth_lots(t, side, l.depth_fraction);
+                d.depth_left = depth_lots;
+                clamp(&mut d, i64::from(depth_lots), Limit::Depth, Some(v));
             }
             if r.purpose == Purpose::Sweep
                 && (inv.pos != [0; 3]
@@ -505,10 +519,27 @@ impl Portfolio {
                 };
             let min =
                 (c.min_notional / (px * spec.base_atoms_per_lot as f64 / ATOMS as f64)).ceil();
-            if min > f64::from(c.max_order_lots) {
+            // 只对真实独立 RX 持仓整仓平仓豁免名义。撤单试算、部分减仓、配对
+            // 库存净差均无此权限。数量、步长、深度和组合审批依旧生效。
+            let small_ioc = f64::from(r.lots) < min
+                && k == BINANCE
+                && v == BINANCE
+                && r.purpose == Purpose::Protect
+                && matches!(trial, Trial::New)
+                && d.reduce_only
+                && r.price == px
+                && spec.rx_small_ioc.allows(-s)
+                && a.inv.pos == [0, 0, -i64::from(s) * i64::from(r.lots)]
+                && a.inv.working == [[0; 2]; 3];
+            if !small_ioc && min > f64::from(c.max_order_lots) {
                 return d.reject(Limit::MinOrder, Some(k));
             }
-            let mut minimum = c.min_lots.max(min as u32);
+            let mut minimum = if small_ioc {
+                waive_rx_notional = true;
+                c.min_lots
+            } else {
+                c.min_lots.max(min as u32)
+            };
             if k != v {
                 minimum = minimum.saturating_sub(carried as u32);
             }
@@ -565,6 +596,9 @@ impl Portfolio {
                 return d.reject(Limit::Invalid, Some(v));
             }
         }
+        if waive_rx_notional && d.lots != r.lots {
+            return d.reject(Limit::MinOrder, Some(v));
+        }
         if !resting && d.lots > 0 && d.lots < min_lots {
             return d.reject(Limit::MinOrder, Some(min_at));
         }
@@ -579,6 +613,7 @@ impl Portfolio {
                 }
             }
         }
+        d.rx_small_ioc = waive_rx_notional;
         d.base_atoms = i64::from(d.lots) * spec.base_atoms_per_lot;
         d.native_atoms = i64::from(d.lots) * spec.contracts[v].native_atoms_per_lot;
         d

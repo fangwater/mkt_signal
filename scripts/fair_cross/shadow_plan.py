@@ -114,6 +114,20 @@ def unique(rows, key):
     return result
 
 
+def rx_small_ioc(r):
+    """2026-12-29 RX WS 实测仅覆盖 XAU 多头整仓平卖，合约规格变化即关闭。"""
+    if (
+        r["sym"] == "BINANCE_PERP_XAU_USDT"
+        and r["originalSymbol"] == "XAUUSDT"
+        and positive(r["contractSize"]) == 1
+        and positive(r["lotSize"]) == positive(r["minSize"]) == D("0.001")
+        and positive(r["tickSize"]) == D("0.01")
+        and D(str(r["minNotional"])) == 5
+    ):
+        return "long"
+    return "disabled"
+
+
 def instrument(a, tables, fees, cfg, start, stop):
     sym = a["bn"]
     require(sym == a["asset"] + "USDT", "unknown mapping")
@@ -220,6 +234,7 @@ def instrument(a, tables, fees, cfg, start, stop):
         ticks.append(float(positive(tick)) if rule else None)
     asset = {
         "symbol": sym,
+        "rx_small_ioc": rx_small_ioc(r),
         "base_atoms_per_lot": base,
         "mark_floor": float(mark),
         "unit_cap_lots": cap,

@@ -1,5 +1,7 @@
 # fair_cross 定价与行情校对
 
+**[模型总图、平价与完整往返收益](MODELS.md)**　从同一标的、行情时钟与分所定价追到报撤、对冲、库存和核账。区分代码中能做的动作、回放已启用的输入及正在验证的研究假设。
+
 [共同 FairPrice 与 Maker 等待成本](DISCOVERY.md) · [即时定价与动作](DECISIONS.md) · [配对、库存与收益](PAIR.md) · [交易策略](STRATEGY.md) · [跨所价差与自动选标的](SPREAD.md) · [执行模型与时钟](EXECUTION_MODELS.md)
 
 [限时实单与退出条件](TRIAL.md) · [执行路由与私报](EXECUTION.md) · [行情和 Shadow](SHADOW.md)

@@ -7,8 +7,10 @@ import json
 from pathlib import Path
 
 import numpy as np
+import pandas as pd
 
 from execution_history import ORDER, FILL, BOOK, require
+from fifo_labels import DEPTH_RULE, fifo_day
 
 
 def read(path):
@@ -145,47 +147,37 @@ def day(job):
     return result, pairs
 
 
-
-def rx_table(data, d, receipt, maker_fee=-.20, taker_fee=.88):
-    """保持同一批实际预测起点和两种到场量，用 RX 费率重估提前相对等待的收益。"""
-    import pandas as pd
-    table = data/"fair-maker/rx_samples"/(d+".parquet")
-    root = data/"fair-turnover/gross3"
-    names = read(root/"live"/d/"release.json")["names"]
-    with table.open("rb") as handle:
-        require(hashlib.file_digest(handle,"sha256").hexdigest() == receipt["rows"], "bad FIFO rows")
-    with (data/"fair-maker/M1LR"/d/"ok.json").open("rb") as handle:
-        require(hashlib.file_digest(handle,"sha256").hexdigest() == receipt["source"], "wrong FIFO sample clock")
-    frame = pd.read_parquet(table)
-    for i, r in frame.groupby("asset"):
-        b = np.memmap(root/"tape"/d/(names[i]+".0.q"),mode="r",dtype=BOOK)
-        ts = r.t.to_numpy()
-        wait = ts+np.minimum(100, r.lag.fillna(100).to_numpy())
-        get = lambda t: b[b["f0"].searchsorted(t,"right")-1]
-        now, later, end = get(ts-2), get(wait-2), get(ts+103)
-        side, q = r.side.to_numpy(), r.proposed.to_numpy()
-        amount = r.parent_frac.to_numpy()*q
-        def value(book, filled, maker, taker):
-            px = np.where(side>0,book["f3"],book["f2"])
-            diff = amount-filled
-            price = np.where(side*diff>=0,end["f2"],end["f3"])
-            depth = np.where(side*diff>=0,end["f4"],end["f5"])
-            fees = -maker*filled*px-taker*np.abs(diff)*price
-            return ((side*(filled*px+diff*price)*1.e4+fees)/mid(now)-5*np.maximum(0,np.abs(diff)-depth))/q
-        def delta(maker,taker):
-            x = value(now,r.early_frac.to_numpy()*q,maker,taker)
-            y = value(later,r.wait_frac.to_numpy()*q,maker,taker)
-            return np.clip(x-y,-30,30)
-        # 独立还原归档毛量与费用的差额，避免时钟、方向或合约乘数错位。
-        require(np.allclose(delta(-.5,1.75),r.raw,atol=1e-6,rtol=0),"FIFO label mismatch")
-        v = delta(maker_fee,taker_fee)
-        v = np.where(r.early_frac>r.parent_frac+1e-9,np.minimum(v,0.),v)
-        frame.loc[r.index,"value"] = v
-        frame.loc[r.index,"value2"] = v*v
-    return frame.groupby("cell")[["n","a","b","both","wrong","wait","value","value2"]].sum().reindex(range(96),fill_value=0).to_numpy()
+def fifo_depth_fraction(days, plans):
+    require(len(days) == 5 and sorted(set(days)) == days, "five ordered FIFO days required")
+    fractions = {plans[d]["limits"]["depth_fraction"] for d in days}
+    require(len(fractions) == 1 and 0 < min(fractions) <= 1, "inconsistent FIFO depth fraction")
+    return float(min(fractions))
 
 
-def fit(data, days, workers):
+def fit_fifo(data, days, plans):
+    """仅首次接近。按交易日累计双成支持，拒绝的起点只进入审计明细。"""
+    fifo_depth_fraction(days, plans)
+    history = read(data / "fair-maker/rx_samples/history.json")
+    rows = pd.concat([fifo_day(data, d, history[d], plans[d]) for d in days], ignore_index=True)
+    return fifo_table(rows), rows
+
+
+def fifo_table(rows):
+    selected = rows[rows.block == "pass"]
+    groups = selected.groupby("cell")
+    sums = groups[["a", "value", "value2"]].sum().reindex(range(96), fill_value=0)
+    a, value, square = sums.to_numpy().T
+    n = groups.size().reindex(range(96), fill_value=0).to_numpy()
+    support = (selected[selected.both].groupby("cell").day.nunique()
+               .reindex(range(96), fill_value=0).to_numpy())
+    mu = value/(n+250)
+    se = np.sqrt(np.maximum(0., square/(n+250)-mu**2)/(n+250))
+    fifo = np.column_stack((n, (a+.5)/(n+1), mu, se, support))
+    return fifo.tolist()
+
+
+def fit(data, days, workers, rx_plans):
+    fraction = fifo_depth_fraction(days, rx_plans)
     with ProcessPoolExecutor(workers) as pool:
         results, pairs = zip(*pool.map(day, [(data, d) for d in days]))
     raw = np.sum(results, axis=0)
@@ -196,13 +188,9 @@ def fit(data, days, workers):
     table = np.column_stack((n, (frac+200*pf/pn)/(n+200), (mark+200*pm/ps)/(size+200),
                              (hits+200*ph/pn)/(n+200), (share+20*pq/ph)/(hits+20),
                              (erosion+20*pe/pq)/(share+20)))
-    history = read(data/"fair-maker/rx_samples/history.json")
-    x = np.stack([rx_table(data,d,history[d]) for d in days])
-    n, a, b, both, wrong, wait, val, square = x.sum(axis=0).T[:8]
-    mu = val/(n+250)
-    se = np.sqrt(np.maximum(0., square/(n+250)-mu**2)/(n+250))
-    fifo = np.column_stack((n, (a+.5)/(n+1), mu, se, (x[:,:,3]>0).sum(axis=0)))
-    return dict(days=days, joint=np.sum(pairs, axis=0).tolist(), cells=table.tolist(), fifo=fifo.tolist())
+    fifo, _ = fit_fifo(data, days, rx_plans)
+    return dict(days=days, joint=np.sum(pairs, axis=0).tolist(), cells=table.tolist(),
+                fifo=fifo, fifo_depth_fraction=fraction, fifo_depth_rule=DEPTH_RULE)
 
 
 if __name__ == "__main__":
@@ -210,9 +198,13 @@ if __name__ == "__main__":
     p.add_argument("data", type=Path)
     p.add_argument("output", type=Path)
     p.add_argument("--as-of", type=date.fromisoformat, required=True)
+    p.add_argument("--rx-plans", type=Path, required=True,
+                   help="按日期命名的 YYYY-MM-DD.json 目录，使用各日 plan 的合约规格与深度预算")
     p.add_argument("--workers", type=int, default=3)
     args = p.parse_args()
     dates = sorted(d.name for d in (args.data/"fair-maker/M1LR").glob("????-??-??")
                    if d.name < args.as_of.isoformat() and (d/"ok.json").exists())[-5:]
     require(len(dates) == 5, "five complete days required")
-    args.output.write_text(json.dumps(fit(args.data, dates, args.workers), allow_nan=False)+"\n")
+    plans = {d: read(args.rx_plans / f"{d}.json")["plan"] for d in dates}
+    result = fit(args.data, dates, args.workers, plans)
+    args.output.write_text(json.dumps(result, allow_nan=False)+"\n")

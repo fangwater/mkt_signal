@@ -1,5 +1,6 @@
 //! Price Through 只处理按资产和场所核过序的公开流。生命周期、成交量和 PnL 均以私报为准。
 use super::*;
+use fair_cross::sizing::PreHedgeBlock;
 use fair_cross::{order_value::Through, MAX_AGE};
 
 #[derive(Default)]
@@ -35,7 +36,7 @@ impl FairCrossStrategy {
         if v >= BINANCE || !b.valid() || !b.fresh(now, MAX_AGE) {
             return None;
         }
-        self.observe_level(v, b);
+        self.observe_level(now, v, b);
         let w = self.slots[v].as_mut()?;
         if !Self::can_observe(w) || b.source_us <= w.passage.watermark || w.passage.crossed() {
             return None;
@@ -91,6 +92,7 @@ impl FairCrossStrategy {
             && w.side == -side
             && f64::from(w.side) * (px - w.link.price()) < 0.
         {
+            self.entry_buffers[v].trade(now, t, side, px, qty);
             if w.passage.crossed.is_none() && t < w.passage.watermark {
                 return None;
             }
@@ -162,17 +164,19 @@ impl FairCrossStrategy {
         let Some(bn) = self.quotes[BINANCE].filter(|b| b.top.fresh(x.now, MAX_AGE)) else {
             return "no_rx";
         };
-        let spec = x.book.spec(self.asset).unwrap();
-        let step = spec.order_step(BINANCE, false);
-        let lots = (e.remaining / 4) / step * step;
+        let Some(size) = x.book.rx_prehedge(self.asset, e.remaining, h) else {
+            return "no_rx";
+        };
+        let lots = match size {
+            // 越价保护沿用原先整份审批，不能从 FIFO 的缩量校准获得额外发单权限。
+            Ok(n) if n.clipped() => return "budget",
+            Ok(n) => n.lots(),
+            Err(PreHedgeBlock::Depth | PreHedgeBlock::OrderCap) => return "budget",
+            Err(PreHedgeBlock::BelowStep) => return "below_step",
+            Err(PreHedgeBlock::BelowMinimum) => return "below_minimum",
+            Err(PreHedgeBlock::OrphanGrid) => return "orphan_grid",
+        };
         let (price, _) = bn.level(h);
-        if lots == 0 || spec.minimum_order(BINANCE, price).is_none_or(|n| lots < n) {
-            return "below_minimum";
-        }
-        // 若卫星所最终撤成，RX 的最小部分成交必须可以独立减掉。
-        if spec.minimum_order(BINANCE, bn.top.bid) != Some(step) {
-            return "orphan_grid";
-        }
         let target = bn.test(h, bn, x, self.asset, BINANCE);
         if target.failed & (Role::Hedge.price_checks() | Reason::PriceUnavailable.bit()) != 0 {
             return "rx_edge";

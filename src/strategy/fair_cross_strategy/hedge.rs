@@ -182,11 +182,31 @@ impl FairCrossStrategy {
             self.favorable_mid = Some((side, best));
             1e4 * f64::from(side) * (mid - best) / mid
         });
+        // RX 独立尾仓也可能来自 IOC 部分成交。只有当前确实能整仓只减时才跳过尾量等待。
+        let small_close = spec.rx_small_ioc.allows(-side)
+            && x.book.positions(self.asset) == Some([0, 0, net])
+            && cross.is_some_and(|price| {
+                let Ok(lots) = u32::try_from(net.unsigned_abs()) else {
+                    return false;
+                };
+                spec.minimum_order(BINANCE, price).is_none_or(|n| lots < n)
+                    && x.book
+                        .preview(Request {
+                            asset: self.asset,
+                            venue: BINANCE,
+                            side,
+                            purpose: Purpose::Protect,
+                            price,
+                            lots,
+                        })
+                        .rx_small_ioc
+            });
         // 只统计无法直接报 RX 的净量。可报的常规成交立即交给对冲，不与尾量混记。
         let mut residual_breach = false;
         if let (Some(t), Some(b)) = (&mut x.trial, top) {
             let maker = if side == 1 { b.bid } else { b.ask };
             if t.residual.budget > 0.
+                && !small_close
                 && spec
                     .minimum_order(BINANCE, maker)
                     .is_some_and(|m| net.unsigned_abs() < u64::from(m))
@@ -231,7 +251,7 @@ impl FairCrossStrategy {
             HedgeTrigger::PortfolioRisk
         } else if top.is_none() {
             HedgeTrigger::NoBook
-        } else if self.force_rx {
+        } else if self.force_rx || small_close {
             HedgeTrigger::ImmediateRx
         } else if fair.is_none() {
             HedgeTrigger::NoFair

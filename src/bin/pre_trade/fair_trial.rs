@@ -22,8 +22,8 @@ use mkt_signal::{
     mkt_us_sip::msg::UsStockSipMsg,
     strategy::{
         fair_cross_strategy::{
-            OpenLock, ResidualStats, RiskChange, TRIAL_LIQUIDATION_LINE, TRIAL_MAX_ENTRY,
-            TRIAL_RESIDUAL,
+            FairCrossStrategy, OpenLock, QueueWindow, ResidualStats, RiskChange,
+            TRIAL_LIQUIDATION_LINE, TRIAL_MAX_ENTRY, TRIAL_RESIDUAL,
         },
         Strategy,
     },
@@ -79,6 +79,20 @@ struct Mapping {
     asset: String,
     ticks: [Option<f64>; 3],
     peers: Vec<(String, i8)>,
+}
+
+/// 实盘包只接受已核验的合约和持仓方向。研究用的双向推演不能随计划直接进入交易。
+fn verified_rx_small_ioc(a: &fair_cross::sizing::Instrument, tick: Option<f64>) -> bool {
+    use fair_cross::sizing::{RxSmallIoc, BINANCE};
+    let c = &a.contracts[BINANCE];
+    a.rx_small_ioc == RxSmallIoc::Disabled
+        || (a.rx_small_ioc == RxSmallIoc::Long
+            && a.symbol == "XAUUSDT"
+            && tick == Some(0.01)
+            && c.native_step_atoms == 100_000
+            && c.native_atoms_per_lot == a.base_atoms_per_lot
+            && c.native_atoms_per_lot.checked_mul(i64::from(c.min_lots)) == Some(100_000)
+            && c.min_notional == 5.)
 }
 #[derive(Deserialize, Clone)]
 #[serde(deny_unknown_fields)]
@@ -270,6 +284,12 @@ struct Counters {
     priced: u64,
     kline_ready: [u64; 2],
     public_trades: [u64; 2],
+    queue_checks: u64,
+    queue_windows: u64,
+    queue_dropped: u64,
+    // 限时运行同时只聚焦一个标的。每所仅记录已完整写入的 New 对应的指令号。
+    #[serde(skip)]
+    queue_prefix: [Option<u64>; 2],
     public_bbo: [u64; 2],
     amplitude_ready: [u64; 2],
     two_sided: [u64; 2],
@@ -304,6 +324,15 @@ enum Trace {
     },
     PriceThrough {
         evidence: fair_cross::order_value::Through,
+    },
+    QueueFill {
+        evidence: mkt_signal::strategy::fair_cross_strategy::FillCheck,
+    },
+    QueueWindow {
+        evidence: QueueWindow,
+        offset: usize,
+        #[serde(serialize_with = "queue_events")]
+        events: [Option<fair_cross::queue::EntryEvent>; CHUNK],
     },
     Response {
         at: i64,
@@ -360,6 +389,68 @@ enum Trace {
         residual: ResidualStats,
     },
 }
+// 每批固定大小，不放大原有 Intent 消息。只在冷线程去掉最后一批的空槽。
+const CHUNK: usize = 8;
+fn queue_events<S: serde::Serializer>(
+    events: &[Option<fair_cross::queue::EntryEvent>; CHUNK],
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    serializer.collect_seq(events.iter().flatten())
+}
+
+/// 每个版本在 New 和首张后续盘口分别交付一个前缀和一个增量。保留一半通道给交易日志。
+fn record_window(
+    strategy: &mut FairCrossStrategy,
+    venue: usize,
+    writer: &mut rtrb::Producer<Trace>,
+    counts: &mut Counters,
+) {
+    let Some(evidence) = strategy.take_queue_window(venue) else {
+        return;
+    };
+    write_window(strategy, evidence, writer, counts);
+}
+
+fn write_window(
+    strategy: &FairCrossStrategy,
+    evidence: QueueWindow,
+    writer: &mut rtrb::Producer<Trace>,
+    counts: &mut Counters,
+) {
+    let w = evidence.window;
+    // 若 New 当时因拥堵跳过了整个前缀，恢复后不能输出没有起点的增量。
+    let prefix = &mut counts.queue_prefix[usize::from(evidence.key.venue)];
+    let previous = prefix.take();
+    let start = if w.supplement { w.at_ack } else { 0 };
+    let chunks = (w.count - start).div_ceil(CHUNK).max(1);
+    if (w.supplement && previous != Some(evidence.key.decision))
+        || writer.slots() < writer.buffer().capacity() / 2 + chunks
+        || (w.count > 0 && strategy.queue_event(&evidence, w.count - 1).is_none())
+    {
+        counts.queue_dropped += 1;
+        return;
+    }
+    for part in 0..chunks {
+        let offset = start + part * CHUNK;
+        let events = std::array::from_fn(|i| strategy.queue_event(&evidence, offset + i));
+        if writer
+            .push(Trace::QueueWindow {
+                evidence,
+                offset,
+                events,
+            })
+            .is_err()
+        {
+            counts.queue_dropped += 1;
+            return;
+        }
+    }
+    if !w.supplement && w.after.is_none() {
+        *prefix = Some(evidence.key.decision);
+    }
+    counts.queue_windows += 1;
+}
+
 /// 自动停止文件与账户快照由冷线程轮询。订单归因序列化只在此处发生。
 fn journal(
     path: &Path,
@@ -689,6 +780,9 @@ impl Driver {
                     evidence: row,
                     funding: self.funding.snapshot(i),
                 });
+                if let Some(s) = self.mgr.fair_cross_mut(self.ids[i]) {
+                    record_window(s, v, &mut self.writer, &mut self.counts);
+                }
                 continue;
             }
             match a.key.action {
@@ -719,6 +813,17 @@ impl Driver {
         }
         Ok(())
     }
+    // 只有入队补算和同价逐笔可推进本序号，序列化继续交给原有冷线程。
+    fn record_queue_check(&mut self) {
+        if let Some(evidence) = self.risk.fill_check_since(self.counts.queue_checks) {
+            self.counts.queue_checks = evidence.seq;
+            if self.writer.slots() <= self.writer.buffer().capacity() / 2
+                || self.writer.push(Trace::QueueFill { evidence }).is_err()
+            {
+                self.counts.queue_dropped += 1;
+            }
+        }
+    }
     fn observe_flow(
         &mut self,
         asset: usize,
@@ -742,7 +847,11 @@ impl Driver {
             .fair_cross_mut(self.ids[i])
             .context("missing FIFO owner")?;
         let evidence = match flow {
-            Some(PublicFlow::Level(v, b)) => s.observe_bbo(t, v, b),
+            Some(PublicFlow::Level(v, b)) => {
+                let e = s.observe_bbo(t, v, b);
+                record_window(s, v, &mut self.writer, &mut self.counts);
+                e
+            }
             Some(PublicFlow::Print(v, at, side, px, qty)) => {
                 s.observe_print(t, v, at, side, px, qty)
             }
@@ -754,6 +863,9 @@ impl Driver {
         };
         if let Some(evidence) = evidence {
             self.log(Trace::PriceThrough { evidence });
+        }
+        if matches!(flow, Some(PublicFlow::Print(..))) {
+            self.record_queue_check();
         }
         if evidence.is_some() || matches!(flow, Some(PublicFlow::Print(..))) {
             self.dispatch()?;
@@ -971,6 +1083,13 @@ impl Driver {
                     receipt,
                     seq: self.risk.fill_seq(),
                 });
+                if let Some(s) = self
+                    .focus
+                    .and_then(|i| self.mgr.fair_cross_mut(self.ids[i]))
+                {
+                    record_window(s, v, &mut self.writer, &mut self.counts);
+                }
+                self.record_queue_check();
                 if old != self.risk.fill_seq() {
                     self.inventory(at, v, false)?;
                 }
@@ -1100,6 +1219,7 @@ fn load(args: &Args, tx: rtrb::Producer<Trace>) -> Result<(Driver, pricing::feed
             indexes[id].replace(i).is_none()
                 && a.symbol == format!("{}USDT", m.asset)
                 && a.initial_positions == [0; 3]
+                && verified_rx_small_ioc(a, m.ticks[2])
                 && source.bn == a.symbol
                 && source.peers == m.peers
                 && engine.online_asset(id) == Some(a.symbol.as_str())
@@ -1435,6 +1555,33 @@ pub(super) fn run(args: Args) -> Result<()> {
 mod tests {
     use super::*;
     #[test]
+    fn small_rx_ioc_rejects_research_scope_and_changed_contracts() {
+        use fair_cross::sizing::RxSmallIoc;
+        let mut plan: Plan =
+            serde_json::from_str(include_str!("../../../scripts/fair_cross/sizing_plan.json"))
+                .unwrap();
+        let a = &mut plan.assets[0];
+        assert!(verified_rx_small_ioc(a, None));
+        a.rx_small_ioc = RxSmallIoc::Long;
+        assert!(!verified_rx_small_ioc(a, Some(0.01)));
+        a.base_atoms_per_lot = 10_000;
+        let c = &mut a.contracts[2];
+        c.native_atoms_per_lot = 10_000;
+        c.native_step_atoms = 100_000;
+        c.min_lots = 10;
+        c.min_notional = 5.;
+        assert!(verified_rx_small_ioc(a, Some(0.01)));
+        assert!(!verified_rx_small_ioc(a, Some(0.1)));
+        for scope in [RxSmallIoc::Short, RxSmallIoc::Both] {
+            a.rx_small_ioc = scope;
+            assert!(!verified_rx_small_ioc(a, Some(0.01)));
+        }
+        a.rx_small_ioc = RxSmallIoc::Long;
+        a.symbol = "XAGUSDT".into();
+        assert!(!verified_rx_small_ioc(a, Some(0.01)));
+    }
+
+    #[test]
     fn trial_start_requires_independent_flat_after_last_fill_and_both_channels() {
         let mut a = Attestation {
             kind: "verified_flat".into(),
@@ -1542,14 +1689,61 @@ mod tests {
         assert!(counts.record(&live).is_err());
         assert!(acknowledge_empty(&port, &mut mgr, &live, t).is_err());
         acknowledge_empty(&port, &mut mgr, &a, t).unwrap();
+        let (mut tx, mut rx) = rtrb::RingBuffer::new(16);
+        let mut traces = Counters::default();
+        let owner = mgr.fair_cross_mut(id).unwrap();
+        record_window(owner, 0, &mut tx, &mut traces);
+        record_window(owner, 0, &mut tx, &mut traces);
+        let prefix = rx.pop().unwrap();
+        let first = serde_json::to_value(&prefix).unwrap();
+        assert_eq!(first["event"], "queue_window");
+        assert_eq!(first["offset"], 0);
+        assert_eq!(first["evidence"]["key"]["decision"], a.key.decision);
+        assert_eq!(first["events"].as_array().unwrap().len(), 1);
+        assert_eq!(first["events"][0]["kind"], "submit");
+        assert!(rx.pop().is_err());
+        // 留给交易日志的通道空间不足时丢弃整个前缀，之后再恢复通道。
+        let mut congested = Counters::default();
+        let Trace::QueueWindow { evidence, .. } = &prefix else {
+            panic!()
+        };
+        let (mut slow_tx, mut slow_rx) = rtrb::RingBuffer::new(4);
+        for _ in 0..2 {
+            assert!(slow_tx.push(Trace::Audit { at: t, seq: 0 }).is_ok());
+        }
+        write_window(owner, *evidence, &mut slow_tx, &mut congested);
+        assert!(slow_rx.pop().is_ok() && slow_rx.pop().is_ok() && slow_rx.pop().is_err());
+        for i in 0..10 {
+            owner.observe_trade(t + 1_000 + i, 0, t + 1_000, 1, 99.99, 0.1);
+        }
+        let mut top = quote(99.97, 100.).unwrap().top;
+        top.source_us = t + 2_000;
+        owner.observe_bbo(t + 3_000, 0, top);
+        record_window(owner, 0, &mut tx, &mut traces);
+        for (offset, len) in [(1, 8), (9, 3)] {
+            let batch = rx.pop().unwrap();
+            if offset == 1 {
+                let Trace::QueueWindow { evidence, .. } = &batch else {
+                    panic!()
+                };
+                write_window(owner, *evidence, &mut slow_tx, &mut congested);
+                assert!(slow_rx.pop().is_err());
+                assert_eq!((congested.queue_windows, congested.queue_dropped), (0, 2));
+            }
+            let part = serde_json::to_value(batch).unwrap();
+            assert_eq!(part["offset"], offset);
+            assert_eq!(part["events"].as_array().unwrap().len(), len);
+            assert_eq!(part["evidence"]["window"]["after"], 11);
+        }
+        assert_eq!((traces.queue_windows, traces.queue_dropped), (2, 0));
         counts.record(&a).unwrap();
         assert!(port.has_working() && port.fill_seq() == 0);
         port.stop();
         mgr.fair_cross_mut(id)
             .unwrap()
-            .handle_period_clock(t + 1_000);
+            .handle_period_clock(t + 4_000);
         let cancel = port.pop().unwrap();
-        acknowledge_empty(&port, &mut mgr, &cancel, t + 1_000).unwrap();
+        acknowledge_empty(&port, &mut mgr, &cancel, t + 4_000).unwrap();
         counts.record(&cancel).unwrap();
         assert_eq!(
             (counts.place, counts.cancel, counts.acknowledgements),

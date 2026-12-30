@@ -35,7 +35,7 @@ fn no_heap_in_pricing_and_sizing_after_setup() {
     let start = time();
     let mut active = 0;
     let (mut probe, mut seq) = (Probe::default(), 0);
-    use fair_cross::sizing::{Portfolio, Purpose, Request, GATE};
+    use fair_cross::sizing::{Plan, Portfolio, Purpose, Request, RxSmallIoc, BINANCE, GATE};
     let mut risk = Portfolio::new(
         serde_json::from_str(include_str!("../../../scripts/fair_cross/sizing_plan.json")).unwrap(),
     )
@@ -50,6 +50,13 @@ fn no_heap_in_pricing_and_sizing_after_setup() {
     let frame: fair_cross::sizing::Frame =
         serde_json::from_value(row["input"]["frame"].clone()).unwrap();
     assert!(risk.advance(frame.ts_us) && risk.reconcile(frame));
+    let mut plan: Plan =
+        serde_json::from_str(include_str!("../../../scripts/fair_cross/sizing_plan.json")).unwrap();
+    plan.assets[0].initial_positions = [0, 0, 1];
+    plan.assets[0].rx_small_ioc = RxSmallIoc::Long;
+    plan.assets[0].contracts[BINANCE].min_notional = 15.;
+    let mut tail = Portfolio::new(plan).unwrap();
+    assert!(tail.advance(frame.ts_us) && tail.reconcile(frame));
     let request = Request {
         asset: 0,
         venue: GATE,
@@ -100,6 +107,9 @@ fn no_heap_in_pricing_and_sizing_after_setup() {
         "../../../scripts/fair_cross/decision-prior.json"
     ))
     .unwrap();
+    raw["fifo_depth_fraction"] = serde_json::json!(0.5);
+    raw["fifo_depth_rule"] = serde_json::json!("headroom_v1");
+    raw["fifo"] = serde_json::json!(vec![[500., 0.5, 0.25, 0.01, 3.]; 96]);
     raw["day"] = serde_json::json!("2026-12-28");
     raw["opens"] = serde_json::json!([]);
     raw["ivp"] = serde_json::json!([]);
@@ -108,14 +118,40 @@ fn no_heap_in_pricing_and_sizing_after_setup() {
         .prepare(&["XAUUSDT"], fair_cross::midnight("2026-12-28").unwrap())
         .unwrap();
     let mut hist = fair_cross::order_value::History::default();
+    let mut paired = fair_cross::reversion::PairedBasis::default();
+    let mut entry = fair_cross::queue::EntryBuffer::default();
     let before = ALLOCATIONS.load(Relaxed);
     for i in 0..10_000 {
+        let at = (100 + i) * 1_000_000 + 500_000;
+        std::hint::black_box(paired.sample(at, Some(book(at, 100.)), Some(book(at, 101.))));
+        std::hint::black_box(paired.update_fast(at, Some(book(at, 100.)), Some(book(at, 101.))));
         let ts = frame.ts_us + i;
         let b = book(ts, 100.);
+        entry.start(ts, b.bid, 1, Some(b));
+        entry.level(ts + 2_000, book(ts + 1_000, 100.));
+        entry.trade(ts + 4_000, ts + 3_000, -1, b.bid, 3.);
+        let (mut joined, _) = entry.confirm(ts + 2_000, ts + 5_000).unwrap();
+        std::hint::black_box(joined.fill_checkpoint(1.));
+        let window = entry.follow(ts + 6_000, book(ts + 5_000, 100.)).unwrap();
+        std::hint::black_box(entry.event(window, 1));
+        assert!(tail.advance(ts) && tail.update_book(0, [Some(b); 3]));
+        let size = tail.rx_prehedge(0, 10, 1).unwrap().unwrap();
+        assert_eq!(size.lots(), 2);
+        let exit = Request {
+            venue: BINANCE,
+            side: -1,
+            price: b.bid,
+            lots: 1,
+            purpose: Purpose::Protect,
+            asset: 0,
+        };
+        let (d, t) = tail.reserve(exit);
+        assert!(d.rx_small_ioc && d.reduce_only && tail.report(&mut t.unwrap(), 0, true));
         let f = hist.observe(&tables, 0, ts, b, Some([0.05, -0.1]));
         let mut q = fair_cross::order_value::Fifo::join(b, 1, ts);
         q.print(ts + 1, 3.);
-        std::hint::black_box(tables.ahead(1, q, 2., 1., false));
+        std::hint::black_box(q.checkpoint(2.));
+        std::hint::black_box(tables.ahead(1, q, 2., size, false));
         std::hint::black_box(tables.score(
             f,
             fair_cross::order_value::Candidate {
@@ -158,7 +194,10 @@ fn no_heap_in_pricing_and_sizing_after_setup() {
         let r = p
             .binance(
                 t,
-                book(t, 100. + (i % 11) as f64 * 0.02),
+                fair_cross::Top {
+                    bid_size: 1. + (i % 7) as f64,
+                    ..book(t, 100. + ((i / 4) % 11) as f64 * 0.02)
+                },
                 Ok(inputs((i % 11) as f32 / 10.)),
                 Some(&us),
             )
@@ -274,9 +313,8 @@ fn no_heap_in_pricing_and_sizing_after_setup() {
     let stats = p.discovery_stats().unwrap();
     assert!(stats.bitget_micro.unwrap()[0].1.n > 100);
     for pair in stats.pairs.into_iter().flatten() {
-        assert!(pair
-            .rx
-            .iter()
-            .all(|h| h.score[0].n > 100 && h.counts.overflow == 0));
+        assert!(pair.rx.iter().all(|h| h.spectral.matched[0].n > 100
+            && h.localized.matched[0].n > 100
+            && h.counts.overflow == 0));
     }
 }

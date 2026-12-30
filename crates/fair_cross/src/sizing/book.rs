@@ -533,6 +533,10 @@ impl Portfolio {
     }
     pub fn reserve(&mut self, r: Request) -> (Decision, Option<Ticket>) {
         let d = self.preview(r);
+        // 不得用旧量的信号预留另一数量，行情或预算改变必须重新决策。
+        if r.purpose == Purpose::PreHedge && d.lots != r.lots {
+            return (d.reject(d.limit, d.limited_at), None);
+        }
         if d.lots == 0 {
             return (d, None);
         }

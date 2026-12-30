@@ -1,8 +1,52 @@
 //! 仅使用已经送达的行情。非成交预测、撤改请求和 ACK 永远不能写仓位。
 use super::*;
 use fair_cross::order_value::{Candidate, Profile, Sweep, Value};
+use fair_cross::queue::Checkpoint;
+use fair_cross::sizing::{Limit, PreHedgeBlock, PreHedgeSize};
 use fair_cross::MAX_AGE;
 
+/// 独立父单样本。检查序号在组合内单调增加，不占用下单序号。
+#[derive(Clone, Copy, Debug, Serialize)]
+pub struct FillCheck {
+    pub seq: u64,
+    pub asset: usize,
+    pub venue: usize,
+    pub order: i64,
+    pub version: u32,
+    pub side: i8,
+    pub visible_us: i64,
+    pub entry_us: i64,
+    pub anchor_us: i64,
+    pub initial_ahead: f64,
+    pub ack_us: i64,
+    pub trade_us: i64,
+    pub level_us: i64,
+    pub parent: f64,
+    pub ahead: f64,
+    pub traded: f64,
+    pub past_front: f64,
+    pub checkpoint: Checkpoint,
+}
+
+/// 预挂动作的复核记录。父单样本另由 FillCheck 记录。
+#[derive(Clone, Copy, Debug, Serialize)]
+pub struct QueueCheck {
+    pub order: i64,
+    pub version: u32,
+    pub side: i8,
+    pub venue: usize,
+    pub visible_us: i64,
+    pub parent: f64,
+    pub queue: Fifo,
+    pub adverse: Option<bool>,
+    /// 仅表示该时点的 RX 数量规则，未包含父单复核、模型和最终风控。
+    pub rx_block: Option<PreHedgeBlock>,
+    pub rx_size: Option<PreHedgeSize>,
+    /// 只在复核过父单、申请组合预览后记录预算拦截。
+    pub rx_veto: Option<Limit>,
+    /// 缺校准或在查表前拦截时保持空值。
+    pub fifo_cell: Option<usize>,
+}
 #[derive(Clone, Copy, Debug, Serialize, Default)]
 pub struct ActionStats {
     pub priced: u64,
@@ -18,12 +62,29 @@ pub struct ActionStats {
     pub hedge_forecasts: [u64; 2],
     pub additional_risk: [u64; 2],
     pub discovery_zero_crossings: [u64; 2],
+    pub spectrum_ready: [u64; 2],
+    pub localized_ready: [u64; 2],
+    pub localized_penalized: [u64; 2],
+    pub localized_zero_crossings: [u64; 2],
+    pub spectrum_penalized: [u64; 2],
+    pub spectrum_zero_crossings: [u64; 2],
     pub sparse: [u64; 2],
     pub joint: [u64; 2],
     pub peer_checks: [u64; 2],
     pub peer_alerts: [u64; 2],
     pub prints: [u64; 2],
+    pub fifo_entered: [u64; 2],
+    pub fifo_unresolved: [u64; 2],
+    pub fifo_overflow: [u64; 2],
+    pub fill_checks: [u64; 2],
+    pub last_fill_check: Option<FillCheck>,
     pub near: [u64; 2],
+    pub queue_progress: [u64; 2],
+    pub queue_withdrawn: [u64; 2],
+    pub queue_priced: [u64; 2],
+    pub queue_clipped: [u64; 2],
+    pub queue_unpriced: [u64; 2],
+    pub last_queue: Option<QueueCheck>,
     pub price_through: [u64; 2],
     pub through_cancelling: [u64; 2],
     pub through_sent: [u64; 2],
@@ -33,6 +94,7 @@ pub struct ActionStats {
     pub sweep_allowed: [u64; 2],
     pub sweep_sent: [u64; 2],
     pub early_rx_first: u64,
+    pub rx_small_ioc_sent: u64,
     pub last_value: Option<Value>,
 }
 impl FairPortfolio {
@@ -68,8 +130,49 @@ impl FairPortfolio {
         m.tables.as_ref()?;
         Some(m.actions)
     }
+    /// 单写者在处理完一条逐笔后提取增量。没有变化时不复制整组动作统计。
+    pub fn fill_check_since(&self, seq: u64) -> Option<FillCheck> {
+        let x = self.0.borrow();
+        let check = x.models.as_ref()?.actions.last_fill_check.as_ref()?;
+        (check.seq > seq).then(|| *check)
+    }
 }
 impl Shared {
+    pub(super) fn record_fill_check(
+        &mut self,
+        asset: usize,
+        v: usize,
+        w: &mut Working,
+        now: i64,
+        parent: f64,
+    ) {
+        // 队列只看本所已到达的事件。独立采样，持仓、锁仓和预挂资格不能筛掉负样本。
+        let Some(q) = w.fifo.as_mut() else { return };
+        if let Some(checkpoint) = q.fill_checkpoint(parent) {
+            let stats = &mut self.models.as_mut().unwrap().actions;
+            stats.fill_checks[v] += 1;
+            stats.last_fill_check = Some(FillCheck {
+                seq: stats.fill_checks[0] + stats.fill_checks[1],
+                asset,
+                venue: v,
+                order: w.id,
+                version: w.link.version().number,
+                side: w.side,
+                visible_us: now,
+                entry_us: q.entry_us,
+                anchor_us: q.anchor_us,
+                initial_ahead: q.initial_ahead,
+                ack_us: q.ack_us,
+                trade_us: q.trade_us,
+                level_us: q.level_us,
+                parent,
+                ahead: q.ahead,
+                traded: q.traded,
+                past_front: q.past_front,
+                checkpoint,
+            });
+        }
+    }
     pub(super) fn decisions(&self) -> bool {
         self.models.as_ref().is_some_and(|m| m.tables.is_some())
     }
@@ -126,12 +229,34 @@ impl Shared {
         st.maker[v] += 1;
         st.hedge_forecasts[v] += u64::from(waiting.is_some());
         st.additional_risk[v] += u64::from(val.discovery_penalty_bp > 0.);
+        let after_discovery = val.edge_bp
+            + if val.spectrum_applied {
+                val.spectrum_penalty_bp
+            } else {
+                0.
+            };
         st.discovery_zero_crossings[v] += u64::from(
             m.apply
                 && val.discovery_applied
-                && val.edge_bp <= 0.
-                && val.edge_bp + val.discovery_penalty_bp > 0.,
+                && after_discovery <= 0.
+                && after_discovery + val.discovery_penalty_bp > 0.,
         );
+        st.spectrum_ready[v] += u64::from(
+            val.support >= 200
+                && waiting
+                    .and_then(|w| w.spectral)
+                    .is_some_and(|s| s.validated),
+        );
+        st.spectrum_penalized[v] += u64::from(val.spectrum_penalty_bp > 0.);
+        if waiting.is_some_and(|w| w.local_selected) && val.support >= 200 {
+            st.localized_ready[v] += 1;
+            st.localized_penalized[v] += u64::from(val.spectrum_penalty_bp > 0.);
+            st.localized_zero_crossings[v] += u64::from(
+                m.apply && val.spectrum_applied && val.edge_bp <= 0. && after_discovery > 0.,
+            );
+        }
+        st.spectrum_zero_crossings[v] +=
+            u64::from(m.apply && val.spectrum_applied && val.edge_bp <= 0. && after_discovery > 0.);
         st.sparse[v] += u64::from(val.support < 200);
         st.joint[v] += u64::from(other > 0);
         st.negative[v] += u64::from(val.value_bp <= 0.);
@@ -164,15 +289,27 @@ impl FairCrossStrategy {
     }
     pub fn reset_fifo(&mut self) {
         self.clear_discovery(true);
+        for buffer in &mut self.entry_buffers {
+            buffer.gap();
+        }
         for o in self.slots.iter_mut().flatten() {
             o.fifo = None;
             o.passage.gap();
         }
     }
-    pub(super) fn observe_level(&mut self, v: usize, b: Top) {
+    pub(super) fn observe_level(&mut self, now: i64, v: usize, b: Top) {
         let Some(w) = self.slots.get_mut(v).and_then(Option::as_mut) else {
             return;
         };
+        if v < BINANCE && matches!(w.stage, Stage::New | Stage::Amending) && !w.is_ioc {
+            self.entry_buffers[v].level(now, b);
+            return;
+        }
+        if v < BINANCE && !w.is_ioc {
+            if let Some(window) = self.entry_buffers[v].follow(now, b) {
+                self.entry_windows[v] = Some(QueueWindow::new(w, window));
+            }
+        }
         let Some(q) = w.fifo.as_mut() else { return };
         let (px, size) = if w.side == 1 {
             (b.bid, b.bid_size)
@@ -181,16 +318,27 @@ impl FairCrossStrategy {
         };
         if !b.valid() || px != w.link.price() || !q.level(b.source_us, size) {
             w.fifo = None
+        } else if b.source_us < q.entry_us {
+            w.queue = QueueL1::join(px, size, b.source_us);
         }
     }
-    /// 同价反向成交仅触发一次。先按当前风险、已确认订单和父单余量审查。
+    /// 同价反向成交持续更新前量。接近队尾或状态推进时先复核父单，预挂与保护共用一次容量。
     pub fn observe_trade(&mut self, now: i64, v: usize, t: i64, side: i8, px: f64, qty: f64) {
-        if v >= BINANCE || t > now || t <= 0 || now - t > MAX_AGE || !(px > 0. && px.is_finite()) {
+        if v >= BINANCE
+            || !matches!(side, -1 | 1)
+            || t > now
+            || t <= 0
+            || now - t > MAX_AGE
+            || !(px > 0. && px.is_finite())
+        {
             return;
         }
         let Some(w) = self.slots[v].as_mut() else {
             return;
         };
+        if !w.is_ioc {
+            self.entry_buffers[v].trade(now, t, side, px, qty);
+        }
         if w.stage != Stage::Live
             || w.rate_deferred
             || w.filled != 0
@@ -201,41 +349,87 @@ impl FairCrossStrategy {
             return;
         }
         let Some(q) = w.fifo.as_mut() else { return };
+        if t / 1000 <= q.entry_us / 1000 {
+            return;
+        }
         if f64::from(w.side) * (px - w.link.price()) < 0. {
             w.fifo = None;
             return;
         }
-        if px != w.link.price() || q.seen || !q.print(t, qty) {
+        if px != w.link.price() || !q.print(t, qty) {
             return;
         }
         let shared = self.portfolio.clone();
         let mut x = shared.0.borrow_mut();
-        if !x.decisions() || !x.advance(now) || x.locked() || x.risk.locks.blocked() {
+        if !x.decisions() {
             return;
         }
         let spec = x.book.spec(self.asset).unwrap();
         let unit = spec.base_atoms_per_lot as f64 / ATOMS as f64;
-        let step = spec.order_step(BINANCE, false);
-        let lots = (w.lots / 4) / step * step;
         let parent = unit * f64::from(w.lots);
-        // RX 预挂本身可以先成。检查最小单笔成交也能按本账本的规则独立减仓。
-        let can_return = self.quotes[BINANCE]
-            .is_some_and(|b| spec.minimum_order(BINANCE, b.top.bid) == Some(step));
-        x.models.as_mut().unwrap().actions.prints[v] += 1;
-        if q.ahead > parent {
+        x.record_fill_check(self.asset, v, w, now, parent);
+        let Some(q) = w.fifo.as_mut() else { return };
+        if w.passage.used || !x.advance(now) || x.locked() || x.risk.locks.blocked() {
             return;
         }
-        q.seen = true;
+        x.models.as_mut().unwrap().actions.prints[v] += 1;
+        if !q.checkpoint(parent) {
+            return;
+        }
         let q = *q;
         let h = -w.side;
         let decision = w.link.effective().decision;
         let p = w.link.price();
         let parent_lots = w.lots;
-        x.models.as_mut().unwrap().actions.near[v] += 1;
-        if lots == 0
-            || !can_return
+        let quantity = self.quotes[BINANCE]
+            .filter(|b| b.top.fresh(now, MAX_AGE))
+            .and_then(|_| x.book.rx_prehedge(self.asset, parent_lots, h));
+        let adverse = self.factors.move10_bp.map(|m| f64::from(h) * m >= 1.);
+        let stats = &mut x.models.as_mut().unwrap().actions;
+        if q.progress {
+            stats.queue_progress[v] += 1;
+        } else {
+            stats.near[v] += 1;
+        }
+        stats.last_queue = Some(QueueCheck {
+            order: w.id,
+            version: w.link.version().number,
+            side: w.side,
+            venue: v,
+            visible_us: now,
+            parent,
+            queue: q,
+            adverse,
+            rx_block: quantity.and_then(Result::err),
+            rx_size: quantity.and_then(Result::ok),
+            rx_veto: None,
+            fifo_cell: None,
+        });
+        if x.book.positions(self.asset) != Some([0; 3]) {
+            return;
+        }
+        // 仅复核原价上的这一张父单。逐笔不触发重新入场，也不能续期过时的报价。
+        if x.apply_actions()
+            && self.quotes[v].is_some_and(|b| b.top.fresh(now, MAX_AGE) && b.level(-h).0 == p)
+            && self.quotes[BINANCE].is_some_and(|b| b.top.fresh(now, MAX_AGE))
+        {
+            self.review(&mut x, v, true, None);
+            if !self.slots[v].as_ref().is_some_and(|o| {
+                o.stage == Stage::Live
+                    && !o.rate_deferred
+                    && o.fifo.is_some()
+                    && o.link.effective().decision == decision
+            }) {
+                x.models.as_mut().unwrap().actions.queue_withdrawn[v] += 1;
+                return;
+            }
+        }
+        let Some(Ok(size)) = quantity else {
+            return;
+        };
+        if x.locked()
+            || x.risk.locks.blocked()
             || self.slots.iter().flatten().count() != 1
-            || x.book.positions(self.asset) != Some([0; 3])
             || x.trial.is_some_and(|b| b.until_us <= now + 100_000)
             || x.book.hedge_risk_breached()
         {
@@ -251,40 +445,11 @@ impl FairCrossStrategy {
         if !test.allowed() || test.touch != p || pair.signal_cap < parent_lots {
             return;
         }
-        let Some(mov) = self.factors.move10_bp else {
+        let Some(adverse) = adverse else {
             return;
         };
-        let (price, depth) = bn.level(h);
         let target = bn.test(h, bn, &x, self.asset, BINANCE);
-        if target.failed & Role::Hedge.price_checks() != 0 {
-            return;
-        }
-        let m = x.models.as_mut().unwrap();
-        let Some(pred) = m.tables.as_ref().unwrap().ahead(
-            v,
-            q,
-            parent,
-            depth / (unit * f64::from(lots)),
-            f64::from(h) * mov >= 1.,
-        ) else {
-            return;
-        };
-        if !pred.allow {
-            return;
-        }
-        m.actions.early_allowed[v] += 1;
-        if !m.apply {
-            return;
-        }
-        // 当前父单已不值得保留时，撤单优先。禁止两次使用同一笔父单的容量。
-        self.evaluate(&mut x, false);
-        if x.locked()
-            || !self.slots[v].as_ref().is_some_and(|o| {
-                o.stage == Stage::Live
-                    && !o.rate_deferred
-                    && o.link.effective().decision == decision
-            })
-        {
+        if target.failed & (Role::Hedge.price_checks() | Reason::PriceUnavailable.bit()) != 0 {
             return;
         }
         let r = Request {
@@ -292,10 +457,36 @@ impl FairCrossStrategy {
             venue: BINANCE,
             side: h,
             purpose: Purpose::PreHedge,
-            price,
-            lots,
+            price: bn.level(h).0,
+            lots: size.lots(),
         };
-        if x.book.preview(r).lots != lots
+        if !size.matches(r) {
+            return;
+        }
+        // 盘口只决定候选量。组合约束可否决，不能按被拒的量查表或转发别的量。
+        let approval = x.book.preview(r);
+        let m = x.models.as_mut().unwrap();
+        if approval.lots != r.lots {
+            m.actions.last_queue.as_mut().unwrap().rx_veto = Some(approval.limit);
+            return;
+        }
+        let Some(pred) = m
+            .tables
+            .as_ref()
+            .unwrap()
+            .ahead(v, q, parent, size, adverse)
+        else {
+            m.actions.queue_unpriced[v] += 1;
+            return;
+        };
+        m.actions.last_queue.as_mut().unwrap().fifo_cell = Some(pred.cell);
+        m.actions.queue_priced[v] += 1;
+        m.actions.queue_clipped[v] += u64::from(size.clipped());
+        if !pred.allow {
+            return;
+        }
+        m.actions.early_allowed[v] += 1;
+        if !m.apply
             || !x.permitted(
                 self.asset,
                 BINANCE,

@@ -123,6 +123,6 @@ impl FairCrossStrategy {
             TimeInForce::from_u8(fact.time_in_force_u8).unwrap_or(TimeInForce::GTC),
             Some(fact.order_price),
         );
-        self.on_update(&update, true)
+        self.on_update(&update, reports::UpdateSource::Query)
     }
 }

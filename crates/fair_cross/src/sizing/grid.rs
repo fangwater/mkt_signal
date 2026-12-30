@@ -1,6 +1,69 @@
 //! 仅在策略装载时换算。订单按各所可报步长取整，成交按更细的统一单位入账。
 use super::{Contract, Instrument, BINANCE};
 use anyhow::{ensure, Context, Result};
+use serde::{Deserialize, Serialize};
+
+/// 方向指已持仓方向。Long 只允许卖出平多，绝不豁免预挂开仓。
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum RxSmallIoc {
+    #[default]
+    Disabled,
+    Long,
+    Short,
+    Both,
+}
+
+impl RxSmallIoc {
+    pub fn allows(self, position_side: i8) -> bool {
+        matches!(
+            (self, position_side),
+            (Self::Long | Self::Both, 1) | (Self::Short | Self::Both, -1)
+        )
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PreHedgeBlock {
+    BelowStep,
+    Depth,
+    OrderCap,
+    BelowMinimum,
+    OrphanGrid,
+}
+
+/// 只读的盘口核量结果。组合额度、锁、限频和真实预留在此之后独立审批。
+#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
+pub struct PreHedgeSize {
+    quarter_lots: u32,
+    depth_lots: u32,
+    lots: u32,
+    side: i8,
+    price: f64,
+    pub(crate) depth_fraction: f64,
+    pub(crate) depth_ratio: f64,
+}
+
+impl PreHedgeSize {
+    pub fn lots(self) -> u32 {
+        self.lots
+    }
+    pub fn clipped(self) -> bool {
+        self.lots < self.quarter_lots
+    }
+    /// 核量结果和深度上限均已按 RX 原生步长向下取整。
+    pub fn has_depth_headroom(self) -> bool {
+        self.depth_lots > self.lots
+    }
+    pub fn matches(self, r: super::Request) -> bool {
+        r.purpose == super::Purpose::PreHedge
+            && r.venue == BINANCE
+            && r.side == self.side
+            && r.lots == self.lots
+            && r.price == self.price
+    }
+}
 
 fn gcd(mut a: i64, mut b: i64) -> i64 {
     while b != 0 {
@@ -79,7 +142,7 @@ impl Instrument {
                         >= k.min_notional * super::ATOMS as f64
             })
     }
-    /// 给定报单价，同时满足该所数量、名义和原生步长的最小委托。平仓也不假定豁免。
+    /// 常规委托的数量、名义、原生步长下限。整仓 IOC 例外不改变此口径。
     pub fn minimum_order(&self, venue: usize, px: f64) -> Option<u32> {
         let c = self.contracts.get(venue)?;
         if !c.enabled || !super::positive(px) {
@@ -97,6 +160,85 @@ impl Instrument {
             .div_ceil(step)
             .checked_mul(step)?;
         (n <= c.max_order_lots).then_some(n)
+    }
+
+    /// 预挂若只成交一格且父单撤成，必须能独立退出。普通门槛仍按保守 bid 估算。
+    pub(super) fn rx_can_return_step(&self, side: i8, bid: f64) -> bool {
+        let c = &self.contracts[BINANCE];
+        let step = c.step_lots();
+        c.enabled
+            && super::positive(bid)
+            && c.min_lots <= step
+            && step <= c.max_order_lots
+            && (self.rx_small_ioc.allows(side) || self.minimum_order(BINANCE, bid) == Some(step))
+    }
+
+    /// 和实际审批共享同侧退出深度。先限定可吃份额，再向下对齐 RX 步长。
+    pub(super) fn rx_depth_lots(&self, top: crate::Top, side: i8, fraction: f64) -> u32 {
+        if !matches!(side, -1 | 1) || !top.valid() || !(fraction > 0. && fraction <= 1.) {
+            return 0;
+        }
+        let depth = if side == 1 {
+            top.bid_size
+        } else {
+            top.ask_size
+        };
+        let step = self.contracts[BINANCE].step_lots();
+        super::size::lots(depth * fraction, self.base_atoms_per_lot) / step * step
+    }
+
+    /// FIFO 和越价共用。先按父单、退出深度核量，再验缩后整单开仓和一格独立退出。
+    pub fn rx_prehedge(
+        &self,
+        parent: u32,
+        side: i8,
+        top: crate::Top,
+        depth_fraction: f64,
+    ) -> Result<PreHedgeSize, PreHedgeBlock> {
+        let step = self.contracts[BINANCE].step_lots();
+        let quarter_lots = (parent / 4) / step * step;
+        if quarter_lots == 0 {
+            return Err(PreHedgeBlock::BelowStep);
+        }
+        let depth_lots = self.rx_depth_lots(top, side, depth_fraction);
+        let lots = quarter_lots.min(depth_lots);
+        if lots == 0 {
+            return Err(PreHedgeBlock::Depth);
+        }
+        if lots > self.contracts[BINANCE].max_order_lots {
+            return Err(PreHedgeBlock::OrderCap);
+        }
+        let (price, depth) = if side == 1 {
+            (top.bid, top.bid_size)
+        } else {
+            (top.ask, top.ask_size)
+        };
+        if self
+            .minimum_order(BINANCE, price)
+            .is_none_or(|min| lots < min)
+        {
+            return Err(PreHedgeBlock::BelowMinimum);
+        }
+        if !self.rx_can_return_step(side, top.bid) {
+            return Err(PreHedgeBlock::OrphanGrid);
+        }
+        let atoms = i64::from(lots)
+            .checked_mul(self.base_atoms_per_lot)
+            .filter(|&n| n > 0)
+            .ok_or(PreHedgeBlock::BelowMinimum)?;
+        let depth_ratio = depth / (atoms as f64 / super::ATOMS as f64);
+        if !depth_ratio.is_finite() {
+            return Err(PreHedgeBlock::Depth);
+        }
+        Ok(PreHedgeSize {
+            quarter_lots,
+            depth_lots,
+            lots,
+            side,
+            price,
+            depth_fraction,
+            depth_ratio,
+        })
     }
 
     /// 两所部分成交形成的净量落在 gcd 格上。取 RX 门槛以下的最大可达净量，

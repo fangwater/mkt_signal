@@ -2,6 +2,24 @@
 //! 以加入前的同侧显示量为起点；传入的是同一合约单位下的外部显示量。
 use serde::Serialize;
 
+mod entry;
+pub use entry::{EntryBuffer, EntryError, EntryEvent, Window};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+#[repr(usize)]
+pub enum Position {
+    Ahead = 0,
+    AtFront = 1,
+    PastFront = 2,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub struct Checkpoint {
+    pub progress: bool,
+    pub position: Position,
+}
+
 #[derive(Clone, Copy, Debug, Serialize, PartialEq)]
 pub struct QueueL1 {
     pub price: f64,

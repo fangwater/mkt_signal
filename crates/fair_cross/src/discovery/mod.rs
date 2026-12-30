@@ -2,21 +2,33 @@
 mod behavior;
 mod minutes;
 mod risk;
+mod spectrum;
+use crate::cross_section::History;
 use crate::{fair_price::FairPrice, Counts, Inputs, Price, Scores, Top, Venue, MAX_AGE};
 use anyhow::Result;
 pub use behavior::Behavior;
 use behavior::Flow;
 use minutes::Minutes;
 pub use minutes::{Estimate, Release};
-pub use risk::{Forecast, RiskStats};
+use risk::Context;
+pub use risk::{Confirmation, LocalStats, Regime};
+pub use risk::{Forecast, RiskStats, SpectralForecast, SpectralStats};
 use risk::{Observation, Risk};
 use serde::{Deserialize, Serialize};
+pub use spectrum::LocalSpectrum;
+use spectrum::Spectrum;
 
 #[derive(Clone, Copy, Debug, Serialize, serde::Deserialize)]
 pub struct View {
     pub until_us: i64,
     pub minute: Estimate,
     pub deviation_bp: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub venue_move_bp: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub regime: Option<Regime>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confirmation: Option<Confirmation>,
     pub rx_16ms: Option<Forecast>,
     pub rx_100ms: Option<Forecast>,
 }
@@ -29,6 +41,13 @@ pub struct Snapshot {
     pub bitget: Option<Behavior>,
     pub bitget_16ms_bp: Option<f64>,
     pub bitget_100ms_bp: Option<f64>,
+    /// Binance 的 33 ms 能量与净冲击，后接 50 / 53 ms 实部、虚部、模平方。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spectrum: Option<[f64; 8]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub localized: Option<LocalSpectrum>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub us_move_bp: Option<f64>,
     pub pairs: [Option<View>; 2],
 }
 impl Snapshot {
@@ -64,6 +83,13 @@ pub struct Signal {
     pub forecast: Forecast,
 }
 #[derive(Clone, Copy, Debug, Serialize, serde::Deserialize)]
+pub struct SpectralCost {
+    pub prior_checks: u64,
+    pub energy_worse_bp: f64,
+    pub full_worse_bp: f64,
+    pub validated: bool,
+}
+#[derive(Clone, Copy, Debug, Serialize, serde::Deserialize)]
 pub struct WaitingCost {
     pub shared_cost_bp: f64,
     pub at_us: i64,
@@ -75,6 +101,10 @@ pub struct WaitingCost {
     pub flow_bp: f64,
     pub venue_bp: f64,
     pub validated: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spectral: Option<SpectralCost>,
+    #[serde(default)]
+    pub local_selected: bool,
     pub bn_rotation: i8,
     pub venue_rotation: i8,
 }
@@ -89,6 +119,28 @@ impl Signal {
         }
         let i = usize::from(side < 0);
         let p = self.forecast;
+        let validated = p.validated[i] && p.labels >= 256 && p.prior_checks >= 256;
+        // 缺候选或候选数据不完整时，保留原预测的时效和审批结果。
+        let project = |s: SpectralForecast| {
+            (s.energy_worse_bp[i].is_finite() && s.full_worse_bp[i].is_finite()).then_some(
+                SpectralCost {
+                    prior_checks: s.prior_checks,
+                    energy_worse_bp: s.energy_worse_bp[i],
+                    full_worse_bp: s.full_worse_bp[i],
+                    validated: validated
+                        && s.validated[i]
+                        && s.labels >= 256
+                        && s.prior_checks >= 256,
+                },
+            )
+        };
+        // 全局和短窗是同一笔等待风险的竞争估计。每个方向最多选一套。
+        let fixed = p.spectral.and_then(project);
+        let local = p
+            .localized
+            .and_then(project)
+            .filter(|s| s.validated && fixed.is_some());
+        let spectral = local.or(fixed);
         [
             self.shared_bp,
             p.reference_bp[i],
@@ -109,7 +161,9 @@ impl Signal {
             common_bp: p.common_bp[i],
             flow_bp: p.flow_bp[i],
             venue_bp: p.venue_bp[i],
-            validated: p.validated[i] && p.labels >= 256 && p.prior_checks >= 256,
+            validated,
+            spectral,
+            local_selected: local.is_some(),
             bn_rotation: self.bn_rotation,
             venue_rotation: self.venue_rotation,
         })
@@ -131,6 +185,7 @@ pub struct PairStats {
     pub rx: [RiskStats; 2],
 }
 struct Pair {
+    history: History,
     bars: Minutes,
     heads: [Risk; 2],
     last_end: i64,
@@ -139,6 +194,7 @@ struct Pair {
 }
 impl Pair {
     fn reset(&mut self) {
+        self.history.clear();
         self.bars.reset();
         for h in &mut self.heads {
             h.reset()
@@ -184,6 +240,7 @@ impl Local {
 }
 pub(crate) struct Engine {
     pairs: [Option<Pair>; 2],
+    spectrum: Spectrum,
     flow: [Flow; 2],
     local: Option<Local>,
     new_event: [bool; 2],
@@ -212,6 +269,7 @@ impl Engine {
         Ok(Self {
             pairs: std::array::from_fn(|i| {
                 legs[i].then(|| Pair {
+                    history: History::new(512),
                     bars: Minutes::new(open, release.and_then(|r| r.get(asset, i))),
                     heads: crate::FAIR_PRICE_MS.map(Risk::new),
                     last_end: 0,
@@ -220,6 +278,7 @@ impl Engine {
                 })
             }),
             flow: Default::default(),
+            spectrum: Spectrum::new(),
             local,
             new_event: [false; 2],
             last_bn: None,
@@ -259,6 +318,7 @@ impl Engine {
     }
     pub fn reset_bn(&mut self) {
         self.flow[0].reset();
+        self.spectrum.reset();
         self.last_bn = None;
         self.bn_changed = false;
         self.market_changed = [false; 2];
@@ -298,6 +358,7 @@ impl Engine {
     }
     pub fn quote(&mut self, v: Venue, now: i64, stop: i64, q: Top, x: Option<[f32; 12]>) {
         if let Some(Some(pair)) = self.pairs.get_mut(v as usize) {
+            pair.history.push(now, Some(q));
             pair.bars.quote(1, q)
         }
         if v == Venue::Bitget {
@@ -313,6 +374,7 @@ impl Engine {
         self.bn_changed = true;
         self.market_changed = [true; 2];
         self.new_event[0] = self.flow[0].quote(bn);
+        self.spectrum.quote(bn);
         for p in self.pairs.iter_mut().flatten() {
             p.bars.quote(0, bn)
         }
@@ -320,6 +382,12 @@ impl Engine {
     pub fn project(&mut self, p: &Price, stop: i64) -> Snapshot {
         let now = p.decision_us;
         let bn = p.bn;
+        // 共用这一刻已可见的 Binance 源序列，卫星所更新不重复计入增量。
+        let spectrum = self.spectrum.features(now);
+        let localized = self.spectrum.localized(now);
+        let us_move_bp =
+            p.us.and_then(|u| u.self_move_100ms_bp)
+                .filter(|x| x.is_finite());
         let [binance, bitget] = self.flow.each_ref().map(|f| f.visible(now));
         let bg =
             std::array::from_fn::<_, 2, _>(|k| self.local.as_ref().and_then(|l| l.current(now, k)));
@@ -330,6 +398,9 @@ impl Engine {
             bitget,
             bitget_100ms_bp: bg[0],
             bitget_16ms_bp: bg[1],
+            spectrum,
+            localized,
+            us_move_bp,
             pairs: [None; 2],
         };
         let b = binance.unwrap_or_default();
@@ -361,6 +432,21 @@ impl Engine {
             let event = usize::from(b.rotation != 0) | (usize::from(r.rotation != 0) << 1);
             let new_event = (self.new_event[0] && b.rotation != 0)
                 || (v == 0 && self.new_event[1] && r.rotation != 0);
+            let venue_move_bp = fresh.and_then(|q| {
+                let old = pair.history.at(now - 100_000, false)?;
+                old.fresh(now - 100_000, MAX_AGE)
+                    .then(|| (1e4 * (q.mid() / old.mid()).ln()).clamp(-25., 25.))
+            });
+            let context = localized.zip(spectrum).and_then(|(short, long)| {
+                Context::new(
+                    short,
+                    long,
+                    b.rotation,
+                    r.rotation,
+                    venue_move_bp,
+                    us_move_bp,
+                )
+            });
             let mut preds = [None; 2];
             for (k, head) in pair.heads.iter_mut().enumerate() {
                 head.expire(now);
@@ -400,6 +486,8 @@ impl Engine {
                         book: bn,
                         reference,
                         x,
+                        features: spectrum,
+                        context,
                         event,
                         new_event,
                         sample: self.market_changed[v],
@@ -429,6 +517,9 @@ impl Engine {
                 until_us,
                 minute,
                 deviation_bp: dev,
+                venue_move_bp,
+                regime: context.map(|c| c.regime),
+                confirmation: context.map(|c| c.confirmation),
                 rx_100ms: preds[0],
                 rx_16ms: preds[1],
             });

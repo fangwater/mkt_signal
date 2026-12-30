@@ -209,6 +209,8 @@ enum Event {
     },
     Report {
         id: usize,
+        /// 私报携带的交易所事件时间。now_us 始终表示本地可见时间。
+        venue_event_us: Option<i64>,
         filled: Option<u32>,
         /// 不能整除盘前单位时，以 10^-8 原生单位传累计量。二选一。
         filled_native_atoms: Option<i64>,
@@ -512,6 +514,7 @@ pub(super) fn run() -> Result<()> {
                     }
                     Event::Report {
                         id,
+                        venue_event_us,
                         filled,
                         filled_native_atoms,
                         state,
@@ -549,8 +552,10 @@ pub(super) fn run() -> Result<()> {
                             } else {
                                 OrderStatus::New
                             };
+                            let event_us = venue_event_us.unwrap_or(now_us);
+                            ensure!((1..=now_us).contains(&event_us), "invalid venue event time");
                             let update = WsOrderUpdate::new(
-                                now_us,
+                                event_us,
                                 order.symbol.clone(),
                                 exchange_id.or(order.exchange_order_id).unwrap_or(sent.id),
                                 sent.id,
@@ -615,9 +620,21 @@ pub(super) fn run() -> Result<()> {
                         "from_key":hex::encode(a.key.encode())}));
                 }
                 let mut queries = vec![];
+                let mut queue_windows = vec![];
                 let mut assets = Vec::with_capacity(ids.len());
                 for (i, &id) in ids.iter().enumerate() {
                     let s = mgr.fair_cross_mut(id).context("resident strategy")?;
+                    for v in 0..2 {
+                        if let Some(evidence) = s.take_queue_window(v) {
+                            let w = evidence.window;
+                            let offset = if w.supplement { w.at_ack } else { 0 };
+                            let events = (offset..w.count)
+                                .map(|j| s.queue_event(&evidence, j))
+                                .collect::<Option<Vec<_>>>()
+                                .context("queue window expired")?;
+                            queue_windows.push(json!({"event":"queue_window","evidence":evidence,"offset":offset,"events":events}));
+                        }
+                    }
                     while let Some((venue, bytes)) = s.take_due_query()? {
                         let req = trade_engine::query_request::QueryRequestMsg::parse(&bytes)
                             .context("invalid local order query")?;
@@ -635,6 +652,9 @@ pub(super) fn run() -> Result<()> {
                 let mut report = json!({"throttles":blocked.into_iter().flatten().collect::<Vec<_>>(),"throttled_total":blocked_count,"fee_as_of":fee_as_of,"event":n+1,"mode":"replay","actions":actions,"queries":queries,"assets":assets,
                     "locked":risk.locked(),"reconcile":risk.needs_reconciliation(),"gross":risk.gross(),"fill_seq":risk.fill_seq()});
                 execution.report(&risk, &mut report);
+                if !queue_windows.is_empty() {
+                    report["queue_windows"] = json!(queue_windows);
+                }
                 println!("{report}");
             }
             ensure!(!risk.needs_reconciliation(), "unresolved order facts");

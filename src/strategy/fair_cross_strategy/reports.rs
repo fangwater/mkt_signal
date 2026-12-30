@@ -2,6 +2,13 @@ use super::*;
 use order_common::TradeRequestType as Kind;
 use symbol_utils::Exchange;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum UpdateSource {
+    Private,
+    Amendment,
+    Query,
+}
+
 fn transport_route(v: usize) -> (Exchange, [Kind; 3]) {
     [
         (
@@ -165,7 +172,8 @@ impl FairCrossStrategy {
     }
 
     /// 处理普通私报与明确查单结果。TradeLite 没有累计水位，不能再次改变持仓。
-    pub(super) fn on_update(&mut self, u: &dyn OrderUpdate, reconciled: bool) -> bool {
+    pub(super) fn on_update(&mut self, u: &dyn OrderUpdate, source: UpdateSource) -> bool {
+        let reconciled = source != UpdateSource::Private;
         let Some(v) = self
             .slots
             .iter()
@@ -300,18 +308,55 @@ impl FairCrossStrategy {
                         .flatten()
                 });
             }
-            if x.decisions()
-                && !o.is_ioc
-                && (o.stage == Stage::New || receipt.before.number != receipt.effective.number)
-            {
-                o.started_us = x.now;
-                o.passage = through::Passage::accepted(x.now);
-                o.last_peer_us = 0;
-                o.fifo = self.quotes[v]
-                    .filter(|b| {
-                        b.top.fresh(x.now, fair_cross::MAX_AGE) && b.level(o.side).0 == price
-                    })
-                    .map(|b| Fifo::join(b.top, o.side, x.now));
+            let new_version =
+                o.stage == Stage::New || receipt.before.number != receipt.effective.number;
+            if !o.is_ioc && new_version {
+                let now = x.now;
+                if x.decisions() {
+                    o.started_us = now;
+                    o.passage = through::Passage::accepted(now);
+                    o.last_peer_us = 0;
+                }
+                o.fifo = None;
+                // 只有私报 New 和已确认改价能定位入队。查单快照和部分成交不提供此时间。
+                if v < BINANCE
+                    && source != UpdateSource::Query
+                    && o.stage != Stage::Reconcile
+                    && o.filled == 0
+                    && status == OrderStatus::New
+                {
+                    let buffer = &mut self.entry_buffers[v];
+                    let state = buffer.confirm(u.event_time(), now);
+                    self.entry_windows[v] = buffer.window().map(|w| QueueWindow::new(o, w));
+                    o.queue = state.as_ref().ok().map(|(_, book)| *book);
+                    if x.decisions() && o.pair.action == PairAction::Build {
+                        let stats = &mut x.models.as_mut().unwrap().actions;
+                        match state {
+                            Ok((fifo, _)) => {
+                                stats.fifo_entered[v] += 1;
+                                o.fifo = Some(fifo);
+                                if fifo.traded > 0. {
+                                    let unit = x.book.spec(self.asset).unwrap().base_atoms_per_lot
+                                        as f64
+                                        / ATOMS as f64;
+                                    // 收报时只生成一次观察，不在过去的逐笔时间补发动作。
+                                    x.record_fill_check(
+                                        self.asset,
+                                        v,
+                                        o,
+                                        now,
+                                        unit * f64::from(o.lots),
+                                    );
+                                }
+                            }
+                            Err(e) => {
+                                stats.fifo_unresolved[v] += 1;
+                                stats.fifo_overflow[v] +=
+                                    u64::from(e == fair_cross::queue::EntryError::Overflow);
+                            }
+                        }
+                    }
+                }
             }
             o.desired = price;
             o.stage = Stage::Live;

@@ -151,6 +151,8 @@ def main():
     p.add_argument("--no-discovery", action="store_true", help="关闭美股跨所统计与做市行为观察")
     p.add_argument("--discovery-release", type=Path, help="T-7 外盘参数，缺省只使用盘中可观测行情")
     p.add_argument("--apply-discovery", action="store_true", help="将已通过在线误差比较的对冲风险用于新增库存的 Maker 估值")
+    p.add_argument("--apply-spectrum", action="store_true",
+                   help="与 --apply-discovery 同用，只扣除经验证且尚未计入的频谱风险")
     p.add_argument("--execution-models", type=Path, help="分所执行模型，省略应用开关时只记分")
     p.add_argument("--decision-plan", type=Path, help="盘前成交、IVP、排队和动作表")
     p.add_argument("--spread-plan", type=Path, help="盘前五日分所时段表，缺表使用盘中状态")
@@ -168,6 +170,7 @@ def main():
                                    sip_bundle=a.sip_bundle, discovery=not a.no_discovery,
                                    discovery_release=a.discovery_release, shared_price=not a.no_shared_price,
                                    bybit=not a.no_bybit_reference)
+    require(not a.apply_spectrum or a.apply_discovery, "--apply-spectrum requires --apply-discovery")
     require(not a.apply_discovery or ("discovery" in config and a.apply_execution_models
             and a.decision_plan), "discovery application requires equity pricing and applied decision tables")
     profile = None
@@ -180,7 +183,9 @@ def main():
     if a.decision_plan:
         plan = json.loads(a.decision_plan.read_bytes())
         require(profile is not None and plan["day"] == a.day, "decision plan date mismatch")
+        # 应用权限只取本次显式参数，复用旧表时也重置两个开关。
         plan["apply_discovery"] = a.apply_discovery
+        plan["apply_spectrum"] = a.apply_spectrum
         decisions = (json.dumps(plan, allow_nan=False, separators=(",", ":")) + "\n").encode()
     if a.spread_plan:
         from spread_plan import validate_days

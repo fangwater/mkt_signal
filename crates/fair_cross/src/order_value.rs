@@ -1,7 +1,15 @@
 //! 报价价值、跨所同成压力与成交回报前的排队预测。冷端绑定后只读分格表。
-use crate::{midnight, Top, DAY_US, MAX_AGE};
+use crate::{midnight, sizing::PreHedgeSize, Top, DAY_US, MAX_AGE};
 use anyhow::{ensure, Result};
 use serde::{Deserialize, Serialize};
+
+#[derive(Deserialize, PartialEq)]
+#[serde(rename_all = "snake_case")]
+enum FifoDepthRule {
+    HeadroomV1,
+    #[serde(other)]
+    Unknown,
+}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -12,8 +20,20 @@ pub struct Profile {
     /// 单独核准，默认仅记录机会成本。仍须满足策略执行开关。
     #[serde(default)]
     pub apply_discovery: bool,
+    /// 仅允许在原对冲风险之上额外收紧新增库存的 Maker 估值。
+    #[serde(default)]
+    pub apply_spectrum: bool,
     pub cells: Vec<[f64; 6]>,
     pub fifo: Vec<[f64; 5]>,
+    /// 校准样本实际采用的可吃深度比例。未记录或与组合不符时禁止 FIFO 预挂。
+    #[serde(default)]
+    pub fifo_depth_fraction: Option<f64>,
+    /// 旧表的第一个深度档只覆盖恰好两倍的可执行单，不能直接复用。
+    #[serde(default)]
+    fifo_depth_rule: Option<FifoDepthRule>,
+    /// 仅用首次接近之后的状态迁移样本校准。缺表只复核父单，不新增预挂。
+    #[serde(default)]
+    pub fifo_progress: Option<Vec<[f64; 5]>>,
     opens: Vec<i64>,
     ivp: Vec<Volume>,
 }
@@ -38,6 +58,10 @@ impl Profile {
     pub fn prepare(self, symbols: &[&str], start: i64) -> Result<Tables> {
         let day = midnight(&self.day)?;
         ensure!(
+            !self.apply_spectrum || self.apply_discovery,
+            "spectrum requires applied discovery"
+        );
+        ensure!(
             day <= start
                 && start - day < DAY_US
                 && self.days.len() == 5
@@ -45,7 +69,9 @@ impl Profile {
                 && self.days.iter().all(|s| midnight(s).is_ok_and(|t| t < day))
                 && self.joint[1] <= self.joint[0]
                 && self.cells.len() == 576
-                && self.fifo.len() == 96,
+                && self.fifo.len() == 96
+                && self.fifo_depth_fraction.is_none_or(|f| f > 0. && f <= 1.)
+                && self.fifo_progress.as_ref().is_none_or(|v| v.len() == 96),
             "invalid action table date or dimensions"
         );
         let prob = |v: f64| (0.0..=1.0).contains(&v);
@@ -61,7 +87,7 @@ impl Profile {
                 "invalid fill or conditional loss"
             );
         }
-        for &[n, p, mu, se, days] in &self.fifo {
+        for &[n, p, mu, se, days] in self.fifo.iter().chain(self.fifo_progress.iter().flatten()) {
             ensure!(
                 n >= 0.
                     && n.fract() == 0.
@@ -142,10 +168,14 @@ pub struct Value {
     pub discovery_penalty_bp: f64,
     pub alternative_value_bp: f64,
     pub discovery_applied: bool,
+    pub spectrum_penalty_bp: f64,
+    pub spectrum_value_bp: f64,
+    pub spectrum_applied: bool,
 }
 #[derive(Clone, Copy, Serialize, Debug)]
 pub struct Ahead {
     pub cell: usize,
+    pub size: PreHedgeSize,
     pub queue: Fifo,
     pub support: u64,
     pub probability: f64,
@@ -244,19 +274,35 @@ impl Tables {
         };
         let edge_bp = c.margin_bp + if c.review { 0.5 } else { 0. } - loss_bp - joint_bp;
         // 买入首腿关心未来可卖 bid，卖出首腿关心可买 ask。原预测、缓冲与历史损耗不能重复扣。
-        let discovery_penalty_bp = waiting
+        let (discovery_penalty_bp, spectrum_penalty_bp) = waiting
             .filter(|w| w.validated && n >= 200.)
-            .map_or(0., |w| {
+            .map_or((0., 0.), |w| {
                 let ivp = -s * f.ivp_bp.unwrap_or_default();
                 let reserved = (w.reference_bp + ivp + w.shared_cost_bp.max(0.)).max(0.)
                     + c.buffer_bp.max(0.)
                     + loss_bp;
-                (w.worse_bp - reserved).max(0.)
+                let base = (w.worse_bp - reserved).max(0.);
+                // 两个预测都含全部成本，频谱只能补扣比原模型多出的未覆盖部分。
+                let extra = w
+                    .spectral
+                    .filter(|s| s.validated && s.prior_checks >= 256 && s.full_worse_bp.is_finite())
+                    .map_or(0., |s| {
+                        ((s.full_worse_bp - reserved).max(0.) - base).max(0.)
+                    });
+                (base, extra)
             });
         let alternative_value_bp = c.weight * fraction * (edge_bp - discovery_penalty_bp);
+        let spectrum_value_bp =
+            c.weight * fraction * (edge_bp - discovery_penalty_bp - spectrum_penalty_bp);
         let discovery_applied = self.profile.apply_discovery && discovery_penalty_bp > 0.;
+        let spectrum_applied = self.profile.apply_spectrum && spectrum_penalty_bp > 0.;
         let edge_bp = if discovery_applied {
             edge_bp - discovery_penalty_bp
+        } else {
+            edge_bp
+        };
+        let edge_bp = if spectrum_applied {
+            edge_bp - spectrum_penalty_bp
         } else {
             edge_bp
         };
@@ -286,6 +332,9 @@ impl Tables {
             discovery_penalty_bp,
             alternative_value_bp,
             discovery_applied,
+            spectrum_penalty_bp,
+            spectrum_value_bp,
+            spectrum_applied,
         })
     }
     pub fn ahead(
@@ -293,20 +342,41 @@ impl Tables {
         v: usize,
         q: Fifo,
         parent: f64,
-        depth: f64,
+        size: PreHedgeSize,
         adverse: bool,
     ) -> Option<Ahead> {
-        if v > 1 || q.ahead > parent || q.traded <= 0. || !depth.is_finite() || depth <= 0. {
+        if self.profile.fifo_depth_rule != Some(FifoDepthRule::HeadroomV1)
+            || self.profile.fifo_depth_fraction != Some(size.depth_fraction)
+            || v > 1
+            || !parent.is_finite()
+            || parent <= 0.
+            || !q.ahead.is_finite()
+            || q.ahead < 0.
+            || q.ahead > parent
+            || !q.traded.is_finite()
+            || q.traded <= 0.
+        {
             return None;
         }
+        // 第一档为预算已用尽，包含不足下一原生步长的零头。
+        let depth_bin = if size.has_depth_headroom() {
+            1 + usize::from(size.depth_ratio > 10.)
+        } else {
+            0
+        };
         let rank = 2 * usize::from(q.later) + usize::from(q.ahead > 1e-9);
-        let cell = (((v * 4 + rank) * 3 + usize::from(depth > 2.) + usize::from(depth > 10.)) * 2
-            + usize::from(q.traded + 1e-9 >= parent))
+        let cell = (((v * 4 + rank) * 3 + depth_bin) * 2 + usize::from(q.traded + 1e-9 >= parent))
             * 2
             + usize::from(adverse);
-        let [n, p, mu, se, days] = self.profile.fifo[cell];
+        let table = if q.progress {
+            self.profile.fifo_progress.as_ref()?
+        } else {
+            &self.profile.fifo
+        };
+        let [n, p, mu, se, days] = table[cell];
         Some(Ahead {
             cell,
+            size,
             queue: q,
             support: n as u64,
             probability: p,
@@ -454,34 +524,110 @@ impl History {
 pub struct Fifo {
     pub ahead: f64,
     pub traded: f64,
+    /// 同价反向逐笔中，扣完当时估计的队前量后还剩多少。仅为公开流证据。
+    pub past_front: f64,
     pub later: bool,
     pub level_us: i64,
     pub trade_us: i64,
-    pub seen: bool,
+    /// 首次进入之后的复核必须走独立样本表。
+    pub progress: bool,
+    #[serde(skip)]
+    last_state: u8,
+    #[serde(skip)]
+    fill_state: u8,
+    /// 交易所 New 事件时间、用来估计队前量的盘口时间及该档显示量。
+    pub entry_us: i64,
+    pub anchor_us: i64,
+    pub initial_ahead: f64,
+    /// 本地首次知道该订单版本已经生效的时间。
     pub ack_us: i64,
 }
 impl Fifo {
     pub fn join(b: Top, s: i8, t: i64) -> Self {
+        Self::at_entry(
+            b.source_us,
+            if s == 1 { b.bid_size } else { b.ask_size },
+            t,
+            t,
+        )
+    }
+    pub(crate) fn at_entry(source: i64, size: f64, entry_us: i64, ack_us: i64) -> Self {
         Self {
-            ahead: if s == 1 { b.bid_size } else { b.ask_size },
+            ahead: size,
             traded: 0.,
+            past_front: 0.,
             later: false,
-            level_us: b.source_us,
+            level_us: source,
             trade_us: 0,
-            seen: false,
-            ack_us: t,
+            progress: false,
+            last_state: 0,
+            fill_state: 0,
+            entry_us,
+            anchor_us: source,
+            initial_ahead: size,
+            ack_us,
         }
+    }
+    fn state(&self, parent: f64) -> Option<u8> {
+        if !(parent.is_finite() && parent > 0. && self.traded > 0. && self.ahead <= parent) {
+            return None;
+        }
+        Some(
+            1 | (u8::from(self.ahead <= 1e-9) << 1)
+                | (u8::from(self.traded + 1e-9 >= parent) << 2)
+                | (u8::from(self.later) << 3),
+        )
+    }
+    /// 父单单独记状态。恰好吃完队前量后，同毫秒的下一笔也能推进预测。
+    /// 每版本最多五次，不能占用或增加动作层的复核机会。
+    pub fn fill_checkpoint(&mut self, parent: f64) -> Option<crate::queue::Checkpoint> {
+        use crate::queue::{Checkpoint, Position};
+        let state = self.state(parent)? | (u8::from(self.past_front > 1e-9) << 4);
+        if state & !self.fill_state == 0 {
+            return None;
+        }
+        let progress = self.fill_state != 0;
+        self.fill_state |= state;
+        let position = if self.ahead > 1e-9 {
+            Position::Ahead
+        } else if self.past_front > 1e-9 {
+            Position::PastFront
+        } else {
+            Position::AtFront
+        };
+        Some(Checkpoint { progress, position })
+    }
+    /// 仅在接受新的同价反向逐笔时调用。三个条件都单调，每版本至多四次动作复核。
+    pub fn checkpoint(&mut self, parent: f64) -> bool {
+        let Some(state) = self.state(parent) else {
+            return false;
+        };
+        if state & !self.last_state == 0 {
+            return false;
+        }
+        self.progress = self.last_state != 0;
+        self.last_state |= state;
+        true
     }
     pub fn level(&mut self, t: i64, size: f64) -> bool {
         if t < self.level_us || t - self.level_us > MAX_AGE || !size.is_finite() || size <= 0. {
             return false;
         }
-        self.ahead = self.ahead.min(size);
+        if t < self.entry_us {
+            // 私报比行情先到。仍在入队前的同价补量排在我们前面。
+            // 若逐笔先于该盘口送达，按已见逐笔重算一次，不能再次扣量。
+            self.initial_ahead = size;
+            self.anchor_us = t;
+            self.ahead = (size - self.traded).max(0.);
+            self.past_front = (self.traded - size).max(0.);
+        } else {
+            self.ahead = self.ahead.min(size);
+        }
         self.level_us = t;
         true
     }
     pub fn print(&mut self, t: i64, size: f64) -> bool {
-        if t <= self.ack_us
+        if t <= self.entry_us
             || t <= self.level_us
             || t < self.trade_us
             || t - self.level_us > MAX_AGE
@@ -492,6 +638,8 @@ impl Fifo {
         }
         self.later |= self.trade_us > 0 && t / 1000 > self.trade_us / 1000;
         self.trade_us = t;
+        // 显示量减少只收紧队前上界。恰好吃完队前量时，past_front 仍为零。
+        self.past_front += (size - self.ahead).max(0.);
         self.ahead = (self.ahead - size).max(0.);
         self.traded += size;
         true

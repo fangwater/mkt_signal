@@ -183,6 +183,9 @@ pub struct Adjustment {
 }
 #[derive(Clone, Copy, Debug, Serialize)]
 pub struct UsFeatures {
+    /// 两端报价均可见时才有值，严格区分无数据和价格未变。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub self_move_100ms_bp: Option<f64>,
     /// 同名证券对照，按覆盖率、100 ms 和 500 ms 变动、失衡排列。
     pub self_quote: [f64; 4],
     /// 相关美股的覆盖率、两个回看时距的中价变动和盘口失衡。按计划成员数归一。
@@ -357,6 +360,15 @@ impl UsMarket {
         history: &History,
     ) -> Option<UsFeatures> {
         let route = self.routes.get(asset)?.as_ref()?;
+        let self_move_100ms_bp = route.groups[0].first().and_then(|&(i, sign)| {
+            let h = &self.books[i];
+            let current = h.at(now, true)?;
+            let then = h.at(now - 100_000, true)?;
+            (route.groups[0].len() == 1
+                && current.fresh(now, MAX_AGE)
+                && then.fresh(now - 100_000, MAX_AGE))
+            .then(|| (1e4 * (current.mid() / then.mid()).ln()).clamp(-25., 25.) * sign)
+        });
         let mut groups = [[0.; 4]; 3];
         for (g, values) in route.groups.iter().zip(groups.iter_mut()) {
             let n = g.len() as f64;
@@ -383,6 +395,7 @@ impl UsMarket {
         let [us_index_coverage, us_index_move_100ms, us_index_move_500ms, us_index_imbalance] =
             groups[2];
         Some(UsFeatures {
+            self_move_100ms_bp,
             self_quote: groups[0],
             us_basket_coverage,
             us_basket_move_100ms,

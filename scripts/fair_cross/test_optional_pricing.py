@@ -200,6 +200,246 @@ class OptionalPricing(unittest.TestCase):
             with self.assertRaises(ValueError):
                 self.inputs(discovery_release=path)
 
+    def test_spectrum_requires_explicit_trial_switches(self):
+        from unittest.mock import patch
+        import trial_plan
+
+        self.symbols["assets"][0]["kind"] = "ETF"
+        self.write("symbols.json", self.symbols)
+        self.write("specs.json", {})
+        self.write("fees.json", {})
+        self.write("models.json", dict(train_end="2026-09-29"))
+        self.write("prior.json", dict(day=DAY, apply_discovery=True, apply_spectrum=True))
+
+        def run(folder, *flags, decisions=True, models=True):
+            dest = self.root / folder
+            args = ["trial_plan.py", "--day", DAY, "--output", str(dest), *flags]
+            for name in ("symbols", "fees", "specs"):
+                args.extend(["--" + name, str(self.root / (name + ".json"))])
+            if decisions:
+                args.extend(["--decision-plan", str(self.root / "prior.json")])
+            if models:
+                args.extend(["--execution-models", str(self.root / "models.json")])
+            with patch("sys.argv", args), patch("trial_plan.os.umask"), patch("builtins.print"), \
+                    patch("trial_plan.prepare", return_value=dict(mapping=self.plan)):
+                trial_plan.main()
+            return json.loads((dest / "decision-plan.json").read_bytes())
+
+        base = ("--apply-execution-models", "--apply-discovery")
+        self.assertFalse(run("default")["apply_spectrum"])
+        self.assertFalse(run("discovery", *base)["apply_spectrum"])
+        p = run("both", *base, "--apply-spectrum")
+        self.assertTrue(p["apply_spectrum"] and p["apply_discovery"])
+        self.assertFalse(self.read("both/session.json").get("execute", False))
+        for label, flags, options in (
+            ("implicit", base[:1], {}),
+            ("shadow", base[1:], {}),
+            ("no_equity", (*base, "--no-discovery"), {}),
+            ("no_table", base, dict(decisions=False)),
+            ("no_models", base, dict(models=False)),
+        ):
+            with self.subTest(label=label), self.assertRaises(ValueError):
+                run(label, *flags, "--apply-spectrum", **options)
+            self.assertFalse((self.root / label).exists())
+
+    def test_spectral_ledger_horizons_and_side(self):
+        import csv
+        from pair_ledger import signal, save
+        from test_pair_ledger import sample
+
+        session, rows, _ = sample()
+        old = signal(rows[0], session)
+        head = dict(worse_bp=[3., -1.], reference_bp=[1., -1.], common_bp=[1., 0.],
+                    venue_bp=[.5, 0.], flow_bp=[.5, 0.], validated=[True, False], prior_checks=620)
+        short = dict(labels=410, prior_checks=300, energy_worse_bp=[1., 2.],
+                     full_worse_bp=[1.5, 2.5], validated=[False, True])
+        long = dict(labels=430, prior_checks=320, energy_worse_bp=[3., 4.],
+                    full_worse_bp=[3.5, 4.5], validated=[True, False])
+        view = dict(rx_16ms=dict(head, spectral=short), rx_100ms=dict(head, spectral=long))
+        features = [1.5, -.25, .3, .4, .25, 0., -.1, .01]
+        data = []
+        for r in (rows[0], rows[6]):
+            r["evidence"]["price"] = {"discovery": dict(at_us=455, spectrum=features, pairs=[view, None])}
+            data.append(signal(r, session))
+        self.assertEqual(data[0]["binance_spectrum_33ms_net"], -.25)
+        self.assertEqual(data[0]["binance_spectrum_50ms_power"], .25)
+        self.assertEqual(data[0]["binance_spectrum_53ms_imag"], -.1)
+        self.assertEqual([x["rx_16ms_spectral_energy_worse_bp"] for x in data], [1., 2.])
+        self.assertEqual([x["rx_100ms_spectral_full_worse_bp"] for x in data], [3.5, 4.5])
+        self.assertEqual([x["rx_16ms_spectral_validated"] for x in data], [False, True])
+        self.assertEqual(data[1]["rx_100ms_spectral_prior_checks"], 320)
+        self.assertEqual(data[1]["rx_100ms_spectral_labels"], 430)
+        hedge = dict(prior_checks=320, energy_worse_bp=3., full_worse_bp=3.5, validated=True)
+        rows[3]["intent"]["hedge_review"] = dict(waiting=dict(spectral=hedge))
+        rx = signal(rows[3], session)
+        self.assertEqual(rx["hedge_wait_spectral_full_worse_bp"], 3.5)
+        self.assertNotIn("hedge_wait_spectral", rx)
+        save({"signals": [old, *data, rx], "cycles": []}, self.root)
+        with (self.root / "signals.csv").open() as f:
+            out = list(csv.DictReader(f))
+        self.assertEqual(out[0]["rx_16ms_spectral_validated"], "")
+        self.assertEqual(out[2]["rx_100ms_spectral_energy_worse_bp"], "4.0")
+        features[-1] = .02
+        with self.assertRaisesRegex(ValueError, "spectral power"):
+            signal(rows[0], session)
+        features[-1] = .01
+        long["full_worse_bp"] = [3.5]
+        with self.assertRaisesRegex(ValueError, "spectral directions"):
+            signal(rows[0], session)
+
+    def test_localized_features_and_independent_confirmations(self):
+        import csv
+        from pair_ledger import signal, save
+        from test_pair_ledger import sample
+
+        session, rows, _ = sample()
+        local = dict(short_50=[.3, .4, .25], short_53=[0., -.2, .04], power_delta=-.10,
+                     haar_energy=-.6, haar_flow=.4, bid_retreat=.9, ask_retreat=.1)
+        view = dict(regime="fading", venue_move_bp=-1.2, confirmation="venue")
+        snapshot = dict(at_us=455, localized=local, us_move_bp=None, pairs=[view, None],
+                        binance=dict(rotation=-1))
+        rows[0]["evidence"]["price"] = dict(discovery=snapshot)
+        proxy = signal(rows[0], session)
+        self.assertFalse(proxy["discovery_us_available"])
+        self.assertIsNone(proxy["discovery_us_move_bp"])
+        self.assertEqual(proxy["discovery_venue_move_bp"], -1.2)
+        self.assertEqual(proxy["discovery_confirmation"], "venue")
+        self.assertEqual(proxy["discovery_regime"], "fading")
+        self.assertEqual(proxy["binance_localized_50ms_power"], .25)
+        self.assertEqual(proxy["binance_localized_53ms_imag"], -.2)
+        for name in ("power_delta", "haar_energy", "haar_flow", "bid_retreat", "ask_retreat"):
+            self.assertEqual(proxy["binance_localized_" + name], local[name])
+        view.update(regime="onset", confirmation="us")
+        local.update(power_delta=.10, haar_energy=.6)
+        with self.assertRaisesRegex(ValueError, "missing US confirmation"):
+            signal(rows[0], session)
+        snapshot["us_move_bp"] = -1.8
+        us = signal(rows[0], session)
+        self.assertEqual(us["discovery_us_move_bp"], -1.8)
+        self.assertEqual(us["discovery_venue_move_bp"], -1.2)
+        self.assertEqual(us["discovery_confirmation"], "us")
+        snapshot["us_move_bp"] = 0.
+        local.update(power_delta=.05, haar_energy=.3)
+        view.update(regime="quiet", confirmation="none")
+        flat = signal(rows[0], session)
+        self.assertTrue(flat["discovery_us_available"])
+        save(dict(signals=[proxy, us, flat], cycles=[]), self.root)
+        with (self.root / "signals.csv").open() as f:
+            self.assertEqual([x["discovery_us_move_bp"] for x in csv.DictReader(f)], ["", "-1.8", "0.0"])
+        view["confirmation"] = "venue"
+        with self.assertRaisesRegex(ValueError, "invalid venue confirmation"):
+            signal(rows[0], session)
+        view["confirmation"] = "us"
+        with self.assertRaisesRegex(ValueError, "direction mismatch"):
+            signal(rows[0], session)
+        view["confirmation"] = "none"
+        for obj, key, value in ((view, "confirmation", "proxy"), (view, "regime", "invalid"),
+                                (local, "short_53", [0., .2, .2]), (local, "bid_retreat", 1.1),
+                                (local, "haar_energy", float("nan"))):
+            with self.subTest(field=key):
+                prev, obj[key] = obj[key], value
+                with self.assertRaises(ValueError):
+                    signal(rows[0], session)
+                obj[key] = prev
+
+    def spectrum_case(self):
+        from attribution import ACTIONS, KEY, REASONS, unpack
+        from test_pair_ledger import sample
+
+        session, rows, _ = sample()
+        r = rows[0]
+        key = list(KEY.unpack(bytes.fromhex(r["from_key"])))
+        reason = list(REASONS).index("maker_value")
+        key[1], key[12], key[14] = ACTIONS.index("cancel"), reason, 1 << reason
+        raw = KEY.pack(*key)
+        r["from_key"] = raw.hex()
+        r["intent"]["key"] = unpack(raw)
+        head = dict(worse_bp=[3., -1.], reference_bp=[1., -1.], common_bp=[1., 0.],
+                    venue_bp=[.5, 0.], flow_bp=[.5, 0.], validated=[True, False], prior_checks=520)
+        spec = dict(labels=410, prior_checks=300, energy_worse_bp=[3.25, 2.],
+                    full_worse_bp=[4., 2.5], validated=[True, False])
+        view = dict(rx_100ms=dict(head, spectral=spec))
+        r["evidence"]["price"] = {"discovery": dict(at_us=455, pairs=[view, None])}
+        wait = dict(at_us=455, worse_bp=3., reference_bp=1., shared_cost_bp=.5, validated=True,
+                    spectral=dict(prior_checks=300, energy_worse_bp=3.25, full_worse_bp=4., validated=True))
+        maker = dict(cell=0, support=500, waiting=wait, joint_bp=0., loss_bp=0.,
+                     discovery_applied=True, discovery_penalty_bp=1.5, alternative_value_bp=.25,
+                     spectrum_applied=True, spectrum_penalty_bp=1., spectrum_value_bp=-.25,
+                     edge_bp=-.5, value_bp=-.25)
+        session["plan"]["assets"][0]["contracts"][0]["maker_buffer_bp"] = .5
+        r["intent"].update(test=dict(local_bp=3., hedge_bp=2.6, buffer_bp=.6),
+                           signals=dict(maker=maker, factors=dict(ivp_bp=.5)))
+        return session, rows, maker, view
+
+    def test_localized_projection_and_single_cost(self):
+        from pair_ledger import signal
+
+        session, rows, maker, view = self.spectrum_case()
+        long = view["rx_100ms"]
+        long["localized"] = dict(labels=460, prior_checks=330, energy_worse_bp=[4.5, .1],
+                                 full_worse_bp=[5., .3], validated=[True, False])
+        view["rx_16ms"] = dict(long, localized=dict(long["localized"], full_worse_bp=[3.7, .2]))
+        rows[6]["evidence"]["price"] = rows[0]["evidence"]["price"]
+        sell = signal(rows[6], session)
+        self.assertEqual(sell["rx_16ms_localized_full_worse_bp"], .2)
+        self.assertEqual(sell["rx_100ms_localized_full_worse_bp"], .3)
+        self.assertFalse(sell["rx_100ms_localized_validated"])
+        wait = maker["waiting"]
+        wait.update(local_selected=True, spectral=dict(prior_checks=330, energy_worse_bp=4.5,
+                                                        full_worse_bp=5., validated=True))
+        maker.update(spectrum_penalty_bp=2., spectrum_value_bp=-.75, edge_bp=-1.5, value_bp=-.75)
+        rec = signal(rows[0], session)
+        self.assertEqual(rec["rx_100ms_spectral_full_worse_bp"], 4.)
+        self.assertEqual(rec["rx_100ms_localized_full_worse_bp"], 5.)
+        self.assertEqual(rec["maker_wait_model"], "localized")
+        self.assertEqual(rec["maker_wait_spectral_full_worse_bp"], 5.)
+        self.assertEqual(rec["maker_applied_penalty_bp"], 3.5)
+        self.assertIn("短时频谱", rec["risk_detail"])
+        rows[3]["intent"]["hedge_review"] = dict(waiting=wait)
+        self.assertEqual(signal(rows[3], session)["hedge_wait_model"], "localized")
+        wait["local_selected"] = False
+        with self.assertRaisesRegex(ValueError, "side or horizon"):
+            signal(rows[0], session)
+        wait["local_selected"] = True
+        wait["localized"] = wait["spectral"]
+        with self.assertRaisesRegex(ValueError, "model selection"):
+            signal(rows[0], session)
+        del wait["localized"]
+        # 即使总边际和估值同时改写，也必须识别长窗 1 bp 与短窗 2 bp 叠扣。
+        maker.update(spectrum_penalty_bp=3., spectrum_value_bp=-1.25, edge_bp=-2.5, value_bp=-1.25)
+        with self.assertRaisesRegex(ValueError, "counted twice"):
+            signal(rows[0], session)
+
+    def test_spectrum_cost_is_incremental_and_shadow_cannot_cancel(self):
+        from pair_ledger import signal
+
+        session, rows, maker, _ = self.spectrum_case()
+        r, wait = rows[0], maker["waiting"]
+        rec = signal(r, session)
+        self.assertEqual(rec["maker_wait_model"], "spectral")
+        self.assertEqual(rec["maker_reserved_bp"], 1.5)
+        self.assertEqual(rec["maker_applied_penalty_bp"], 2.5)
+        self.assertEqual(rec["maker_edge_before_spectrum_bp"], .5)
+        self.assertEqual(rec["maker_wait_spectral_full_worse_bp"], 4.)
+        self.assertIn("频谱增量", rec["risk_detail"])
+        maker["support"] = 199
+        with self.assertRaisesRegex(ValueError, "unverified spectrum"):
+            signal(r, session)
+        maker["support"] = 500
+        maker["spectrum_penalty_bp"] = 2.5
+        with self.assertRaisesRegex(ValueError, "counted twice"):
+            signal(r, session)
+        maker.update(spectrum_penalty_bp=1., edge_bp=-2.)
+        with self.assertRaisesRegex(ValueError, "counted twice"):
+            signal(r, session)
+        maker.update(spectrum_penalty_bp=1., spectrum_applied=False, edge_bp=.5, value_bp=.25)
+        rec = signal(r, session)
+        self.assertEqual(rec["maker_applied_penalty_bp"], 1.5)
+        self.assertIsNone(rec["risk_detail"])
+        wait["spectral"]["full_worse_bp"] = 2.5
+        with self.assertRaisesRegex(ValueError, "side or horizon"):
+            signal(r, session)
+
     def test_discovery_ledger_side_and_late_columns(self):
         import csv
         from attribution import ACTIONS, KEY, REASONS, unpack

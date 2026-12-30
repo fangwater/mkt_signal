@@ -1,5 +1,7 @@
 # Fair Cross 配对、库存与收益
 
+[模型总图与实际价差保留](MODELS.md) · [已完成四腿与日末库存分账](../../../../tradfi_signal_research/research/queue-factors/PNL.md)
+
 [交互试算库存与数量](inventory.html) · [策略全图](STRATEGY.svg) · [Strategy 实现](STRATEGY.md) · [保证金和额度](SIZING.md) · [限时验收](TRIAL.md) · [逐单证据](ATTRIBUTION.md)
 
 **赚的是同一标的两次跨所交换的价差和实际返佣。** Gate 或 Bitget 用 L1 Maker 或满足双腿门槛的限价 IOC 捕获价差，Binance RX 承接反向净量。买便宜、卖贵形成两所反向库存。等原卫星所出现反向信号再交易一遍，最后用两所实际成交记账。

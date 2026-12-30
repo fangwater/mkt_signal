@@ -57,6 +57,185 @@ fn hedge(v: usize) -> Request {
         ..req(v, -1)
     }
 }
+
+fn tail_plan(pos: [i64; 3]) -> Plan {
+    let mut p = plan();
+    let a = &mut p.assets[0];
+    a.rx_small_ioc = RxSmallIoc::Long;
+    a.initial_positions = pos;
+    a.contracts[BINANCE].min_notional = 15.;
+    p
+}
+
+#[test]
+fn rx_native_grid_never_rounds_up_or_waives_an_open() {
+    use PreHedgeBlock::*;
+    let mut p = plan();
+    let a = &mut p.assets[0];
+    let t = Top {
+        bid: 3605.22,
+        ask: 3605.47,
+        ..book(T)[2].unwrap()
+    };
+    a.base_atoms_per_lot = 10_000;
+    let c = &mut a.contracts[BINANCE];
+    c.native_atoms_per_lot = 10_000;
+    c.native_step_atoms = 100_000;
+    c.min_lots = 10;
+    c.min_notional = 5.;
+    assert_eq!(a.rx_small_ioc, RxSmallIoc::Disabled);
+    assert_eq!(
+        a.rx_prehedge(80, 1, t, 0.5).map(PreHedgeSize::lots),
+        Err(OrphanGrid)
+    );
+    a.rx_small_ioc = RxSmallIoc::Long;
+    assert_eq!(
+        a.rx_prehedge(39, 1, t, 0.5).map(PreHedgeSize::lots),
+        Err(BelowStep)
+    );
+    assert_eq!(
+        a.rx_prehedge(79, 1, t, 0.5).map(PreHedgeSize::lots),
+        Err(BelowMinimum)
+    );
+    assert_eq!(a.rx_prehedge(99, 1, t, 0.5).map(PreHedgeSize::lots), Ok(20));
+    assert_eq!(
+        a.rx_prehedge(99, -1, t, 0.5).map(PreHedgeSize::lots),
+        Err(OrphanGrid)
+    );
+    assert_eq!(a.minimum_order(BINANCE, t.bid), Some(20));
+    a.contracts[BINANCE].min_lots = 11;
+    assert_eq!(
+        a.rx_prehedge(99, 1, t, 0.5).map(PreHedgeSize::lots),
+        Err(OrphanGrid)
+    );
+}
+
+#[test]
+fn prehedge_reserve_rechecks_both_open_and_exit_and_waits_for_terminal_reports() {
+    let r = Request {
+        lots: 2,
+        purpose: Purpose::PreHedge,
+        ..req(BINANCE, 1)
+    };
+    for scope in [RxSmallIoc::Disabled, RxSmallIoc::Short, RxSmallIoc::Long] {
+        let mut p = tail_plan([0; 3]);
+        p.assets[0].rx_small_ioc = scope;
+        let mut b = setup(p, frame(0));
+        let mut parent = b.reserve(req(BITGET, -1)).1.unwrap();
+        assert!(b.reserve(Request { lots: 1, ..r }).1.is_none());
+        let (d, ticket) = b.reserve(r);
+        assert!(!d.rx_small_ioc);
+        if scope != RxSmallIoc::Long {
+            assert_eq!(d.limit, Limit::MinOrder);
+            assert!(ticket.is_none());
+            continue;
+        }
+        let mut child = ticket.unwrap();
+        assert_eq!(d.lots, 2);
+        assert!(b.report(&mut child, 1, false));
+        let exit = Request {
+            lots: 1,
+            purpose: Purpose::Protect,
+            ..hedge(BINANCE)
+        };
+        assert!(b.reserve(exit).1.is_none());
+        assert!(b.report(&mut child, 1, true));
+        assert!(!b.can_protect_after_cancels(exit));
+        assert!(b.reserve(exit).1.is_none());
+        assert!(b.report(&mut parent, 0, true));
+        let (d, ticket) = b.reserve(exit);
+        assert!(d.reduce_only && d.rx_small_ioc && d.lots == 1);
+        assert!(b.reserve(exit).1.is_none());
+        assert!(b.report(&mut ticket.unwrap(), 1, true));
+        assert_eq!(b.positions(0), Some([0; 3]));
+    }
+}
+
+#[test]
+fn small_rx_ioc_only_for_exact_isolated_close_at_touch() {
+    let r = Request {
+        lots: 1,
+        purpose: Purpose::Protect,
+        ..hedge(BINANCE)
+    };
+    let b = setup(tail_plan([0, 0, 1]), frame(0));
+    assert!(b.preview(r).rx_small_ioc);
+    for other in [
+        Request { lots: 2, ..r },
+        Request { price: 99.99, ..r },
+        Request {
+            purpose: Purpose::Hedge,
+            ..r
+        },
+        Request {
+            purpose: Purpose::PairExit,
+            ..r
+        },
+        Request {
+            side: 1,
+            price: 100.01,
+            ..r
+        },
+    ] {
+        let d = b.preview(other);
+        assert!(d.lots == 0 && !d.rx_small_ioc, "{d:?}");
+    }
+    for pos in [[0, 0, 2], [0, -1, 2], [1, -1, 1]] {
+        assert_eq!(setup(tail_plan(pos), frame(0)).preview(r).lots, 0);
+    }
+    let mut p = tail_plan([0, 0, -1]);
+    let cover = Request {
+        side: 1,
+        price: 100.01,
+        ..r
+    };
+    assert_eq!(
+        setup(tail_plan([0, 0, -1]), frame(0)).preview(cover).lots,
+        0
+    );
+    p.assets[0].rx_small_ioc = RxSmallIoc::Short;
+    assert!(setup(p, frame(0)).preview(cover).rx_small_ioc);
+    let mut p = tail_plan([1, 0, 0]);
+    p.assets[0].contracts[BITGET].min_notional = 15.;
+    assert_eq!(
+        setup(p, frame(0))
+            .preview(Request { venue: BITGET, ..r })
+            .lots,
+        0
+    );
+    let mut f = frame(0);
+    f.accounts[BINANCE].reduce = false;
+    assert_eq!(
+        setup(tail_plan([0, 0, 1]), f).preview(r).limit,
+        Limit::Direction
+    );
+}
+
+#[test]
+fn rx_small_close_never_relaxes_min_quantity_or_becomes_partial_after_clamping() {
+    let r = Request {
+        lots: 2,
+        purpose: Purpose::Protect,
+        ..hedge(BINANCE)
+    };
+    let mut p = tail_plan([0, 0, 2]);
+    p.assets[0].contracts[BINANCE].min_notional = 25.;
+    let mut b = setup(p, frame(0));
+    assert!(b.preview(r).rx_small_ioc);
+    for size in [0.25, 0.1] {
+        let mut q = book(T);
+        q[BINANCE].as_mut().unwrap().bid_size = size;
+        assert!(b.update_book(0, q));
+        let (d, order) = b.reserve(r);
+        assert!(d.lots == 0 && !d.rx_small_ioc && order.is_none());
+    }
+    let mut p = tail_plan([0, 0, 1]);
+    p.assets[0].contracts[BINANCE].min_lots = 2;
+    assert_eq!(setup(p, frame(0)).preview(Request { lots: 1, ..r }).lots, 0);
+    let d = setup(tail_plan([0, 0, 2]), frame(0)).preview(r);
+    assert!(d.lots == 2 && d.reduce_only && !d.rx_small_ioc);
+}
+
 fn check(b: &Portfolio, r: Request, n: u32, l: Limit, at: Option<usize>) {
     let d = b.preview(r);
     assert_eq!((d.lots, d.limit, d.limited_at), (n, l, at), "{d:?}");
@@ -535,4 +714,98 @@ fn disconnected_frame_is_not_itself_proof_of_post_reconnect_reconciliation() {
     assert!(!b.account_trusted(GATE));
     assert!(b.advance(T + 3));
     assert!(b.reconcile(frame(3)));
+}
+
+#[test]
+fn rx_depth_uses_exit_side_before_checking_the_resized_minimum() {
+    let mut p = plan();
+    let a = &mut p.assets[0];
+    a.rx_small_ioc = RxSmallIoc::Both;
+    a.base_atoms_per_lot = 1_000_000;
+    let c = &mut a.contracts[BINANCE];
+    c.native_atoms_per_lot = 1_000_000;
+    c.native_step_atoms = 1_000_000;
+    c.min_notional = 5.;
+    let x = Top {
+        bid: 139.95,
+        ask: 139.96,
+        bid_size: 4.,
+        ask_size: 0.04,
+        source_us: T,
+    };
+    // SPCX: 0.04 would pass the minimum without depth. At 0.02 it cannot open.
+    assert_eq!(
+        a.rx_prehedge(18, -1, x, 0.5),
+        Err(PreHedgeBlock::BelowMinimum)
+    );
+    let y = Top {
+        bid: 35.25,
+        ask: 35.26,
+        ask_size: 0.43,
+        ..x
+    };
+    let size = a.rx_prehedge(127, -1, y, 0.5).unwrap();
+    assert!(size.clipped());
+    assert_eq!(size.lots(), 21);
+    assert_eq!(a.rx_prehedge(127, 1, y, 0.5).unwrap().lots(), 31);
+    assert_eq!(a.rx_prehedge(127, -1, y, 0.75).unwrap().lots(), 31);
+    assert_eq!(
+        a.rx_prehedge(
+            127,
+            -1,
+            Top {
+                ask_size: 0.019,
+                ..y
+            },
+            0.5
+        ),
+        Err(PreHedgeBlock::Depth)
+    );
+    for bad in [0., -0.1, f64::NAN, 1.1] {
+        assert_eq!(a.rx_prehedge(127, -1, y, bad), Err(PreHedgeBlock::Depth));
+    }
+    a.contracts[BINANCE].max_order_lots = 21;
+    assert_eq!(a.rx_prehedge(127, -1, y, 0.5).unwrap().lots(), 21);
+    assert_eq!(
+        a.rx_prehedge(127, -1, y, 0.75),
+        Err(PreHedgeBlock::OrderCap)
+    );
+    a.rx_small_ioc = RxSmallIoc::Disabled;
+    assert_eq!(
+        a.rx_prehedge(127, -1, y, 0.5),
+        Err(PreHedgeBlock::OrphanGrid)
+    );
+}
+
+#[test]
+fn prehedge_reservation_never_changes_the_scored_lots() {
+    let mut b = setup(plan(), frame(0));
+    let mut parent = b.reserve(req(BITGET, -1)).1.unwrap();
+    let scored = b.rx_prehedge(0, 10, 1).unwrap().unwrap();
+    assert_eq!(scored.lots(), 2);
+    let r = Request {
+        lots: scored.lots(),
+        purpose: Purpose::PreHedge,
+        ..req(BINANCE, 1)
+    };
+    assert!(scored.matches(r));
+    assert!(!scored.matches(Request { lots: 1, ..r }));
+    assert!(!scored.matches(Request { price: 100.01, ..r }));
+    let mut q = book(T + 1);
+    q[BINANCE].as_mut().unwrap().bid_size = 0.3;
+    assert!(b.advance(T + 1) && b.update_book(0, q));
+    assert_eq!(b.preview(r).lots, 1);
+    let (decision, ticket) = b.reserve(r);
+    assert_eq!((decision.limit, decision.lots), (Limit::Depth, 0));
+    assert!(ticket.is_none());
+    let revised = b.rx_prehedge(0, 10, 1).unwrap().unwrap();
+    assert_eq!(revised.lots(), 1);
+    let mut child = b
+        .reserve(Request {
+            lots: revised.lots(),
+            ..r
+        })
+        .1
+        .unwrap();
+    assert!(b.report(&mut child, 0, true) && b.report(&mut parent, 0, true));
 }
