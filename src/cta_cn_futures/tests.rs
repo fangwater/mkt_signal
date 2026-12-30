@@ -4047,21 +4047,28 @@ fn bond_rule_file_builds_twelve_distinct_rules() {
 }
 
 #[test]
-fn chemical_and_rubber_minute_rules_build_for_every_product() {
+fn chemical_black_and_rubber_minute_rules_build_for_every_product() {
     let expected = [
-        ("TA", 2),
-        ("PX", 5),
         ("PR", 2),
-        ("EG", 2),
-        ("PF", 11),
-        ("L", 2),
-        ("PP", 6),
-        ("V", 5),
         ("PG", 6),
         ("PL", 3),
-        ("RU", 20),
-        ("NR", 14),
-        ("BR", 23),
+        ("TA", 2),
+        ("PX", 2),
+        ("EG", 2),
+        ("PF", 2),
+        ("MA", 2),
+        ("L", 2),
+        ("PP", 2),
+        ("V", 2),
+        ("EB", 2),
+        ("RB", 3),
+        ("HC", 3),
+        ("I", 3),
+        ("J", 3),
+        ("JM", 3),
+        ("RU", 62),
+        ("NR", 62),
+        ("BR", 62),
     ];
     for (symbol, count) in expected {
         let path = format!("config/cta_cn_futures_rules/{symbol}_1min.json");
@@ -4070,7 +4077,8 @@ fn chemical_and_rubber_minute_rules_build_for_every_product() {
         let product = config().new_product(symbol).unwrap();
         let cfg = super::api::build(&product, &request.frequencies, true).unwrap();
         let minute = cfg.for_interval(crate::cta_factor_calc::config::Interval::Minute);
-        assert_eq!(minute.rules.len(), count, "{symbol}");
+        let keys: std::collections::BTreeSet<_> = minute.rules.iter().map(|r| r.key()).collect();
+        assert_eq!((minute.rules.len(), keys.len()), (count, count), "{symbol}");
         assert!(minute.rules.iter().all(|r| r.new_factor().is_some()));
     }
 }

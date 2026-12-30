@@ -90,6 +90,7 @@ fn new_library_input(bar: &Bar) -> newlib::Input {
         out
     };
     newlib::Input {
+        time: bar.start_ms / 1000,
         open: v[0],
         high: v[1],
         low: v[2],

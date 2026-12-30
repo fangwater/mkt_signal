@@ -7,7 +7,12 @@
 //! Every window counts bars of its own frequency and includes the current
 //! bar. A window with any missing input yields no value. Variances and
 //! correlations divide by the window length.
+use formula::Formula;
+use session::Kind as Old;
 use std::collections::VecDeque;
+
+mod formula;
+mod session;
 
 /// Population moments below this are treated as zero.
 const TINY: f64 = 1e-18;
@@ -24,6 +29,8 @@ pub struct Level {
 /// One HFQ bar. Missing values are NaN.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Input {
+    /// Start of the bar, in seconds; 0 when the source has none.
+    pub time: i64,
     pub open: f64,
     pub high: f64,
     pub low: f64,
@@ -66,6 +73,7 @@ impl Default for Input {
             qty: f64::NAN,
         };
         Self {
+            time: 0,
             open: f64::NAN,
             high: f64::NAN,
             low: f64::NAN,
@@ -222,11 +230,26 @@ enum Atom {
     SrD2e15d6cb5,
     SrD381398298,
     SrD3d903ad4d,
+    // Chemical, black and rubber 1-minute list of 2026-12-30.
+    Open,
+    High,
+    Low,
+    Close,
+    Volume,
+    Amount,
+    Vwap,
+    /// Medium order amount / amount (`fl_mshare`).
+    MediumShare,
+    /// ln(1 + trades) (`fl_logcnt`).
+    LogCount,
+    /// H / C - 1 (`px_high`).
+    HighDeviation,
+    Sr0acedfaabc,
 }
 
 impl Atom {
     /// Every atom, in declaration order (the per-bar cache index).
-    const ALL: [Atom; 71] = [
+    const ALL: [Atom; 82] = [
         Self::CloseReturn,
         Self::ShadowFlow,
         Self::OpenClose,
@@ -298,6 +321,17 @@ impl Atom {
         Self::SrD2e15d6cb5,
         Self::SrD381398298,
         Self::SrD3d903ad4d,
+        Self::Open,
+        Self::High,
+        Self::Low,
+        Self::Close,
+        Self::Volume,
+        Self::Amount,
+        Self::Vwap,
+        Self::MediumShare,
+        Self::LogCount,
+        Self::HighDeviation,
+        Self::Sr0acedfaabc,
     ];
 }
 
@@ -319,6 +353,7 @@ impl Atom {
                 | Self::Sr97c73747f4
                 | Self::SrB93c4ab982
                 | Self::SrD2e15d6cb5
+                | Self::Sr0acedfaabc
         )
     }
 }
@@ -372,6 +407,13 @@ enum Op {
     SurpriseGap(Atom, usize),
     /// The cumulative sum below its highest point of the window.
     SumDrawdown(usize),
+    /// Share of the squares beyond two standard deviations, each bar judged
+    /// against the window ending on it.
+    RunningTail(usize),
+    /// A price and volume formula of its own; the atom is not read.
+    Formula(Formula),
+    /// An old-library factor of the running session; the atom is not read.
+    Session(Old),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -493,10 +535,68 @@ pub enum Factor {
     XAmtB20Surprise15,
     XSmlB20Acf240,
     ZPxRetBk5QtyW1440,
+    // Chemical, black and rubber 1-minute list of 2026-12-30.
+    FlMshareTrend720,
+    FlLogcntLead1440,
+    XLrgB5Signmean30,
+    Bk5EntD60,
+    PxHlSurprise5,
+    PxClocD240,
+    Sr0acedfaabc,
+    PxGapLead5,
+    PxHighLead60,
+    Bk20EntStd5,
+    FlSmallTrend720,
+    XAmtB5Mean5,
+    PxTwapretSurprise5,
+    Bk20NtlTail240,
+    PxShadowD240,
+    Qlib158Min5,
+    Qlib158Min10,
+    Qlib158Rsv5,
+    Qlib158Rsv10,
+    Qlib158Qtlu5,
+    Qlib158Qtld5,
+    Qlib360High1,
+    Qlib360Low1,
+    Qlib360Vwap2,
+    Qlib158Resi10,
+    Qlib158Resi20,
+    Qlib158Rank5,
+    Qlib158Ksft,
+    Wq101005,
+    Wq101009,
+    Wq101010,
+    Wq101017,
+    Wq101018,
+    Wq101028,
+    Wq101032,
+    Wq101035,
+    Wq101038,
+    Wq101051,
+    Gtja191045,
+    Gtja191163,
+    Gtja191178,
+    CnFeaturesTdTi033,
+    CnFeaturesFactor010,
+    CnFeaturesBaseline123,
+    CnFeaturesTrades032,
+    CnFeaturesTdMt020,
+    CnFeaturesTrades005,
+    CnFeaturesTrades008,
+    CnFeaturesFactor177,
+    CnFeaturesTrades038,
+    CnFeaturesBaseline191,
+    CnFeaturesFactor004,
+    CnFeaturesBaseline194,
+    CnFeaturesTrades022,
+    CnFeaturesTdPr016,
+    CnFeaturesTrades020,
+    CnFeaturesBaseline137,
 }
 
 impl Factor {
-    pub const ALL: [Factor; 110] = [
+    pub const ALL: [Factor; 167] = [
         Self::SrCb388dfcc7,
         Self::PxOcSigncorr15,
         Self::Bk20NtlMean15,
@@ -607,6 +707,63 @@ impl Factor {
         Self::XAmtB20Surprise15,
         Self::XSmlB20Acf240,
         Self::ZPxRetBk5QtyW1440,
+        Self::FlMshareTrend720,
+        Self::FlLogcntLead1440,
+        Self::XLrgB5Signmean30,
+        Self::Bk5EntD60,
+        Self::PxHlSurprise5,
+        Self::PxClocD240,
+        Self::Sr0acedfaabc,
+        Self::PxGapLead5,
+        Self::PxHighLead60,
+        Self::Bk20EntStd5,
+        Self::FlSmallTrend720,
+        Self::XAmtB5Mean5,
+        Self::PxTwapretSurprise5,
+        Self::Bk20NtlTail240,
+        Self::PxShadowD240,
+        Self::Qlib158Min5,
+        Self::Qlib158Min10,
+        Self::Qlib158Rsv5,
+        Self::Qlib158Rsv10,
+        Self::Qlib158Qtlu5,
+        Self::Qlib158Qtld5,
+        Self::Qlib360High1,
+        Self::Qlib360Low1,
+        Self::Qlib360Vwap2,
+        Self::Qlib158Resi10,
+        Self::Qlib158Resi20,
+        Self::Qlib158Rank5,
+        Self::Qlib158Ksft,
+        Self::Wq101005,
+        Self::Wq101009,
+        Self::Wq101010,
+        Self::Wq101017,
+        Self::Wq101018,
+        Self::Wq101028,
+        Self::Wq101032,
+        Self::Wq101035,
+        Self::Wq101038,
+        Self::Wq101051,
+        Self::Gtja191045,
+        Self::Gtja191163,
+        Self::Gtja191178,
+        Self::CnFeaturesTdTi033,
+        Self::CnFeaturesFactor010,
+        Self::CnFeaturesBaseline123,
+        Self::CnFeaturesTrades032,
+        Self::CnFeaturesTdMt020,
+        Self::CnFeaturesTrades005,
+        Self::CnFeaturesTrades008,
+        Self::CnFeaturesFactor177,
+        Self::CnFeaturesTrades038,
+        Self::CnFeaturesBaseline191,
+        Self::CnFeaturesFactor004,
+        Self::CnFeaturesBaseline194,
+        Self::CnFeaturesTrades022,
+        Self::CnFeaturesTdPr016,
+        Self::CnFeaturesTrades020,
+        Self::CnFeaturesBaseline137,
     ];
 
     pub fn name(self) -> &'static str {
@@ -721,6 +878,63 @@ impl Factor {
             Self::XAmtB20Surprise15 => "x_amt_b20_surprise15",
             Self::XSmlB20Acf240 => "x_sml_b20_acf240",
             Self::ZPxRetBk5QtyW1440 => "z_px_ret_bk5_qty_w1440",
+            Self::FlMshareTrend720 => "fl_mshare_trend720",
+            Self::FlLogcntLead1440 => "fl_logcnt_lead1440",
+            Self::XLrgB5Signmean30 => "x_lrg_b5_signmean30",
+            Self::Bk5EntD60 => "bk5_ent_d60",
+            Self::PxHlSurprise5 => "px_hl_surprise5",
+            Self::PxClocD240 => "px_cloc_d240",
+            Self::Sr0acedfaabc => "sr_0acedfaabc",
+            Self::PxGapLead5 => "px_gap_lead5",
+            Self::PxHighLead60 => "px_high_lead60",
+            Self::Bk20EntStd5 => "bk20_ent_std5",
+            Self::FlSmallTrend720 => "fl_small_trend720",
+            Self::XAmtB5Mean5 => "x_amt_b5_mean5",
+            Self::PxTwapretSurprise5 => "px_twapret_surprise5",
+            Self::Bk20NtlTail240 => "bk20_ntl_tail240",
+            Self::PxShadowD240 => "px_shadow_d240",
+            Self::Qlib158Min5 => "qlib158_MIN5",
+            Self::Qlib158Min10 => "qlib158_MIN10",
+            Self::Qlib158Rsv5 => "qlib158_RSV5",
+            Self::Qlib158Rsv10 => "qlib158_RSV10",
+            Self::Qlib158Qtlu5 => "qlib158_QTLU5",
+            Self::Qlib158Qtld5 => "qlib158_QTLD5",
+            Self::Qlib360High1 => "qlib360_HIGH1",
+            Self::Qlib360Low1 => "qlib360_LOW1",
+            Self::Qlib360Vwap2 => "qlib360_VWAP2",
+            Self::Qlib158Resi10 => "qlib158_RESI10",
+            Self::Qlib158Resi20 => "qlib158_RESI20",
+            Self::Qlib158Rank5 => "qlib158_RANK5",
+            Self::Qlib158Ksft => "qlib158_KSFT",
+            Self::Wq101005 => "wq101_005",
+            Self::Wq101009 => "wq101_009",
+            Self::Wq101010 => "wq101_010",
+            Self::Wq101017 => "wq101_017",
+            Self::Wq101018 => "wq101_018",
+            Self::Wq101028 => "wq101_028",
+            Self::Wq101032 => "wq101_032",
+            Self::Wq101035 => "wq101_035",
+            Self::Wq101038 => "wq101_038",
+            Self::Wq101051 => "wq101_051",
+            Self::Gtja191045 => "gtja191_045",
+            Self::Gtja191163 => "gtja191_163",
+            Self::Gtja191178 => "gtja191_178",
+            Self::CnFeaturesTdTi033 => "cn_features_td_ti_033",
+            Self::CnFeaturesFactor010 => "cn_features_factor_010",
+            Self::CnFeaturesBaseline123 => "cn_features_baseline_123",
+            Self::CnFeaturesTrades032 => "cn_features_factor_trades_032",
+            Self::CnFeaturesTdMt020 => "cn_features_td_mt_020",
+            Self::CnFeaturesTrades005 => "cn_features_factor_trades_005",
+            Self::CnFeaturesTrades008 => "cn_features_factor_trades_008",
+            Self::CnFeaturesFactor177 => "cn_features_factor_177",
+            Self::CnFeaturesTrades038 => "cn_features_factor_trades_038",
+            Self::CnFeaturesBaseline191 => "cn_features_baseline_191",
+            Self::CnFeaturesFactor004 => "cn_features_factor_004",
+            Self::CnFeaturesBaseline194 => "cn_features_baseline_194",
+            Self::CnFeaturesTrades022 => "cn_features_factor_trades_022",
+            Self::CnFeaturesTdPr016 => "cn_features_td_pr_016",
+            Self::CnFeaturesTrades020 => "cn_features_factor_trades_020",
+            Self::CnFeaturesBaseline137 => "cn_features_baseline_137",
         }
     }
 
@@ -766,6 +980,9 @@ impl Factor {
                 w + lagged.max(usize::from(other.lagged()))
             }
             Op::StdTerm(_, long) => long + lagged,
+            Op::RunningTail(w) => 2 * w - 1 + lagged,
+            Op::Formula(formula) => formula.bars(),
+            Op::Session(_) => session::LONGEST,
         }
     }
 
@@ -898,6 +1115,63 @@ impl Factor {
             Self::XAmtB20Surprise15 => (AmountQuantity, Op::Surprise(15)),
             Self::XSmlB20Acf240 => (SmallQuantity, Op::Acf(240)),
             Self::ZPxRetBk5QtyW1440 => (CloseReturn, Op::SurpriseGap(QuantityImbalance, 1440)),
+            Self::FlMshareTrend720 => (MediumShare, Op::Trend(720)),
+            Self::FlLogcntLead1440 => (LogCount, Op::Lead(1440)),
+            Self::XLrgB5Signmean30 => (LargeBookImbalance, Op::SignMean(30)),
+            Self::Bk5EntD60 => (BookEntropy, Op::Delta(60)),
+            Self::PxHlSurprise5 => (RangeMidDeviation, Op::Surprise(5)),
+            Self::PxClocD240 => (CloseLocation, Op::Delta(240)),
+            Self::Sr0acedfaabc => (Sr0acedfaabc, Op::Current),
+            Self::PxGapLead5 => (GapReturn, Op::Lead(5)),
+            Self::PxHighLead60 => (HighDeviation, Op::Lead(60)),
+            Self::Bk20EntStd5 => (BookEntropy, Op::Std(5)),
+            Self::FlSmallTrend720 => (SmallImbalance, Op::Trend(720)),
+            Self::XAmtB5Mean5 => (AmountQuantity, Op::Mean(5)),
+            Self::PxTwapretSurprise5 => (TwapReturn, Op::Surprise(5)),
+            Self::Bk20NtlTail240 => (NotionalImbalance, Op::RunningTail(240)),
+            Self::PxShadowD240 => (ShadowDifference, Op::Delta(240)),
+            Self::Qlib158Min5 => (Close, Op::Formula(Formula::LowMin(5))),
+            Self::Qlib158Min10 => (Close, Op::Formula(Formula::LowMin(10))),
+            Self::Qlib158Rsv5 => (Close, Op::Formula(Formula::Rsv(5))),
+            Self::Qlib158Rsv10 => (Close, Op::Formula(Formula::Rsv(10))),
+            Self::Qlib158Qtlu5 => (Close, Op::Formula(Formula::CloseQuantile(8))),
+            Self::Qlib158Qtld5 => (Close, Op::Formula(Formula::CloseQuantile(2))),
+            Self::Qlib360High1 => (Close, Op::Formula(Formula::PreviousHigh)),
+            Self::Qlib360Low1 => (Close, Op::Formula(Formula::PreviousLow)),
+            Self::Qlib360Vwap2 => (Close, Op::Formula(Formula::SecondVwap)),
+            Self::Qlib158Resi10 => (Close, Op::Formula(Formula::Residual(10))),
+            Self::Qlib158Resi20 => (Close, Op::Formula(Formula::Residual(20))),
+            Self::Qlib158Rank5 => (Close, Op::Formula(Formula::CloseRank5)),
+            Self::Qlib158Ksft => (Close, Op::Formula(Formula::CloseShift)),
+            Self::Wq101005 => (Close, Op::Formula(Formula::Wq005)),
+            Self::Wq101009 => (Close, Op::Formula(Formula::Wq009)),
+            Self::Wq101010 => (Close, Op::Formula(Formula::Wq010)),
+            Self::Wq101017 => (Close, Op::Formula(Formula::Wq017)),
+            Self::Wq101018 => (Close, Op::Formula(Formula::Wq018)),
+            Self::Wq101028 => (Close, Op::Formula(Formula::Wq028)),
+            Self::Wq101032 => (Close, Op::Formula(Formula::Wq032)),
+            Self::Wq101035 => (Close, Op::Formula(Formula::Wq035)),
+            Self::Wq101038 => (Close, Op::Formula(Formula::Wq038)),
+            Self::Wq101051 => (Close, Op::Formula(Formula::Wq051)),
+            Self::Gtja191045 => (Close, Op::Formula(Formula::Gtja045)),
+            Self::Gtja191163 => (Close, Op::Formula(Formula::Gtja163)),
+            Self::Gtja191178 => (Close, Op::Formula(Formula::Gtja178)),
+            Self::CnFeaturesTdTi033 => (Close, Op::Session(Old::TdTi033)),
+            Self::CnFeaturesFactor010 => (Close, Op::Session(Old::Factor010)),
+            Self::CnFeaturesBaseline123 => (Close, Op::Session(Old::Baseline123)),
+            Self::CnFeaturesTrades032 => (Close, Op::Session(Old::Trades032)),
+            Self::CnFeaturesTdMt020 => (Close, Op::Session(Old::TdMt020)),
+            Self::CnFeaturesTrades005 => (Close, Op::Session(Old::Trades005)),
+            Self::CnFeaturesTrades008 => (Close, Op::Session(Old::Trades008)),
+            Self::CnFeaturesFactor177 => (Close, Op::Session(Old::Factor177)),
+            Self::CnFeaturesTrades038 => (Close, Op::Session(Old::Trades038)),
+            Self::CnFeaturesBaseline191 => (Close, Op::Session(Old::Baseline191)),
+            Self::CnFeaturesFactor004 => (Close, Op::Session(Old::Factor004)),
+            Self::CnFeaturesBaseline194 => (Close, Op::Session(Old::Baseline194)),
+            Self::CnFeaturesTrades022 => (Close, Op::Session(Old::Trades022)),
+            Self::CnFeaturesTdPr016 => (Close, Op::Session(Old::TdPr016)),
+            Self::CnFeaturesTrades020 => (Close, Op::Session(Old::Trades020)),
+            Self::CnFeaturesBaseline137 => (Close, Op::Session(Old::Baseline137)),
         }
     }
 }
@@ -1411,6 +1685,27 @@ fn atom(kind: Atom, bars: &VecDeque<Input>, i: usize) -> Option<f64> {
             finite(side * (flow * value(Atom::AmountQuantity)? - quantity.powi(2).powi(2)))
         }
         Atom::SrD3d903ad4d => finite(logabs(top_share(bar)?)?.max(value(Atom::AmountQuantity)?)),
+        Atom::Open => finite(bar.open),
+        Atom::High => finite(bar.high),
+        Atom::Low => finite(bar.low),
+        Atom::Close => finite(bar.close),
+        Atom::Volume => finite(bar.volume),
+        Atom::Amount => finite(bar.amount),
+        Atom::Vwap => finite(bar.vwap),
+        Atom::MediumShare => share(bar.medium_order, bar.amount),
+        Atom::LogCount => exceeds(bar.count, 0.0)
+            .then(|| bar.count.ln_1p())
+            .and_then(finite),
+        Atom::HighDeviation => (bar.high >= bar.close)
+            .then(|| deviation(bar.high, bar.close))
+            .flatten(),
+        Atom::Sr0acedfaabc => {
+            let large = imbalance(bar.large_buy, bar.large_sell)?;
+            let shadow = value(Atom::UpperShadow)? * value(Atom::LargeSmallImbalance)?;
+            let calm = large.tanh() - safe_div(value(Atom::TrueRange)?, value(Atom::LogCount)?)?;
+            let low = (bar.close >= bar.low).then(|| deviation(bar.close, bar.low))??;
+            finite((safe_div(shadow, sign(large))? - calm) * low)
+        }
     }
 }
 
@@ -1426,6 +1721,8 @@ fn next_run(previous: Option<f64>, value: Option<f64>) -> Option<f64> {
 trait Atoms {
     fn count(&self) -> usize;
     fn value(&self, kind: Atom, i: usize) -> Option<f64>;
+    /// An old-library factor on the newest bar.
+    fn session(&self, kind: Old) -> Option<f64>;
 }
 impl Atoms for VecDeque<Input> {
     fn count(&self) -> usize {
@@ -1433,6 +1730,11 @@ impl Atoms for VecDeque<Input> {
     }
     fn value(&self, kind: Atom, i: usize) -> Option<f64> {
         atom(kind, self, i)
+    }
+    fn session(&self, kind: Old) -> Option<f64> {
+        let mut session = session::Session::default();
+        self.iter().for_each(|bar| session.push(bar));
+        session.value(kind)
     }
 }
 
@@ -1555,6 +1857,47 @@ pub fn tail(values: &[f64]) -> Option<f64> {
     finite(extreme / total)
 }
 
+/// `tail` with every bar held against its own trailing window; a bar whose
+/// window is incomplete or flat counts as ordinary.
+fn running_tail(kind: Atom, bars: &impl Atoms, w: usize) -> Option<f64> {
+    let current = window(kind, bars, w, 0)?;
+    if !exceeds(variance(&current), TINY) {
+        return None;
+    }
+    let count = bars.count();
+    let start = count.saturating_sub(2 * w - 1);
+    let values: Vec<_> = (start..count).map(|i| bars.value(kind, i)).collect();
+    let n = w as f64;
+    // Rolling count, sum and sum of squares of the finite values.
+    let (mut held, mut sum, mut square) = (0usize, 0.0, 0.0);
+    let (mut extreme, mut total) = (0.0, 0.0);
+    for (i, value) in values.iter().enumerate() {
+        if let Some(v) = value {
+            held += 1;
+            sum += v;
+            square += v * v;
+        }
+        if let Some(v) = i.checked_sub(w).and_then(|j| values[j]) {
+            held -= 1;
+            sum -= v;
+            square -= v * v;
+        }
+        let Some(v) = value.filter(|_| i + w >= values.len()) else {
+            continue;
+        };
+        total += v * v;
+        let m = sum / n;
+        let spread = square / n - m * m;
+        if held == w && spread > 0.0 && (v - m).abs() > 2.0 * spread.sqrt() {
+            extreme += v * v;
+        }
+    }
+    if total == 0.0 {
+        return Some(0.0);
+    }
+    finite(extreme / total)
+}
+
 fn evaluate(factor: Factor, bars: &impl Atoms) -> Option<f64> {
     let (kind, op) = factor.formula();
     match op {
@@ -1596,6 +1939,7 @@ fn evaluate(factor: Factor, bars: &impl Atoms) -> Option<f64> {
             finite(variance(&values[long - short..]).sqrt() / long_std)
         }
         Op::Tail(w) => tail(&window(kind, bars, w, 0)?),
+        Op::RunningTail(w) => running_tail(kind, bars, w),
         Op::Lead(w) => correlation(
             &window(kind, bars, w, 1)?,
             &window(Atom::CloseReturn, bars, w, 0)?,
@@ -1687,6 +2031,8 @@ fn evaluate(factor: Factor, bars: &impl Atoms) -> Option<f64> {
             &window(Atom::CloseReturn, bars, w, 0)?,
             &window(kind, bars, w, 0)?,
         ),
+        Op::Formula(formula) => formula::evaluate(formula, bars),
+        Op::Session(kind) => bars.session(kind),
         Op::Burst(w) => {
             let values = window(kind, bars, w, 0)?;
             let rising = values.iter().filter(|v| **v > 0.0).sum::<f64>();
@@ -1716,9 +2062,11 @@ pub struct Series {
     atoms: VecDeque<[Option<f64>; Atom::ALL.len()]>,
     /// The newest bar, which the next bar's lagged atoms read.
     last: Option<Input>,
+    session: session::Session,
 }
 impl Series {
     pub fn push(&mut self, bar: Input) {
+        self.session.push(&bar);
         let pair: VecDeque<Input> = self.last.take().into_iter().chain([bar]).collect();
         let i = pair.len() - 1;
         let mut atoms = Atom::ALL.map(|kind| atom(kind, &pair, i));
@@ -1745,6 +2093,9 @@ impl Atoms for Series {
     }
     fn value(&self, kind: Atom, i: usize) -> Option<f64> {
         self.atoms[i][kind as usize]
+    }
+    fn session(&self, kind: Old) -> Option<f64> {
+        self.session.value(kind)
     }
 }
 
@@ -2838,6 +3189,7 @@ mod tests {
                     [10.0 + (x * 0.7).sin() * 5.0, 20.0, 5.0, 30.0, 40.0],
                     [5.0, 8.0 + (x * 0.3).cos() * 4.0, 15.0, 25.0, 5.0],
                 );
+                bar.time = i * 60;
                 bar.open = 100.0 + (x * 0.1).sin();
                 bar.close = 100.0 + (x * 0.13).cos();
                 bar.high = bar.open.max(bar.close) + 0.5;
@@ -2867,6 +3219,10 @@ mod tests {
             Factor::FlSnetAcfslow240,
             Factor::SrC186bc4347,
             Factor::PxMidCorr240,
+            Factor::Gtja191045,
+            Factor::Wq101032,
+            Factor::CnFeaturesTdMt020,
+            Factor::CnFeaturesBaseline191,
         ] {
             assert_eq!(
                 series.value(factor),
@@ -2876,5 +3232,6 @@ mod tests {
             );
         }
         assert!(series.value(Factor::XSmlB20Acfslow240).is_some());
+        assert!(series.value(Factor::CnFeaturesBaseline191).is_some());
     }
 }

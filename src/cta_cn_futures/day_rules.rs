@@ -108,7 +108,8 @@ pub(super) fn read_rows(path: &std::path::Path) -> Result<Vec<(i64, Input)>> {
     (0..frame.height())
         .map(|row| {
             let v = |name: &str| columns[name][row];
-            Ok((v("ts") as i64, bar_of(&v)))
+            let time = v("ts") as i64;
+            Ok((time, Input { time, ..bar_of(&v) }))
         })
         .collect()
 }
@@ -121,6 +122,7 @@ fn bar_of(v: &dyn Fn(&str) -> f64) -> Input {
         })
     };
     Input {
+        time: 0,
         open: v("open"),
         high: v("high"),
         low: v("low"),

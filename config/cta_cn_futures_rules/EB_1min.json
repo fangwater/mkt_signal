@@ -1,0 +1,35 @@
+{
+  "frequencies": {
+    "1min": {
+      "enabled": true,
+      "position_algorithm": "v2",
+      "entry": {
+        "factor_long_quantile": 0.9,
+        "factor_short_quantile": 0.1,
+        "nq_change_enabled": false,
+        "nq_long_quantile": 0.5,
+        "nq_short_quantile": 0.5
+      },
+      "exits": {
+        "factor_exit_quantile_long": 0.3,
+        "factor_exit_quantile_short": 0.7
+      },
+      "rules": [
+        {
+          "factor": "fl_mshare_trend720",
+          "id": "fl_mshare_trend720_ma30",
+          "sign": 1,
+          "NQ": "关",
+          "smoothing": 30
+        },
+        {
+          "factor": "cn_features_td_ti_033",
+          "id": "cn_features_td_ti_033_ma5",
+          "sign": 1,
+          "NQ": "关",
+          "smoothing": 5
+        }
+      ]
+    }
+  }
+}
