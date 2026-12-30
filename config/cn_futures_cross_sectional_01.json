@@ -9,15 +9,13 @@
       "products": [
         "TA",
         "PX",
-        "PR",
         "EG",
         "PF",
         "MA",
         "L",
         "PP",
         "V",
-        "PG",
-        "PL"
+        "EB"
       ],
       "legs": [
         {
@@ -33,14 +31,9 @@
       "products": [
         "RB",
         "HC",
+        "I",
         "J",
-        "JM",
-        "FG",
-        "SA",
-        "AO",
-        "SH",
-        "SF",
-        "SM"
+        "JM"
       ],
       "legs": [
         {
@@ -67,12 +60,14 @@
         "CU",
         "BC",
         "AL",
-        "AD",
         "ZN",
+        "PB",
         "NI",
         "SN",
         "SS",
-        "PT"
+        "LC",
+        "AU",
+        "AG"
       ],
       "legs": [
         {
@@ -90,6 +85,7 @@
         "B",
         "M",
         "Y",
+        "P",
         "OI",
         "RM"
       ],
@@ -102,75 +98,49 @@
       ]
     },
     {
-      "id": "silicon",
-      "label": "硅",
-      "products": [
-        "LC",
-        "PS",
-        "SI"
-      ],
-      "legs": [
-        {
-          "factor": "momentum_40d",
-          "side": "long_above",
-          "weight": 0.5
-        },
-        {
-          "factor": "high_amplitude_5d",
-          "side": "short_above",
-          "weight": 0.5
-        }
-      ]
-    },
-    {
       "id": "commodities",
       "label": "全商品",
       "products": [
+        "SC",
+        "FU",
+        "LU",
+        "BU",
+        "PG",
         "TA",
         "PX",
-        "PR",
         "EG",
         "PF",
         "MA",
         "L",
         "PP",
         "V",
-        "PG",
-        "PL",
+        "EB",
         "RB",
         "HC",
+        "I",
         "J",
         "JM",
-        "FG",
-        "SA",
-        "AO",
-        "SH",
-        "SF",
-        "SM",
         "CU",
         "BC",
         "AL",
-        "AD",
         "ZN",
+        "PB",
         "NI",
         "SN",
         "SS",
-        "PT",
+        "LC",
+        "AU",
+        "AG",
         "A",
         "B",
         "M",
         "Y",
+        "P",
         "OI",
         "RM",
-        "AU",
-        "AG",
-        "PD",
         "RU",
         "NR",
-        "BR",
-        "LC",
-        "PS",
-        "SI"
+        "BR"
       ],
       "legs": [
         {

@@ -85,6 +85,25 @@ RU、NR、BR 原有的小时规则和日频规则全部删除，由新规则替�
 - 踩坑：账本里的郑商所合约必须是原生三位年月（`TA703`），写成 `TA2703` 时 Manager 返回 400。
   推送只在仓位变化时触发，直接改账本后要让 `positions_summary.json` 的方向为 0，再执行 `ctl recompute <品种>`。
 
+## 板块分类（2026-12-30）
+
+用户给定的唯一分类，8 个板块 48 个品种；`src/cta_cn_futures/sectors.rs`、Manager 的 `nav/sectors.rs` 与截面 01 的组合都用它。
+
+| 板块 | 品种 |
+|---|---|
+| 能源 | SC FU LU BU PG |
+| 化工 | TA PX EG PF MA L PP V EB |
+| 黑色 | RB HC I J JM |
+| 有色 | CU BC AL ZN PB NI SN SS LC AU AG |
+| 油脂 | A B M Y P OI RM |
+| 橡胶 | RU NR BR |
+| 股指 | IF IH IC IM |
+| 国债 | T TF TL TS |
+
+- 表外品种（SI、PS、FG、SA、AO、SH、SF、SM、PR、PL、AD、PT、PD 等）没有板块，面板显示「其他」。
+- 原「贵金属」「硅」取消。主配置 `sectors` 仍写「硅」时程序拒绝启动，时序 02 换装时须把阈值写进 LC、PS、SI 自身配置。
+- 截面 01：硅组合取消，全商品为 40 个品种，能源没有单独组合。Manager 组里已不在配置中的成员由发布程序发 0 手。
+
 ## 实例命名与板块参数（2026-12-17）
 
 用户要求时序、截面分开并统一命名，清理旧编号：

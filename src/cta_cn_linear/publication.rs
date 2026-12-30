@@ -254,14 +254,17 @@ impl Client {
         self.members.values().cloned().collect()
     }
 
-    /// Each product member's contracts; a product without a target trades zero.
+    /// Each member's contracts; a product without a target trades zero, and so
+    /// does a `bound` member whose product left the configuration.
     fn split(
         &self,
+        bound: &BTreeSet<String>,
         targets: &BTreeMap<String, i64>,
     ) -> Result<BTreeMap<String, BTreeMap<String, i64>>> {
         let mut strategies: BTreeMap<String, BTreeMap<String, i64>> = self
             .members
             .values()
+            .chain(bound)
             .map(|name| (name.clone(), BTreeMap::new()))
             .collect();
         for (market, &lots) in targets {
@@ -286,12 +289,14 @@ impl Client {
     async fn deliver(&mut self, decision: &Decision, signature: &str) -> Result<String> {
         let settings = self.settings.clone();
         let members = self.member_names();
-        let strategies = self.split(&decision.targets)?;
         let bound = match self.token() {
             Some(_) => self.watermark().await.ok(),
             None => None,
         };
-        if bound.as_ref().is_none_or(|w| w.members != members) {
+        if bound
+            .as_ref()
+            .is_none_or(|w| !members.is_subset(&w.members))
+        {
             // A missing or rejected token, or an incomplete roster.
             self.bind(bound.is_none()).await?;
         }
@@ -299,11 +304,13 @@ impl Client {
         ensure!(
             watermark.source_id == settings.source_id
                 && watermark.strategy_group == settings.strategy_group
-                && watermark.members == members,
-            "Manager group {} must hold exactly {:?}",
+                && members.is_subset(&watermark.members),
+            "Manager group {} must hold {:?}",
             settings.strategy_group,
             members
         );
+        // Manager wants every bound member in each batch.
+        let strategies = self.split(&watermark.members, &decision.targets)?;
         let now_us = chrono::Utc::now().timestamp_micros();
         let decided_us = (decision.decided_ms * 1000).min(now_us);
         let batch_id = format!(
@@ -319,7 +326,7 @@ impl Client {
                 || next_trading_day(decision.signal_day),
                 |day| Some(day.to_string()),
             ),
-            "signal_times": members.iter().map(|m| (m.clone(), decided_us)).collect::<BTreeMap<_, _>>(),
+            "signal_times": strategies.keys().map(|m| (m.clone(), decided_us)).collect::<BTreeMap<_, _>>(),
             "strategies": strategies,
         });
         let token = self.token().context("missing publish token")?;
@@ -622,14 +629,19 @@ mod tests {
         .is_err());
         let client = Client::new(settings, &["J", "JM", "SF"], Path::new("/nonexistent")).unwrap();
         let split = client
-            .split(&BTreeMap::from([
-                ("DCE:j2701".to_owned(), 10),
-                ("DCE:jm2705".to_owned(), -3),
-            ]))
+            .split(
+                &BTreeSet::from(["cn-futures-cross-sectional-01-fg".to_owned()]),
+                &BTreeMap::from([("DCE:j2701".to_owned(), 10), ("DCE:jm2705".to_owned(), -3)]),
+            )
             .unwrap();
         assert_eq!(
             split,
             BTreeMap::from([
+                // Bound in Manager but no longer configured: flat.
+                (
+                    "cn-futures-cross-sectional-01-fg".to_owned(),
+                    BTreeMap::new()
+                ),
                 (
                     "cn-futures-cross-sectional-01-j".to_owned(),
                     BTreeMap::from([("DCE:j2701".to_owned(), 10)])
@@ -645,7 +657,10 @@ mod tests {
             ])
         );
         assert!(client
-            .split(&BTreeMap::from([("SHFE:cu2701".to_owned(), 1)]))
+            .split(
+                &BTreeSet::new(),
+                &BTreeMap::from([("SHFE:cu2701".to_owned(), 1)])
+            )
             .is_err());
         let record = json!({"signal_day": 20261215, "targets": {"DCE:j2701": 10}});
         assert_eq!(Decision::from_record(1, &record).unwrap(), a);

@@ -1,31 +1,23 @@
-//! Product sectors (2026-12-16 table). Each sector may carry its own v3
+//! Product sectors: the desk's table of 2026-12-30, the only classification.
+//! Products it does not list have no sector. Each sector may carry its own v3
 //! combination thresholds and lots; a product's own `aggregate` settings
 //! still take precedence.
 use crate::cta_perp::config::CombinationConfig;
 use serde::{Deserialize, Serialize};
 
-pub const NAMES: [&str; 9] = [
-    "化工",
-    "黑色",
-    "有色",
-    "油脂",
-    "贵金属",
-    "橡胶",
-    "硅",
-    "股指",
-    "国债",
+pub const NAMES: [&str; 8] = [
+    "能源", "化工", "黑色", "有色", "油脂", "橡胶", "股指", "国债",
 ];
 
-const PRODUCTS: [&[&str]; 9] = [
+const PRODUCTS: [&[&str]; 8] = [
+    &["SC", "FU", "LU", "BU", "PG"],
+    &["TA", "PX", "EG", "PF", "MA", "L", "PP", "V", "EB"],
+    &["RB", "HC", "I", "J", "JM"],
     &[
-        "TA", "PX", "PR", "EG", "PF", "MA", "L", "PP", "V", "PG", "PL",
+        "CU", "BC", "AL", "ZN", "PB", "NI", "SN", "SS", "LC", "AU", "AG",
     ],
-    &["RB", "HC", "J", "JM", "FG", "SA", "AO", "SH", "SF", "SM"],
-    &["CU", "BC", "AL", "AD", "ZN", "NI", "SN", "SS", "PT"],
-    &["A", "B", "M", "Y", "OI", "RM"],
-    &["AU", "AG", "PD"],
+    &["A", "B", "M", "Y", "P", "OI", "RM"],
     &["RU", "NR", "BR"],
-    &["LC", "PS", "SI"],
     &["IF", "IH", "IC", "IM"],
     &["T", "TF", "TL", "TS"],
 ];
@@ -66,9 +58,16 @@ mod tests {
         assert_eq!(of("OI"), Some("油脂"));
         assert_eq!(of("BR"), Some("橡胶"));
         assert_eq!(of("IF"), Some("股指"));
-        assert_eq!(of("SC"), None);
+        assert_eq!(of("SC"), Some("能源"));
+        assert_eq!(of("PG"), Some("能源"));
+        assert_eq!(of("LC"), Some("有色"));
+        assert_eq!(of("AU"), Some("有色"));
+        for unlisted in ["SI", "PS", "FG", "SA", "AO", "SH", "SF", "SM", "PR", "PL"] {
+            assert_eq!(label(unlisted), OTHER);
+        }
         let all: Vec<_> = PRODUCTS.iter().flat_map(|p| p.iter()).collect();
         let unique: std::collections::BTreeSet<_> = all.iter().collect();
+        assert_eq!(all.len(), 48);
         assert_eq!(all.len(), unique.len(), "a product belongs to one sector");
     }
 }

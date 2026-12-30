@@ -5,7 +5,7 @@
   time-series/01      cn-futures-time-series-01，创元实盘时序 CTA，http://127.0.0.1:19401，下面的全部命令
   time-series/02      cn-futures-time-series-02，时序 CTA（新因子库，推送 paper02），
                       http://127.0.0.1:19403，命令同 time-series/01，例如 ctl -i time-series/02 status
-  cross-sectional/01  cn-futures-cross-sectional-01，截面组合（化工/黑色/有色/油脂/硅/全商品，45 个商品，推送 paper01），
+  cross-sectional/01  cn-futures-cross-sectional-01，截面组合（化工/黑色/有色/油脂/全商品，40 个商品，推送 paper01），
                       http://127.0.0.1:19402，支持 list / show / status / online / flatten / roster，例如
         ctl -i cross-sectional/01 list
         ctl -i cross-sectional/01 flatten SA            # SA 在所有组合的目标为 0（仍参加中位数）

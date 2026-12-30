@@ -1,5 +1,5 @@
 //! `cn-futures-cross-sectional-01`: daily cross-sectional portfolios. Each
-//! portfolio (a sector, or all 45 commodities) compares its products on a
+//! portfolio (a sector, or all 40 commodities) compares its products on a
 //! few factors every trading day: a product above the portfolio's median
 //! scores +1, below −1, and the leg's side may flip that. A leg holds either
 //! the mean of the previous five signals or yesterday's signal. A product's
@@ -72,53 +72,48 @@ const fn product(
     }
 }
 
-/// The 45 commodities (multipliers from the market_replay reference).
-pub const PRODUCTS: [Product; 45] = [
+/// The sector table's 40 commodities (multipliers from the market_replay reference).
+pub const PRODUCTS: [Product; 40] = [
+    product("SC", "xsie", "INE", 1000.0),
+    product("FU", "xsge", "SHFE", 10.0),
+    product("LU", "xsie", "INE", 10.0),
+    product("BU", "xsge", "SHFE", 10.0),
+    product("PG", "xdce", "DCE", 20.0),
     product("TA", "xzce", "CZCE", 5.0),
     product("PX", "xzce", "CZCE", 5.0),
-    product("PR", "xzce", "CZCE", 15.0),
     product("EG", "xdce", "DCE", 10.0),
     product("PF", "xzce", "CZCE", 5.0),
     product("MA", "xzce", "CZCE", 10.0),
     product("L", "xdce", "DCE", 5.0),
     product("PP", "xdce", "DCE", 5.0),
     product("V", "xdce", "DCE", 5.0),
-    product("PG", "xdce", "DCE", 20.0),
-    product("PL", "xzce", "CZCE", 20.0),
+    product("EB", "xdce", "DCE", 5.0),
     product("RB", "xsge", "SHFE", 10.0),
     product("HC", "xsge", "SHFE", 10.0),
+    product("I", "xdce", "DCE", 100.0),
     product("J", "xdce", "DCE", 100.0),
     product("JM", "xdce", "DCE", 60.0),
-    product("FG", "xzce", "CZCE", 20.0),
-    product("SA", "xzce", "CZCE", 20.0),
-    product("AO", "xsge", "SHFE", 20.0),
-    product("SH", "xzce", "CZCE", 30.0),
-    product("SF", "xzce", "CZCE", 5.0),
-    product("SM", "xzce", "CZCE", 5.0),
     product("CU", "xsge", "SHFE", 5.0),
     product("BC", "xsie", "INE", 5.0),
     product("AL", "xsge", "SHFE", 5.0),
-    product("AD", "xsge", "SHFE", 10.0),
     product("ZN", "xsge", "SHFE", 5.0),
+    product("PB", "xsge", "SHFE", 5.0),
     product("NI", "xsge", "SHFE", 1.0),
     product("SN", "xsge", "SHFE", 1.0),
     product("SS", "xsge", "SHFE", 5.0),
-    product("PT", "xgfe", "GFEX", 1000.0),
+    product("LC", "xgfe", "GFEX", 1.0),
+    product("AU", "xsge", "SHFE", 1000.0),
+    product("AG", "xsge", "SHFE", 15.0),
     product("A", "xdce", "DCE", 10.0),
     product("B", "xdce", "DCE", 10.0),
     product("M", "xdce", "DCE", 10.0),
     product("Y", "xdce", "DCE", 10.0),
+    product("P", "xdce", "DCE", 10.0),
     product("OI", "xzce", "CZCE", 10.0),
     product("RM", "xzce", "CZCE", 10.0),
-    product("AU", "xsge", "SHFE", 1000.0),
-    product("AG", "xsge", "SHFE", 15.0),
-    product("PD", "xgfe", "GFEX", 1000.0),
     product("RU", "xsge", "SHFE", 10.0),
     product("NR", "xsie", "INE", 10.0),
     product("BR", "xsge", "SHFE", 5.0),
-    product("LC", "xgfe", "GFEX", 1.0),
-    product("PS", "xgfe", "GFEX", 3.0),
-    product("SI", "xgfe", "GFEX", 5.0),
 ];
 
 pub fn lookup(code: &str) -> Option<&'static Product> {
@@ -2002,7 +1997,8 @@ mod tests {
 
     #[test]
     fn lots_round_and_respect_the_minimum_opening_order() {
-        let ps = lookup("PS").unwrap();
+        let ps = product("PS", "xgfe", "GFEX", 3.0);
+        let ps = &ps;
         // 1e6 / (33_800 × 3) = 9.86 lots.
         assert_eq!(to_lots(1.0, 1e6, 33_800.0, ps), 10);
         // 0.2 × 9.86 = 1.97 lots: below half of PS's 5, so nothing.
@@ -2147,23 +2143,16 @@ mod tests {
             serde_json::from_str(include_str!("../config/cn_futures_cross_sectional_01.json"))
                 .unwrap();
         cfg.validate().unwrap();
-        assert_eq!(cfg.universe().len(), 45);
+        assert_eq!(cfg.universe().len(), 40);
         let ids: Vec<_> = cfg.portfolios.iter().map(|q| q.id.as_str()).collect();
         assert_eq!(
             ids,
-            [
-                "chemical",
-                "black",
-                "nonferrous",
-                "oils",
-                "silicon",
-                "commodities"
-            ]
+            ["chemical", "black", "nonferrous", "oils", "commodities"]
         );
         let black = &cfg.portfolios[1];
-        assert_eq!(black.products.len(), 10);
+        assert_eq!(black.products.len(), 5);
         assert_eq!(black.legs.len(), 3);
-        assert_eq!(cfg.portfolios[5].products.len(), 45);
+        assert_eq!(cfg.portfolios[4].products.len(), 40);
         for q in &cfg.portfolios {
             if q.id == "commodities" {
                 continue;
@@ -2175,6 +2164,11 @@ mod tests {
                     "{code}"
                 );
             }
+            // A sector portfolio holds the whole sector.
+            let sector = PRODUCTS
+                .iter()
+                .filter(|p| crate::cta_cn_futures::sectors::label(p.code) == q.label);
+            assert_eq!(sector.count(), q.products.len(), "{}", q.label);
         }
     }
 
