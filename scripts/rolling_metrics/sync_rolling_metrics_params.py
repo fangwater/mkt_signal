@@ -73,6 +73,10 @@ SPREAD_FR_FUTURES_PAIRS = {
     ("bitget-futures", "gate-futures"),
 }
 
+# Taker on both legs: the thresholds of `sync_cross_spread_thresholds.py --taker`
+# use both tails of both spreads.
+TAKER_CROSS_PAIRS = {("okex-futures", "binance-futures")}
+
 SAME_SIDE_SPREAD_CROSS_PAIRS = {
     ("bitget-futures", "gate-futures"),
 }
@@ -121,6 +125,11 @@ def apply_pair_specific_defaults(
             "hedge_premium_rate",
             build_single_side_factor(quantiles=[30, 50, 70], min_periods=1),
         )
+
+    if pair in TAKER_CROSS_PAIRS:
+        for factor_name in ("bidask", "askbid"):
+            factors[factor_name]["quantiles"] = [10, 15, 85, 90]
+        factors["spread"]["quantiles"] = [5, 10, 90, 95]
 
     if pair in SPREAD_FR_FUTURES_PAIRS:
         factors.setdefault("spread_fr", build_single_side_factor(quantiles=[0.2, 0.8]))

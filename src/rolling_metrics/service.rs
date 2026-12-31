@@ -258,11 +258,17 @@ pub fn spawn_compute_thread(
                 &hedge_venue,
                 &hedge_venue,
             );
-            let tracked_output_keys = vec![
-                pair_output_key.clone(),
-                open_output_key.clone(),
-                hedge_output_key.clone(),
-            ];
+            // Side hashes are shared by every pair with that venue, so only a pair
+            // configured to compute the side's quantiles may write or clean one.
+            let mut tracked_output_keys = vec![pair_output_key.clone()];
+            for (factor, key) in [
+                (FACTOR_OPEN_PREMIUM_RATE, &open_output_key),
+                (FACTOR_HEDGE_PREMIUM_RATE, &hedge_output_key),
+            ] {
+                if cfg_snapshot.factor(factor).is_some() {
+                    tracked_output_keys.push(key.clone());
+                }
+            }
             let mut payloads_by_hash: HashMap<String, Vec<(String, String)>> = HashMap::new();
             let mut current_fields_by_hash: HashMap<String, HashSet<String>> = HashMap::new();
             for output_key in &tracked_output_keys {
@@ -551,24 +557,28 @@ fn build_entries(
         &spread_fr_quantiles,
     );
 
-    let open_side_payload = build_single_side_payload(
-        open_venue,
-        &open_field,
-        base_symbol,
-        now_ms,
-        open_sample_size,
-        latest_open_premium_rate,
-        &open_premium_rate_quantiles,
-    );
-    let hedge_side_payload = build_single_side_payload(
-        hedge_venue,
-        &hedge_field,
-        base_symbol,
-        now_ms,
-        hedge_sample_size,
-        latest_hedge_premium_rate,
-        &hedge_premium_rate_quantiles,
-    );
+    let open_side_payload = config.factor(FACTOR_OPEN_PREMIUM_RATE).and_then(|_| {
+        build_single_side_payload(
+            open_venue,
+            &open_field,
+            base_symbol,
+            now_ms,
+            open_sample_size,
+            latest_open_premium_rate,
+            &open_premium_rate_quantiles,
+        )
+    });
+    let hedge_side_payload = config.factor(FACTOR_HEDGE_PREMIUM_RATE).and_then(|_| {
+        build_single_side_payload(
+            hedge_venue,
+            &hedge_field,
+            base_symbol,
+            now_ms,
+            hedge_sample_size,
+            latest_hedge_premium_rate,
+            &hedge_premium_rate_quantiles,
+        )
+    });
 
     let mut outputs = vec![(pair_output_key.to_string(), pair_field, pair_payload)];
     if let Some(open_payload) = open_side_payload {
@@ -905,7 +915,7 @@ fn sleep_until(period: Duration, started: Instant) {
 mod tests {
     use super::{build_entries, SymbolSeries};
     use crate::rolling_metrics::config::{
-        FactorConfig, RollingConfig, FACTOR_ASKASK_OH, FACTOR_BIDBID_HO,
+        FactorConfig, RollingConfig, FACTOR_ASKASK_OH, FACTOR_BIDBID_HO, FACTOR_HEDGE_PREMIUM_RATE,
     };
     use std::sync::Arc;
 
@@ -970,5 +980,42 @@ mod tests {
                 < 1e-7
         );
         assert_eq!((processed, skipped), (1, 0));
+    }
+
+    /// The hash of a venue's premium rate is shared with every pair of that venue.
+    #[test]
+    fn side_hash_is_written_only_when_its_factor_is_configured() {
+        let mut config = RollingConfig::default();
+        config.factors.clear();
+        let series = Arc::new(SymbolSeries::new(4));
+        series.set_open_premium_rate_latest(Some(0.01));
+        series.set_hedge_premium_rate_latest(Some(0.02));
+        let keys = |config: &RollingConfig| {
+            let entries = build_entries(
+                "okex-futures_binance-futures::BTCUSDT",
+                config,
+                &series,
+                1_000,
+                &mut 0,
+                &mut 0,
+                "pair",
+                "open",
+                "hedge",
+                "okex-futures",
+                "binance-futures",
+            );
+            entries.into_iter().map(|entry| entry.0).collect::<Vec<_>>()
+        };
+        assert_eq!(keys(&config), ["pair"]);
+        config.factors.insert(
+            FACTOR_HEDGE_PREMIUM_RATE.to_string(),
+            FactorConfig {
+                resample_interval_ms: 1_000,
+                rolling_window: 4,
+                min_periods: 1,
+                quantiles: vec![50.0],
+            },
+        );
+        assert_eq!(keys(&config), ["pair", "hedge"]);
     }
 }

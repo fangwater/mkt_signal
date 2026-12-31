@@ -1,6 +1,13 @@
 # 隔离核心分配登记(jp-meta-elvpn / sg)
 
-最后更新于 2026-12-29 UTC。**部署、迁移、下线任何绑核进程时，请同步更新本表。**
+最后更新于 2026-12-31 UTC。**部署、迁移、下线任何绑核进程时，请同步更新本表。**
+
+2026-12-31 04:29 UTC，JP 新增 `rolling_metrics` okex-futures / binance-futures（`rm_ok_fu_bn_fu`，共享 CPU 0–5，
+目录 `~/rolling_metrics/okex-futures-binance-futures`），供 OKX–Binance 跨所价差阈值使用，不下单。
+100000 秒窗口在 2027-01-01 08:16 UTC 填满，进程重启会重新计。程序 SHA-256 前缀 `5f4504ad34`。
+04:15–04:18 UTC 首次启动的旧版程序同时改写了共用的 `rolling_metrics_thresholds_binance-futures_binance-futures`，
+停止后由 binance-margin 那套在 30 秒内写回；当时没有环境启用读取它的 funding 过滤。
+新版只在配置了对应 premium 因子时才写单边键；其他 `rolling_metrics` 仍是旧版。
 
 2026-12-28 UTC，JP 三个 Binance 永续环境共用 `cta-perp` 程序和配置中心。
 `cta-perp-s41` 使用 CPU 7，`cta-perp-top6` 使用 CPU 19，
