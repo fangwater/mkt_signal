@@ -1,4 +1,5 @@
 """Deterministic monitoring checks with no SDK, network or notification calls."""
+from datetime import datetime
 import json
 import os
 from pathlib import Path
@@ -7,7 +8,7 @@ import tempfile
 import unittest
 
 from observe import log_state
-from watch import advance, evaluate
+from watch import CST, advance, deliverable, evaluate
 
 
 class WatchTests(unittest.TestCase):
@@ -57,6 +58,25 @@ class WatchTests(unittest.TestCase):
         self.assertEqual(len(sent), 1)
         advance(self.state, {"gap": "bad"}, 240, sent.append)
         self.assertEqual(len(sent), 2)
+
+    def test_viz_is_muted_only_between_sessions(self):
+        issues = {"viz": "stale", "remote": "down"}
+        def keys(day, hour, minute, active=frozenset()):
+            now = datetime(2026, 12, day, hour, minute, tzinfo=CST).timestamp()
+            return set(deliverable(issues, active, now))
+        for when in ((30, 19, 34), (30, 20, 44), (30, 15, 15), (30, 8, 44), (26, 9, 0)):
+            self.assertEqual(keys(*when), {"remote"}, when)
+        for when in ((30, 20, 45), (30, 21, 4), (30, 8, 45), (30, 12, 0)):
+            self.assertEqual(keys(*when), {"viz", "remote"}, when)
+        self.assertEqual(keys(30, 22, 0, {"FG"}), {"viz", "remote"})
+        self.assertEqual(keys(30, 19, 34, None), {"viz", "remote"})
+
+    def test_viz_outage_lasting_into_preopen_is_sent(self):
+        sent, start = [], int(datetime(2026, 12, 30, 20, 40, tzinfo=CST).timestamp())
+        for now in range(start, start + 420, 15):
+            advance(self.state, deliverable({"viz": "stale"}, set(), now), now,
+                    lambda rows: sent.append(now - start))
+        self.assertEqual(sent, [360])
 
     def test_log_restart_and_partial_lines(self):
         with tempfile.TemporaryDirectory() as folder:

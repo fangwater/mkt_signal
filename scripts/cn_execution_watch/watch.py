@@ -141,6 +141,20 @@ def notify(cfg, message):
                    check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
+def deliverable(issues, active, now):
+    """Drop Viz alerts while the counter reinitializes between sessions.
+
+    Reporting resumes 15 minutes before the 09:00 and 21:00 opens and stays on
+    through the day breaks. An unknown session state never mutes anything.
+    """
+    clock = datetime.fromtimestamp(now, CST)
+    minute = clock.hour * 60 + clock.minute
+    watched = clock.weekday() < 5 and (525 <= minute < 915 or 1245 <= minute < 1265)
+    if active is None or active or watched:
+        return issues
+    return {key: text for key, text in issues.items() if key != "viz"}
+
+
 def advance(state, issues, now, send):
     pending = state.setdefault("pending", {})
     for key in list(pending):
@@ -186,7 +200,7 @@ def main():
             state["next_log"] = now + 300
         state["status"] = status
         prefix = f"【国内期货执行告警】{cfg['environment']} 北京时间 {stamp}\n"
-        advance(state, issues, now, lambda rows: notify(cfg, prefix + "\n".join(rows)))
+        advance(state, deliverable(issues, active, now), now, lambda rows: notify(cfg, prefix + "\n".join(rows)))
         temp = STATE.with_suffix(".tmp")
         temp.write_text(json.dumps(state, ensure_ascii=False))
         temp.replace(STATE)
