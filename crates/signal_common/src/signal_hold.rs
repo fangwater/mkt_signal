@@ -9,15 +9,18 @@ use crate::common::bytes_helper::{fixed_bytes_from_str, fixed_bytes_len};
 /// `from_key` prefix of an `ArbOpen` whose fills are kept, not hedged at once.
 pub const SIGNAL_OPEN_FROM_KEY_PREFIX: &str = "arb_spread_1min|";
 
-pub const SIGNAL_HOLD_PAYLOAD: usize = 120;
+/// Full rule names carry the factor, both NQ bounds as hex and the direction:
+/// `baseline_141__nq_3fc999999999999a_3fe999999999999a__neg` has 55 bytes.
+pub const RULE_ID_LEN: usize = 64;
+pub const SIGNAL_HOLD_PAYLOAD: usize = 72 + RULE_ID_LEN;
 const MAGIC: [u8; 4] = *b"SHD1";
-const VERSION: u8 = 2;
+const VERSION: u8 = 3;
 
 /// Rule name, padded with zeros.
-pub type RuleId = [u8; 48];
+pub type RuleId = [u8; RULE_ID_LEN];
 
 pub fn rule_id(name: &str) -> Option<RuleId> {
-    let mut id = [0; 48];
+    let mut id = [0; RULE_ID_LEN];
     id.get_mut(..name.len())?.copy_from_slice(name.as_bytes());
     (!name.is_empty() && !name.contains('\0')).then_some(id)
 }
@@ -92,11 +95,11 @@ impl SignalHoldMsg {
         out[..4].copy_from_slice(&MAGIC);
         out[4] = VERSION;
         out[8..40].copy_from_slice(&self.symbol);
-        out[40..88].copy_from_slice(&self.rule);
-        out[88..96].copy_from_slice(&self.qty.to_le_bytes());
-        out[96..104].copy_from_slice(&self.valid_until_us.to_le_bytes());
-        out[104..112].copy_from_slice(&self.publish_ts_us.to_le_bytes());
-        out[112..120].copy_from_slice(&self.bar_ts_us.to_le_bytes());
+        out[40..104].copy_from_slice(&self.rule);
+        out[104..112].copy_from_slice(&self.qty.to_le_bytes());
+        out[112..120].copy_from_slice(&self.valid_until_us.to_le_bytes());
+        out[120..128].copy_from_slice(&self.publish_ts_us.to_le_bytes());
+        out[128..136].copy_from_slice(&self.bar_ts_us.to_le_bytes());
         out
     }
 
@@ -107,11 +110,11 @@ impl SignalHoldMsg {
         let word = |at: usize| -> Option<[u8; 8]> { raw[at..at + 8].try_into().ok() };
         let msg = Self {
             symbol: raw[8..40].try_into().ok()?,
-            rule: raw[40..88].try_into().ok()?,
-            qty: f64::from_le_bytes(word(88)?),
-            valid_until_us: i64::from_le_bytes(word(96)?),
-            publish_ts_us: i64::from_le_bytes(word(104)?),
-            bar_ts_us: i64::from_le_bytes(word(112)?),
+            rule: raw[40..104].try_into().ok()?,
+            qty: f64::from_le_bytes(word(104)?),
+            valid_until_us: i64::from_le_bytes(word(112)?),
+            publish_ts_us: i64::from_le_bytes(word(120)?),
+            bar_ts_us: i64::from_le_bytes(word(128)?),
         };
         (msg.qty.is_finite()
             && msg.publish_ts_us > 0
@@ -144,20 +147,24 @@ mod tests {
             ("FILUSDT", "baseline_141")
         );
 
-        assert!(SignalHoldMsg::decode(&raw[..119]).is_none());
+        assert!(SignalHoldMsg::decode(&raw[..SIGNAL_HOLD_PAYLOAD - 1]).is_none());
         let mut wrong = raw;
-        wrong[4] = 1;
+        wrong[4] = 2;
         assert!(SignalHoldMsg::decode(&wrong).is_none());
         assert!(new("FILUSDT", "a", f64::NAN).is_none());
         assert!(new("", "a", 1.0).is_none());
         assert!(new("FILUSDT", "", 1.0).is_none());
-        assert!(new("FILUSDT", &"a".repeat(48), 1.0).is_some());
-        assert!(new("FILUSDT", &"a".repeat(49), 1.0).is_none());
+        assert!(new("FILUSDT", &"a".repeat(RULE_ID_LEN), 1.0).is_some());
+        assert!(new("FILUSDT", &"a".repeat(RULE_ID_LEN + 1), 1.0).is_none());
     }
 
     #[test]
     fn the_from_key_names_its_rule_and_bar() {
-        for rule in ["baseline_141", "odd:bar_ts=7:rule=x", &"a".repeat(48)] {
+        for rule in [
+            "baseline_141__nq_3fc999999999999a_3fe999999999999a__neg",
+            "odd:bar_ts=7:rule=x",
+            &"a".repeat(RULE_ID_LEN),
+        ] {
             let msg = SignalHoldMsg::new("FILUSDT", rule, -1.5, 300, 100, 60).unwrap();
             let key = signal_open_from_key(9, &msg);
             assert!(is_signal_open_from_key(key.as_bytes()));

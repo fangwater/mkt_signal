@@ -5,7 +5,7 @@
 //! A fill that is to be taken moves into the ordinary pending queue of
 //! `ArbHedgeStrategy`, where it nets against opposite work before it is sent.
 use crate::strategy::net_qty_queue::NET_QTY_EPS;
-use signal_common::signal_hold::{parse_signal_open_from_key, RuleId, SignalHoldMsg};
+use signal_common::signal_hold::{parse_signal_open_from_key, RuleId, SignalHoldMsg, RULE_ID_LEN};
 use std::sync::OnceLock;
 
 /// How long a fill waits for the first update of its rule.
@@ -51,7 +51,7 @@ impl SignalHold {
     pub fn add_fill(&mut self, from_key: &[u8], qty: f64, now_us: i64) {
         let (rule, bar_ts_us, wait_until_us) = match parse_signal_open_from_key(from_key) {
             Some((rule, bar_ts_us)) => (rule, bar_ts_us, now_us.saturating_add(MODEL_GRACE_US)),
-            None => ([0; 48], 0, 0),
+            None => ([0; RULE_ID_LEN], 0, 0),
         };
         self.lots.push(Lot {
             rule,
