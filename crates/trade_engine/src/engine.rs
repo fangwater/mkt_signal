@@ -1681,7 +1681,7 @@ impl TradeEngine {
         anyhow::ensure!(
             matches!(
                 venue,
-                BinanceFutures | BitgetFutures | GateFutures | BybitFutures
+                BinanceFutures | OkexFutures | BitgetFutures | GateFutures | BybitFutures
             ),
             "unsupported cross trading market {}",
             venue.data_pub_slug()
@@ -2435,12 +2435,17 @@ impl TradeEngine {
             let okex_precheck_creds = account_common::okex_auth::OkexCredentials::from_env()
                 .context("okex precheck: OKX_API_KEY/OKX_API_SECRET/OKX_PASSPHRASE not set")?;
             let okex_precheck_http = runtime_common::rest::client();
-            crate::okex_precheck::ensure_unified_margin_mode(
-                &okex_precheck_http,
-                &okex_precheck_creds,
-            )
-            .await?;
-            if exec_venue == Some(order_common::TradingVenue::OkexFutures) && !use_ltp_backend {
+            if self.mock_ws.is_none() {
+                crate::okex_precheck::ensure_unified_margin_mode(
+                    &okex_precheck_http,
+                    &okex_precheck_creds,
+                )
+                .await?;
+            }
+            if exec_venue == Some(order_common::TradingVenue::OkexFutures)
+                && !use_ltp_backend
+                && self.mock_ws.is_none()
+            {
                 crate::okex_precheck::ensure_exec_net_mode(
                     &okex_precheck_http,
                     &okex_precheck_creds,
@@ -2467,10 +2472,7 @@ impl TradeEngine {
                 );
             }
 
-            let urls = vec![
-                WsConstants::OKEX_BUSINESS_WS_URL.to_string(),
-                WsConstants::OKEX_BUSINESS_WS_URL.to_string(),
-            ];
+            let urls = vec![self.ws_url(WsConstants::OKEX_BUSINESS_WS_URL); 2];
 
             let connect_timeout_ms = WsConstants::CONNECT_TIMEOUT_MS;
             let ping_interval_ms = WsConstants::PING_INTERVAL_MS;

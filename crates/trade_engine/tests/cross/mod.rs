@@ -1,4 +1,4 @@
-//! Four engines on one pinned thread against a local WebSocket server: orders
+//! Five engines on one pinned thread against a local WebSocket server: orders
 //! go IPC → socket, replies come back socket → IPC, one engine restarts alone.
 use futures_util::{SinkExt, StreamExt};
 use iceoryx2::prelude::*;
@@ -11,10 +11,12 @@ use std::{
     sync::mpsc::{channel, Receiver, Sender},
     time::{Duration, Instant},
 };
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio_tungstenite::tungstenite::Message;
 use tokio_util::sync::CancellationToken;
 use trade_engine::{
     bybit::BybitNewOrderParams,
+    okex::{OkexNewOrderParams, OkexOrderType},
     order_latency,
     trade_request::{
         BinanceMarginBorrow, BinanceNewOrderParams, BitgetNewOrderParams, GateNewOrderParams,
@@ -23,11 +25,12 @@ use trade_engine::{
     TradeEngine,
 };
 
-const VENUES: [TradingVenue; 4] = [
+const VENUES: [TradingVenue; 5] = [
     TradingVenue::BinanceFutures,
     TradingVenue::BitgetFutures,
     TradingVenue::GateFutures,
     TradingVenue::BybitFutures,
+    TradingVenue::OkexFutures,
 ];
 const ROUNDS: usize = 200;
 
@@ -47,6 +50,12 @@ fn refusal(name: &str, order: &Value) -> Option<Value> {
         "gate" if order["channel"] == "futures.order_place" => {
             json!({"request_id": order["payload"]["req_id"], "header": {"channel": "futures.order_place", "status": "400"},
                 "data": {"errs": {"label": "REFUSED", "message": "refused"}}})
+        }
+        "okex" if order["op"] == "order" => {
+            // The instrument is addressed by the code served in `serve_okx_instruments`.
+            assert_eq!(order["args"][0]["instIdCode"], 7);
+            json!({"id": id("id"), "op": "order", "code": "1", "msg": "",
+                "data": [{"clOrdId": order["args"][0]["clOrdId"], "ordId": "", "sCode": "51008", "sMsg": "refused"}]})
         }
         "binance" if order["action"] == "place_order" => {
             json!({"id": id("id"), "event": "place_order", "code": 400001, "msg": "refused"})
@@ -98,6 +107,9 @@ fn serve(seen: Sender<(&'static str, Instant, String)>) -> HashMap<&'static str,
                                     None if name == "bybit" && value["op"] == "auth" => {
                                         json!({"op": "auth", "retCode": 0})
                                     }
+                                    None if name == "okex" && value["op"] == "login" => {
+                                        json!({"event": "login", "code": "0", "msg": ""})
+                                    }
                                     None => continue,
                                 };
                                 let _ = ws.send(Message::Text(reply.to_string())).await;
@@ -111,6 +123,35 @@ fn serve(seen: Sender<(&'static str, Instant, String)>) -> HashMap<&'static str,
         })
     });
     urls.into_iter().collect()
+}
+
+/// Answers every request with the instrument list the OKX engine looks codes up in.
+fn serve_okx_instruments() -> String {
+    let (url, address) = channel();
+    std::thread::spawn(move || {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async move {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            url.send(format!("http://{}", listener.local_addr().unwrap()))
+                .unwrap();
+            let body = json!({"code": "0", "msg": "",
+                "data": [{"instId": "BTC-USDT-SWAP", "instIdCode": 7}]})
+            .to_string();
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let mut request = [0u8; 4096];
+                let _ = stream.read(&mut request).await;
+                let reply = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(reply.as_bytes()).await;
+            }
+        })
+    });
+    address.recv().unwrap()
 }
 
 fn order(venue: TradingVenue, id: i64) -> PreparedTradeRequest {
@@ -158,6 +199,19 @@ fn order(venue: TradingVenue, id: i64) -> PreparedTradeRequest {
                 price_qv,
                 reduce_only,
                 auto_borrow_repay: false,
+            }
+            .to_bytes(),
+        ),
+        TradingVenue::OkexFutures => (
+            TradeRequestType::OkexNewUMOrder,
+            OkexNewOrderParams {
+                side,
+                order_type: OkexOrderType::Limit,
+                reduce_only,
+                quantity_qv,
+                price_qv,
+                symbol: "BTC-USDT-SWAP".into(),
+                client_order_id: id,
             }
             .to_bytes(),
         ),
@@ -302,6 +356,10 @@ pub fn trade_from_one_core(backends: &str) {
         ("GATE_API_SECRET", "test".into()),
         ("BYBIT_API_KEY", "test".into()),
         ("BYBIT_API_SECRET", "test".into()),
+        ("OKX_API_KEY", "test".into()),
+        ("OKX_API_SECRET", "test".into()),
+        ("OKX_PASSPHRASE", "test".into()),
+        ("OKX_BASE_URL", serve_okx_instruments()),
     ] {
         std::env::set_var(key, value);
     }

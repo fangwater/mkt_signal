@@ -16,7 +16,7 @@ use trade_engine::{binance_fee_burn, config::RestConstants, order_latency, Trade
 #[derive(Parser)]
 #[command(about = "Trade engine for several exchanges on one core")]
 struct Args {
-    /// Exchanges to enable, comma separated: binance, bitget, gate, bybit.
+    /// Exchanges to enable, comma separated: binance, okex, bitget, gate, bybit.
     #[arg(long, value_delimiter = ',', required = true)]
     exchanges: Vec<String>,
     /// CPU of the trading thread. Start the process on other CPUs.

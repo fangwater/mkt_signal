@@ -884,7 +884,7 @@ impl TradeWsClient {
             } else {
                 None
             },
-            okex_http_client: (exchange == Exchange::Okex).then(reqwest::Client::new),
+            okex_http_client: (exchange == Exchange::Okex).then(runtime_common::rest::client),
             okex_inst_id_code_cache: fast_hash_map(),
             okex_loaded_inst_types: fast_hash_set(),
             gate_ws_kind,
@@ -2378,11 +2378,10 @@ impl TradeWsClient {
 
         let client = self
             .okex_http_client
-            .get_or_insert_with(reqwest::Client::new);
-        let url = format!(
-            "https://www.okx.com/api/v5/public/instruments?instType={}",
-            inst_type
-        );
+            .get_or_insert_with(runtime_common::rest::client);
+        let base = std::env::var("OKX_BASE_URL")
+            .unwrap_or_else(|_| crate::okex_query::OKEX_REST_BASE.to_string());
+        let url = format!("{base}/api/v5/public/instruments?instType={inst_type}");
         let (status, body) = runtime_common::rest::fetch_complete(client.get(&url))
             .await
             .with_context(|| format!("fetch okex instruments failed: instType={inst_type}"))?;

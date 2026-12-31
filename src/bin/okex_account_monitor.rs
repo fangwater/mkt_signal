@@ -25,7 +25,6 @@ use account_monitor_common::okex_user_stream::OkexUserDataConnection;
 use account_monitor_common::pm_forwarder::PmForwarder;
 use anyhow::Result;
 use bytes::Bytes;
-use clap::Parser;
 use log::{debug, error, info, warn};
 use mkt_parsers::account_event::okex_account_event_parser::OkexAccountEventParser;
 use mkt_parsers::account_event::{AccountEventSink, Parser as AccountEventParser};
@@ -35,7 +34,6 @@ use mkt_parsers::msg::basic_account_msg::{
     BasicPositionMsg, BasicTradeLiteMsg, BasicUmUnrealizedMsg, OkexOrderMsg,
 };
 use reqwest::Client;
-use runtime_common::affinity::maybe_pin_current_thread;
 use runtime_common::mkt_cfg::load_local_ips_preferring_trade_engine;
 use runtime_common::ws_connection::{MktConnection, MktConnectionHandler};
 use std::cell::RefCell;
@@ -43,44 +41,8 @@ use std::collections::hash_map::DefaultHasher;
 use std::collections::{HashSet, VecDeque};
 use std::hash::{Hash, Hasher};
 use std::time::Duration;
-use tokio::signal;
 use tokio::sync::watch;
 use trade_engine::query_parsers::okex_positions_snapshot::parse_okex_positions_snapshot;
-
-fn credential_edges(value: &str) -> (String, String, usize) {
-    let trimmed = value.trim();
-    if trimmed.is_empty() {
-        return (String::new(), String::new(), 0);
-    }
-    let chars: Vec<char> = trimmed.chars().collect();
-    let len = chars.len();
-    let prefix_len = len.min(4);
-    let suffix_len = len.min(4);
-    let first: String = chars.iter().take(prefix_len).collect();
-    let last: String = chars.iter().skip(len.saturating_sub(suffix_len)).collect();
-    (first, last, len)
-}
-
-fn log_credential_preview(label: &str, value: &str) {
-    let (first4, last4, len) = credential_edges(value);
-    if len == 0 {
-        info!("{} not set or empty", label);
-    } else {
-        info!(
-            "{} preview len={} first4='{}' last4='{}'",
-            label, len, first4, last4
-        );
-    }
-}
-
-#[derive(Parser, Debug)]
-#[command(name = "okex_account_monitor")]
-#[command(about = "OKEx account monitor")]
-struct Args {
-    /// Bind the main runtime thread to a CPU core. Falls back to ACCOUNT_MONITOR_CORE.
-    #[arg(long)]
-    core: Option<usize>,
-}
 
 const OKEX_POSITIONS_SNAPSHOT_PATH: &str = "/api/v5/account/positions?instType=SWAP";
 
@@ -133,6 +95,8 @@ fn emit_direct_account_event(msg: Bytes, dedup_key: Option<u64>, source: &str) -
 }
 
 fn init_direct_forwarder(exchange: &str) -> Result<()> {
+    // The stream allows one publisher, so a restarted monitor closes its old one first.
+    DIRECT_FORWARDER.with(|cell| cell.borrow_mut().take());
     let state = DirectAccountForwarder {
         forwarder: PmForwarder::new(exchange)?,
         deduper: AccountEventDeduper::new(8192),
@@ -162,20 +126,9 @@ fn log_forwarder_stats() {
     });
 }
 
-#[tokio::main(flavor = "current_thread")]
-async fn main() -> Result<()> {
-    env_logger::init();
-    let args = Args::parse();
-    maybe_pin_current_thread(args.core, "ACCOUNT_MONITOR_CORE")?;
-
+pub async fn run(mut shutdown_rx: watch::Receiver<bool>, futures_only: bool) -> Result<()> {
     // 从环境变量加载 OKEx 凭证
     let credentials = OkexCredentials::from_env()?;
-    log_credential_preview("OKX_API_KEY", &credentials.api_key);
-    log_credential_preview("OKX_API_SECRET", &credentials.secret_key);
-    log_credential_preview("OKX_PASSPHRASE", &credentials.passphrase);
-
-    let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
-    setup_signals(shutdown_tx.clone());
 
     // WebSocket URL 固定，跳过配置
     const OKEX_PM_WS: &str = OkexPrivateWsUrls::PRIVATE;
@@ -190,26 +143,29 @@ async fn main() -> Result<()> {
     );
 
     // 基础订阅消息（不含 fills，fills 在 spawn 内按 VIP 标志动态拼入）。
-    let base_subscribe_messages = vec![
-        build_orders_subscribe_message("SPOT"),
+    let mut base_subscribe_messages = vec![
         build_orders_subscribe_message("SWAP"),
         build_account_subscribe_message(),
         build_balance_and_position_subscribe_message(),
         build_positions_subscribe_message("SWAP"),
     ];
+    if !futures_only {
+        base_subscribe_messages.insert(0, build_orders_subscribe_message("SPOT"));
+    }
     // fills 频道需要 VIP4+；收到 64003 后永久关闭，避免无效重连循环。
     let (fills_disabled_tx, fills_disabled_rx) = watch::channel(false);
 
     // 创建 PM 转发器 (account_pubs/okex/pm)
     init_direct_forwarder("okex")?;
     let mut stats = tokio::time::interval(Duration::from_secs(30));
-    let rest_client = if runtime_common::exec_market::configured_venue()?
-        == Some(order_common::TradingVenue::OkexFutures)
+    let rest_client = if futures_only
+        || runtime_common::exec_market::configured_venue()?
+            == Some(order_common::TradingVenue::OkexFutures)
     {
         // Reuse the explicit account-IP client for every authenticated Exec poll.
         trade_engine::native_uta_exec::account_client()?
     } else {
-        Client::new()
+        runtime_common::rest::client()
     };
     let mut interest_poll = spawn_borrow_interest_poll(
         rest_client.clone(),
@@ -315,15 +271,6 @@ async fn main() -> Result<()> {
 
     info!("OKEx account monitor shutdown complete");
     Ok(())
-}
-
-fn setup_signals(shutdown_tx: watch::Sender<bool>) {
-    tokio::spawn(async move {
-        if signal::ctrl_c().await.is_ok() {
-            info!("Received Ctrl-C, shutting down...");
-            let _ = shutdown_tx.send(true);
-        }
-    });
 }
 
 fn spawn_borrow_interest_poll(
@@ -520,7 +467,7 @@ fn spawn_okex_stream_path(
                 };
                 let parsed = parser.parse(b, &SourceAccountEventSink { source });
                 if parsed > 0 {
-                    info!(
+                    info!(target: "account_event",
                         "OKX ws account event parsed: source={} parsed_count={}",
                         source, parsed
                     );
@@ -564,6 +511,9 @@ fn is_fills_vip_error(s: &str) -> bool {
 
 /// 打印解析后的账户事件
 fn log_parsed_event(msg: &Bytes, source: &str) {
+    if !log::log_enabled!(target: "account_event", log::Level::Info) {
+        return;
+    }
     let Some((okex_event_type, account_scope, payload)) = split_basic_account_event(msg.as_ref())
     else {
         return;
@@ -577,7 +527,7 @@ fn log_parsed_event(msg: &Bytes, source: &str) {
         BasicAccountEventType::OrderUpdate => {
             if let Ok(m) = OkexOrderMsg::from_bytes(payload) {
                 let order_status = m.state;
-                info!(
+                info!(target: "account_event",
                     "OKEx basic OrderUpdate: source={} scope={} inst={} side={} state={} ord_id={} cli_id={} price={} qty={} filled={} update_time={}",
                     source,
                     account_scope.as_str(),
@@ -595,7 +545,7 @@ fn log_parsed_event(msg: &Bytes, source: &str) {
         }
         BasicAccountEventType::BalanceUpdate => {
             if let Ok(m) = BasicBalanceMsg::from_bytes(payload) {
-                info!(
+                info!(target: "account_event",
                     "OKEx basic BalanceUpdate: source={} scope={} ts={} symbol={} wallet={}",
                     source,
                     account_scope.as_str(),
@@ -607,7 +557,7 @@ fn log_parsed_event(msg: &Bytes, source: &str) {
         }
         BasicAccountEventType::PositionUpdate => {
             if let Ok(m) = BasicPositionMsg::from_bytes(payload) {
-                info!(
+                info!(target: "account_event",
                     "OKEx basic PositionUpdate: source={} scope={} ts={} inst={} side={} amt={}",
                     source,
                     account_scope.as_str(),
@@ -620,7 +570,7 @@ fn log_parsed_event(msg: &Bytes, source: &str) {
         }
         BasicAccountEventType::BorrowInterest => {
             if let Ok(m) = BasicBorrowInterestMsg::from_bytes(payload) {
-                info!(
+                info!(target: "account_event",
                     "OKEx basic BorrowInterest: source={} scope={} ts={} symbol={} borrowed={} interest={}",
                     source,
                     account_scope.as_str(),
@@ -633,7 +583,7 @@ fn log_parsed_event(msg: &Bytes, source: &str) {
         }
         BasicAccountEventType::UnrealizedPnlUpdate => {
             if let Ok(m) = BasicUmUnrealizedMsg::from_bytes(payload) {
-                info!(
+                info!(target: "account_event",
                     "OKEx basic UnrealizedPnl: source={} scope={} ts={} inst={} side={} pnl={}",
                     source,
                     account_scope.as_str(),
@@ -646,7 +596,7 @@ fn log_parsed_event(msg: &Bytes, source: &str) {
         }
         BasicAccountEventType::AccountRisk => {
             if let Ok(m) = BasicAccountRiskMsg::from_bytes(payload) {
-                info!(
+                info!(target: "account_event",
                     "OKEx basic AccountRisk: source={} scope={} ts={} adj_eq_usd={:.2} actual_eq_usd={:.2} maint_margin_usd={:.2} initial_margin_usd={:.2} margin_ratio={:.6}",
                     source,
                     account_scope.as_str(),
@@ -661,7 +611,7 @@ fn log_parsed_event(msg: &Bytes, source: &str) {
         }
         BasicAccountEventType::TradeUpdateLite => {
             if let Ok(m) = BasicTradeLiteMsg::from_bytes(payload) {
-                info!(
+                info!(target: "account_event",
                     "OKEx TradeUpdateLite: scope={} venue={} ts={} symbol={} cloid={} trade_id={} side={} maker={} last_px={} last_qty={}",
                     account_scope.as_str(),
                     m.venue,
@@ -677,7 +627,7 @@ fn log_parsed_event(msg: &Bytes, source: &str) {
             }
         }
         _ => {
-            info!(
+            info!(target: "account_event",
                 "OKEx basic msg: source={} scope={} type={:?}",
                 source,
                 account_scope.as_str(),

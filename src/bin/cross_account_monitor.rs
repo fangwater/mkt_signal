@@ -8,6 +8,7 @@ mod bitget_account_monitor;
 mod bybit_account_monitor;
 mod cross;
 mod gate_account_monitor;
+mod okex_account_monitor;
 mod rapidx_account_monitor;
 
 use anyhow::{bail, Result};
@@ -25,7 +26,7 @@ use tokio_util::sync::CancellationToken;
 #[derive(Parser)]
 #[command(about = "Account monitor for several exchanges on one core")]
 struct Args {
-    /// Exchanges to enable, comma separated: binance, bitget, gate, bybit.
+    /// Exchanges to enable, comma separated: binance, okex, bitget, gate, bybit.
     #[arg(long, value_delimiter = ',', required = true)]
     exchanges: Vec<String>,
     /// CPU of the event thread. Start the process on other CPUs.
@@ -88,6 +89,7 @@ async fn watch_account(
         TradingVenue::BitgetFutures => bitget_account_monitor::run(rx, Some(venue)).await,
         TradingVenue::BybitFutures => bybit_account_monitor::run(rx, Some(venue)).await,
         TradingVenue::GateFutures => gate_account_monitor::run(rx, true).await,
+        TradingVenue::OkexFutures => okex_account_monitor::run(rx, true).await,
         _ => bail!("no native monitor for {}", venue.data_pub_slug()),
     }
 }

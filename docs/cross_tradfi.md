@@ -5,7 +5,7 @@
 | `cross_account_monitor` | 38 | 所有交易所的账户私有流 → `account_pubs/*` |
 | `cross_trade_engine` | 37 | `order_reqs/*`、`query_reqs/*` → 各交易所下单连接 → `order_resps/*`、`query_resps/*` |
 
-用 `CROSS_EXCHANGES`（即 `--exchanges`）选择启用哪几家：`binance`（原生或 RapidX）、`bitget`、`gate`、`bybit`。全部只做 USDT 合约。
+用 `CROSS_EXCHANGES`（即 `--exchanges`）选择启用哪几家：`binance`（原生或 RapidX）、`okex`、`bitget`、`gate`、`bybit`。全部只做 USDT 合约。
 IPC 的服务名和消息格式与单交易所版本相同，pre-trade 和 persist_manager 不用改。
 
 ## 线程模型
@@ -38,10 +38,20 @@ IPC 的服务名和消息格式与单交易所版本相同，pre-trade 和 persi
 ```bash
 cargo build --release --bin cross_account_monitor --bin cross_trade_engine
 # 部署目录：两个程序、trade_engine.toml、env.sh（模板 scripts/cross_tradfi/env.sh.example）、
-# key 文件（权限 600）、scripts/{run,start,stop}.sh
+# key 文件（权限 600）、scripts/{lib,run,start,stop}.sh
 scripts/start.sh [cross_account_monitor|cross_trade_engine]
 scripts/stop.sh  [cross_account_monitor|cross_trade_engine]
 ```
+
+同一台机器可以有多套部署：各用一个目录、`IPC_NAMESPACE` 和两个核，并设 `CROSS_PROCESS_SUFFIX` 区分 pmdaemon 进程名。启停脚本只认工作目录是本目录的进程。
+
+- 一套部署的所有交易所共用 `trade_engine.toml` 的 `local_ips`，每把 key 都要允许这些地址。
+- 同一个 Binance 账户换到这里之前，先停掉它原来的 account monitor：monitor 退出时会删除账户共用的 listenKey，另一个 monitor 的推送会断。
+
+## OKX TradFi 行情
+
+`spread_pbs` 默认只发布有对应现货的 OKX 永续。`mkt_cfg.yaml` 的 `data_types.okex_tradfi_perps: true` 额外发布股票、商品、外汇等合约（2026-12-31 为 269 个，其中 212 个与 Binance 同名），订阅频道与加密币相同，含 `books` 深度增量。所有 `books` 请求每 50 个品种一批、间隔 150ms 发送：488 个品种的快照一起请求时，OKX 会在 0.3 秒左右重置连接；分批后同一条连接在 JP 实测稳定，不需要拆连接。只验证过 JSON 传输（`SPREAD_PBS_OKX_TRANSPORT=json`）。
+同名不代表同一口径：`JDUSDT` 两边价格差约 2 倍，`OPENAIUSDT` 差约 10 倍，不能进交易白名单。
 
 ## 日志
 
@@ -54,11 +64,13 @@ monitor 默认不打印逐条账户事件，需要时设 `RUST_LOG=info,account_
 
 ## 历史验证记录
 
-`cargo test --release -p trade_engine --test cross_engine --test cross_engine_rapidx -- --nocapture`：四家同核对本机模拟服务器，每家 200 单；Binance 原生和走 RapidX 各跑一遍。
+`cargo test --release -p trade_engine --test cross_engine --test cross_engine_rapidx -- --nocapture`：五家同核对本机模拟服务器，每家 200 单；Binance 原生和走 RapidX 各跑一遍。
 
 - `engine` p50 约 12–16µs，p99 约 20–29µs（开发机，未隔离的核，不含 TLS）。
 - 重启一家时，另一家最慢的一单约 0.2–4ms。
 - 绑在热核上的线程只有一个。
+
+2026-12-31 加入 OKX。04:17 UTC 在 JP 用 `okex_exec_trade01` 的 key 只读运行 45 秒（源地址 `172.31.35.228`，核 22、23，临时目录已删）：账户模式和单向持仓检查通过，两条交易连接和两条账户流登录成功，风险、余额、仓位事件正常转发。没有发送订单，真实回报和成交推送未测。
 
 断网环境中，两个程序的启动、单家重试、绑核和 SIGTERM 退出已验证。
 

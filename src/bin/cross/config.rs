@@ -1,7 +1,8 @@
 //! What both cross processes check before the hot thread is pinned.
 use account_common::{
     binance_account_mode, bitget_auth::BitgetCredentials, bybit_auth::BybitCredentials,
-    gate_auth::GateCredentials, init_binance_account_mode, ApiKey, BinanceAccountMode,
+    gate_auth::GateCredentials, init_binance_account_mode, okex_auth::OkexCredentials, ApiKey,
+    BinanceAccountMode,
 };
 use anyhow::{bail, ensure, Context, Result};
 use order_common::TradingVenue;
@@ -35,6 +36,7 @@ fn venue(exchange: &str) -> Result<TradingVenue> {
         "bitget" => TradingVenue::BitgetFutures,
         "gate" => TradingVenue::GateFutures,
         "bybit" => TradingVenue::BybitFutures,
+        "okex" => TradingVenue::OkexFutures,
         other => bail!("unsupported exchange {other}"),
     })
 }
@@ -143,6 +145,10 @@ impl Config {
                         let key = BybitCredentials::from_env()?;
                         set(&[&key.api_key, &key.secret_key])
                     }
+                    TradingVenue::OkexFutures => {
+                        let key = OkexCredentials::from_env()?;
+                        set(&[&key.api_key, &key.secret_key, &key.passphrase])
+                    }
                     _ => bail!("unsupported exchange {name}"),
                 }
             };
@@ -205,10 +211,10 @@ mod tests {
         let list =
             |names: &[&str]| venues(&names.iter().map(|n| n.to_string()).collect::<Vec<_>>());
         assert_eq!(
-            list(&["binance", " gate"]).unwrap(),
-            [TradingVenue::BinanceFutures, TradingVenue::GateFutures]
+            list(&["binance", " okex"]).unwrap(),
+            [TradingVenue::BinanceFutures, TradingVenue::OkexFutures]
         );
-        for bad in [&["gate", "gate"][..], &["okex"], &[]] {
+        for bad in [&["gate", "gate"][..], &["okx"], &[]] {
             assert!(list(bad).is_err());
         }
     }
