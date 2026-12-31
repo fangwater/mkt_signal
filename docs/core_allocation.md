@@ -2,6 +2,11 @@
 
 最后更新于 2026-12-31 UTC。**部署、迁移、下线任何绑核进程时，请同步更新本表。**
 
+2026-12-31 05:54 UTC，JP `okex-both`（核 12）换为 `7d6ffc8e` 编译的 `spread_pbs`（SHA-256 前缀 `c86eac47a1cfff8e`），
+打开 `okex_tradfi_perps`：永续 219 → 488 个品种，CPU 约 30% → 36%，做市和其他下游进程未重启。
+回滚：`~/spread_pbs/okex-both/run/tradfi-20261231/switch.sh before`（旧程序、旧配置和旧日志都在该目录）。
+OKX TradFi 价差从此时开始累积，100000 秒窗口在 2027-01-01 09:42 UTC 填满。
+
 2026-12-31 04:29 UTC，JP 新增 `rolling_metrics` okex-futures / binance-futures（`rm_ok_fu_bn_fu`，共享 CPU 0–5，
 目录 `~/rolling_metrics/okex-futures-binance-futures`），供 OKX–Binance 跨所价差阈值使用，不下单。
 100000 秒窗口在 2027-01-01 08:16 UTC 填满，进程重启会重新计。程序 SHA-256 前缀 `5f4504ad34`。

@@ -276,6 +276,8 @@ market_data_namespace_for_pid() {
   done < "/proc/$pid/environ"
 }
 
+# A --kline-only process (paced_cdf) publishes other services: neither a conflict
+# nor a leftover of this deployment.
 find_running_pids_for_venue() {
   local target_venue="${1,,}"
   local venue_arg="--venue ${target_venue}"
@@ -296,6 +298,7 @@ find_running_pids_for_venue() {
     ps -eo pid=,comm=,args= | awk -v venue_arg="$venue_arg" -v selected_role="$selected_role" '
       $2 == "spread_pbs" &&
       index(" " $0 " ", " " venue_arg " ") > 0 &&
+      index(" " $0 " ", " --kline-only ") == 0 &&
       (selected_role == "" || index(" " $0 " ", " --binance-futures-role " selected_role " ") > 0) &&
       index($0, "awk -v ") == 0 &&
       index($0, "start_spread_pbs.sh") == 0 &&
