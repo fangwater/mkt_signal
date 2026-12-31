@@ -2,6 +2,10 @@
 
 最后更新：2026-12-04 10:17 UTC（Binance USD-M 51 币切换至 2026-12）
 
+OKX 换月用 `scripts/okex_order_size_rollover.sh 2026-12`：核对线上全部币种的当月文件齐全，计算，再在 JP
+预演，不写 Redis；核对预演后加 `--execute` 发布。12 月 31 日的文件通常在 1 月 1 日晚到 3 日（UTC）落盘。
+从 1 月 1 日 00:00 UTC 到发布前，依赖大小单阈值的 OKX 因子（Spread02 1min 里是 `TD_MT_008` 和 `factor_009`）不更新。
+
 2026-12-04 10:17 UTC，JP 以 Binance USD-M 完整 2026-11 成交重算 51 币的
 P50/P90。各币含 720 个非空 UTC 小时，合计 905,464,704 笔。`rollover` 预演后
 原子发布，保留原币种集合和因子计划。CSV SHA-256 为
