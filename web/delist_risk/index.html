@@ -722,7 +722,7 @@
         return fetch(base + path.replace(/^\//, ''), { cache: 'no-store', ...options }).then(async (response) => {
           const data = await response.json().catch(() => ({}));
           if (!response.ok) {
-            if (response.status === 401 && path !== 'flatten') location.replace('/delist/login');
+            if (response.status === 401) location.replace('/delist/login');
             const error = new Error(data.error || `${path} ${response.status}`);
             error.status = response.status;
             throw error;
@@ -1256,21 +1256,16 @@
         if (!item) return;
         const position = Number(item.position_usdt || 0).toFixed(2);
         if (!window.confirm(`${account} ${symbol}\n当前持仓 ${position}U\n执行 flatten --symbol ${symbol} --mode clear？`)) return;
-        let token = window.sessionStorage.getItem('delistFlattenToken') || '';
-        if (!token) token = window.prompt('请输入人工清仓操作口令') || '';
-        if (!token) return;
-        window.sessionStorage.setItem('delistFlattenToken', token);
         button.disabled = true;
         button.textContent = '执行中';
         try {
           await api('flatten', {
             method: 'POST',
-            headers: { 'Authorization': `Bearer ${token}`, 'Content-Type': 'application/json' },
+            headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ account_slug: account, symbol }),
           });
           window.alert(`${account} ${symbol} 清仓脚本执行完成`);
         } catch (error) {
-          if (error.status === 401) window.sessionStorage.removeItem('delistFlattenToken');
           window.alert(`${account} ${symbol} 清仓失败：${error.message || '未知错误'}`);
         } finally {
           await load();
@@ -1279,7 +1274,6 @@
       document.getElementById('refresh').addEventListener('click', () => { load(); if (PAGE === 'fr') { loadExposures(); loadLiquidity(); } });
       document.getElementById('logout').addEventListener('click', async () => {
         await api('logout', { method: 'POST' });
-        window.sessionStorage.removeItem('delistFlattenToken');
         location.replace('/delist/login');
       });
       load();

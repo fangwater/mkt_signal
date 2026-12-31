@@ -13,7 +13,7 @@
 
 use anyhow::{Context, Result};
 use axum::extract::{Query, State};
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::StatusCode;
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
@@ -384,7 +384,6 @@ struct AppState {
     flatten_executor: FlattenExecutor,
     flatten_inflight: Arc<AsyncMutex<BTreeSet<String>>>,
     notification_client: Option<LocalNotificationClient>,
-    flatten_api_token: Option<String>,
     snapshots: SnapshotClient,
     nav_strategies_url: String,
     nav_login_url: String,
@@ -557,13 +556,6 @@ async fn main() -> Result<()> {
     if args.auto_flatten_position_risk && store.is_none() {
         anyhow::bail!("automatic delist close requires PostgreSQL");
     }
-    let flatten_api_token = std::env::var("DELIST_FLATTEN_API_TOKEN")
-        .ok()
-        .map(|value| value.trim().to_string())
-        .filter(|value| !value.is_empty());
-    if args.auto_flatten_position_risk && flatten_api_token.is_none() {
-        anyhow::bail!("automatic delist flatten requires DELIST_FLATTEN_API_TOKEN");
-    }
 
     let exposure_settings = exposure::Settings {
         interval_secs: args.exposure_interval_secs,
@@ -642,7 +634,6 @@ async fn main() -> Result<()> {
         ),
         flatten_inflight: Arc::new(AsyncMutex::new(BTreeSet::new())),
         notification_client,
-        flatten_api_token,
         snapshots,
         nav_strategies_url: args.nav_strategies_url.clone(),
         nav_login_url: format!(
@@ -1887,30 +1878,11 @@ struct ManualFlattenRequest {
     symbol: String,
 }
 
+/// Authorized by the Delist session and same-origin checks in `access::protect`.
 async fn manual_flatten(
     State(state): State<AppState>,
-    headers: HeaderMap,
     Json(request): Json<ManualFlattenRequest>,
 ) -> Response {
-    let Some(expected_token) = state.flatten_api_token.as_deref() else {
-        return (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(json!({"ok": false, "error": "manual flatten API token is not configured"})),
-        )
-            .into_response();
-    };
-    let supplied_token = headers
-        .get(axum::http::header::AUTHORIZATION)
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.strip_prefix("Bearer "))
-        .unwrap_or("");
-    if !constant_time_equal(supplied_token.as_bytes(), expected_token.as_bytes()) {
-        return (
-            StatusCode::UNAUTHORIZED,
-            Json(json!({"ok": false, "error": "invalid manual flatten token"})),
-        )
-            .into_response();
-    }
     let Some(store) = state.store.as_ref() else {
         return (
             StatusCode::SERVICE_UNAVAILABLE,
@@ -2067,16 +2039,6 @@ async fn manual_flatten(
         )
             .into_response(),
     }
-}
-
-fn constant_time_equal(left: &[u8], right: &[u8]) -> bool {
-    if left.len() != right.len() {
-        return false;
-    }
-    left.iter()
-        .zip(right)
-        .fold(0_u8, |diff, (left, right)| diff | (left ^ right))
-        == 0
 }
 
 fn to_query(params: &RiskParams, default_days: i64) -> RiskQuery {
@@ -4489,7 +4451,6 @@ mod tests {
             flatten_executor: FlattenExecutor::new(dir.clone(), Duration::from_secs(1)),
             flatten_inflight: Arc::new(AsyncMutex::new(BTreeSet::new())),
             notification_client: None,
-            flatten_api_token: None,
             snapshots: SnapshotClient::from_urls(BTreeMap::new()).unwrap(),
             nav_strategies_url: String::new(),
             nav_login_url: String::new(),
@@ -4608,15 +4569,5 @@ mod tests {
             scheduled_midnight_ms(midnight.date_naive()),
             midnight.timestamp_millis()
         );
-    }
-
-    #[test]
-    fn manual_token_comparison_requires_exact_bytes() {
-        assert!(constant_time_equal(b"correct-token", b"correct-token"));
-        assert!(!constant_time_equal(b"correct-token", b"wrong-token"));
-        assert!(!constant_time_equal(
-            b"correct-token",
-            b"correct-token-longer"
-        ));
     }
 }

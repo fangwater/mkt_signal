@@ -540,8 +540,8 @@ http://127.0.0.1:8787/healthz
 ```
 
 All page and data endpoints require the `delist_session` cookie. Visit
-`/delist/` to log in; credentials never belong in URLs. Manual flatten retains
-its separate operation token in addition to the login session.
+`/delist/` to log in; credentials never belong in URLs. Manual flatten needs
+only the login session and a same-origin request (no separate token since 2026-12-31).
 
 ## FR annualized returns
 
@@ -1670,7 +1670,7 @@ monitor 每分钟告警一次。同一账户和标的后续收口成功后结束
 看板上显示。收口是否成功以交易所对应脚本的执行结果为准。失败的批次不会自动重跑。
 操作日志只推送首批、最后一批和失败批次。
 `POST /flatten` 允许对已标记脚本收口的币对人工补做（一次性整笔 taker，不分批），
-仍须通过账户、标的、快照和操作口令校验；分批进行中时返回冲突。
+须已登录 Delist，并通过同源、账户、标的和快照校验（2026-12-31 起不再要求操作口令）；分批进行中时返回冲突。
 
 Gate 的回补买入改为带 2% 保护价的 IOC 限价单：Gate 现货市价买单按计价币数量
 下单，原脚本按基础币数量下市价买单会买错金额。
@@ -2315,7 +2315,6 @@ Environment (see `config/delist_risk_server.env.example`):
 | `DELIST_FLATTEN_CHUNK_INTERVAL_SECS` | pause between automatic flatten chunks, default `30` |
 | `DELIST_FLATTEN_ENV_ROOT` | account deployment parent, default `/home/ubuntu` |
 | `DELIST_FLATTEN_TIMEOUT_SECS` | one script timeout, default `300` |
-| `DELIST_FLATTEN_API_TOKEN` | required Bearer token for the manual page action |
 | `PRE_TRADE_NOTIFICATION_URL` / `NOTIFICATION_API_TOKEN` | existing local notify endpoint and optional token; required for automatic flatten |
 | `DELIST_LLM_API_URL` / `DELIST_LLM_API_KEY` / `DELIST_LLM_MODEL` | OpenAI Responses compatible |
 | `DELIST_LLM_BACKUP_*` | optional backup endpoint |
