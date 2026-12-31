@@ -20,6 +20,7 @@ pub(crate) mod sectors;
 mod summary;
 #[cfg(test)]
 mod tests;
+pub mod verify;
 
 use anyhow::{ensure, Context, Result};
 use axum::{routing::get, Json, Router};

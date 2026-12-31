@@ -138,6 +138,25 @@ PR、PL、PG、AO、FG、SF、SM 不在规格中，保持原规则。
   短窗口因子因此暂时偏离，13:38 与独立重算的均值差在 0.07 以内。以后尽量在 15:15 之后重启。
 - 截面旧 `silicon` 组当天停用后 retire。
 
+## 用归档校对成交（2026-12-30）
+
+`cn_futures_backtest_verify` 是 `lgq_backtest_verify` 的国内期货版，报告页共用：读一个时序实例的配置，用 HFQ 分钟归档
+跑线上因子引擎和 v3 合成，每次目标变化按信号后 3 根交易分钟的 VWAP 成交，输出 `report.html`
+（汇总、分频段、分板块、分品种）、`trades.csv`、`targets.csv` 和 `pnl.csv`。
+
+    cn_futures_backtest_verify --config <主配置副本> --minutes <baseline_data_1min_hfq> \
+      --days <baseline_data_1day_hfq> --dominant <roll/result> --fees fees.json \
+      --option-votes im_options.csv --start 2026-12-01 --end 2026-12-30 --output <目录>
+
+- 成交口径与 Manager 的 Paper 账户相同：每次目标变化各用自己的窗口，先平后开、先开先平，区分平今和平昨。
+  换月按新主力价收平、开两笔手续费，不计换月滑点。
+- 只回放在线品种，且只支持 1 分钟规则、日频规则和 IM 期权票；含小时、5/15 分钟规则或日频动量的品种直接报错，不会跳过。
+- `im_options.csv` 由 `cta-cn-index-option --config <配置> --replay im_options.csv` 生成。
+- `fees.json`：品种 → `multiplier`、`source`、`open`、`close_today`、`close_yesterday`（`per_lot`、`rate`）。
+  创元费率等于 OpenCTP 公布值的按金额部分减 0.74e-6，已查询的 18 个品种全部吻合。
+- 整段回放都用当前的规则和手数，期初空仓，所以结果不是账户实际盈亏。
+- 输入、独立复算脚本 `check.py` 和结果在 `/mnt/nvme-raid0-28t/fanghaizhou/cn_verify/`。
+
 ## 实例命名与板块参数（2026-12-17）
 
 用户要求时序、截面分开并统一命名，清理旧编号：

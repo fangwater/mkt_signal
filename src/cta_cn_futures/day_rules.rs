@@ -82,7 +82,7 @@ fn column_names() -> Vec<String> {
     names
 }
 
-fn read_bar(path: &std::path::Path) -> Result<Input> {
+pub(super) fn read_bar(path: &std::path::Path) -> Result<Input> {
     let mut rows = read_rows(path)?;
     ensure!(rows.len() == 1, "daily bar must have one row");
     Ok(rows.remove(0).1)

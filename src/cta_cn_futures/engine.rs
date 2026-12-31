@@ -15,7 +15,7 @@ use crate::factor_pub::cn_features::{
     FUTURES_TRADE_FIELD_COUNT,
 };
 use anyhow::{ensure, Context, Result};
-use cn_market_proto::{Book5, MinuteBar};
+use cn_market_proto::{Book5, BookLevel, MinuteBar};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, VecDeque};
 use trade_signal::model_output_hub::ModelOutputScoreLookupResult;
@@ -48,8 +48,61 @@ fn new_library_parameters(interval: Interval) -> Result<Parameters> {
 }
 
 impl Bar {
-    /// An HFQ bar assembled from stored bar columns (parity checks).
-    #[cfg(test)]
+    /// A row of the research HFQ bar files; `ts` is its start in seconds.
+    pub(super) fn from_hfq(ts: i64, minutes: usize, trading_day: u32, bar: &newlib::Input) -> Self {
+        let level = |l: &newlib::Level| BookLevel {
+            price: l.price.is_finite().then_some(l.price),
+            volume_lots: l.qty.is_finite().then_some(l.qty),
+        };
+        let mut trade = [0.; FUTURES_TRADE_FIELD_COUNT];
+        for (i, v) in [
+            (0, bar.open),
+            (1, bar.high),
+            (2, bar.low),
+            (3, bar.close),
+            (4, bar.volume),
+            (5, bar.amount),
+            (6, bar.avg_amount),
+            (7, bar.count),
+            (8, bar.buy_count),
+            (9, bar.sell_count),
+            (10, bar.buy_amount),
+            (11, bar.sell_amount),
+            (12, bar.buy_volume),
+            (13, bar.sell_volume),
+            (14, bar.large_order),
+            (15, bar.medium_order),
+            (16, bar.small_order),
+            (17, bar.large_buy),
+            (18, bar.large_sell),
+            (19, bar.medium_buy),
+            (20, bar.medium_sell),
+            (21, bar.small_buy),
+            (22, bar.small_sell),
+            (23, bar.vwap),
+            (24, bar.buy_vwap),
+            (25, bar.sell_vwap),
+            (29, bar.net_buy_large),
+            (30, bar.net_buy_medium),
+            (31, bar.net_buy_small),
+        ] {
+            trade[i] = v;
+        }
+        let book = Book5 {
+            bids: bar.bids.iter().map(level).collect(),
+            asks: bar.asks.iter().map(level).collect(),
+        };
+        Self::from_columns(
+            ts * 1000,
+            minutes,
+            trading_day,
+            trade,
+            book,
+            bar.mid,
+            bar.twap,
+        )
+    }
+    /// An HFQ bar assembled from stored bar columns.
     pub(super) fn from_columns(
         start_ms: i64,
         minutes: usize,

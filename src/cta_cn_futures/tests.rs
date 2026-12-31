@@ -4092,7 +4092,7 @@ fn chemical_black_and_rubber_minute_rules_build_for_every_product() {
 #[test]
 #[ignore = "reads the research HFQ bar files"]
 fn index_minute_parity_dump() {
-    use super::{day_rules, engine::Bar, newlib};
+    use super::{day_rules, engine::Bar};
     use crate::cta_factor_calc::config::Interval;
     use std::io::Write;
     let env = |name: &str| std::env::var(name).unwrap_or_else(|_| panic!("{name}"));
@@ -4161,49 +4161,7 @@ fn index_minute_parity_dump() {
             let mut rows = day_rules::read_rows(&path).unwrap();
             rows.sort_by_key(|(ts, _)| *ts);
             for (ts, bar) in rows {
-                let level = |l: &newlib::Level| BookLevel {
-                    price: l.price.is_finite().then_some(l.price),
-                    volume_lots: l.qty.is_finite().then_some(l.qty),
-                };
-                let mut trade = [0.; crate::factor_pub::cn_features::FUTURES_TRADE_FIELD_COUNT];
-                for (i, v) in [
-                    (0, bar.open),
-                    (1, bar.high),
-                    (2, bar.low),
-                    (3, bar.close),
-                    (4, bar.volume),
-                    (5, bar.amount),
-                    (6, bar.avg_amount),
-                    (7, bar.count),
-                    (8, bar.buy_count),
-                    (9, bar.sell_count),
-                    (10, bar.buy_amount),
-                    (11, bar.sell_amount),
-                    (12, bar.buy_volume),
-                    (13, bar.sell_volume),
-                    (14, bar.large_order),
-                    (15, bar.medium_order),
-                    (16, bar.small_order),
-                    (17, bar.large_buy),
-                    (18, bar.large_sell),
-                    (19, bar.medium_buy),
-                    (20, bar.medium_sell),
-                    (21, bar.small_buy),
-                    (22, bar.small_sell),
-                    (23, bar.vwap),
-                    (24, bar.buy_vwap),
-                    (25, bar.sell_vwap),
-                    (29, bar.net_buy_large),
-                    (30, bar.net_buy_medium),
-                    (31, bar.net_buy_small),
-                ] {
-                    trade[i] = v;
-                }
-                let book = Book5 {
-                    bids: bar.bids.iter().map(level).collect(),
-                    asks: bar.asks.iter().map(level).collect(),
-                };
-                let minute = Bar::from_columns(ts * 1000, 1, day, trade, book, bar.mid, bar.twap);
+                let minute = Bar::from_hfq(ts, 1, day, &bar);
                 engine.observe(&minute, "X", 1., true).unwrap();
                 let f = |v: Option<f64>| v.map_or(String::new(), |v| format!("{v:.17e}"));
                 for state in engine.latest.iter().filter(|_| !summary_only) {

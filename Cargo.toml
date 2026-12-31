@@ -77,6 +77,10 @@ name = "lgq_backtest_verify"
 path = "src/bin/lgq_backtest_verify.rs"
 
 [[bin]]
+name = "cn_futures_backtest_verify"
+path = "src/bin/cn_futures_backtest_verify.rs"
+
+[[bin]]
 name = "cta_baseline_seed"
 path = "src/bin/cta_baseline_seed.rs"
 
