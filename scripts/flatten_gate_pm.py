@@ -60,6 +60,9 @@ ZERO = Decimal("0")
 GATE_SIZE_DECIMAL_HEADERS = {"X-Gate-Size-Decimal": "1"}
 # IOC buyback protection above the best ask; unfilled remainder is cancelled.
 BUYBACK_PROTECTION_RATIO = Decimal("0.02")
+# Headroom over min_quote_amount when chunking, so the remainder left for the
+# next chunk stays orderable after a small price move.
+CHUNK_MIN_QUOTE_BUFFER = Decimal("1.1")
 
 
 @dataclass
@@ -71,6 +74,7 @@ class SymbolSpec:
     futures_contract_available: bool
     spot_amount_step: Decimal
     spot_min_base_amount: Decimal
+    spot_min_quote_amount: Decimal
     spot_price_step: Decimal
     futures_contract_size: Decimal  # quanto_multiplier
     futures_step_contracts: Decimal
@@ -349,6 +353,7 @@ def fetch_specs(symbols: List[str], *, allow_missing_futures: bool = False) -> D
             futures_contract_available=fu is not None,
             spot_amount_step=spot_step,
             spot_min_base_amount=decimal_or(sp.get("min_base_amount"), "0"),
+            spot_min_quote_amount=decimal_or(sp.get("min_quote_amount"), "0"),
             spot_price_step=price_step,
             futures_contract_size=decimal_or(fu.get("quanto_multiplier"), "1") if fu else Decimal("1"),
             futures_step_contracts=futures_step_contracts,
@@ -416,9 +421,9 @@ def fetch_futures_positions(specs: List[SymbolSpec], api_key, api_secret) -> Dic
     return out
 
 
-def fetch_reference_prices(specs: List[SymbolSpec]) -> Dict[str, Tuple[Decimal, Decimal]]:
-    """Public (reference, best_ask) per symbol: spot last, else futures mark."""
-    out: Dict[str, Tuple[Decimal, Decimal]] = {}
+def fetch_reference_prices(specs: List[SymbolSpec]) -> Dict[str, Tuple[Decimal, Decimal, Decimal]]:
+    """Public (reference, best_ask, best_bid) per symbol: spot last, else futures mark."""
+    out: Dict[str, Tuple[Decimal, Decimal, Decimal]] = {}
     for spec in specs:
         status, body = http_request(
             f"{GATE_HOST}{GATE_PREFIX}/spot/tickers?currency_pair={spec.spot_pair}", timeout=15
@@ -430,6 +435,7 @@ def fetch_reference_prices(specs: List[SymbolSpec]) -> Dict[str, Tuple[Decimal, 
                 ticker = data[0]
         last = decimal_or(ticker.get("last"), "0")
         ask = decimal_or(ticker.get("lowest_ask"), "0")
+        bid = decimal_or(ticker.get("highest_bid"), "0")
         if last <= 0 and spec.futures_contract_available:
             status, body = http_request(
                 f"{GATE_HOST}{GATE_PREFIX}/futures/usdt/tickers?contract={spec.futures_contract}",
@@ -441,7 +447,11 @@ def fetch_reference_prices(specs: List[SymbolSpec]) -> Dict[str, Tuple[Decimal, 
                     last = decimal_or(data[0].get("mark_price"), "0")
         if not last.is_finite() or last <= 0:
             sys.exit(f"[ERROR] no reference price for {spec.symbol}")
-        out[spec.symbol] = (last, ask if ask.is_finite() and ask > 0 else last)
+        out[spec.symbol] = (
+            last,
+            ask if ask.is_finite() and ask > 0 else last,
+            bid if bid.is_finite() and bid > 0 else last,
+        )
     return out
 
 
@@ -458,12 +468,34 @@ def capped_amount(amount: Decimal, cap: Decimal, step: Decimal, minimum: Decimal
     return capped
 
 
+def skip_below_min_quote(plan: SymbolPlan, buy_price: Decimal, sell_price: Decimal) -> None:
+    """Skip spot legs worth less than Gate's min_quote_amount; Gate rejects them."""
+    spec = plan.state.spec
+    minimum = spec.spot_min_quote_amount
+    if plan.buyback_amt > 0 and plan.buyback_amt * buy_price < minimum:
+        plan.buyback_skip_reason = (
+            f"buyback value {format_decimal(plan.buyback_amt * buy_price)} < spot min_quote_amount "
+            f"{format_decimal(minimum)} USDT: dust left in account"
+        )
+        plan.buyback_amt = ZERO
+    if plan.selldown_amt > 0 and plan.selldown_amt * sell_price < minimum:
+        plan.selldown_skip_reason = (
+            f"selldown value {format_decimal(plan.selldown_amt * sell_price)} < spot min_quote_amount "
+            f"{format_decimal(minimum)} USDT: dust left in account"
+        )
+        plan.selldown_amt = ZERO
+
+
 def apply_chunk_cap(plan: SymbolPlan, max_notional_usdt: Decimal) -> None:
     spec = plan.state.spec
     price = plan.reference_price
     if price is None or price <= 0:
         sys.exit(f"[ERROR] chunk cap needs a reference price for {spec.symbol}")
     cap_base = max_notional_usdt / price
+    spot_min = max(
+        spec.spot_min_base_amount,
+        ceil_to_step(spec.spot_min_quote_amount * CHUNK_MIN_QUOTE_BUFFER / price, spec.spot_amount_step),
+    )
     if plan.futures_contracts > 0 and spec.futures_contract_size > 0:
         capped = capped_amount(
             plan.futures_contracts,
@@ -474,11 +506,11 @@ def apply_chunk_cap(plan: SymbolPlan, max_notional_usdt: Decimal) -> None:
         plan.capped |= capped < plan.futures_contracts
         plan.futures_contracts = capped
     if plan.buyback_amt > 0:
-        capped = capped_amount(plan.buyback_amt, cap_base, spec.spot_amount_step, spec.spot_min_base_amount)
+        capped = capped_amount(plan.buyback_amt, cap_base, spec.spot_amount_step, spot_min)
         plan.capped |= capped < plan.buyback_amt
         plan.buyback_amt = capped
     if plan.selldown_amt > 0:
-        capped = capped_amount(plan.selldown_amt, cap_base, spec.spot_amount_step, spec.spot_min_base_amount)
+        capped = capped_amount(plan.selldown_amt, cap_base, spec.spot_amount_step, spot_min)
         plan.capped |= capped < plan.selldown_amt
         plan.selldown_amt = capped
 
@@ -830,14 +862,16 @@ def main() -> None:
     if args.mode == "clear":
         prices = fetch_reference_prices([specs[sym] for sym in symbols])
         for p in plans:
-            reference, ask = prices[p.state.spec.symbol]
+            reference, ask, bid = prices[p.state.spec.symbol]
             p.reference_price = reference
+            buyback_price = ceil_to_step(
+                max(ask, reference) * (1 + BUYBACK_PROTECTION_RATIO), p.state.spec.spot_price_step
+            )
+            skip_below_min_quote(p, buyback_price, min(bid, reference))
             if args.max_notional_usdt is not None:
                 apply_chunk_cap(p, args.max_notional_usdt)
             if p.buyback_amt > 0:
-                p.buyback_limit_price = ceil_to_step(
-                    max(ask, reference) * (1 + BUYBACK_PROTECTION_RATIO), p.state.spec.spot_price_step
-                )
+                p.buyback_limit_price = buyback_price
 
     print_plan(env_name, args.mode, plans, args.execute)
     if not args.execute:
