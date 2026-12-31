@@ -2646,18 +2646,19 @@ CPU 布局:`0-5` housekeeping(OS、SSH、PM2、系统服务),`6-47` 隔离
 | 12 | spread_pbs okex-both | |
 | 13 | depth_pub_general / Bybit depth_pub | Binance、OKX、Bitget、Gate 各两路 depth25 由 `dp_general` 发布，Bybit 两路由 `dp_bb_both` 发布 |
 | 14 | spread_pbs binance-futures market | 原 depth_pub binance-both 腾出；trade/incremental/derivatives |
-| 15 | persist_manager ×N | 原FR等及okex_exec_trade01/binance_exec_spread01持久化；新账户MM PID421889，旧MM alpha停止 |
+| 15 | persist_manager ×N | 原FR等及okex_exec_trade01/binance_exec_spread01持久化；新账户MM PID421889，旧MM alpha停止；含 okex-binance-cross-arb01 |
 | 16 | cta-perp-s41-btc-eth-sol-bnb | RX03 独立发布，绑定 0 份，4 个品种、149 条因子。2026-12-24 下架 `spp_gate_bitget_futures_bbo`；部署目录保留。美股行情 `mkt_us_sip`（2026-12-25 部署）没有延迟要求，不绑核，运行在 CPU 0–5，见 `docs/mkt_us_sip.md` |
 | 17 | cta-prep-binance-futures | Prep01 和 Prep02 共 13 张表已退役。Prep03 四个频段均已关闭发布。 |
-| 18 | cta-factor-spread | PID1140614，Spread01 和 Spread02 各四个频段发布开启，双侧各 1 份，小时项分别 109/109 和 130/130 就绪 |
+| 18 | cta-signal-1min | okex-binance-cross-arb01 的 1min 因子，写独立的 `factor_output/cta_signal_1min`；原 cta-factor-spread 已停 |
 | 19 | cta-perp-top6 | 六个 Binance 永续品种、117 个因子，发布至 RX02。 |
 | 20 | exec_volatility_pub(exec_volatility_binance) | 共享Binance现货/永续Vol，PID2865016；独立于RX01生命周期 |
-| 21 | okex_exec_trade01 account_monitor | PID944519；UID577437828112804477（LTOKEx656） |
-| 22 | okex_exec_trade01 exec-pre-trade | PID1244465，Spread01/02 |
-| 23 | okex_exec_trade01 trade_engine | PID1244236，Spread01/02 |
+| 21 | okex-binance-cross-arb01 cross_account_monitor | OKX + Binance 合并监听；2026-12-31 起替代两个账户原来的 account_monitor，两者不能同时运行 |
+| 22 | okex-binance-cross-arb01 pre_trade | arb_spread + arb_spread_1min |
+| 23 | okex-binance-cross-arb01 cross_trade_engine | OKX + Binance 合并引擎，2026-12-31 为只读 |
 | 24 | crypto_cta_manager / cta_web | PID 1290568，接入 RX02 Exec27。 |
-| 25 | binance_exec_spread01 account_monitor | PID3912185；81857独立执行环境 |
-| 26–27 | binance_exec_spread01 exec-pre-trade / trade_engine | PID1244460/CPU26，PID1244223/CPU27 |
+| 25 | 空 | 原 binance_exec_spread01 account_monitor，2026-12-31 停止 |
+| 26 | okex-binance-cross-arb01 trade_signal | 2026-12-31 为不发信号模式 |
+| 27 | 空 | 原 binance_exec_spread01 trade_engine，已停 |
 | 28 | redis-server.service + Delist | Redis PID2769589，全部7线程及systemd CPUAffinity=28；Delist PID3195932（11-12单币持续报警与独立系数），env.sh DELIST_CORE=28；SG隧道于11-11停止 |
 | 29 | okex_mm_83777 account_monitor | PID275138；UID556411065144578537，空仓风险解析已修复，实盘账户监控 |
 | 30 | okex_mm_83777 trade_signal | PID291515；BTC/ETH实盘，vol门限开启、Tlen关闭 |

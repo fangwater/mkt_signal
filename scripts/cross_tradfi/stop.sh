@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# stop.sh [cross_account_monitor|cross_trade_engine]   (default: engine first, then monitor)
+# stop.sh [process ...]   Same names as start.sh. Default: the engine, then the account monitor.
 # Stopping the engine does not cancel resting orders.
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
@@ -8,7 +8,7 @@ source ./env.sh
 source ./scripts/lib.sh
 names=("$@"); [[ $# -gt 0 ]] || names=(cross_trade_engine cross_account_monitor)
 for name in "${names[@]}"; do
-  [[ $name == cross_account_monitor || $name == cross_trade_engine ]] || { echo "unknown process: $name" >&2; exit 2; }
+  core_of "$name" >/dev/null
   pmdaemon delete "$(managed_name "$name")" || true
   for _ in {1..20}; do
     pids=$(running "$name")

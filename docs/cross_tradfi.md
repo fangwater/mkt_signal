@@ -39,14 +39,24 @@ IPC 的服务名和消息格式与单交易所版本相同，pre-trade 和 persi
 cargo build --release --bin cross_account_monitor --bin cross_trade_engine
 # 部署目录：两个程序、trade_engine.toml、env.sh（模板 scripts/cross_tradfi/env.sh.example）、
 # key 文件（权限 600）、scripts/{lib,run,start,stop}.sh
-scripts/start.sh [cross_account_monitor|cross_trade_engine]
-scripts/stop.sh  [cross_account_monitor|cross_trade_engine]
+scripts/start.sh [进程…]   # 不带参数时是 cross_account_monitor 和 cross_trade_engine
+scripts/stop.sh  [进程…]
 ```
+
+同一套脚本也管理 `persist_manager`、`pre_trade`、`trade_signal`、`viz_server`，需要时写出进程名。核在 `env.sh` 里设置。`TRADE_SIGNAL_NO_EMIT=1` 时 trade_signal 只记录信号，不发给 pre_trade。
 
 同一台机器可以有多套部署：各用一个目录、`IPC_NAMESPACE` 和两个核，并设 `CROSS_PROCESS_SUFFIX` 区分 pmdaemon 进程名。启停脚本只认工作目录是本目录的进程。
 
 - 一套部署的所有交易所共用 `trade_engine.toml` 的 `local_ips`，每把 key 都要允许这些地址。
 - 同一个 Binance 账户换到这里之前，先停掉它原来的 account monitor：monitor 退出时会删除账户共用的 listenKey，另一个 monitor 的推送会断。
+
+## okex-binance-cross-arb01
+
+JP 的 `~/okex-binance-cross-arb01`：OKX 开仓（`okex_exec_trade01`）、Binance USDT 永续对冲（`binance_exec_spread01`），两腿都是 taker。核分配见 [core_allocation.md](core_allocation.md)。
+
+- 两种策略按 `from_key` 区分：`arb_spread_1min|…` 是 1min 因子信号，其余是 `arb_spread` 价差信号。
+- 1min 因子在 `~/cta-signal-1min` 单独运行，重启后要先回放约 15 分钟历史，这段时间没有 1min 信号。
+- 因子进程、trade_signal、pre_trade 的仓位消息格式必须一致，更新时三个程序一起换。
 
 ## OKX TradFi 行情
 

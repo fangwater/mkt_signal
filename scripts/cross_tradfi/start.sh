@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# start.sh [cross_account_monitor|cross_trade_engine]   (default: both)
+# start.sh [process ...]   Default: the account monitor and the engine. Also: persist_manager,
+# pre_trade, trade_signal, viz_server.
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 base=$PWD
@@ -9,12 +10,10 @@ source ./scripts/lib.sh
 [[ -s $CROSS_ACCOUNT_ENV ]] || { echo "missing key file: $CROSS_ACCOUNT_ENV" >&2; exit 1; }
 names=("$@"); [[ $# -gt 0 ]] || names=(cross_account_monitor cross_trade_engine)
 for name in "${names[@]}"; do
-  case "$name" in
-    cross_account_monitor) core=$CROSS_MONITOR_CORE ;;
-    cross_trade_engine) core=$CROSS_ENGINE_CORE ;;
-    *) echo "unknown process: $name" >&2; exit 2 ;;
-  esac
+  core=$(core_of "$name")
   if [[ -n $(running "$name") ]]; then echo "$name is already running" >&2; exit 1; fi
+  # persist_manager shares its core with the other deployments.
+  [[ -n $core && $name != persist_manager ]] || continue
   busy=$(ps -eLo psr=,uid=,pid=,comm= | awk -v c="$core" -v u="$(id -u)" '$1==c && $2==u')
   if [[ -n $busy ]]; then echo "CPU $core is in use: $busy" >&2; exit 1; fi
 done
