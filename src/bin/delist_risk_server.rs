@@ -350,12 +350,15 @@ struct Args {
     web_dir: PathBuf,
 }
 
+/// One extraction lock per (exchange, announcement id).
+type LlmLocks = BTreeMap<(String, String), Arc<AsyncMutex<()>>>;
+
 #[derive(Clone)]
 struct AppState {
     book: Arc<RwLock<RiskBook>>,
     status: Arc<RwLock<StatusBook>>,
     listings: Arc<RwLock<ListingIndex>>,
-    llm_locks: Arc<Mutex<BTreeMap<(String, String), Arc<AsyncMutex<()>>>>>,
+    llm_locks: Arc<Mutex<LlmLocks>>,
     llm_slots: Arc<Semaphore>,
     accounts: Arc<RwLock<Vec<AccountSpec>>>,
     exposure: Arc<RwLock<exposure::Monitor>>,

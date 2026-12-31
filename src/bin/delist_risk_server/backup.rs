@@ -363,6 +363,7 @@ pub fn parse_archive_stem(stem: &str) -> Option<NaiveDateTime> {
     (dt.format("%Y-%m-%dT%H%M%S%9fZ").to_string() == stem).then_some(dt)
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn backup_snapshot(
     root: &Path,
     site: &str,
@@ -900,7 +901,7 @@ fn prune(dir: &Path, keep: usize, today: NaiveDate) -> Result<()> {
             ));
         }
     }
-    archives.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+    archives.sort_unstable_by_key(|archive| std::cmp::Reverse(archive.0));
     let (mut daily, mut manual) = (0usize, 0usize);
     for (_, path, is_manual) in archives {
         let count = if is_manual { &mut manual } else { &mut daily };
