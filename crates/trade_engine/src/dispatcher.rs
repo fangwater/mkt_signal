@@ -187,6 +187,9 @@ impl Dispatcher {
             let builder = runtime_common::rest::client_builder()
                 .local_address(*ip)
                 .tcp_keepalive(Some(Duration::from_secs(30)))
+                // Binance closes a connection after 60 s idle, which is also the
+                // period of the snapshot queries: drop it before they can collide.
+                .pool_idle_timeout(Duration::from_secs(30))
                 .timeout(Duration::from_millis(RestConstants::TIMEOUT_MS));
             let client = builder.build()?;
             let now = Instant::now();
