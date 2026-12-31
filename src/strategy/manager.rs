@@ -57,6 +57,10 @@ fn next_strategy_id_state(current: i64) -> (i32, i64) {
 }
 
 fn assert_strategy_id_owner_thread() {
+    // Every test runs on its own thread with its own thread-local state.
+    if cfg!(test) {
+        return;
+    }
     let current = thread::current().id();
     let owner = *STRATEGY_ID_OWNER_THREAD.get_or_init(|| current);
     assert_eq!(
@@ -1411,6 +1415,45 @@ impl StrategyManager {
             return false;
         };
         arb_hedge.put_startup_stable_net_pending(terminal_ts, signed_base_qty, price)
+    }
+
+    /// Deliver the position of one rule. Symbols without a hedge strategy hold
+    /// nothing yet; they get the next repetition.
+    pub fn update_signal_model(&mut self, msg: &signal_common::signal_hold::SignalHoldMsg) -> bool {
+        let Some(hedge) = self
+            .find_arb_hedge_id(msg.symbol_str())
+            .and_then(|id| self.strategies.get_mut(&id))
+            .and_then(|s| s.as_any_mut().downcast_mut::<ArbHedgeStrategy>())
+        else {
+            return false;
+        };
+        hedge.update_signal_model(msg);
+        true
+    }
+
+    /// Unhedged exposure found at startup has no rule any more: hedge it.
+    pub fn hedge_startup_exposure(
+        &mut self,
+        symbol: &str,
+        signed_base_qty: f64,
+        price: f64,
+        now_ts: i64,
+        open_venue: TradingVenue,
+        hedge_venue: TradingVenue,
+    ) -> bool {
+        if self.find_arb_hedge_id(symbol).is_some() {
+            return false;
+        }
+        let id = self.ensure_empty_arb_hedge_strategy(symbol, open_venue, hedge_venue);
+        let Some(hedge) = self
+            .strategies
+            .get_mut(&id)
+            .and_then(|s| s.as_any_mut().downcast_mut::<ArbHedgeStrategy>())
+        else {
+            return false;
+        };
+        hedge.hedge_startup_exposure(signed_base_qty, price, now_ts);
+        true
     }
 
     pub fn record_hedge_order_terminal(

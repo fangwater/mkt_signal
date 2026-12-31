@@ -755,7 +755,10 @@ fn build_spread_arb_shell(venues: VenuePair) -> Result<SpreadArbShell> {
     )?;
     log_shell_runtime_ready(SPREAD_ARB_SHELL_NAME);
 
-    let state = SpreadArbShell { runtime };
+    let state = SpreadArbShell {
+        runtime,
+        signal_open: super::signal_open::SignalOpenEntries::from_env()?,
+    };
     let _ = ArbDecision::with_state_mut(|arb| {
         arb.open_factor_value_hub = Some(open_factor_value_hub);
         arb.hedge_factor_value_hub = Some(hedge_factor_value_hub);
@@ -776,6 +779,8 @@ struct FundingArbShell {
 
 struct SpreadArbShell {
     pub(crate) runtime: ArbShellRuntime,
+    /// Bar signal that opens next to the spread signal; `None` when not used.
+    signal_open: Option<super::signal_open::SignalOpenEntries>,
 }
 
 thread_local! {
@@ -1860,18 +1865,22 @@ fn drive_spread_arb_decision(
         }
     }
 
-    let forward_cancel = spread_factor.satisfy_forward_cancel(
-        open_venue,
-        open_symbol_key,
-        hedge_venue,
-        hedge_symbol_key,
-    );
-    let backward_cancel = spread_factor.satisfy_backward_cancel(
-        open_venue,
-        open_symbol_key,
-        hedge_venue,
-        hedge_symbol_key,
-    );
+    // Market orders leave nothing to cancel.
+    let maker = !spread_factor.is_taker();
+    let forward_cancel = maker
+        && spread_factor.satisfy_forward_cancel(
+            open_venue,
+            open_symbol_key,
+            hedge_venue,
+            hedge_symbol_key,
+        );
+    let backward_cancel = maker
+        && spread_factor.satisfy_backward_cancel(
+            open_venue,
+            open_symbol_key,
+            hedge_venue,
+            hedge_symbol_key,
+        );
     if forward_cancel {
         let Some(cancel_gate) = ArbDecision::with_state_mut(|arb| {
             arb.evaluate_cancel_gate(
@@ -1976,7 +1985,7 @@ fn drive_spread_arb_decision(
         return Ok(emitted_signal);
     };
 
-    emit_spread_arb_open_signals(
+    let handled = emit_spread_arb_open_signals(
         decision,
         open_symbol_key,
         hedge_symbol_key,
@@ -1990,6 +1999,9 @@ fn drive_spread_arb_decision(
         open_control.gate.environment_threshold,
         open_control.gate.open_volatility_factor,
     )?;
+    if !handled {
+        return Ok(emitted_signal);
+    }
     let _ = ArbDecision::with_state_mut(|arb| {
         arb.mark_open_triggered(open_control.key, now);
     });
@@ -3097,6 +3109,171 @@ fn drive_spread_arb_cancel_trigger_interval(decision: &SpreadArbShell) {
     drive_cancel_trigger_interval(SPREAD_ARB_SHELL_NAME, &decision.runtime.signal_pub);
 }
 
+/// Emit one `ArbOpen` per rule entry of the bar signal. pre_trade keeps the
+/// fills unhedged for as long as that rule holds its position.
+fn drive_signal_opens(decision: &mut SpreadArbShell) {
+    let Some(entries) = decision.signal_open.as_mut() else {
+        return;
+    };
+    let now = get_timestamp_us();
+    // At most one entry per rule and bar; the vector does not allocate when empty.
+    let mut due = Vec::new();
+    while let Some(entry) = entries.next(now) {
+        due.push(entry);
+    }
+    for entry in due {
+        if let Err(err) = emit_signal_open(decision, &entry) {
+            log::warn!(
+                "{SPREAD_ARB_SHELL_NAME}: signal open not sent symbol={} rule={} qty={:.8}: {err:#}",
+                entry.symbol_str(),
+                entry.rule_str(),
+                entry.qty
+            );
+        }
+    }
+}
+
+fn emit_signal_open(
+    decision: &mut SpreadArbShell,
+    entry: &signal_common::signal_hold::SignalHoldMsg,
+) -> Result<()> {
+    let (open_venue, hedge_venue) = decision.runtime.venues;
+    let symbol = normalize_arb_symbol_key(entry.symbol_str());
+    let membership = super::symbol_list::SymbolList::instance().membership_canonical(&symbol);
+    if !membership.is_online() || membership.in_dump {
+        bail!("symbol is not in the open list or is being closed");
+    }
+    if !arb_open_legs_tradable(
+        SPREAD_ARB_SHELL_NAME,
+        &mut decision.runtime,
+        open_venue,
+        &symbol,
+        hedge_venue,
+        &symbol,
+    ) {
+        bail!("symbol is not tradable");
+    }
+    let (open_quote, hedge_quote) =
+        ArbDecision::load_valid_quotes(&symbol, &symbol, open_venue, hedge_venue)
+            .context("no valid quotes")?;
+    let now = get_timestamp_us();
+    if now - open_quote.ts > super::taker_order::MAX_QUOTE_AGE_US {
+        bail!("open quote is {} us old", now - open_quote.ts);
+    }
+    let order_ttl_us = ArbDecision::with_state_mut(|arb| arb.open_order_ttl_us)
+        .context("ArbDecisionState is not initialized")?;
+    let Some(ctx) = super::signal_open::build_open(super::signal_open::OpenInput {
+        entry,
+        symbol: &symbol,
+        now,
+        order_ttl_us,
+        factor_mode: super::spread_factor::SpreadFactor::instance().get_mode(),
+        venues: decision.runtime.venues,
+        quotes: (&open_quote, &hedge_quote),
+        tables: (
+            &decision.runtime.open_min_qty_table,
+            &decision.runtime.hedge_min_qty_table,
+        ),
+    })?
+    else {
+        return Ok(());
+    };
+    let price = ctx.price_value();
+    let amount = ctx.amount_value();
+    super::arb_emit::emit_levels_as_signals(
+        &decision.runtime.signal_pub,
+        SignalType::ArbOpen,
+        now,
+        [ctx],
+    )?;
+    log::info!(
+        "{SPREAD_ARB_SHELL_NAME}: signal open symbol={symbol} rule={} base_qty={:.8} price={price:.8} venue_qty={amount:.8} bar_ts={}",
+        entry.rule_str(),
+        entry.qty,
+        entry.bar_ts_us
+    );
+    Ok(())
+}
+
+/// Take the opening venue with one market order. Returns whether it was sent.
+#[allow(clippy::too_many_arguments)]
+fn emit_spread_arb_taker(
+    decision: &mut SpreadArbShell,
+    signal_type: SignalType,
+    symbols: (&str, &str),
+    venues: (TradingVenue, TradingVenue),
+    quotes: (&Quote, &Quote),
+    side: Side,
+    now: i64,
+    from_key: &str,
+) -> Result<bool> {
+    // Either leg being stale means the spread may not exist any more.
+    if now - quotes.0.ts.min(quotes.1.ts) > super::taker_order::MAX_QUOTE_AGE_US {
+        let _ = ArbDecision::with_state_mut(|arb| arb.record_intercept_summary("taker_stale"));
+        return Ok(false);
+    }
+    let (order_amount_u, order_ttl_us) = ArbDecision::with_state_mut(|arb| {
+        (arb.resolve_order_amount_u(symbols.0), arb.open_order_ttl_us)
+    })
+    .context("ArbDecisionState is not initialized")?;
+    let built = super::taker_order::build_taker_order(super::taker_order::TakerOrderInput {
+        symbols,
+        venues,
+        quotes,
+        tables: (
+            table_for_venue(&decision.runtime, venues.0).context("no open venue table")?,
+            table_for_venue(&decision.runtime, venues.1).context("no hedge venue table")?,
+        ),
+        side,
+        order_amount_u,
+        now,
+        from_key,
+        order_ttl_us,
+        factor_mode: super::spread_factor::SpreadFactor::instance().get_mode(),
+    });
+    let ctx = match built {
+        Ok(ctx) => ctx,
+        Err(err) => {
+            if !handle_quote_plan_error(
+                SPREAD_ARB_SHELL_NAME,
+                &mut decision.runtime,
+                venues.0,
+                symbols.0,
+                &err,
+            ) {
+                log::warn!(
+                    "{SPREAD_ARB_SHELL_NAME}: build taker {signal_type:?} failed symbol={} side={side:?} err={err}",
+                    symbols.0
+                );
+            }
+            // An open cools down instead of failing again on every quote.
+            return Ok(signal_type == SignalType::ArbOpen);
+        }
+    };
+    if signal_type == SignalType::ArbClose && !arb_close_notional_meets_min(&ctx) {
+        return Ok(false);
+    }
+    let (price, amount) = (ctx.price_value(), ctx.amount_value());
+    if signal_type == SignalType::ArbOpen && panic_on_first_open_dry_run() {
+        panic!(
+            "TRADE_SIGNAL_PANIC_ON_FIRST_OPEN_DRY_RUN triggered: taker ArbOpen symbol={} side={side:?} price={price:.8} qty={amount:.8} from_key='{from_key}'",
+            symbols.0
+        );
+    }
+    let sent = super::arb_emit::emit_levels_as_signals(
+        &decision.runtime.signal_pub,
+        signal_type,
+        now,
+        [ctx],
+    )?;
+    log::info!(
+        "{SPREAD_ARB_SHELL_NAME}: taker {signal_type:?} symbol={} side={side:?} price={price:.8} venue_qty={amount:.8} sent={sent}",
+        symbols.0
+    );
+    Ok(sent > 0)
+}
+
+/// Returns whether the opportunity is used up, which starts its cooldown.
 #[allow(clippy::too_many_arguments)]
 fn emit_spread_arb_open_signals(
     decision: &mut SpreadArbShell,
@@ -3111,7 +3288,7 @@ fn emit_spread_arb_open_signals(
     environment_score: f64,
     environment_threshold: Option<f64>,
     open_volatility_factor: f64,
-) -> Result<()> {
+) -> Result<bool> {
     if !arb_open_legs_tradable(
         SPREAD_ARB_SHELL_NAME,
         &mut decision.runtime,
@@ -3120,13 +3297,13 @@ fn emit_spread_arb_open_signals(
         hedge_venue,
         hedge_symbol,
     ) {
-        return Ok(());
+        return Ok(true);
     }
 
     let (open_quote, hedge_quote) =
         match ArbDecision::load_valid_quotes(open_symbol, hedge_symbol, open_venue, hedge_venue) {
             Some(quotes) => quotes,
-            None => return Ok(()),
+            None => return Ok(true),
         };
     let panic_on_first_open_dry_run = panic_on_first_open_dry_run();
     let batch_ts = get_timestamp_us();
@@ -3148,6 +3325,18 @@ fn emit_spread_arb_open_signals(
         open_filter_value,
         6,
     );
+    if super::spread_factor::SpreadFactor::instance().is_taker() {
+        return emit_spread_arb_taker(
+            decision,
+            SignalType::ArbOpen,
+            (open_symbol, hedge_symbol),
+            (open_venue, hedge_venue),
+            (&open_quote, &hedge_quote),
+            side,
+            batch_ts,
+            &from_key_base,
+        );
+    }
     let order_amount = ArbDecision::with_state_mut(|arb| arb.resolve_order_amount_u(open_symbol))
         .expect("ArbDecisionState should be initialized");
     let open_orders_per_round = ArbDecision::with_state_mut(|arb| arb.open_orders_per_round)
@@ -3191,7 +3380,7 @@ fn emit_spread_arb_open_signals(
                     open_symbol, hedge_symbol, side, err
                 );
             }
-            return Ok(());
+            return Ok(true);
         }
     };
 
@@ -3341,7 +3530,7 @@ fn emit_spread_arb_open_signals(
         plan.price_tick,
         plan.qty_tick
     );
-    Ok(())
+    Ok(true)
 }
 
 fn emit_spread_arb_close_signals(
@@ -3389,6 +3578,18 @@ fn emit_spread_arb_close_signals(
         spread_fr,
         6,
     ));
+    if super::spread_factor::SpreadFactor::instance().is_taker() {
+        return emit_spread_arb_taker(
+            decision,
+            SignalType::ArbClose,
+            (open_symbol, hedge_symbol),
+            (open_venue, hedge_venue),
+            (&open_quote, &hedge_quote),
+            side,
+            batch_ts,
+            &from_key,
+        );
+    }
     let volatility = ArbDecision::with_state_mut(|arb| {
         arb.lookup_hedge_factor_value(hedge_symbol, hedge_venue)
             .target_factor_value
@@ -5805,6 +6006,7 @@ impl ArbDecision {
             ArbBackend::Spread => {
                 with_thread_local_shell_mut(&SPREAD_ARB_SHELL, SPREAD_ARB_SHELL_NAME, |decision| {
                     drive_spread_arb_cancel_trigger_interval(decision);
+                    drive_signal_opens(decision);
                 });
             }
         }

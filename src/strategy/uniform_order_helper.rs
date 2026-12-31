@@ -14,6 +14,19 @@ pub struct UniformPublishCtx {
     pub price_offset: f64,
 }
 
+impl UniformPublishCtx {
+    /// Signal `from_key` of an open whose fills are kept unhedged, else empty.
+    /// The stored key is `{open client_order_id}|{signal from_key}`.
+    pub fn held_open_from_key(&self) -> &[u8] {
+        self.from_key
+            .iter()
+            .position(|byte| *byte == b'|')
+            .map(|at| &self.from_key[at + 1..])
+            .filter(|key| signal_common::signal_hold::is_signal_open_from_key(key))
+            .unwrap_or_default()
+    }
+}
+
 pub fn signal_bbo_from_legs(
     open: Option<&TradingLeg>,
     hedge: Option<&TradingLeg>,

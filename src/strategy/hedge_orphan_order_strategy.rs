@@ -264,7 +264,7 @@ impl HedgeOrphanOrderStrategy {
                             price,
                             0,
                             client_order_id,
-                            b"",
+                            owner.uniform_ctx.held_open_from_key(),
                         ),
                         OrphanSourceKind::Hedge => strategy_mgr.record_hedge_order_terminal(
                             &symbol,

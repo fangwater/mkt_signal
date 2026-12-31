@@ -56,6 +56,7 @@ pub mod response_reconcile;
 mod runner;
 pub mod runtime_flags;
 pub mod signal_channel;
+pub mod signal_hold_feed;
 pub mod signal_latency;
 pub mod signal_throttle;
 pub mod symbol_mapper;

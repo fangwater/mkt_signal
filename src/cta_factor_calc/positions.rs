@@ -28,6 +28,10 @@ use trade_signal::MktChannel;
 
 type SpreadRows = BTreeMap<String, BTreeMap<String, SpreadPosition>>;
 
+#[path = "signal_hold_output.rs"]
+mod signal_hold_output;
+use signal_hold_output::SignalHoldOutput;
+
 #[path = "migration.rs"]
 pub mod migration;
 
@@ -168,16 +172,7 @@ impl Table {
     ) {
         let mut scope = BTreeMap::<String, Vec<String>>::new();
         for (symbol, row) in table {
-            let names = if config.position_algorithm == PositionAlgorithm::V1 {
-                vec![SYMBOL_MEAN_STRATEGY.into()]
-            } else {
-                config
-                    .position_factors(symbol, row)
-                    .into_iter()
-                    .map(|r| r.strategy)
-                    .collect()
-            };
-            scope.insert(symbol.clone(), names);
+            scope.insert(symbol.clone(), rule_names(config, symbol, row));
         }
         match &mut self.ledger {
             Ledger::Prep(rows) => {
@@ -602,12 +597,25 @@ impl Table {
     }
 }
 
+fn rule_names(config: &CtaPerpConfig, symbol: &str, row: &SymbolFactors) -> Vec<String> {
+    if config.position_algorithm == PositionAlgorithm::V1 {
+        return vec![SYMBOL_MEAN_STRATEGY.into()];
+    }
+    config
+        .position_factors(symbol, row)
+        .into_iter()
+        .map(|r| r.strategy)
+        .collect()
+}
+
 pub(crate) struct PositionTables {
     root: PathBuf,
     tables: BTreeMap<String, Table>,
     publisher: PositionPublisher,
     worker: Worker,
     quotes_initialized: bool,
+    /// The table traded through trade_signal and pre_trade instead of Manager.
+    signal_hold: Option<SignalHoldOutput>,
 }
 impl PositionTables {
     pub fn new(config: &Config, worker: Worker) -> Result<Self> {
@@ -631,13 +639,20 @@ impl PositionTables {
             table.retirement_started_us = now_us;
             tables.insert(table.strategy_name.clone(), table);
         }
+        let signal_hold = SignalHoldOutput::from_env()?;
         Ok(Self {
             root,
             tables,
             publisher: PositionPublisher::from_env()?,
             worker,
             quotes_initialized: false,
+            signal_hold,
         })
+    }
+    fn signal_hold_table(&self, name: &str) -> bool {
+        self.signal_hold
+            .as_ref()
+            .is_some_and(|output| output.strategy() == name)
     }
     pub fn pause(&self) {
         self.publisher.pause();
@@ -672,7 +687,7 @@ impl PositionTables {
             .values()
             .any(|t| t.enabled() && !t.retired && !t.retiring)
         {
-            ensure!(!self.publisher.is_empty(),"CTA_MANAGER_API_URLS (or CTA_MANAGER_API_URL) is required for enabled position tables");
+            ensure!(!self.publisher.is_empty() || self.tables.values().all(|t| !t.enabled() || t.retired || t.retiring || self.signal_hold_table(&t.strategy_name)),"CTA_MANAGER_API_URLS (or CTA_MANAGER_API_URL) is required for enabled position tables");
             if !self.quotes_initialized {
                 let direction = if self.worker == Worker::Perp {
                     TradingVenue::BinanceFutures
@@ -685,7 +700,15 @@ impl PositionTables {
             }
         }
         let endpoints = self.publisher.statuses();
+        let hold_name = self.signal_hold.as_ref().map(|o| o.strategy().to_string());
         for table in self.tables.values_mut() {
+            // No Manager owns this table. Its rules stop, expire in pre_trade and
+            // are hedged there.
+            if table.retiring && !table.retired && hold_name.as_ref() == Some(&table.strategy_name)
+            {
+                table.retired = true;
+                table.dirty = true;
+            }
             if table.retiring
                 && table.retirement_submitted
                 && !table.retired
@@ -726,6 +749,9 @@ impl PositionTables {
         }
         let mut publications = BTreeMap::new();
         for (name, table) in &self.tables {
+            if self.signal_hold_table(name) {
+                continue;
+            }
             if !table.retired
                 && (table.retiring
                     || (table.enabled()
@@ -741,6 +767,16 @@ impl PositionTables {
             }
         }
         self.publisher.submit(publications);
+        if let Some(output) = &mut self.signal_hold {
+            if let Some(table) = self.tables.get(output.strategy()).filter(|table| {
+                table.enabled()
+                    && !table.retiring
+                    && !table.retired
+                    && active.is_some_and(|a| table.compatible(&a.plan).unwrap_or(false))
+            }) {
+                output.publish(table, now_us)?;
+            }
+        }
         for table in self.tables.values_mut() {
             if table.retiring && !table.retired {
                 table.retirement_submitted = true;

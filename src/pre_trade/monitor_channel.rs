@@ -85,6 +85,8 @@ const GATE_DERIVATIVES_SERVICE: &str = "dat_pbs/gate-futures/derivatives";
 const HYPERLIQUID_DERIVATIVES_SERVICE: &str = "dat_pbs/hyperliquid-futures/derivatives";
 const DEFAULT_NODE_PRE_TRADE_DERIVATIVES: &str = "pre_trade_derivatives";
 const ARB_STARTUP_NET_EXPOSURE_WARN_USDT: f64 = 500.0;
+/// Startup exposure below the smallest hedge order is left alone.
+const SIGNAL_HOLD_STARTUP_MIN_USDT: f64 = 10.0;
 const BASIC_STATE_REFRESH_MIN_INTERVAL_US: i64 = 5_000_000;
 const POSITION_MARK_QTY_EPSILON: f64 = 1e-6;
 const SMALL_SYMBOL_NET_EXPOSURE_LOG_SKIP_USDT: f64 = 100.0;
@@ -4075,6 +4077,7 @@ impl MonitorChannel {
             return 0;
         };
         let price_table = inner.price_table.borrow();
+        let hedge_startup_net = crate::strategy::signal_hold::enabled();
         let mut checked = 0usize;
         let mut rows: Vec<(String, f64, f64, f64)> = state
             .exposures
@@ -4099,6 +4102,26 @@ impl MonitorChannel {
             }
             let price_symbol = price_mapper.asset_to_price_symbol(&asset);
             let price = price_table.mark_price(&price_symbol).unwrap_or(0.0);
+            // Without a price the size is unknown; queue it rather than leave it.
+            if hedge_startup_net
+                && (price <= 0.0 || net_qty.abs() * price >= SIGNAL_HOLD_STARTUP_MIN_USDT)
+            {
+                let queued = inner.strategy_mgr.borrow_mut().hedge_startup_exposure(
+                    &symbol,
+                    net_qty,
+                    price,
+                    get_timestamp_us(),
+                    inner.open_venue,
+                    inner.hedge_venue,
+                );
+                warn!(
+                    "Arb startup net {} for hedging: symbol={} net_qty={:.8} price={:.8}",
+                    if queued { "queued" } else { "NOT queued" },
+                    symbol,
+                    net_qty,
+                    price
+                );
+            }
             if price <= 0.0 {
                 warn!(
                     "Arb startup stable net check skipped: symbol={} asset={} open_qty={:.8} hedge_qty={:.8} net_qty={:.8} missing mark price, threshold_usdt={:.2} ready_ts={}",
@@ -10830,6 +10853,64 @@ pub(crate) mod tests {
                 price_qv: QuantizedValue::from_parts(1, 0, 1).into(),
             })
         }
+    }
+
+    /// OKX swap opened against Binance USD-M, with equity and no positions.
+    pub(crate) fn install_okex_binance_pair(symbol: &str, okx_contract: f64, mark: f64) {
+        let futures = |exchange| LegMgr::Futures {
+            exchange,
+            um: Rc::new(RefCell::new(BasicUmManager::new(exchange))),
+            min_qty_table: Rc::new(RefCell::new(MinQtyTable::new(exchange))),
+        };
+        let usdt = |exchange| {
+            let mut mgr = UsdtBalanceManager::new(exchange);
+            mgr.apply_balance(&BasicBalanceMsg::create(0, "USDT".to_string(), 10_000.0));
+            Rc::new(RefCell::new(mgr))
+        };
+        let mut okx_table = VenueMinQtyTable::new(TradingVenue::OkexFutures);
+        okx_table.set_contract_multiplier_for_test(symbol, okx_contract);
+        let mut price_table = PriceTable::new();
+        price_table.update_mark_price(symbol, mark, 0);
+        let inner = MonitorChannelInner {
+            open_venue: TradingVenue::OkexFutures,
+            hedge_venue: TradingVenue::BinanceFutures,
+            arb_mode: ArbMode::CrossArb,
+            binance_account_mode: Some(BinanceAccountMode::Unified),
+            hyperliquid_account_mode: None,
+            open_leg: futures(Exchange::Okex),
+            hedge_leg: futures(Exchange::Binance),
+            usdt_mgrs: HashMap::from([
+                (BasicAccountScope::OkexUnified, usdt(Exchange::Okex)),
+                (BasicAccountScope::BinanceUnified, usdt(Exchange::Binance)),
+            ]),
+            price_table: Rc::new(RefCell::new(price_table)),
+            venue_min_qty_tables: HashMap::from([
+                (TradingVenue::OkexFutures, Rc::new(okx_table)),
+                (
+                    TradingVenue::BinanceFutures,
+                    Rc::new(VenueMinQtyTable::new(TradingVenue::BinanceFutures)),
+                ),
+            ]),
+            strategy_mgr: Rc::new(RefCell::new(StrategyManager::new())),
+            orphan_strategy_mgr: Rc::new(RefCell::new(OrphanStrategyManager::new())),
+            order_manager: Rc::new(RefCell::new(OrderManager::new(Some(
+                BinanceAccountMode::Unified,
+            )))),
+            close_inventory: Rc::new(RefCell::new(CloseInventoryLedger::new())),
+            hedge_execution_blocks: RefCell::default(),
+            trade_update_seq: 0,
+            latest_account_risk: HashMap::new(),
+            latest_binance_std_um_wallet: None,
+            arb_startup_net_gate: ArbStartupNetGate::new(false),
+        };
+        MonitorChannel::clear_basic_state_runtime_cache();
+        MONITOR_CHANNEL.with(|mc| *mc.borrow_mut() = Some(inner));
+        MonitorChannel::refresh_basic_state_cache();
+    }
+
+    pub(crate) fn dispatch_order_update(update: &(impl OrderUpdate + TradeUpdate)) {
+        let mgr = MonitorChannel::instance().strategy_mgr();
+        dispatch_order_update_generic(&mgr, update);
     }
 
     #[test]

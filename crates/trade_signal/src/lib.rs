@@ -36,10 +36,12 @@ pub mod rate_fetcher;
 pub mod return_score_threshold;
 pub mod rolling_threshold_sync;
 pub mod runtime_flags;
+mod signal_open;
 pub mod spread_factor;
 pub mod spread_threshold_loader;
 pub mod strategy_loader;
 pub mod symbol_list;
+mod taker_order;
 pub mod tlen_threshold_loader;
 pub mod unimmr_close_gate;
 

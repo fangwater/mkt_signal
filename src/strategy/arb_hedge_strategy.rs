@@ -31,6 +31,7 @@ use crate::strategy::manager::{
 };
 use crate::strategy::net_qty_queue::{NetQtyQueue, TimedNetQtyLot, TimedNetQtyQueue};
 use crate::strategy::order_reconcile::PendingOrderQueryReason;
+use crate::strategy::signal_hold::{self, SignalHold};
 use crate::strategy::uniform_order_helper::{
     publish_uniform_new_order, publish_uniform_terminal_order, publish_uniform_trade_order,
     publish_uniform_trade_order_from_order_update, signal_bbo_from_legs, UniformPublishCtx,
@@ -54,6 +55,7 @@ use signal_common::arb_signal::ArbBackwardQueryMsg;
 use signal_common::common::{align_price_floor, TradingLeg};
 use signal_common::hedge_signal::{ArbHedgeCtx, ArbHedgeSignalQueryMsg};
 use signal_common::lazy_taker_action::LazyTakerAction;
+use signal_common::signal_hold::{is_signal_open_from_key, SignalHoldMsg};
 use signal_common::tick_math::QuantizedValue;
 use signal_common::trade_signal::{SignalType, TradeSignal};
 use std::any::Any;
@@ -98,7 +100,29 @@ fn arb_hedge_force_taker() -> bool {
     })
 }
 
+/// Lazy switch and model answer for one test thread.
+#[cfg(test)]
+pub(crate) mod test_lazy_model {
+    use super::LazyHedgeDecisionSnapshot;
+    thread_local! {
+        pub(crate) static MODEL: std::cell::RefCell<Option<LazyHedgeDecisionSnapshot>> =
+            const { std::cell::RefCell::new(None) };
+    }
+}
+
+fn evaluate_lazy_model(symbol: &str, due_hedge_qty: f64) -> Option<LazyHedgeDecisionSnapshot> {
+    #[cfg(test)]
+    if let Some(snapshot) = test_lazy_model::MODEL.with(|m| m.borrow().clone()) {
+        return Some(snapshot);
+    }
+    PreTradeTakerDecisionModel::evaluate_global(symbol, due_hedge_qty)
+}
+
 fn arb_hedge_lazy_taker() -> bool {
+    #[cfg(test)]
+    if test_lazy_model::MODEL.with(|m| m.borrow().is_some()) {
+        return true;
+    }
     *ARB_HEDGE_LAZY_TAKER
         .get_or_init(|| env_flag_enabled(&["ARB_HEDGE_LAZY_TAKER", "ARB_HEDGE_lazy_TAKER"]))
 }
@@ -110,6 +134,10 @@ fn publish_lazy_action(
     due_hedge_qty: f64,
     action: LazyTakerAction,
 ) {
+    #[cfg(test)]
+    if test_lazy_model::MODEL.with(|m| m.borrow().is_some()) {
+        return;
+    }
     let direction = if due_hedge_qty > ARB_HEDGE_QTY_EPS {
         1
     } else if due_hedge_qty < -ARB_HEDGE_QTY_EPS {
@@ -251,6 +279,13 @@ pub struct ArbHedgeStrategy {
     pub(super) net_qty_queue: NetQtyQueue,
     /// 尚需由对冲腿覆盖的 opening-leg 成交队列，到期时间来自成交记录的 close_ts。
     pub(super) pending_hedge_queue: TimedNetQtyQueue,
+    /// `arb_spread_1min` fills waiting for their rule to leave.
+    signal_hold: Option<Box<SignalHold>>,
+    /// The latest opening-leg fill came from a market order: hedge at market too.
+    taker_hedge: bool,
+    /// Released `arb_spread_1min` quantity in the pending queue. Its own model
+    /// has decided already, so the one of `arb_spread` must not hold it.
+    signal_due: f64,
     /// Opening-leg client IDs whose pending hedge must execute as taker + reduce-only.
     force_close_open_ids: FastHashSet<i64>,
     intra_trailing_book: IntraTrailingBook,
@@ -743,6 +778,9 @@ impl ArbHedgeStrategy {
             adl_cumulative_fills: fast_hash_map(),
             net_qty_queue: NetQtyQueue::new(),
             pending_hedge_queue: TimedNetQtyQueue::new(),
+            signal_hold: None,
+            taker_hedge: false,
+            signal_due: 0.0,
             force_close_open_ids: fast_hash_set(),
             intra_trailing_book: IntraTrailingBook::new(),
             intra_stop_retry_after_us: 0,
@@ -991,6 +1029,49 @@ impl ArbHedgeStrategy {
             );
         }
         true
+    }
+
+    /// Latest position of a rule; hedging happens on the next period clock.
+    pub fn update_signal_model(&mut self, msg: &SignalHoldMsg) {
+        self.signal_hold.get_or_insert_default().update_model(msg);
+    }
+
+    /// Hedge exposure whose rule is not known, on the next period clock.
+    pub fn hedge_startup_exposure(&mut self, signed_base_qty: f64, price: f64, now_ts: i64) {
+        self.net_qty_queue
+            .apply_fill(now_ts, signed_base_qty, price.max(0.0));
+        self.signal_hold
+            .get_or_insert_default()
+            .add_fill(b"", signed_base_qty, now_ts);
+    }
+
+    pub fn signal_held_qty(&self) -> f64 {
+        self.signal_hold.as_ref().map_or(0.0, |hold| hold.held())
+    }
+
+    /// Queue the fills whose rule no longer holds them. The ordinary flow nets
+    /// them against opposite work and takes the rest.
+    fn release_signal_fills(&mut self, now_ts: i64) {
+        let Some(released) = self
+            .signal_hold
+            .as_mut()
+            .and_then(|hold| hold.release(now_ts))
+        else {
+            return;
+        };
+        let before = self.pending_hedge_queue.net_qty();
+        self.enqueue_hedge_work(now_ts, 0, released, self.mark_price().unwrap_or(0.0), 0);
+        self.taker_hedge = true;
+        self.signal_due += released;
+        info!(
+            "SignalHoldRelease: strategy_id={} symbol={} released={:.8} held_after={:.8} pending_before={:.8} pending_after={:.8}",
+            self.strategy_id,
+            self.symbol,
+            released,
+            self.signal_held_qty(),
+            before,
+            self.pending_hedge_queue.net_qty()
+        );
     }
 
     // pending_hedge_qty 包含尚未借给 live hedge order 的对冲需求，无论是否已到期；
@@ -1908,7 +1989,8 @@ impl ArbHedgeStrategy {
         let query_msg = ArbHedgeSignalQueryMsg::new(
             self.strategy_id,
             &self.symbol,
-            self.net_qty_queue.net_qty(),
+            // What the bar signal holds must not skew the hedge price.
+            self.net_qty_queue.net_qty() - self.signal_held_qty(),
             due_hedge_qty,
             pending_hedge_qty,
             symbol_exposure_u,
@@ -1916,12 +1998,10 @@ impl ArbHedgeStrategy {
             request_seq,
         );
         let query = ArbBackwardQueryMsg::Hedge(query_msg);
-        match SignalChannel::with(|ch| {
-            ch.publish_backward_with(query.encoded_len(), |out| {
-                query
-                    .write_to_slice(out)
-                    .expect("Arb hedge query encoded length must match writer");
-            })
+        match SignalChannel::publish_query_with(query.encoded_len(), |out| {
+            query
+                .write_to_slice(out)
+                .expect("Arb hedge query encoded length must match writer");
         }) {
             Ok(true) => {
                 self.begin_inflight_hedge_query(request_seq, now_ts);
@@ -2032,7 +2112,7 @@ impl ArbHedgeStrategy {
         if due_hedge_usdt < ARB_HEDGE_PENDING_QUERY_MIN_USDT {
             return false;
         }
-        let snapshot = PreTradeTakerDecisionModel::evaluate_global(&self.symbol, due_hedge_qty);
+        let snapshot = evaluate_lazy_model(&self.symbol, due_hedge_qty);
         match decide_due_hedge_route(false, true, snapshot.as_ref()) {
             DueHedgeRoute::Hold => {
                 publish_lazy_action(
@@ -2138,15 +2218,32 @@ impl ArbHedgeStrategy {
             if executable_qty > ARB_HEDGE_QTY_EPS {
                 if let Some(lot) = self.paired_close_due_lots(now_ts).first() {
                     let due = lot.qv.signum() * executable_qty;
-                    if self.send_hedge_query(now_ts, due, lot.open_client_order_id) {
+                    let id = lot.open_client_order_id;
+                    let sent = if self.taker_hedge {
+                        self.send_targeted_taker_hedge_direct(now_ts, due, "force_taker", None, id)
+                    } else {
+                        self.send_hedge_query(now_ts, due, id)
+                    };
+                    if sent {
                         return true;
                     }
                 }
             }
         }
         let pending_hedge_qty = self.ordinary_due_qty(now_ts);
+        if self.signal_due * pending_hedge_qty <= 0.0 {
+            // Netted or sent.
+            self.signal_due = 0.0;
+        }
         if pending_hedge_qty.abs() <= ARB_HEDGE_QTY_EPS {
             return false;
+        }
+        if self.signal_due != 0.0 && arb_hedge_lazy_taker() {
+            let qty = self.signal_due.signum() * self.signal_due.abs().min(pending_hedge_qty.abs());
+            if self.send_taker_hedge_direct(now_ts, qty, "lazy_model", None) {
+                self.signal_due = 0.0;
+                return true;
+            }
         }
         let due_hedge_qty = pending_hedge_qty;
         let Some(mark_price) = self.mark_price() else {
@@ -2187,10 +2284,11 @@ impl ArbHedgeStrategy {
             );
             return false;
         }
-        let force_taker = arb_hedge_force_taker();
         let lazy_taker = arb_hedge_lazy_taker();
+        // With a lazy model, the model decides about market fills as well.
+        let force_taker = arb_hedge_force_taker() || (self.taker_hedge && !lazy_taker);
         let snapshot = if lazy_taker && !force_taker {
-            PreTradeTakerDecisionModel::evaluate_global(&self.symbol, due_hedge_qty)
+            evaluate_lazy_model(&self.symbol, due_hedge_qty)
         } else {
             None
         };
@@ -4153,6 +4251,7 @@ impl Strategy for ArbHedgeStrategy {
             self.try_adl_spot_hedge(now_ts);
             return;
         }
+        self.release_signal_fills(now_ts);
         if self.check_intra_trailing_stops(now_ts) {
             return;
         }
@@ -4217,7 +4316,7 @@ impl OrderTerminalRecorder for ArbHedgeStrategy {
         price: f64,
         close_ts: i64,
         open_client_order_id: i64,
-        _open_from_key: &[u8],
+        open_from_key: &[u8],
     ) -> bool {
         let filled_base_qty = filled_base_qty.abs();
         if filled_base_qty <= TERMINAL_QTY_EPS {
@@ -4231,6 +4330,37 @@ impl OrderTerminalRecorder for ArbHedgeStrategy {
         self.net_qty_queue
             .apply_fill(terminal_ts, signed_base_qty, price);
 
+        if is_signal_open_from_key(open_from_key) && signal_hold::enabled() && !paired_close {
+            self.signal_hold.get_or_insert_default().add_fill(
+                open_from_key,
+                signed_base_qty,
+                get_timestamp_us(),
+            );
+            self.retire_force_close_open_id_if_unreferenced(open_client_order_id);
+            info!(
+                "SignalHoldFill: strategy_id={} symbol={} filled={:.8} price={:.8} held={:.8} open_co_id={}",
+                self.strategy_id,
+                self.symbol,
+                signed_base_qty,
+                price,
+                self.signal_held_qty(),
+                open_client_order_id
+            );
+            return true;
+        }
+
+        // A force close hedges on its own route and says nothing about the rest.
+        if !self.force_close_open_ids.contains(&open_client_order_id) {
+            let order_type = MonitorChannel::try_order_manager().and_then(|orders| {
+                let orders = orders.borrow();
+                orders
+                    .get(open_client_order_id)
+                    .map(|order| order.order_type)
+            });
+            if let Some(order_type) = order_type {
+                self.taker_hedge = order_type.is_market();
+            }
+        }
         if self.is_intra() && !paired_close {
             self.intra_trailing_book.record_open(
                 open_client_order_id,

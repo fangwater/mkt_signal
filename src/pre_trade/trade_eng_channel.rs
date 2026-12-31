@@ -301,6 +301,10 @@ impl TradeEngHub {
                 submit_meta = Some(meta);
             }
         }
+        #[cfg(test)]
+        if let Some(result) = test_sink::capture(client_order_id, exchange) {
+            return result;
+        }
         let result = Self::publish_order_request(exchange, bytes);
         let publish_done_us = get_timestamp_us();
         let publish_cost_us = publish_done_us.saturating_sub(publish_start_us);
@@ -412,6 +416,10 @@ impl TradeEngHub {
                 }
                 submit_meta = Some(meta);
             }
+        }
+        #[cfg(test)]
+        if let Some(result) = test_sink::capture(client_order_id, exchange) {
+            return result;
         }
         let result = Self::with(|hub| hub.publish_prepared_to_slot(slot, request));
         let publish_done_us = get_timestamp_us();
@@ -1257,6 +1265,44 @@ fn execution_type_from_status(status: OrderStatus) -> ExecutionType {
         OrderStatus::PartiallyFilled | OrderStatus::Filled => ExecutionType::Trade,
         OrderStatus::Canceled => ExecutionType::Canceled,
         OrderStatus::Expired | OrderStatus::ExpiredInMatch => ExecutionType::Expired,
+    }
+}
+
+/// Collects order requests in tests, so that nothing reaches a real channel.
+#[cfg(test)]
+pub(crate) mod test_sink {
+    use anyhow::Result;
+    use std::cell::{Cell, RefCell};
+
+    thread_local! {
+        static SENT: RefCell<Option<Vec<(i64, String)>>> = const { RefCell::new(None) };
+        static FAIL: Cell<bool> = const { Cell::new(false) };
+    }
+
+    pub(crate) fn install() {
+        SENT.with(|s| *s.borrow_mut() = Some(Vec::new()));
+    }
+
+    pub(crate) fn installed() -> bool {
+        SENT.with(|s| s.borrow().is_some())
+    }
+
+    pub(crate) fn fail_sends(fail: bool) {
+        FAIL.set(fail);
+    }
+
+    pub(crate) fn take() -> Vec<(i64, String)> {
+        SENT.with(|s| std::mem::take(s.borrow_mut().as_mut().expect("sink not installed")))
+    }
+
+    pub(super) fn capture(id: i64, exchange: &str) -> Option<Result<()>> {
+        SENT.with(|s| {
+            s.borrow_mut().as_mut().map(|sent| {
+                anyhow::ensure!(!FAIL.get(), "send failed");
+                sent.push((id, exchange.to_string()));
+                Ok(())
+            })
+        })
     }
 }
 

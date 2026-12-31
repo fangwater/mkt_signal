@@ -739,6 +739,7 @@ impl PreTrade {
             period_clock_interval.as_millis()
         );
         let mut next_period_clock = Instant::now();
+        let signal_hold_feed = ipc_common::signal_hold_feed::SignalHoldSubscriber::from_env()?;
         let mut pending_period_strategy_inspect = 0usize;
         let mut pending_period_orphan_inspect = 0usize;
         let idle_spin_iters = reactor_idle_spin_iters(fast_poll);
@@ -972,6 +973,9 @@ impl PreTrade {
                     && pending_period_orphan_inspect == 0
                     && instant_now >= next_period_clock
                 {
+                    if let Some(feed) = &signal_hold_feed {
+                        super::signal_hold_feed::poll(feed);
+                    }
                     pending_period_strategy_inspect =
                         MonitorChannel::instance().strategy_mgr().borrow().len();
                     pending_period_orphan_inspect = MonitorChannel::instance()
@@ -1103,6 +1107,9 @@ impl PreTrade {
                 let periodic_start_us = get_timestamp_us();
                 let now = get_timestamp_us();
                 if instant_now >= next_period_clock {
+                    if let Some(feed) = &signal_hold_feed {
+                        super::signal_hold_feed::poll(feed);
+                    }
                     drive_strategy_manager_period_clock(now);
                     drive_orphan_manager_period_clock(now);
                     while instant_now >= next_period_clock {

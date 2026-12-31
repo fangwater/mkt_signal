@@ -797,6 +797,18 @@ impl SignalChannel {
         }
     }
 
+    /// Send a query to trade_signal through the thread's channel.
+    pub fn publish_query_with<F>(len: usize, write: F) -> Result<bool>
+    where
+        F: FnOnce(&mut [u8]),
+    {
+        #[cfg(test)]
+        if super::trade_eng_channel::test_sink::installed() {
+            return Ok(true);
+        }
+        Self::with(|ch| ch.publish_backward_with(len, write))
+    }
+
     pub fn publish_backward_with<F>(&self, len: usize, write: F) -> Result<bool>
     where
         F: FnOnce(&mut [u8]),
@@ -1609,7 +1621,9 @@ fn handle_trade_signal(signal: TradeSignalView<'_>, receive_us: i64) {
                                 .as_any()
                                 .downcast_ref::<ArbOpenStrategy>()
                                 .is_some_and(|arb| {
-                                    !require_direction_match || arb.open_side() == Some(cancel_side)
+                                    !require_direction_match
+                                        || (arb.open_side() == Some(cancel_side)
+                                            && !arb.is_signal_open())
                                 });
                             if !should_handle {
                                 strategy_mgr.borrow_mut().insert(strategy);
@@ -1699,6 +1713,7 @@ fn handle_trade_signal(signal: TradeSignalView<'_>, receive_us: i64) {
                     None
                 };
 
+                let skip_signal_opens = crate::strategy::signal_hold::enabled();
                 let mut chunk = ArbCancelCandidateQueryMsg::new(trigger_ctx.trigger_ts);
                 let mut payload = BytesMut::with_capacity(SIGNAL_PAYLOAD);
                 let mut published_chunks = 0usize;
@@ -1736,6 +1751,15 @@ fn handle_trade_signal(signal: TradeSignalView<'_>, receive_us: i64) {
                 for (key, strategy_ids) in price_map_snapshot {
                     let price_qv = key.price_qv.to_quantized_value();
                     for strategy_id in strategy_ids {
+                        if skip_signal_opens
+                            && strategy_mgr
+                                .borrow()
+                                .get(strategy_id)
+                                .and_then(|s| s.as_any().downcast_ref::<ArbOpenStrategy>())
+                                .is_some_and(ArbOpenStrategy::is_signal_open)
+                        {
+                            continue;
+                        }
                         let entry = ArbCancelCandidateEntry::new(strategy_id, price_qv);
                         let next_len = 1 + chunk.next_encoded_len_with(&key.symbol, &entry);
                         if !chunk.is_empty() && next_len > SIGNAL_PAYLOAD {
@@ -2315,3 +2339,7 @@ mod tests {
         ));
     }
 }
+
+#[cfg(test)]
+#[path = "signal_hold_tests.rs"]
+mod signal_hold_tests;

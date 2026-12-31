@@ -76,7 +76,7 @@ trap 'python3 -c "from pathlib import Path; import sys; Path(sys.argv[1]).unlink
 python3 - "$cfg_file" "$name" "$BASE_DIR" "$binary" "${process_args[@]}" <<'PY_CONFIG'
 import json, os, sys
 path, name, base, binary, *arguments = sys.argv[1:]
-allowed = ('RUST_LOG', 'RUST_BACKTRACE', 'IPC_NAMESPACE', 'CTA_PREP_BINANCE_FUTURES_CORE', 'CTA_FACTOR_SPREAD_CORE', 'LD_LIBRARY_PATH', 'CTA_MANAGER_API_URL', 'CTA_MANAGER_API_URLS', 'CTA_PUBLISH_TOKEN', 'CTA_PUBLISH_TOKENS', 'CTA_HOURLY_HISTORY_DIR', 'BINANCE_FUTURES_PUBLIC_API_BASE')
+allowed = ('RUST_LOG', 'RUST_BACKTRACE', 'IPC_NAMESPACE', 'CTA_PREP_BINANCE_FUTURES_CORE', 'CTA_FACTOR_SPREAD_CORE', 'LD_LIBRARY_PATH', 'CTA_MANAGER_API_URL', 'CTA_MANAGER_API_URLS', 'CTA_PUBLISH_TOKEN', 'CTA_PUBLISH_TOKENS', 'CTA_HOURLY_HISTORY_DIR', 'ARB_SIGNAL_HOLD_STRATEGY', 'BINANCE_FUTURES_PUBLIC_API_BASE')
 environment = {key: os.environ[key] for key in allowed if key in os.environ}
 environment.setdefault('RUST_LOG', 'info')
 with open(path, 'w') as output:

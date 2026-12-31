@@ -1,13 +1,13 @@
 use super::*;
 use crate::cta_factor_calc::{config::FactorId, engine::Field};
 
-const TS: i64 = 1_800_000_060_000;
+pub(super) const TS: i64 = 1_800_000_060_000;
 fn prep(interval: &str) -> Combination {
     serde_json::from_value(json!({"name":"test","strategy_group":"prep01","venue":"binance-futures","interval":interval,
         "factor_rules":[{"标的":"ETH","nq":"关闭","符号":1,"因子":"factor_036"}],
         "signal":{"enabled":true,"max_pos_u":200,"entry":{"nq_change_enabled":false},"execution":{}}})).unwrap()
 }
-fn spread() -> Combination {
+pub(super) fn spread() -> Combination {
     let mut c = prep("1min");
     c.strategy_group = "spread01".into();
     c.venue = super::super::config::Market::OkexFutures;
@@ -746,6 +746,7 @@ async fn deleted_table_is_durable_before_publication_and_retires_only_after_ack(
         publisher: PositionPublisher::test_endpoint(&url).unwrap(),
         worker: Worker::Perp,
         quotes_initialized: false,
+        signal_hold: None,
     };
     let now = super::super::runtime::now_ms() * 1000;
     owner.tick(&Plan::default(), None, now).unwrap();

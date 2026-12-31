@@ -96,6 +96,11 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--hedge-venue", help="hedge 侧 venue（例如 binance-futures）")
     p.add_argument("--env-name", help="环境目录名（例如 okex-binance-cross-trade）")
     p.add_argument("--symbol", help="只同步指定 symbol（如 BTCUSDT 或 BTC-USDT）")
+    p.add_argument(
+        "--taker",
+        action="store_true",
+        help="arb_spread 双边吃单（与 arb_spread_1min 同跑）时使用：mt 阈值改取可成交价差",
+    )
     return p.parse_args()
 
 
@@ -108,6 +113,14 @@ SPREAD_THRESHOLD_MAPPING = {
     "backward_open_mt": "askbid_90",
     "backward_cancel_mm": "spread_90",
     "backward_cancel_mt": "askbid_85",
+}
+
+# 正向开仓付 open ask、收 hedge bid；反向开仓收 open bid、付 hedge ask。
+TAKER_MT_MAPPING = {
+    "forward_open_mt": "askbid_10",
+    "forward_cancel_mt": "askbid_15",
+    "backward_open_mt": "bidask_90",
+    "backward_cancel_mt": "bidask_85",
 }
 
 THRESHOLD_ORDER = list(SPREAD_THRESHOLD_MAPPING.keys())
@@ -278,6 +291,8 @@ def generate_spread_thresholds(symbols: List[str], rolling: Dict[str, Dict]) -> 
 
 def main() -> int:
     args = parse_args()
+    if args.taker:
+        SPREAD_THRESHOLD_MAPPING.update(TAKER_MT_MAPPING)
     redis = try_import_redis()
     if redis is None:
         print("❌ redis 包未安装，请使用 pip install redis", file=sys.stderr)

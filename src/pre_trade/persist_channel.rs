@@ -90,6 +90,22 @@ impl PersistChannel {
         })
     }
 
+    /// Use the publisher-less mode, so that tests never open a real service.
+    #[cfg(test)]
+    pub(crate) fn disable_for_test() {
+        PERSIST_CHANNEL.with(|cell| {
+            let _ = cell.set(PersistChannel {
+                trade_update_record_pub: None,
+                order_update_record_pub: None,
+                trade_update_unmatched_pub: None,
+                order_update_unmatched_pub: None,
+                uniform_order_record_pub: None,
+                hyperliquid_account_fact_record_pub: None,
+                hyperliquid_account_fact_ack_sub: None,
+            });
+        });
+    }
+
     /// 创建持久化通道，初始化 IceOryx 发布器
     ///
     /// 注意：通常应使用 `PersistChannel::with()` 访问线程本地单例，

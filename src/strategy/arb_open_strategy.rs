@@ -169,6 +169,11 @@ impl ArbOpenStrategy {
         self.open_qty_multiplier = init.qty_multiplier;
     }
 
+    /// Opened by the bar signal: `arb_spread` cancels do not apply to it.
+    pub fn is_signal_open(&self) -> bool {
+        signal_common::signal_hold::is_signal_open_from_key(&self.open_state.from_key)
+    }
+
     pub fn handle_arb_cancel_ctx(&mut self, ctx: &ArbCancelCtx) {
         let mkt_ts = ctx.opening_leg.ts.max(ctx.hedging_leg.ts);
         self.handle_open_cancel_signal_common(OpenCancelInput {

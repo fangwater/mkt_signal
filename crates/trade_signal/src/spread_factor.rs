@@ -239,6 +239,8 @@ pub struct SpreadFactor {
     mt_thresholds: RefCell<HashMap<SpreadThresholdEntryKey, SpreadThresholdConfig>>,
     /// 模式: MM 或 MT， mm采用mm的阈值，mt模式就用mt的阈值配置
     mode: RefCell<FactorMode>,
+    /// Fixed for the process: next to the bar signal, `arb_spread` takes too.
+    taker: bool,
 
     /// FR open 固定 spread_rate 限制；启用后 open 还必须满足方向固定阈值。
     fr_open_spread_limit_enabled: RefCell<bool>,
@@ -255,6 +257,10 @@ impl SpreadFactor {
             mm_thresholds: RefCell::new(HashMap::new()),
             mt_thresholds: RefCell::new(HashMap::new()),
             mode: RefCell::new(FactorMode::default()),
+            taker: matches!(
+                ipc_common::signal_hold_feed::strategy_from_env(),
+                Ok(Some(_))
+            ),
             fr_open_spread_limit_enabled: RefCell::new(false),
             fr_fwd_open_spread_limit: RefCell::new(DEFAULT_FR_FWD_OPEN_SPREAD_LIMIT),
             fr_bwd_open_spread_limit: RefCell::new(DEFAULT_FR_BWD_OPEN_SPREAD_LIMIT),
@@ -431,6 +437,11 @@ impl SpreadFactor {
 
     // ===== 模式管理 =====
 
+    /// Spread opens and closes are market orders.
+    pub fn is_taker(&self) -> bool {
+        self.taker
+    }
+
     /// 设置价差因子模式
     pub fn set_mode(&self, mode: FactorMode) {
         *self.mode.borrow_mut() = mode;
@@ -438,6 +449,9 @@ impl SpreadFactor {
 
     /// 获取当前价差因子模式
     pub fn get_mode(&self) -> FactorMode {
+        if self.taker {
+            return FactorMode::MT;
+        }
         *self.mode.borrow()
     }
 

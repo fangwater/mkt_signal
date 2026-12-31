@@ -1211,7 +1211,7 @@ impl OrphanOrderTracker {
                                     price,
                                     0,
                                     client_order_id,
-                                    b"",
+                                    owner.uniform_ctx.held_open_from_key(),
                                 )
                             }
                         }

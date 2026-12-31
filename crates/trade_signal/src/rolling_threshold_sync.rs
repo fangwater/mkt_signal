@@ -191,6 +191,49 @@ pub(crate) fn intra_mt_factor_overrides(
     Ok(overrides)
 }
 
+/// Default mapping when both legs are taker: the spreads that can be executed.
+/// Buying the open side pays its ask and gets the hedge bid (`askbid`); selling
+/// it gets the bid and pays the hedge ask (`bidask`).
+pub(crate) fn default_taker_spread_mapping() -> HashMap<String, String> {
+    let mut mapping = default_xarb_spread_mapping();
+    for (field, source) in [
+        ("forward_open_mt", "askbid_10"),
+        ("forward_cancel_mt", "askbid_15"),
+        ("backward_open_mt", "bidask_90"),
+        ("backward_cancel_mt", "bidask_85"),
+    ] {
+        mapping.insert(field.to_string(), source.to_string());
+    }
+    mapping
+}
+
+/// A maker mapping is refused: its thresholds belong to a spread that market
+/// orders on both sides do not get.
+pub(crate) fn taker_factor_overrides(
+    mapping: &HashMap<String, String>,
+) -> Result<HashMap<String, (SpreadType, CompareOp)>> {
+    let mut overrides = HashMap::new();
+    for (field, factor, choice) in [
+        (
+            "forward_open_mt",
+            "askbid",
+            (SpreadType::AskBid, CompareOp::LessThan),
+        ),
+        (
+            "backward_open_mt",
+            "bidask",
+            (SpreadType::BidAsk, CompareOp::GreaterThan),
+        ),
+    ] {
+        let source = mapping.get(field).map_or("", String::as_str);
+        if source.rsplit_once('_').map(|(name, _)| name) != Some(factor) {
+            bail!("taker arb_spread needs {field}={factor}_<quantile>, got '{source}'");
+        }
+        overrides.insert(field.to_string(), choice);
+    }
+    Ok(overrides)
+}
+
 #[cfg(test)]
 fn default_xarb_spread_threshold_order() -> [&'static str; 8] {
     [
@@ -811,7 +854,8 @@ mod tests {
         factor_field_name, intra_mt_factor_overrides, merge_rolling_payloads,
         normalize_xarb_symbol, parse_funding_chain_config, parse_xarb_mapping_config,
         resolve_fr_spread_mapping, resolve_funding_thresholds, resolve_symbol_quantile_thresholds,
-        resolve_threshold_value, xarb_spread_threshold_order, StoredFactorChainEntry,
+        resolve_threshold_value, taker_factor_overrides, xarb_spread_threshold_order,
+        StoredFactorChainEntry,
     };
     use crate::common::{ArbDirection, FactorMode, OperationType};
     use crate::spread_factor::{SpreadFactor, SpreadType};
@@ -936,6 +980,52 @@ mod tests {
             TradingVenue::BinanceFutures,
             "BTCUSDT"
         ));
+    }
+
+    #[test]
+    fn taker_mapping_opens_only_on_the_executable_spread() {
+        assert!(taker_factor_overrides(&super::default_xarb_spread_mapping()).is_err());
+        assert!(taker_factor_overrides(&HashMap::new()).is_err());
+        let mapping = super::default_taker_spread_mapping();
+        let overrides = taker_factor_overrides(&mapping).unwrap();
+        // Every threshold is 0: open once the taker spread itself is favourable.
+        let values = mapping.keys().map(|field| (field.clone(), 0.0)).collect();
+        let venues = (TradingVenue::OkexFutures, TradingVenue::BinanceFutures);
+        let factor = SpreadFactor::instance();
+        factor.set_mode(FactorMode::MT);
+        apply_xarb_spread_thresholds(
+            &HashMap::from([("BTCUSDT".to_string(), values)]),
+            venues.0,
+            venues.1,
+            &overrides,
+        );
+        for (okx, binance, forward, backward) in [
+            // Overlapping quotes: only makers would get a spread.
+            ((100.0, 102.0), (100.5, 101.5), false, false),
+            ((100.0, 101.0), (101.5, 102.0), true, false),
+            ((101.5, 102.0), (100.0, 101.0), false, true),
+        ] {
+            factor.update(
+                venues.0, "BTCUSDT", venues.1, "BTCUSDT", okx.0, okx.1, binance.0, binance.1,
+            );
+            assert_eq!(
+                factor.satisfy_forward_open(venues.0, "BTCUSDT", venues.1, "BTCUSDT"),
+                forward
+            );
+            assert_eq!(
+                factor.satisfy_backward_open(venues.0, "BTCUSDT", venues.1, "BTCUSDT"),
+                backward
+            );
+            // Closing a side trades like opening the other one.
+            assert_eq!(
+                factor.satisfy_backward_close(venues.0, "BTCUSDT", venues.1, "BTCUSDT"),
+                forward
+            );
+            assert_eq!(
+                factor.satisfy_forward_close(venues.0, "BTCUSDT", venues.1, "BTCUSDT"),
+                backward
+            );
+        }
     }
 
     #[test]
