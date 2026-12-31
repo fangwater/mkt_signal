@@ -319,6 +319,7 @@ pub async fn run_public_ws_observed(
                     rolling_deadline,
                     expected_subscription_acks.clone(),
                     observer.is_some(),
+                    &subscribe_msgs,
                 )
                 .await;
                 if let Some(observer) = &observer {
@@ -368,6 +369,16 @@ pub async fn run_public_ws_observed(
     }
 }
 
+/// Time between OKX `books` requests. Asking for the snapshots of some 490 symbols
+/// at once makes OKX reset the connection; 50 symbols per 150 ms does not.
+const BOOK_REQUEST_GAP: Duration = Duration::from_millis(150);
+
+/// An OKX `books` subscription. Bitget's has the same channel name and an `instType`.
+fn is_okx_books_request(msg: &serde_json::Value) -> bool {
+    let arg = &msg["args"][0];
+    arg["channel"] == "books" && arg["instType"].is_null()
+}
+
 async fn connect_and_subscribe(
     url: &str,
     local_ip: &str,
@@ -383,7 +394,11 @@ async fn connect_and_subscribe(
     }
     .map(|addr| addr.ip());
     let (mut sink, read) = stream.split();
-    for msg in subscribe_msgs {
+    // `run_session` sends the others, so that it can read the snapshots in between.
+    for msg in subscribe_msgs
+        .iter()
+        .filter(|msg| !is_okx_books_request(msg))
+    {
         let payload = msg.to_string();
         sink.send(Message::Text(payload.into()))
             .await
@@ -546,7 +561,14 @@ async fn run_session(
     rolling_deadline: Option<Instant>,
     mut pending_subscription_acks: Option<PendingSubscriptionAcks>,
     deliver_control_frames: bool,
+    subscribe_msgs: &[serde_json::Value],
 ) -> SessionEnd {
+    let mut book_requests = subscribe_msgs
+        .iter()
+        .filter(|msg| is_okx_books_request(msg))
+        .peekable();
+    let mut book_ticker = tokio::time::interval(BOOK_REQUEST_GAP);
+    book_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let interval = keepalive
         .map(|k| k.interval)
         .unwrap_or(Duration::from_secs(60));
@@ -615,6 +637,13 @@ async fn run_session(
                 let payload = (keepalive.unwrap().build)();
                 if let Err(e) = sink.send(payload).await {
                     log::warn!("spread_pbs ws[{}] keepalive failed: {:#}", label, e);
+                    return SessionEnd::Disconnected;
+                }
+            }
+            _ = book_ticker.tick(), if book_requests.peek().is_some() => {
+                let payload = book_requests.next().map(|msg| msg.to_string()).unwrap_or_default();
+                if let Err(e) = sink.send(Message::Text(payload.into())).await {
+                    log::warn!("spread_pbs ws[{}] books subscribe failed: {:#}", label, e);
                     return SessionEnd::Disconnected;
                 }
             }
@@ -1112,5 +1141,66 @@ mod observed_tests {
                 server.abort();
             }
         }).await;
+    }
+
+    /// Data that arrives between two `books` requests is handled before the second one.
+    #[tokio::test(flavor = "current_thread")]
+    async fn okx_books_requests_are_spaced_out_and_do_not_hold_up_reading() {
+        let request = |channel: &str| serde_json::json!({"op": "subscribe", "args": [{"channel": channel, "instId": "A"}]});
+        let msgs = vec![
+            request("books"),
+            request("bbo-tbt"),
+            request("books"),
+            request("books"),
+        ];
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let handled = Rc::new(Cell::new(0));
+        let (stop, rx) = watch::channel(false);
+        let seen = handled.clone();
+        let server = async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite_v030::accept_async(tcp).await.unwrap();
+            let mut channels = Vec::new();
+            let mut at = Vec::new();
+            for _ in 0..4 {
+                let text = ws.next().await.unwrap().unwrap().into_text().unwrap();
+                let value: serde_json::Value = serde_json::from_str(&text).unwrap();
+                channels.push(value["args"][0]["channel"].as_str().unwrap().to_string());
+                at.push(Instant::now());
+                assert_eq!(seen.get(), at.len() - 1, "the previous reply was not read");
+                ws.send(Message::Text(r#"{"data":[]}"#.into()))
+                    .await
+                    .unwrap();
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            assert_eq!(channels, ["bbo-tbt", "books", "books", "books"]);
+            for pair in at[1..].windows(2) {
+                assert!(pair[1] - pair[0] >= BOOK_REQUEST_GAP - Duration::from_millis(40));
+            }
+            stop.send(true).unwrap();
+        };
+        let count = handled.clone();
+        let handler: FrameHandler = Rc::new(move |_, _| {
+            count.set(count.get() + 1);
+            Ok(())
+        });
+        let params = WsLoopParams {
+            label: "test".into(),
+            url: format!("ws://{address}/"),
+            local_ip: "127.0.0.1".into(),
+            remote_ip: None,
+            headers: WsHeaders::default(),
+            subscribe_msgs: msgs,
+            keepalive: None,
+            parse_okex_notices: false,
+            business_idle_timeout: None,
+            rolling_restart: None,
+        };
+        tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(server, run_public_ws(params, handler, rx))
+        })
+        .await
+        .unwrap();
     }
 }

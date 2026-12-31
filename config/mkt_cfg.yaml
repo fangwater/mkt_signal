@@ -14,3 +14,4 @@ data_types:
   enable_derivatives: true    # 衍生品指标数据（仅期货交易所）
   enable_ask_bid_spread: true # 买卖价差（最优买卖价）数据
   max_levels_per_msg: 50      # 每条增量消息最大档数(bids+asks)，超过则按比例截断
+  # okex_tradfi_perps: true   # OKX 永续额外发布股票、商品、外汇等 TradFi 合约（没有对应现货）

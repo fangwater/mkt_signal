@@ -41,6 +41,9 @@ pub struct DataTypesConfig {
     pub enable_ask_bid_spread: bool, // 买卖价差（最优买卖价）
     #[serde(default)]
     pub okex_mark_price_only: bool,
+    /// Also publish the OKX stock, commodity, FX and index perpetuals, which have no spot market.
+    #[serde(default)]
+    pub okex_tradfi_perps: bool,
     #[serde(default)]
     pub max_levels_per_msg: Option<usize>, // 每条增量消息最大档数限制(bids+asks)，超过则截断
 }
@@ -628,8 +631,25 @@ impl Config {
         Ok(spot_symbols_related_to_futures)
     }
 
+    /// `instCategory` 1 is crypto; stocks, commodities, FX and the like have other values.
+    fn okex_usdt_swaps(json: &serde_json::Value, tradfi_only: bool) -> Result<Vec<String>> {
+        Ok(json["data"]
+            .as_array()
+            .context("data field not found or not an array")?
+            .iter()
+            .filter(|item| item["ctType"].as_str() == Some("linear"))
+            .filter(|item| item["settleCcy"].as_str() == Some("USDT"))
+            .filter(|item| item["state"].as_str() == Some("live"))
+            .filter(|item| {
+                !tradfi_only || !matches!(item["instCategory"].as_str(), None | Some("" | "1"))
+            })
+            .filter_map(|item| item["instId"].as_str())
+            .map(|s| s.to_string())
+            .collect())
+    }
+
     /// 从 OKEx HTTP API 获取 USDT 永续合约列表
-    async fn get_symbol_for_okex_swap() -> Result<Vec<String>> {
+    async fn get_symbol_for_okex_swap(tradfi_only: bool) -> Result<Vec<String>> {
         let url = "https://www.okx.com/api/v5/public/instruments?instType=SWAP";
         info!("Fetching OKEx swap symbols from: {}", url);
         let client = reqwest::Client::builder()
@@ -654,16 +674,7 @@ impl Config {
                 json["msg"]
             ));
         }
-        let symbols: Vec<String> = json["data"]
-            .as_array()
-            .context("data field not found or not an array")?
-            .iter()
-            .filter(|item| item["ctType"].as_str() == Some("linear"))
-            .filter(|item| item["settleCcy"].as_str() == Some("USDT"))
-            .filter(|item| item["state"].as_str() == Some("live"))
-            .filter_map(|item| item["instId"].as_str())
-            .map(|s| s.to_string())
-            .collect();
+        let symbols = Self::okex_usdt_swaps(&json, tradfi_only)?;
         info!("OKEx swap USDT symbol count: {}", symbols.len());
         Ok(symbols)
     }
@@ -709,7 +720,7 @@ impl Config {
 
     /// 获取 OKEx SWAP 交易对（只返回与 SPOT 有关联的；返回 SWAP 原始格式）
     async fn get_swap_symbols_related_to_okex_spot() -> Result<Vec<String>> {
-        let swap_symbols = Self::get_symbol_for_okex_swap().await?;
+        let swap_symbols = Self::get_symbol_for_okex_swap(false).await?;
         let spot_symbols = Self::get_spot_symbols_from_okex_api().await?;
         let (matched_swaps, _, matched_pairs) = Self::collect_matched_symbols(
             &swap_symbols,
@@ -727,7 +738,7 @@ impl Config {
         use std::collections::HashMap;
 
         let spot_symbols = Self::get_spot_symbols_from_okex_api().await?;
-        let swap_symbols = Self::get_symbol_for_okex_swap().await?;
+        let swap_symbols = Self::get_symbol_for_okex_swap(false).await?;
 
         // 先按标准化符号建立现货映射，便于配对
         let mut spot_by_norm: HashMap<String, String> = HashMap::new();
@@ -1249,7 +1260,21 @@ impl Config {
     pub async fn get_symbols(&self) -> Result<Vec<String>> {
         let venue = self.venue;
         let label = format!("get_symbols[{:?}]", venue);
-        match Self::with_retry(&label, || Self::fetch_symbols_uncached(venue)).await {
+        let okex_tradfi = venue == TradingVenue::OkexFutures && self.data_types.okex_tradfi_perps;
+        let fetch = || async move {
+            let mut symbols = Self::fetch_symbols_uncached(venue).await?;
+            if okex_tradfi {
+                let related = symbols.len();
+                for symbol in Self::get_symbol_for_okex_swap(true).await? {
+                    if !symbols.contains(&symbol) {
+                        symbols.push(symbol);
+                    }
+                }
+                info!("OKEx TradFi perps added: {}", symbols.len() - related);
+            }
+            Ok(symbols)
+        };
+        match Self::with_retry(&label, fetch).await {
             Ok(symbols) if !symbols.is_empty() => {
                 symbols_cache().lock().await.insert(venue, symbols.clone());
                 Ok(symbols)
@@ -1341,6 +1366,26 @@ mod tests {
             contract_type: contract_type.map(str::to_string),
             is_spot_trading_allowed: None,
         }
+    }
+
+    #[test]
+    fn okex_tradfi_swaps_are_selected_by_category() {
+        let item = |id: &str, category: &str, state: &str| {
+            serde_json::json!({"instId": id, "instCategory": category, "state": state,
+                "ctType": "linear", "settleCcy": "USDT"})
+        };
+        let json = serde_json::json!({"data": [
+            item("BTC-USDT-SWAP", "1", "live"),
+            item("TSLA-USDT-SWAP", "3", "live"),
+            item("XAU-USDT-SWAP", "4", "live"),
+            item("OLD-USDT-SWAP", "3", "suspend"),
+            {"instId": "ETH-USDT-SWAP", "state": "live", "ctType": "linear", "settleCcy": "USDT"},
+        ]});
+        assert_eq!(
+            Config::okex_usdt_swaps(&json, true).unwrap(),
+            ["TSLA-USDT-SWAP", "XAU-USDT-SWAP"]
+        );
+        assert_eq!(Config::okex_usdt_swaps(&json, false).unwrap().len(), 4);
     }
 
     #[test]

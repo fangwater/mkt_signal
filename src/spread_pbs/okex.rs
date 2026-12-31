@@ -33,6 +33,8 @@ use order_common::TradingVenue;
 const OKEX_PUBLIC_SBE_WS_URL: &str = "wss://ws.okx.com/ws/v5/public-sbe";
 const OKEX_INSTRUMENTS_URL: &str = "https://www.okx.com/api/v5/public/instruments";
 const OKEX_SUBSCRIBE_CHUNK: usize = 240;
+/// `books` answers with a 400-level snapshot per symbol; `ws` spaces these requests out.
+const OKEX_BOOKS_CHUNK: usize = 50;
 
 /// 把 OKex `BTC-USDT-SWAP` / `BTC-USDT` 归一化成 `BTCUSDT`。
 pub fn normalize_okex_symbol(symbol: &str) -> String {
@@ -134,9 +136,9 @@ pub fn json_transport_from_env() -> Result<bool> {
     }
 }
 
-fn build_json_subscribe(symbols: &[String], channel: &str) -> Vec<Value> {
+fn build_json_subscribe(symbols: &[String], channel: &str, chunk: usize) -> Vec<Value> {
     symbols
-        .chunks(OKEX_SUBSCRIBE_CHUNK)
+        .chunks(chunk)
         .map(|chunk| {
             let args: Vec<Value> = chunk
                 .iter()
@@ -164,13 +166,13 @@ impl VenueAdapter for OkexPublicJson {
         super::okex_derivatives::OKEX_PUBLIC_WS_URL.to_owned()
     }
     fn build_subscribe(&self, symbols: &[String]) -> Vec<Value> {
-        build_json_subscribe(symbols, "bbo-tbt")
+        build_json_subscribe(symbols, "bbo-tbt", OKEX_SUBSCRIBE_CHUNK)
     }
     fn build_trade_subscribe(&self, symbols: &[String]) -> Vec<Value> {
         self.trades.build_trade_subscribe(symbols)
     }
     fn build_incremental_subscribe(&self, symbols: &[String]) -> Vec<Value> {
-        build_json_subscribe(symbols, "books")
+        build_json_subscribe(symbols, "books", OKEX_BOOKS_CHUNK)
     }
     fn trade_dedup_policy(&self) -> super::TradeDedupPolicy {
         self.trades.trade_dedup_policy()
