@@ -426,12 +426,20 @@ async fn fetch_binance_futures(
     Ok(())
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BinanceFuturesContract {
+    pub symbol: String,
+    pub status: String,
+    /// Perpetual on a stock, metal, index or other non-crypto asset.
+    pub tradfi: bool,
+}
+
 /// One complete Binance USD-M status catalog for configuration-time filtering.
 /// Keep raw statuses: a future delisting date does not make TRADING inactive.
 pub async fn fetch_binance_futures_listing(
     client: &Client,
     exchange_info_url: &str,
-) -> Result<Vec<ListingSnapshotRow>> {
+) -> Result<Vec<BinanceFuturesContract>> {
     let body = get_json(client, exchange_info_url, "Binance futures exchangeInfo").await?;
     let mut index = ListingIndex::default();
     ingest_binance_symbols(
@@ -444,7 +452,22 @@ pub async fn fetch_binance_futures_listing(
     if rows.iter().any(|row| row.status.is_empty()) {
         bail!("Binance futures exchangeInfo contains a missing symbol status");
     }
-    Ok(rows)
+    let tradfi: BTreeSet<_> = body["symbols"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|item| item["contractType"] == "TRADIFI_PERPETUAL")
+        .filter_map(|item| item["symbol"].as_str())
+        .map(normalize_symbol)
+        .collect();
+    Ok(rows
+        .into_iter()
+        .map(|row| BinanceFuturesContract {
+            tradfi: tradfi.contains(&row.normalized_symbol),
+            symbol: row.normalized_symbol,
+            status: row.status,
+        })
+        .collect())
 }
 
 async fn fetch_binance_coin_futures(

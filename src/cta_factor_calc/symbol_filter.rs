@@ -1,5 +1,7 @@
-//! Remove inactive Binance contracts while preparing configuration edits.
-use super::config::{Combination, Market};
+//! Remove inactive Binance contracts, and TradFi contracts from 1min strategies,
+//! while preparing configuration edits.
+use super::config::{Combination, Interval, Market};
+use crate::common::exchange_info::BinanceFuturesContract;
 use anyhow::{ensure, Context, Result};
 use reqwest::{Client, Url};
 use serde::Serialize;
@@ -9,7 +11,10 @@ use std::{
 };
 use tokio::sync::Mutex;
 
-type Snapshot = BTreeMap<String, String>;
+type Snapshot = BTreeMap<String, BinanceFuturesContract>;
+
+/// Reported as the status of a TradFi contract removed from a 1min strategy.
+const TRADFI: &str = "TRADFI";
 
 pub struct ConfigurationSymbolFilter {
     client: Client,
@@ -92,7 +97,7 @@ impl ConfigurationSymbolFilter {
             *snapshot = Some((
                 Instant::now(),
                 rows.into_iter()
-                    .map(|row| (row.normalized_symbol, row.status))
+                    .map(|contract| (contract.symbol.clone(), contract))
                     .collect(),
             ));
         }
@@ -107,14 +112,18 @@ fn filter_with_snapshot(
     let trading_binance = combination.signal.is_some()
         && (combination.venue == Market::BinanceFutures
             || combination.reference_venue == Some(Market::BinanceFutures));
+    // 1min strategies trade crypto only; TradFi belongs to the basis spread.
+    let crypto_only = trading_binance && combination.interval == Interval::Minute;
     let mut excluded = BTreeMap::<String, ExcludedSymbol>::new();
     let mut retained = Vec::new();
     for rule in &combination.factor_rules {
         let id = combination.rule_id(rule)?;
         if trading_binance || id.markets().any(|market| market == Market::BinanceFutures) {
-            let status = snapshot
-                .get(&id.symbol)
-                .map_or("NOT_LISTED", String::as_str);
+            let status = match snapshot.get(&id.symbol) {
+                None => "NOT_LISTED",
+                Some(contract) if crypto_only && contract.tradfi => TRADFI,
+                Some(contract) => contract.status.as_str(),
+            };
             if status != "TRADING" {
                 excluded
                     .entry(id.symbol.clone())
@@ -143,9 +152,9 @@ fn filter_with_snapshot(
             .symbol_overrides
             .retain(|symbol, _| !excluded.contains_key(symbol));
     }
-    combination
-        .validate()
-        .context("no valid combination remains after filtering inactive Binance contracts")?;
+    combination.validate().context(
+        "no valid combination remains after filtering inactive and TradFi Binance contracts",
+    )?;
     Ok((combination, excluded.into_values().collect()))
 }
 
