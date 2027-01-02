@@ -8,7 +8,7 @@ import tempfile
 import unittest
 
 from observe import log_state
-from watch import CST, advance, deliverable, evaluate
+from watch import CST, advance, deliverable, evaluate, holiday, note_trading_day
 
 
 class WatchTests(unittest.TestCase):
@@ -78,6 +78,40 @@ class WatchTests(unittest.TestCase):
                     lambda rows: sent.append(now - start))
         self.assertEqual(sent, [360])
 
+    def test_counter_trading_day_closes_holidays_only(self):
+        def at(year, month, day, hour, minute=0):
+            return datetime(year, month, day, hour, minute, tzinfo=CST).timestamp()
+        def closed(day, learned, *when):
+            state = {}
+            note_trading_day(state, day, at(*learned))
+            return holiday(state, at(*when))
+        new_year = ("20270104", (2026, 12, 31, 19, 24))
+        for when in ((2026, 12, 31, 21), (2027, 1, 1, 0, 30), (2027, 1, 1, 9), (2027, 1, 1, 21), (2027, 1, 2, 0, 30)):
+            self.assertTrue(closed(*new_year, *when), when)
+        for when in ((2027, 1, 4, 9), (2027, 1, 4, 14), (2027, 1, 4, 21), (2027, 1, 5, 9)):
+            self.assertFalse(closed(*new_year, *when), when)
+        # An ordinary weekend keeps Friday night, also when learned after midnight.
+        for learned in ((2026, 12, 25, 19), (2026, 12, 26, 0, 20)):
+            for when in ((2026, 12, 25, 21), (2026, 12, 26, 1), (2026, 12, 28, 9)):
+                self.assertFalse(closed("20261228", learned, *when), when)
+        # A Monday holiday cancels the preceding Friday night.
+        self.assertTrue(closed("20270105", (2027, 1, 1, 19), 2027, 1, 1, 21))
+        # An outdated day, or none, never mutes.
+        self.assertFalse(closed("20261231", (2026, 12, 30, 19), 2027, 1, 1, 9))
+        self.assertFalse(holiday({}, at(2027, 1, 1, 9)))
+
+    def test_repeated_trading_day_keeps_first_sighting(self):
+        for now in (1798716240, 1798800000):
+            note_trading_day(self.state, "20270104", now)
+        note_trading_day(self.state, None, 1798800000)
+        self.assertEqual(self.state["trading_day"], {"day": "20270104", "seen": "20261231"})
+
+    def test_holiday_mutes_viz_but_not_infrastructure(self):
+        now = datetime(2027, 1, 1, 10, 0, tzinfo=CST).timestamp()
+        issues = {"viz": "stale", "remote": "down"}
+        self.assertEqual(set(deliverable(issues, set(), now)), {"viz", "remote"})
+        self.assertEqual(set(deliverable(issues, {"FG"}, now, True)), {"remote"})
+
     def test_log_restart_and_partial_lines(self):
         with tempfile.TemporaryDirectory() as folder:
             previous = Path.cwd()
@@ -94,10 +128,13 @@ class WatchTests(unittest.TestCase):
                 self.assertEqual(cursor["revision"], 17)
                 self.assertIn("tick_window", cursor)
                 with path.open("a") as stream:
+                    stream.write('{"type":"trader_bootstrap_step","stage":"login","trading_day":"20270104"}\n')
                     stream.write('{"type":"runtime_start"}\n')
+                    stream.write('{"type":"trader_bootstrap_step","stage":"authenticate","trading_day":""}\n')
                 cursor = log_state(cursor)
                 self.assertNotIn("revision", cursor)
                 self.assertNotIn("tick_window", cursor)
+                self.assertEqual(cursor["trading_day"], "20270104")
             finally:
                 os.chdir(previous)
 

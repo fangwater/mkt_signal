@@ -39,7 +39,11 @@ def log_state(cursor):
                 continue
             kind = row.get("type")
             if kind == "runtime_start":
-                cursor = {"inode": stat.st_ino, "offset": f.tell()}
+                # The counter's trading day outlives restarts that cannot log in.
+                day = {k: v for k, v in cursor.items() if k == "trading_day"}
+                cursor = {"inode": stat.st_ino, "offset": f.tell(), **day}
+            elif kind == "trader_bootstrap_step" and row.get("stage") == "login" and row.get("trading_day"):
+                cursor["trading_day"] = row["trading_day"]
             elif kind == "exec_target_accepted":
                 cursor["revision"] = row["target"]["target_revision"]
             elif kind == "md_latency" and row["ticks"] > 0:

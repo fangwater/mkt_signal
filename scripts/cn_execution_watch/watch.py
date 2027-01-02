@@ -61,6 +61,35 @@ def sessions(cfg, now):
     return active
 
 
+def note_trading_day(state, day, now):
+    """Keep the counter's trading day and the evening on which it was first seen."""
+    if day and day != state.get("trading_day", {}).get("day"):
+        seen = datetime.fromtimestamp(now, CST) - timedelta(hours=6)
+        state["trading_day"] = {"day": day, "seen": seen.strftime("%Y%m%d")}
+
+
+def holiday(state, now):
+    """Whether the counter's trading day proves that no session is running.
+
+    The counter moves to the next trading day on the preceding evening, so a
+    skipped weekday is a holiday and the evening before it has no night session.
+    A missing or outdated trading day proves nothing.
+    """
+    known = state.get("trading_day")
+    if not known:
+        return False
+    day = datetime.strptime(known["day"], "%Y%m%d").date()
+    clock = datetime.fromtimestamp(now, CST)
+    if 6 <= clock.hour < 18:
+        return clock.date() < day
+    # Minutes after midnight continue the previous evening.
+    evening = (clock - timedelta(hours=6)).date()
+    following = evening + timedelta(days=1)
+    while following.weekday() > 4:
+        following += timedelta(days=1)
+    return evening < day and (following < day or known["seen"] < evening.strftime("%Y%m%d"))
+
+
 def snapshot(cfg, cursor):
     # No database or notification credentials cross the SSH connection.
     public = {key: cfg[key] for key in ("source", "viz_source", "viz_port", "manager_port", "dominant_port")}
@@ -126,6 +155,9 @@ def collect(cfg, state, now):
         issues["plan"] = "无法读取 Manager 目标"
     try:
         remote = snapshot(cfg, state.get("cursor", {}))
+        note_trading_day(state, remote.get("cursor", {}).get("trading_day"), now)
+        if holiday(state, now):
+            active = set()
         issues.update(evaluate(remote, target, active, state, now))
     except Exception:
         issues["remote"] = "无法读取执行主机状态"
@@ -141,16 +173,17 @@ def notify(cfg, message):
                    check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
-def deliverable(issues, active, now):
+def deliverable(issues, active, now, closed=False):
     """Drop Viz alerts while the counter reinitializes between sessions.
 
     Reporting resumes 15 minutes before the 09:00 and 21:00 opens and stays on
-    through the day breaks. An unknown session state never mutes anything.
+    through the day breaks. An unknown session state never mutes anything, a
+    holiday known from the counter (closed) mutes Viz all day.
     """
     clock = datetime.fromtimestamp(now, CST)
     minute = clock.hour * 60 + clock.minute
     watched = clock.weekday() < 5 and (525 <= minute < 915 or 1245 <= minute < 1265)
-    if active is None or active or watched:
+    if not closed and (active is None or active or watched):
         return issues
     return {key: text for key, text in issues.items() if key != "viz"}
 
@@ -200,7 +233,8 @@ def main():
             state["next_log"] = now + 300
         state["status"] = status
         prefix = f"【国内期货执行告警】{cfg['environment']} 北京时间 {stamp}\n"
-        advance(state, deliverable(issues, active, now), now, lambda rows: notify(cfg, prefix + "\n".join(rows)))
+        advance(state, deliverable(issues, active, now, holiday(state, now)), now,
+                lambda rows: notify(cfg, prefix + "\n".join(rows)))
         temp = STATE.with_suffix(".tmp")
         temp.write_text(json.dumps(state, ensure_ascii=False))
         temp.replace(STATE)
