@@ -53,6 +53,21 @@ cn-01 当晚 18:40 换装后，V（只有日频规则）按主力展期 `v2701` 
 21:43 `v2705` 卖开 1 手成交，21:44 `v2701` 买平 1 手于 4963 成交，V 展期完成。备份与回滚文件在
 `data/ops/dce-spreads-off-20261216T134016Z/`。
 
+## 2027-01-02 手工平仓上线
+
+休市期间换装 `ctp-trader`，arbmm `e361dee2`，SHA-256
+`51b6e331219a55db8df4e338289ef2c4f022356ab097faca9a65492759ac685f`，规则见
+[native_exec](native_exec.md) 的 Manual close。相对线上旧版（`fb255e9f…`，`bc96a1c2`）国内执行端只多这一项。
+持久化记录格式未变，`persist_manager` 不换；线上 `trade.toml` / `md.toml` 原样通过配置校验。
+`sh_dev` 上 cn_futures 240 项库测试通过。旧程序和旧 `observe.py` 在
+`data/ops/manual-close-20270102T082710Z/`。监控 `watch.py` 同时更新，旧版在监控目录
+`data/watch.py.before-manual-close`。CN Manager 同日发布 `20270102T082757Z-manual-close`（`e2a6399`）。
+
+- 起因：2026-12-31 11:11:00 手工卖平 IM2703 1 手，旧程序因其他会话的委托停止交易。当日 13:29 信号归零，
+  所以 2027-01-04 开盘收到有效行情后应只做一次中间价内部对齐，不发委托。此项待开盘确认。
+- 休市日柜台没有交易日，`ctp-trader` 每分钟冷重启，Viz 快照时好时坏；`watch.sh start` 会先自检，
+  撞上快照过期就不启动，需在快照正常时重试，并用 `pm2 pid` 确认已启动。
+
 ## 2026-12-16 价差路由上线与只读费率查询
 
 15:01（日盘收盘后）用环境脚本换装 `ctp-trader`，arbmm `d11e8d93`，SHA-256
