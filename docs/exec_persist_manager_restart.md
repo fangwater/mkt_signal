@@ -48,7 +48,8 @@ python3 exec_persist_manager_restart.py --env-name <env> --binary <新程序> \
   --sha256 <校验值> --work <备份和日志目录>
 ```
 
-支持原生 OKX 永续和 Binance STANDARD U 本位，RapidX 会被拒绝。未决母单只有在证明
+支持原生 OKX 永续、Binance STANDARD U 本位和 RapidX Binance 永续。RapidX 撤单覆盖整个组合，
+组合里有现货或杠杆挂单时脚本会拒绝执行。未决母单只有在证明
 成交为 0 时才自动填写；有成交、仍挂着或查询不明时，恢复 `persist_manager` 和
 `trade_engine` 后以 `MANUAL CHECK` 退出，**此时该账户的 `exec-pre-trade` 是停的，
 必须立即人工处理**。长时间执行请用 `setsid nohup` 放后台，并一直盯到出现 `DONE`。
@@ -89,7 +90,8 @@ cargo build --release -p persist_manager --features runtime --bin persist_manage
   （与启动撤单范围一致；管理现货的账户还要用 `--inst-type SPOT` 再查一次）
 - Binance STANDARD U 本位：`scripts/binance_cancel_all_std_um_ws_orders.py`
 - Binance 统一账户：`scripts/binance_cancel_all_unified_open_orders.py`
-- RapidX：按 `start_exec_pre_trade.sh` 中该后端的启动撤单路径，单独确认后再做
+- RapidX：`./rapidx_open_orders --exchange binance`，加 `--execute` 才撤单；会撤掉整个组合的
+  现货、杠杆和永续挂单，先确认没有别的程序或人工挂单
 
 Binance 脚本的参数以各自 `--help` 为准，执行前先只查询、不撤单。
 
@@ -101,7 +103,7 @@ Binance 脚本的参数以各自 `--help` 为准，执行前先只查询、不�
 
 1. `exec-pre-trade` 必须已停止，交易所挂单为 0。
 2. 用记录中的 `id` 作为客户订单号，逐条向交易所查询。
-3. 订单不存在（OKX `51603`），且记录写于 `trade_engine` 停止之后：成交为 0。
+3. 订单不存在（OKX `51603`、RapidX `401018`），且记录写于 `trade_engine` 停止之后：成交为 0。
    订单存在：按实际成交换算手数。查询失败或结果不明时停下，不要填写。
 4. 备份原文件，只改 `final_lots` 一个字段，写临时文件后原子替换。
 
@@ -153,6 +155,7 @@ Binance 脚本的参数以各自 `--help` 为准，执行前先只查询、不�
 | 2027-01-02 | `binance_exec_trade10` | 74 秒 | 1798 MB → 0 | 约 12 秒 | 通过 |
 | 2027-01-02 | `binance_exec_trade12` | 76 秒 | 1927 MB → 0 | 约 12 秒 | 通过 |
 | 2027-01-02 | `binance_exec_trade07` | 86 秒 | 3523 MB → 0 | 约 22 秒 | 通过 |
+| 2027-01-02 | `binance_exec_lgq_rx04_23` | 82 秒 | 215 MB → 0 | 约 3 秒 | 首个 RapidX 账户，只换 `persist_manager`，持仓不变，通过 |
 
 重启后 Viz 快照可能重新列出 Exec 之前未显示的历史零头（701_pan_20、pan_zy_group27_21、
 trade03 出现过）。与交易所持仓和 Manager 账本一致、且没有新委托，就不是漏记。

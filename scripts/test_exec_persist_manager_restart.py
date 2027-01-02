@@ -2,14 +2,19 @@ import json, pathlib, tempfile, unittest
 import unittest.mock
 import exec_persist_manager_restart as m
 
-OK, BN = "okex-futures", "binance-futures"
+OK, BN, RX = "okex-futures", "binance-futures", "rapidx"
 
 
 class Rules(unittest.TestCase):
     def test_classify(self):
         okx = lambda s, f: json.dumps({"code": "0", "data": [{"state": s, "accFillSz": f}]})
         bn = lambda s, f: json.dumps({"status": s, "executedQty": f})
+        rx = lambda s, f: json.dumps({"code": 200000, "data": {"orderState": s, "executedQty": f}})
         for venue, st, body, want in [
+            (RX, 200, '{"code":401018,"data":null}', "absent"), (RX, 200, rx("CANCELLED", "0"), "zero"),
+            (RX, 200, rx("CANCELLED", "2"), "filled"), (RX, 200, rx("NEW", "0"), "open"), (RX, 404, '{"code":401018}', "unknown"),
+            (RX, 200, '{"code":400001}', "unknown"), (RX, 200, '{"code":200000,"data":null}', "unknown"),
+            (RX, 200, rx("CANCELLED", ""), "unknown"), (RX, 200, "scope mismatch", "unknown"),
             (OK, 200, '{"code":"51603","data":[]}', "absent"), (OK, 200, okx("canceled", "0"), "zero"),
             (OK, 200, okx("canceled", "3"), "filled"), (OK, 200, okx("live", "0"), "open"),
             (OK, 429, '{"code":"50011","data":[]}', "unknown"), (OK, 0, "timeout", "unknown"),
@@ -26,6 +31,14 @@ class Rules(unittest.TestCase):
         self.assertEqual(m.open_count(BN, 0, "[plan] open_orders=4 execute=False\n"), 4)
         self.assertEqual(m.open_count(OK, 0, "Open orders count: 0\n"), 0)
         self.assertIsNone(m.open_count(OK, 2, "ERROR: x\n"))
+
+    def test_rapidx_open_count(self):
+        plan = "[plan] backend=ltp exchange=binance spot_open_orders=%d margin_open_orders=%d perp_open_orders=%d execute=false\n"
+        self.assertEqual(m.open_count(RX, 0, plan % (0, 0, 4)), 4)
+        self.assertIsNone(m.open_count(RX, 1, plan % (0, 0, 0)))
+        self.assertIsNone(m.open_count(RX, 0, "Error: query\n"))
+        for other in ((1, 0, 0), (0, 2, 0)):
+            self.assertRaises(RuntimeError, m.open_count, RX, 0, plan % other)
 
     def test_orders_retries_failed_queries_only(self):
         a = m.Account.__new__(m.Account)

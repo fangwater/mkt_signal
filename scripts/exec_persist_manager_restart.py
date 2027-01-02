@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Replace one native Exec account's persist_manager with trading stopped.
+"""Replace one Exec account's persist_manager with trading stopped.
 
 Runs on the Exec host. Dry-run by default; --execute stops trading, cancels all
 open orders and restarts. See docs/exec_persist_manager_restart.md.
@@ -20,6 +20,16 @@ for oid,sym in json.loads(sys.argv[2]):
         assert sym.endswith("USDT")
         q=urllib.parse.urlencode({"instId":sym[:-4]+"-USDT-SWAP","clOrdId":str(oid)})
         st,body,_=o.request_okx_private(o.DEFAULT_BASE_URL.rstrip("/"),"GET","/api/v5/trade/order?"+q,k,s,p)
+    elif venue=="rapidx":
+        import hashlib,hmac,http.client,os,re,time
+        ip=re.search(r'^local_ips\s*=\s*\[\s*"([0-9.]+)"',open("trade_engine.toml").read(),re.M)[1]
+        host=urllib.parse.urlsplit(os.environ.get("LTP_REST_URL") or "https://api.liquiditytech.com").netloc
+        q="clientOrderId="+str(oid); now=time.time(); nonce=str(int(now))
+        head={"Content-Type":"application/json","X-MBX-APIKEY":os.environ["LTP_API_KEY"],"nonce":nonce,"ts":str(int(now*1e6)),
+              "signature":hmac.new(os.environ["LTP_API_SECRET"].encode(),(q+"&"+nonce).encode(),hashlib.sha256).hexdigest()}
+        c=http.client.HTTPSConnection(host,timeout=8,source_address=(ip,0)); c.request("GET","/api/v1/trading/order?"+q,headers=head)
+        x=c.getresponse(); st,body=x.status,x.read().decode(); data=(json.loads(body) if st==200 else {}).get("data")
+        if data and (data.get("portfolioId")!=os.environ["LTP_PORTFOLIO_ID"] or str(data.get("clientOrderId"))!=str(oid)): body="scope mismatch"
     else:
         import binance_cancel_all_std_um_ws_orders as o
         from binance_local_ip import resolve_local_address
@@ -42,6 +52,15 @@ def classify(venue, status, body):
                 return "unknown"
             state, filled = reply["data"][0]["state"], float(reply["data"][0]["accFillSz"] or 0)
             done = state in ("canceled", "filled", "mmp_canceled")
+        elif venue == "rapidx":
+            if status != 200:
+                return "unknown"
+            if reply["code"] == 401018:
+                return "absent"
+            if reply["code"] not in (200, 200000):
+                return "unknown"
+            state, filled = reply["data"]["orderState"], float(reply["data"]["executedQty"])
+            done = state in ("FILLED", "CANCELLED", "CANCELED", "EXPIRED", "REJECT", "REJECTED", "FAIL")
         else:
             if reply.get("code") == -2013:
                 return "absent"
@@ -62,6 +81,11 @@ def open_count(venue, rc, text):
         return None
     if venue == "okex-futures":
         found = re.findall(r"^Open orders count: (\d+)$", text, re.M)
+    elif venue == "rapidx":
+        found = re.findall(r"^\[plan\] backend=ltp .*spot_open_orders=(\d+) margin_open_orders=(\d+) perp_open_orders=(\d+) ", text, re.M)
+        if found and found[0][:2] != ("0", "0"):
+            raise RuntimeError("the portfolio has spot or margin orders; the cancel tool would remove them")
+        found = [x[2] for x in found]
     else:
         found = re.findall(r"^\[plan\] open_orders=(\d+) ", text, re.M)
         if re.search(r"^\[plan\] no open UM futures orders found$", text, re.M):
@@ -105,8 +129,11 @@ class Account:
         r = self.bash('for k in ' + keys + '; do printf "%s=%s\\n" "$k" "${!k:-}"; done')
         conf = dict(x.split("=", 1) for x in r.stdout.splitlines() if x.split("=")[0] in keys.split())
         self.venue, self.port = conf["EXEC_VENUE"], int(conf["EXEC_VIZ_PORT"])
-        assert "ltp" not in conf["TRADE_ENGINE_EXEC_BACKEND_MAP"], "RapidX needs its own procedure"
-        assert self.venue == "okex-futures" or (self.venue, conf["BINANCE_ACCOUNT_MODE"]) == ("binance-futures", "STANDARD")
+        rapidx = conf["TRADE_ENGINE_EXEC_BACKEND_MAP"] == "binance=ltp" and self.venue == "binance-futures"
+        assert rapidx or "ltp" not in conf["TRADE_ENGINE_EXEC_BACKEND_MAP"], "unsupported RapidX mapping"
+        self.api = "rapidx" if rapidx else self.venue
+        self.comm = dict(COMM, am="rapidx_account_") if rapidx else COMM  # kernel names stop at 15 characters
+        assert rapidx or self.venue == "okex-futures" or (self.venue, conf["BINANCE_ACCOUNT_MODE"]) == ("binance-futures", "STANDARD")
         self.db = self.dir / "data/persist_manager"
 
     def bash(self, script, *args, timeout=60):
@@ -115,7 +142,7 @@ class Account:
 
     def pid(self, c):
         found = []
-        for x in subprocess.run(["pgrep", "-x", COMM[c]], text=True, capture_output=True).stdout.split():
+        for x in subprocess.run(["pgrep", "-x", self.comm[c]], text=True, capture_output=True).stdout.split():
             try:
                 if P("/proc", x, "cwd").resolve() == self.dir:
                     found.append(int(x))
@@ -141,14 +168,16 @@ class Account:
         return count
 
     def run_orders(self, cancel):
-        if self.venue == "okex-futures":
-            cmd = "okx_swap_open_orders.py --inst-type SWAP --quote-ccy USDT --fetch-all --max-pages 0" + (" --cancel" if cancel else "")
+        if self.api == "rapidx":
+            cmd = "./rapidx_open_orders --exchange binance" + (" --execute" if cancel else "")
+        elif self.venue == "okex-futures":
+            cmd = "python3 scripts/okx_swap_open_orders.py --inst-type SWAP --quote-ccy USDT --fetch-all --max-pages 0" + (" --cancel" if cancel else "")
         else:
-            cmd = 'binance_cancel_all_std_um_ws_orders.py --env-dir "$PWD"' + (" --execute" if cancel else "")
-        r = self.bash("exec python3 scripts/" + cmd, timeout=90)
+            cmd = 'python3 scripts/binance_cancel_all_std_um_ws_orders.py --env-dir "$PWD"' + (" --execute" if cancel else "")
+        r = self.bash("exec " + cmd, timeout=120)
         with (self.work / "orders.log").open("a") as f:
             f.write(r.stdout + r.stderr)
-        return open_count(self.venue, r.returncode, r.stdout + r.stderr)
+        return open_count(self.api, r.returncode, r.stdout + r.stderr)
 
     def unresolved(self):
         out = []
@@ -164,10 +193,12 @@ class Account:
     def lookup(self, rows):
         if not rows:
             return {}
-        r = self.bash('exec python3 -c "$1" "$2" "$3"', LOOKUP, self.venue, json.dumps([[x[1], x[2]] for x in rows]), timeout=30 + 9 * len(rows))
+        r = self.bash('exec python3 -c "$1" "$2" "$3"', LOOKUP, self.api, json.dumps([[x[1], x[2]] for x in rows]), timeout=30 + 9 * len(rows))
         line = [x for x in r.stdout.splitlines() if x.startswith("LOOKUP ")]
         assert r.returncode == 0 and len(line) == 1, "order lookup failed"
-        return {oid: classify(self.venue, st, body) for oid, st, body in json.loads(line[0][7:])}
+        with (self.work / "lookup.log").open("a") as f:
+            f.write(line[0] + "\n")
+        return {oid: classify(self.api, st, body) for oid, st, body in json.loads(line[0][7:])}
 
     def resolve(self, since):
         """With pre-trade down, close orders proven to have zero fills. Anything else raises."""
