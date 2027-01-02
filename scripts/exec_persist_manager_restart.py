@@ -131,6 +131,16 @@ class Account:
         return state
 
     def orders(self, cancel=False):
+        """Open-order count, or None. A failed query is retried; a cancel pass runs once."""
+        for attempt in range(1 if cancel else 4):
+            if attempt:
+                time.sleep(2)
+            count = self.run_orders(cancel)
+            if count is not None:
+                break
+        return count
+
+    def run_orders(self, cancel):
         if self.venue == "okex-futures":
             cmd = "okx_swap_open_orders.py --inst-type SWAP --quote-ccy USDT --fetch-all --max-pages 0" + (" --cancel" if cancel else "")
         else:

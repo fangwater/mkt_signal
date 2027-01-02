@@ -1,4 +1,5 @@
 import json, pathlib, tempfile, unittest
+import unittest.mock
 import exec_persist_manager_restart as m
 
 OK, BN = "okex-futures", "binance-futures"
@@ -25,6 +26,16 @@ class Rules(unittest.TestCase):
         self.assertEqual(m.open_count(BN, 0, "[plan] open_orders=4 execute=False\n"), 4)
         self.assertEqual(m.open_count(OK, 0, "Open orders count: 0\n"), 0)
         self.assertIsNone(m.open_count(OK, 2, "ERROR: x\n"))
+
+    def test_orders_retries_failed_queries_only(self):
+        a = m.Account.__new__(m.Account)
+        with unittest.mock.patch.object(m.time, "sleep"):
+            for cancel, replies, want, calls in [(False, [None, None, 0], 0, 3), (False, [None] * 9, None, 4),
+                                                 (True, [None, 0], None, 1)]:
+                queue, seen = list(replies), []
+                a.run_orders = lambda c: (seen.append(c), queue.pop(0))[1]
+                self.assertEqual(a.orders(cancel), want)
+                self.assertEqual(len(seen), calls)
 
     def account(self, tmp, state, mtime):
         f = pathlib.Path(tmp, "7.json")
