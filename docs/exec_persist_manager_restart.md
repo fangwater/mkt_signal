@@ -133,3 +133,20 @@ Binance 脚本的参数以各自 `--help` 为准，执行前先只查询、不�
 | 2027-01-02 | `okex_exec_bnhyugbv_24` | 73 秒 | 1308 MB → 0 | 约 9 秒 | 持仓不变，通过 |
 | 2027-01-02 | `okex_exec_lxy03_18` | 约 13 分钟 | 1433 MB → 0 | 约 10 秒 | 一条未决 Paced 母单导致启动失败；查实 `51603` 后填 0，恢复，持仓不变 |
 | 2027-01-02 | `binance_exec_trade01` | 68 秒 | 361 MB → 0 | 约 5 秒 | 首个 Binance 账户，持仓不变，通过 |
+| 2027-01-02 | `binance_exec_fxhb_bk_27` | 67 秒 | 253 MB → 0 | 约 3 秒 | 通过 |
+| 2027-01-02 | `binance_exec_dzy202412_22` | 70 秒 | 429 MB → 0 | 约 5 秒 | 通过 |
+| 2027-01-02 | `binance_exec_701_pan_20` | 41 秒 | 436 MB → 0 | 约 4 秒 | 通过 |
+| 2027-01-02 | `binance_exec_pan_zy_group27_21` | 43 秒 | 466 MB → 0 | 约 6 秒 | 通过 |
+| 2027-01-02 | `binance_exec_trade03` | 44 秒 | 504 MB → 0 | 约 5 秒 | 通过 |
+| 2027-01-02 | `binance_exec_trade14` | 73 秒 | 582 MB → 0 | 约 7 秒 | 通过 |
+| 2027-01-02 | `binance_exec_cta2024_902_15` | 73 秒 | 644 MB → 0 | 约 6 秒 | 通过 |
+| 2027-01-02 | `binance_exec_trade04` | 50 秒 | 751 MB → 0 | 约 7 秒 | 通过 |
+| 2027-01-02 | `binance_exec_trade02` | 76 秒 | 769 MB → 0 | 约 7 秒 | 通过 |
+| 2027-01-02 | `binance_exec_trade13` | 71 秒 | 837 MB → 0 | 约 6 秒 | 通过 |
+| 2027-01-02 | `binance_exec_fxhb_min_26` | 70 秒 | 922 MB → 0 | 约 8 秒 | 通过 |
+| 2027-01-02 | `binance_exec_dzy_cta_alpha_16` | 76 秒 | 1012 MB → 0 | 约 10 秒 | 通过 |
+| 2027-01-02 | `binance_exec_xy_lxy21_05` | 74 秒 | 1124 MB → 0 | 约 10 秒 | 通过 |
+| 2027-01-02 | `binance_exec_trade09` | 73 秒 | 1288 MB → 0 | 约 9 秒 | 通过 |
+
+重启后 Viz 快照可能重新列出 Exec 之前未显示的历史零头（701_pan_20、pan_zy_group27_21、
+trade03 出现过）。与交易所持仓和 Manager 账本一致、且没有新委托，就不是漏记。
