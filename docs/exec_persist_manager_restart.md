@@ -38,6 +38,21 @@ ssh cta_exec 'cd ~; for d in *_exec_*/data/persist_manager; do
 4. 先做一个小账户，验收后再推广。影响线上，执行前须经操作员确认。
 5. `account_monitor`、Viz、Config 不停。
 
+## 脚本
+
+`scripts/exec_persist_manager_restart.py` 在 Exec 主机上执行下面全部步骤，每次一个
+账户。默认只空跑（查询挂单、验证订单查询），加 `--execute` 才会停机：
+
+```bash
+python3 exec_persist_manager_restart.py --env-name <env> --binary <新程序> \
+  --sha256 <校验值> --work <备份和日志目录>
+```
+
+支持原生 OKX 永续和 Binance STANDARD U 本位，RapidX 会被拒绝。未决母单只有在证明
+成交为 0 时才自动填写；有成交、仍挂着或查询不明时，恢复 `persist_manager` 和
+`trade_engine` 后以 `MANUAL CHECK` 退出，**此时该账户的 `exec-pre-trade` 是停的，
+必须立即人工处理**。长时间执行请用 `setsid nohup` 放后台，并一直盯到出现 `DONE`。
+
 ## 步骤
 
 准备：在与 `origin/arbmm` 同步的 `arbmm` 上构建，上传后核对 SHA-256：
