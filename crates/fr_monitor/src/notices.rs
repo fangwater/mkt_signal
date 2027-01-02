@@ -175,6 +175,34 @@ impl Tracker {
     }
 }
 
+/// CTA position pushes and FR accounts share a robot but keep their own titles.
+pub fn alert_text(host: &str, notices: &[Notice]) -> String {
+    let (cta, fr): (Vec<_>, Vec<_>) = notices
+        .iter()
+        .partition(|n| n.scope.starts_with("position/"));
+    let mut content = String::new();
+    for (title, group) in [("CTA 信号运行监控", cta), ("FR 运行监控", fr)] {
+        if group.is_empty() {
+            continue;
+        }
+        content.push_str(&format!("[{host}] {title}\n"));
+        for n in group {
+            let kind = if n.recovery { "恢复" } else { "告警" };
+            let mut message = n.message.clone();
+            if message.len() > 600 {
+                let mut end = 600;
+                while !message.is_char_boundary(end) {
+                    end -= 1;
+                }
+                message.truncate(end);
+                message.push_str("…详情见看板");
+            }
+            content.push_str(&format!("[{kind}][{}] {}\n", n.scope, message));
+        }
+    }
+    content
+}
+
 pub struct DingTalk {
     client: reqwest::Client,
     urls: [reqwest::Url; 2],
@@ -221,27 +249,17 @@ impl DingTalk {
     }
 
     pub async fn send(&self, notices: &[Notice], market: bool) -> Result<()> {
-        let mut content = format!("[{}] FR 运行监控\n", self.host);
-        for n in notices {
-            let kind = if n.recovery { "恢复" } else { "告警" };
-            let mut message = n.message.clone();
-            if message.len() > 600 {
-                let mut end = 600;
-                while !message.is_char_boundary(end) {
-                    end -= 1;
-                }
-                message.truncate(end);
-                message.push_str("…详情见看板");
-            }
-            content.push_str(&format!("[{kind}][{}] {}\n", n.scope, message));
-        }
+        let content = alert_text(&self.host, notices);
         self.post(content, market).await
     }
 
     /// Account-side channel, like the position alerts that it vouches for.
     pub async fn heartbeat(&self, body: &str) -> Result<()> {
-        self.post(format!("[{}] FR 运行监控 心跳\n{body}", self.host), false)
-            .await
+        self.post(
+            format!("[{}] CTA 信号运行监控 心跳\n{body}", self.host),
+            false,
+        )
+        .await
     }
 
     async fn post(&self, content: String, market: bool) -> Result<()> {

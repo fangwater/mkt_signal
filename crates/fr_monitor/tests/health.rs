@@ -524,3 +524,26 @@ mod positions {
         assert_eq!(c.issues[0].key, "exec");
     }
 }
+
+#[test]
+fn cta_position_alerts_and_fr_alerts_keep_their_own_titles() {
+    let notice = |scope: &str| fr_monitor::notices::Notice {
+        scope: scope.into(),
+        key: "k".into(),
+        message: "m".into(),
+        severity: "critical".into(),
+        recovery: false,
+    };
+    let text = |scopes: &[&str]| {
+        let notices: Vec<_> = scopes.iter().map(|s| notice(s)).collect();
+        fr_monitor::notices::alert_text("jp", &notices)
+    };
+    assert_eq!(
+        text(&["position/rx01"]),
+        "[jp] CTA 信号运行监控\n[告警][position/rx01] m\n"
+    );
+    assert_eq!(
+        text(&["gate/risk", "position/rx01"]),
+        "[jp] CTA 信号运行监控\n[告警][position/rx01] m\n[jp] FR 运行监控\n[告警][gate/risk] m\n"
+    );
+}
