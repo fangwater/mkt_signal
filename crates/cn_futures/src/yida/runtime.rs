@@ -243,6 +243,9 @@ pub fn run(config: Config, execute: bool) -> Result<()> {
                     if let Some(snapshot) = session.on_event(&e, &config, &decoded)? {
                         let trades = snapshot.trades.clone();
                         runtime.core.restore(snapshot)?;
+                        if let Some(taker) = &mut exec {
+                            taker.on_recovered(&runtime.core);
+                        }
                         if let Err(error) = journal.reconciled(&mut runtime.core, trades) {
                             runtime.core.block("durable recovery failed");
                             return Err(error);

@@ -923,3 +923,229 @@ fn hot_loaded_cross_ticks_move_fak_limits_and_stop_at_the_daily_price_limits() {
     assert_eq!(crossing("1000", -3).1, 10);
     crossing("0", 3);
 }
+
+/// Strategies holding `held` with the account at `long` lots, all at `targets`.
+fn closed_by_hand(
+    held: &[(&str, i64)],
+    (long, short): (i32, i32),
+    targets: &[(&str, i32)],
+) -> (TradingCore, Exec) {
+    let c = core(long, short);
+    let mut s = Exec::new(&config()).unwrap();
+    s.restore_ledger(vec![(
+        "SHFE:cu2612".into(),
+        held.iter().map(|(n, l)| (n.to_string(), *l)).collect(),
+    )])
+    .unwrap();
+    s.on_market_state(true, 7).unwrap();
+    s.accept(roster(targets), context(&c)).unwrap();
+    (c, s)
+}
+fn manual_fill(s: &mut Exec, side: Side, offset: Offset, lots: i32) {
+    let mut c = core(9, 9);
+    let key = c
+        .prepare(Intent {
+            venue: Venue::Shfe,
+            symbol: "cu2612".into(),
+            side,
+            offset: Offset::CloseToday,
+            lots,
+            price_type: PriceType::Limit,
+            price_ticks: 100,
+            time_in_force: TimeInForce::Day,
+            execution_route: None,
+        })
+        .unwrap()
+        .key;
+    let mut fill = fill(&key, "manual", side, lots);
+    fill.offset = offset;
+    s.on_fill(&fill, false);
+    s.take_ledger_events();
+}
+fn next_target(s: &mut Exec, c: &TradingCore, revision: i64, targets: &[(&str, i32)]) {
+    let mut t = roster(targets);
+    t.target_revision = revision;
+    t.batch_id = format!("batch-{revision:02}");
+    s.accept(t, context(c)).unwrap();
+}
+/// Side, offset and lots of the single order at `at`, if any.
+fn order_at(s: &mut Exec, c: &TradingCore, at: u64) -> Option<(Side, Offset, i32)> {
+    let mut orders = decide(s, c, tick(at), at);
+    assert!(orders.len() <= 1);
+    orders.pop().map(|action| {
+        let (i, _) = request(action);
+        (i.side, i.offset, i.lots)
+    })
+}
+#[test]
+fn a_manual_close_stands_in_for_the_strategys_own_close() {
+    let (c, mut s) = closed_by_hand(&[("cta-a", 1)], (0, 0), &[("cta-a", 1)]);
+    manual_fill(&mut s, Side::Sell, Offset::CloseToday, 1);
+    // The signal still says +1: nothing is bought back, also when it repeats.
+    assert_eq!(order_at(&mut s, &c, NOW), None);
+    assert_eq!(s.take_wait_note().unwrap().reason, "manual_close_held");
+    assert!(s.ctaker_leg(Venue::Shfe, "cu2612", NOW).is_none());
+    next_target(&mut s, &c, 2, &[("cta-a", 1)]);
+    assert_eq!(order_at(&mut s, &c, NOW + 1), None);
+    assert!(s.take_ledger_events().is_empty());
+    // The signal closes: only the books move.
+    next_target(&mut s, &c, 3, &[("cta-a", 0)]);
+    assert_eq!(order_at(&mut s, &c, NOW + 2), None);
+    match &s.take_ledger_events()[..] {
+        [LedgerEvent::StrategyCross(StrategyCross {
+            transfers, ledger, ..
+        })] => {
+            assert_eq!(transfers[0].buyer, cn_futures_target::ledger::UNALLOCATED);
+            assert_eq!(
+                (transfers[0].seller.as_str(), transfers[0].lots),
+                ("cta-a", 1)
+            );
+            assert!(ledger.is_empty());
+        }
+        other => panic!("unexpected {other:?}"),
+    }
+    // The signal opens again.
+    next_target(&mut s, &c, 4, &[("cta-a", 1)]);
+    assert_eq!(
+        order_at(&mut s, &c, NOW + 3),
+        Some((Side::Buy, Offset::Open, 1))
+    );
+}
+#[test]
+fn only_newly_added_lots_trade_after_a_manual_close() {
+    use Side::{Buy, Sell};
+    // Strategy lots, account (long, short), manual close, new targets, order.
+    for (held, account, closed, targets, order) in [
+        // Reducing uses the lots closed by hand first.
+        (vec![("cta-a", 2)], (0, 0), 2, vec![("cta-a", 1)], None),
+        (vec![("cta-a", 2)], (1, 0), 1, vec![("cta-a", 1)], None),
+        (
+            vec![("cta-a", 2)],
+            (1, 0),
+            1,
+            vec![("cta-a", 0)],
+            Some((Sell, Offset::Close, 1)),
+        ),
+        // Adding trades the added lots only.
+        (
+            vec![("cta-a", 1)],
+            (0, 0),
+            1,
+            vec![("cta-a", 2)],
+            Some((Buy, Offset::Open, 1)),
+        ),
+        // Reversing opens the other side.
+        (
+            vec![("cta-a", 2)],
+            (0, 0),
+            2,
+            vec![("cta-a", -1)],
+            Some((Sell, Offset::Open, 1)),
+        ),
+        // Another strategy's signal never reopens this one's lots.
+        (
+            vec![("cta-a", 1)],
+            (0, 0),
+            1,
+            vec![("cta-a", 1), ("cta-b", 1)],
+            Some((Buy, Offset::Open, 1)),
+        ),
+        (
+            vec![("cta-a", 1), ("cta-b", 1)],
+            (0, 0),
+            2,
+            vec![("cta-a", 1), ("cta-b", 0)],
+            None,
+        ),
+    ] {
+        let (c, mut s) = closed_by_hand(&held, account, &targets);
+        manual_fill(&mut s, Sell, Offset::CloseToday, closed);
+        assert_eq!(order_at(&mut s, &c, NOW), order, "{held:?} {targets:?}");
+    }
+    // A short closed by hand mirrors a long.
+    let (c, mut s) = closed_by_hand(&[("cta-a", -2)], (0, 1), &[("cta-a", -3)]);
+    manual_fill(&mut s, Buy, Offset::CloseToday, 1);
+    assert_eq!(order_at(&mut s, &c, NOW), Some((Sell, Offset::Open, 1)));
+}
+#[test]
+fn a_signal_that_closes_and_opens_again_before_any_quote_trades() {
+    // Held, account long, closed by hand, targets without a quote in between.
+    for (held, long, closed, steps, order) in [
+        (1, 0, 1, vec![0, 1], Some(1)),
+        (2, 0, 2, vec![1, 2], Some(1)),
+        // Repeated changes give up the same lot only once.
+        (2, 0, 2, vec![1, 2, 1, 2], Some(1)),
+        (2, 1, 1, vec![0, 2], Some(1)),
+        (2, 0, 2, vec![1], None),
+        (1, 0, 1, vec![1, 1], None),
+    ] {
+        let (c, mut s) = closed_by_hand(&[("cta-a", held)], (long, 0), &[("cta-a", held as i32)]);
+        manual_fill(&mut s, Side::Sell, Offset::CloseToday, closed);
+        for (revision, lots) in (2..).zip(&steps) {
+            next_target(&mut s, &c, revision, &[("cta-a", *lots)]);
+        }
+        // A reconnect in between keeps the signal's close.
+        s.on_recovered(&c);
+        assert_eq!(
+            order_at(&mut s, &c, NOW),
+            order.map(|lots| (Side::Buy, Offset::Open, lots)),
+            "{held} {steps:?}"
+        );
+        // Once bought, the lots still closed by hand stay closed.
+        if order.is_some() {
+            let mut keys = core(9, 9);
+            let key = keys
+                .prepare(Intent {
+                    venue: Venue::Shfe,
+                    symbol: "cu2612".into(),
+                    side: Side::Buy,
+                    offset: Offset::Open,
+                    lots: 1,
+                    price_type: PriceType::Limit,
+                    price_ticks: 100,
+                    time_in_force: TimeInForce::Day,
+                    execution_route: None,
+                })
+                .unwrap()
+                .key;
+            let mut bought = fill(&key, "bought", Side::Buy, 1);
+            bought.offset = Offset::Open;
+            s.on_fill(&bought, true);
+            let after = core(long + 1, 0);
+            assert_eq!(
+                order_at(&mut s, &after, NOW + 10_000_000),
+                None,
+                "after {held} {steps:?}"
+            );
+        }
+    }
+}
+#[test]
+fn a_manual_open_is_flattened_and_never_taken_for_a_close() {
+    // Locked against the strategy's long: buy the manual short back.
+    let (c, mut s) = closed_by_hand(&[("cta-a", 1)], (1, 1), &[("cta-a", 1)]);
+    manual_fill(&mut s, Side::Sell, Offset::Open, 1);
+    assert_eq!(
+        order_at(&mut s, &c, NOW),
+        Some((Side::Buy, Offset::Close, 1))
+    );
+    let (c, mut s) = closed_by_hand(&[("cta-a", 1)], (2, 0), &[("cta-a", 1)]);
+    manual_fill(&mut s, Side::Buy, Offset::Open, 1);
+    assert_eq!(
+        order_at(&mut s, &c, NOW),
+        Some((Side::Sell, Offset::Close, 1))
+    );
+}
+#[test]
+fn recovery_restores_a_manual_close_but_not_other_differences() {
+    let (c, mut s) = closed_by_hand(&[("cta-a", 2)], (0, 0), &[("cta-a", 2)]);
+    s.on_recovered(&c);
+    assert_eq!(order_at(&mut s, &c, NOW), None);
+    // A larger account position is residual inventory and is flattened as before.
+    let (c, mut s) = closed_by_hand(&[("cta-a", 2)], (3, 0), &[("cta-a", 2)]);
+    s.on_recovered(&c);
+    assert_eq!(
+        order_at(&mut s, &c, NOW),
+        Some((Side::Sell, Offset::Close, 1))
+    );
+}

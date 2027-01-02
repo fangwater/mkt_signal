@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import subprocess
 import tempfile
+import time
 import unittest
 
 from observe import log_state
@@ -111,6 +112,44 @@ class WatchTests(unittest.TestCase):
         issues = {"viz": "stale", "remote": "down"}
         self.assertEqual(set(deliverable(issues, set(), now)), {"viz", "remote"})
         self.assertEqual(set(deliverable(issues, {"FG"}, now, True)), {"remote"})
+
+    def test_close_by_hand_explains_only_missing_lots(self):
+        self.remote["positions"] = {}
+        self.assertIn("position/CZCE:FG703", self.check())
+        self.remote["cursor"]["manual_closes"] = ["CZCE:FG703"]
+        self.assertEqual(self.check(), {})
+        for lots in (2, -1):
+            self.remote["positions"] = {"CZCE:FG703": lots}
+            self.assertIn("position/CZCE:FG703", self.check())
+
+    def test_manual_opens_alert_once_and_held_closes_follow_exec(self):
+        def order(ident, source, lots, effect, trade=None):
+            return {"type": "uniform_order", "client_order_id": ident, "from_key": source, "amount_update": lots,
+                    "ttype": 1, "side": 1, "symbol": "FG703", "price": 900.0, "received_us": int(time.time() * 1e6),
+                    "extension": {"position_effect": effect, "trade_id": trade}}
+        rest = "__unallocated__"
+        note = {"type": "exec_quote_decision", "market": "CZCE:FG703"}
+        rows = [order(5, "exec:b1", 0, "open"), order(5, rest, 1, "open", " 1"),
+                order(6, "observed", 0, "open"), order(6, rest, 2, "open", " 2"), order(7, rest, 1, "close", " 3"),
+                {**note, "reason": "manual_close_held"}]
+        before = os.getcwd()
+        with tempfile.TemporaryDirectory() as root:
+            os.chdir(root)
+            try:
+                Path("logs").mkdir()
+                log = Path("logs/trader.log")
+                log.write_text("".join(json.dumps(r, separators=(",", ":")) + "\n" for r in rows))
+                cursor = log_state({})
+                self.assertEqual(list(cursor["manual_opens"]), ["2"])
+                self.assertIn("FG703 买开 2 手", cursor["manual_opens"]["2"][1])
+                self.assertEqual(cursor["manual_closes"], ["CZCE:FG703"])
+                with log.open("a") as f:
+                    f.write(json.dumps({**note, "reason": "target_reached"}) + "\n")
+                cursor["manual_opens"]["2"][0] -= 901_000_000
+                cursor = log_state(cursor)
+                self.assertEqual((cursor["manual_closes"], "manual_opens" in cursor), ([], False))
+            finally:
+                os.chdir(before)
 
     def test_log_restart_and_partial_lines(self):
         with tempfile.TemporaryDirectory() as folder:

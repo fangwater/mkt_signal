@@ -84,6 +84,36 @@ fn system_scope(venue: Venue, key: Option<&OrderKey>) -> usize {
     }
 }
 
+/// An order known only from venue reports, not submitted by this process.
+fn observed_order(update: &OrderUpdate, status: OrderStatus, filled: i32, cancelled: i32) -> Order {
+    Order {
+        request: Intent {
+            venue: update.venue,
+            symbol: update.symbol,
+            side: update.side,
+            offset: update.offset,
+            lots: update.lots,
+            price_type: update.price_type,
+            price_ticks: 0,
+            time_in_force: update.time_in_force,
+            execution_route: None,
+        },
+        key: update.key,
+        system_id: update.system_id,
+        limit_price: update.limit_price,
+        status,
+        filled,
+        reported_filled: filled,
+        cancelled,
+        reserved_today: 0,
+        reserved_yesterday: 0,
+        local_cash_held: 0.0,
+        cash_reserved_per_lot: 0.0,
+        cancel_pending: false,
+        owned: false,
+    }
+}
+
 impl TradingCore {
     pub fn new(limits: RiskLimits, scope: ExecutionScope) -> Result<Self> {
         limits.validate()?;
@@ -488,41 +518,18 @@ impl TradingCore {
             } else {
                 update.lots - update.traded
             };
-            let mut order = Order {
-                request: Intent {
-                    venue: update.venue,
-                    symbol: update.symbol,
-                    side: update.side,
-                    offset: update.offset,
-                    lots: update.lots,
-                    price_type: update.price_type,
-                    price_ticks: 0,
-                    time_in_force: update.time_in_force,
-                    execution_route: None,
-                },
-                key: update.key,
-                system_id: update.system_id,
-                limit_price: update.limit_price,
-                // A cancel racing the final fill can be reported as cancelled with no remainder.
-                status: if update.traded == update.lots {
-                    OrderStatus::Filled
-                } else {
-                    update.status
-                },
-                filled: update.traded,
-                reported_filled: update.traded,
-                cancelled: if update.status.terminal() {
-                    update.lots - update.traded
-                } else {
-                    0
-                },
-                reserved_today: 0,
-                reserved_yesterday: 0,
-                local_cash_held: 0.0,
-                cash_reserved_per_lot: 0.0,
-                cancel_pending: false,
-                owned: false,
+            // A cancel racing the final fill can be reported as cancelled with no remainder.
+            let status = if update.traded == update.lots {
+                OrderStatus::Filled
+            } else {
+                update.status
             };
+            let cancelled = if update.status.terminal() {
+                update.lots - update.traded
+            } else {
+                0
+            };
+            let mut order = observed_order(&update, status, update.traded, cancelled);
             if remaining > 0 && update.offset != Offset::Open {
                 let (today, yesterday) = next.allocate_close(
                     update.venue,
@@ -913,15 +920,57 @@ impl TradingCore {
             order.system_id = system_id;
         }
     }
+    /// Tracks an order another session (a manual trade) placed on this account,
+    /// with nothing filled yet: its fills arrive as their own facts.
+    fn adopt_order(&mut self, update: &OrderUpdate) -> Result<OrderId> {
+        ensure!(update.lots > 0, "invalid order quantity");
+        ensure!(
+            update.system_id.is_empty()
+                || !self.system_ids[system_scope(update.venue, Some(&update.key))]
+                    .contains_key(update.system_id.as_str()),
+            "system identity collision"
+        );
+        let mut order = observed_order(update, OrderStatus::Working, 0, 0);
+        // Bound by the caller, together with its index.
+        order.system_id = NativeId::default();
+        if update.offset != Offset::Open {
+            let (today, yesterday) = self.allocate_close(
+                update.venue,
+                &update.symbol,
+                update.side.opposite(),
+                update.offset,
+                update.lots,
+            )?;
+            order.reserved_today = today;
+            order.reserved_yesterday = yesterday;
+            self.adjust_frozen(&order, today, yesterday)?;
+        }
+        self.commit_order(order);
+        self.orders.id(&update.key).context("order disappeared")
+    }
     pub fn on_order(&mut self, update: &OrderUpdate) -> Result<()> {
         ensure!(
             self.scope.venues.contains(&update.venue) && update.trading_day == self.day,
             "order outside current account day/scope"
         );
-        let id = self
-            .orders
-            .id(&update.key)
-            .context("untracked account order requires reconciliation")?;
+        let id = match self.orders.id(&update.key) {
+            Some(id) => id,
+            None => {
+                ensure!(
+                    update.key.session != self.session,
+                    "untracked order of this session requires reconciliation"
+                );
+                if update.traded == 0
+                    && matches!(
+                        update.status,
+                        OrderStatus::Cancelled | OrderStatus::Rejected
+                    )
+                {
+                    return Ok(());
+                }
+                self.adopt_order(update)?
+            }
+        };
         let order = self.orders.view(id);
         ensure!(
             order.request.venue == update.venue

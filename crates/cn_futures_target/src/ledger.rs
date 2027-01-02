@@ -87,6 +87,32 @@ impl Ledger {
         }
     }
 
+    /// Signed strategy lots a manual close already took out of the account:
+    /// what the strategies hold beyond the account's factual `long` or `short`
+    /// lots on their side. Zero when the account covers them.
+    pub fn closed_early(&self, market: &str, long: i64, short: i64) -> i64 {
+        let held = self.allocated(market);
+        if held > 0 {
+            (held - long).max(0)
+        } else {
+            (held + short).min(0)
+        }
+    }
+
+    /// Held lots on the strategies' net side that `targets` close.
+    pub fn given_up(&self, market: &str, targets: &[(String, i64)]) -> i64 {
+        let Some(row) = self.markets.get(market) else {
+            return 0;
+        };
+        let side = row.values().sum::<i64>().signum();
+        row.iter()
+            .map(|(name, lots)| {
+                let held = (lots * side).max(0);
+                held - held.min((target_of(targets, name) * side).max(0))
+            })
+            .sum()
+    }
+
     /// Named strategies by name: every target plus any strategy still holding,
     /// whose missing target is zero. Allocates; used only when lots move.
     fn strategy_gaps(&self, market: &str, targets: &[(String, i64)]) -> Vec<(String, i64)> {
@@ -317,6 +343,26 @@ mod tests {
         let gaps = ledger.gaps(M, &t, 2);
         assert!(gaps.iter().all(|(_, g)| *g >= 0));
         assert_eq!(gaps.iter().map(|(_, g)| g).sum::<i64>(), 3 - 2);
+    }
+
+    #[test]
+    fn a_manual_close_counts_only_lots_missing_on_the_strategies_side() {
+        let held = |lots| Ledger::from_rows([(M.into(), Row::from([("a".into(), lots)]))]).unwrap();
+        for (lots, long, short, closed) in [
+            (2, 0, 0, 2),
+            (2, 1, 0, 1),
+            (2, 2, 0, 0),
+            (2, 3, 1, 0),
+            // A manual open against the position locks it; nothing was closed.
+            (2, 2, 2, 0),
+            (2, 0, 1, 2),
+            (-2, 0, 0, -2),
+            (-2, 0, 1, -1),
+            (-2, 1, 3, 0),
+        ] {
+            assert_eq!(held(lots).closed_early(M, long, short), closed);
+        }
+        assert_eq!(Ledger::default().closed_early(M, 0, 3), 0);
     }
 
     #[test]

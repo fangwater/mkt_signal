@@ -129,7 +129,8 @@ def evaluate(remote, target, active, state, now):
         if product not in active:
             continue
         wanted, actual = targets.get(market, 0), positions.get(market, 0)
-        if wanted != actual:
+        by_hand = market in cursor.get("manual_closes", []) and wanted * actual >= 0 and abs(actual) < abs(wanted)
+        if wanted != actual and not by_hand:
             issues["position/" + market] = f"{market} 目标 {wanted:+d} 手，持仓 {actual:+d} 手"
         expect_ticks |= bool(wanted or actual)
     if not expect_ticks:

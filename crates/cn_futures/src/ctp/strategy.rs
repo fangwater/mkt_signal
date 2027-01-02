@@ -163,6 +163,8 @@ pub trait Strategy {
     ) -> Result<()> {
         Ok(())
     }
+    /// The account was just rebuilt from a complete venue snapshot.
+    fn on_recovered(&mut self, _core: &TradingCore) {}
     /// A newly applied live factual fill; `own_order` marks this process's order.
     fn on_fill(&mut self, _fill: &crate::model::Fill, _own_order: bool) {}
     /// The counter or venue rejected an order this process placed.
@@ -257,6 +259,11 @@ impl Strategy for ConfiguredStrategy {
         match &mut self.0 {
             Some(strategy) => strategy.restore_ledger(rows),
             None => Ok(()),
+        }
+    }
+    fn on_recovered(&mut self, core: &TradingCore) {
+        if let Some(strategy) = &mut self.0 {
+            strategy.on_recovered(core);
         }
     }
     fn on_fill(&mut self, fill: &crate::model::Fill, own_order: bool) {

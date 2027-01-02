@@ -469,6 +469,8 @@ pub fn run_with_strategy<S: crate::ctp::strategy::Strategy>(
     let mut transport_online = false;
     let mut transport_progress = Instant::now();
     let mut reconcile_after_account_retry = false;
+    // An order or trade report the OMS could not apply: requery the account.
+    let mut reconcile_after_event = false;
     let mut next_contract_request = Instant::now();
     let mut order_check_cutoff: Option<Instant> = None;
     let outcome = (|| -> Result<()> {
@@ -568,8 +570,10 @@ pub fn run_with_strategy<S: crate::ctp::strategy::Strategy>(
                     reconcile_after_account_retry = false;
                     // A complete snapshot settles every unconfirmed order.
                     order_check_cutoff = None;
+                    reconcile_after_event = false;
                     let trades = snapshot.trades.clone();
                     runtime.core.restore(snapshot)?;
+                    strategy.on_recovered(&runtime.core);
                     if !session.settlement_confirmed() {
                         runtime
                             .core
@@ -710,6 +714,7 @@ pub fn run_with_strategy<S: crate::ctp::strategy::Strategy>(
                         }
                     }
                     if let Err(error) = outcome {
+                        reconcile_after_event |= matches!(event.kind, ctp::ORDER | ctp::TRADE);
                         runtime.core.block(
                         "native event could not be reconciled; factual event retained in journal",
                     );
@@ -741,6 +746,15 @@ pub fn run_with_strategy<S: crate::ctp::strategy::Strategy>(
                 }
             }
             let now = Instant::now();
+            // Refused while another query is in flight; retried on the next pass.
+            if reconcile_after_event
+                && session.ready()
+                && runtime.trader.events.is_empty()
+                && session.restart_queries(now).is_ok()
+            {
+                reconcile_after_event = false;
+                journal.record(json!({"type":"event_recovery_pending"}), true)?;
+            }
             if runtime.trader.events.is_empty() {
                 let control_timeout = session.timed_out(now);
                 let front_timeout = !wait_for_front

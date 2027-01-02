@@ -173,6 +173,19 @@ and short at a flat net) stays hedged, as for target contracts.
   recovery query. Recorded as one uniform fill per strategy share
   (`from_key` = strategy) next to the fill's single trade update.
 
+- **Manual close**: orders of other sessions are tracked like our own and never
+  block trading. When such an order closes strategy lots, it stands in for the
+  strategies' own close: they keep their lots and `__unallocated__` holds the
+  opposite, and Exec does not buy them back while the signal stays
+  (`manual_close_held`). When a target is reduced, those lots are crossed at the
+  mid without an order; lots a target newly adds are traded as usual. So +1,
+  closed by hand, then 0, then +1 ends at +1, also when no quote came between the
+  two targets. Targets that change while Exec is down are not seen: it holds the
+  lots if the signal is back at +1 when it starts. A restart recognizes the state from
+  strategy lots missing on their side of the account. Any other unallocated
+  position, such as a manual open, is still flattened. If an order or trade
+  report cannot be applied, CTP requeries the account and resumes by itself.
+
 Both appear in the trader log. There is no ledger table: a strategy's
 position is the signed sum of its uniform fill and cross records, and Exec
 rebuilds its ledger from that log read-only at startup. A contract with

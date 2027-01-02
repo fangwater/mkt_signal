@@ -1654,3 +1654,71 @@ fn numeric_indexes_survive_rule_reordering_omission_and_recovery() {
     assert!(!c.on_fill(&fill(&p, "old-rule-fact", 2)).unwrap());
     assert_working_index(&c);
 }
+
+/// A manual order from another session, as `update` reports it.
+fn foreign(offset: Offset, lots: i32) -> PreparedOrder {
+    PreparedOrder {
+        key: OrderKey {
+            session: crate::ctp::session_key(7, 99),
+            order_ref: "26".into(),
+        },
+        intent: intent(Side::Sell, offset, lots),
+        limit_price: 4000.0,
+        option_market_buy_ceiling: 0.0,
+    }
+}
+fn long_core(lots: i32) -> TradingCore {
+    let mut core = core();
+    let mut held = snapshot();
+    held.positions = vec![PositionSnapshot {
+        venue: Venue::Cffex,
+        symbol: "IF2612".into(),
+        side: Side::Buy,
+        today: 0,
+        yesterday: lots,
+    }];
+    core.restore(held).unwrap();
+    core
+}
+#[test]
+fn another_sessions_close_is_tracked_without_blocking_trading() {
+    let mut c = long_core(2);
+    let manual = foreign(Offset::Close, 1);
+    let mut sent = update(&manual, 0, OrderStatus::Working);
+    sent.system_id = Default::default();
+    c.on_order(&sent).unwrap();
+    assert_eq!(c.position(Venue::Cffex, "IF2612", Side::Buy).frozen(), 1);
+    c.on_order(&update(&manual, 0, OrderStatus::Working))
+        .unwrap();
+    c.on_order(&update(&manual, 1, OrderStatus::Filled))
+        .unwrap();
+    assert!(c.on_fill(&fill(&manual, "571224", 1)).unwrap());
+    let long = c.position(Venue::Cffex, "IF2612", Side::Buy);
+    assert_eq!((long.total(), long.frozen()), (1, 0));
+    assert!(c.is_ready() && c.orders_settled());
+    assert!(!c.order(&manual.key).unwrap().owned);
+    c.prepare(intent(Side::Sell, Offset::Close, 1)).unwrap();
+}
+#[test]
+fn another_sessions_terminal_first_report_and_cancel_leave_nothing_reserved() {
+    let mut c = long_core(2);
+    let manual = foreign(Offset::Close, 2);
+    // Refused or cancelled unfilled: nothing to track.
+    c.on_order(&update(&manual, 0, OrderStatus::Cancelled))
+        .unwrap();
+    assert!(c.order(&manual.key).is_none());
+    // Partly filled and cancelled in the first report seen.
+    c.on_order(&update(&manual, 1, OrderStatus::Cancelled))
+        .unwrap();
+    c.on_fill(&fill(&manual, "t1", 1)).unwrap();
+    let long = c.position(Venue::Cffex, "IF2612", Side::Buy);
+    assert_eq!((long.total(), long.frozen()), (1, 0));
+    assert!(c.orders_settled());
+}
+#[test]
+fn an_unknown_order_of_this_session_is_still_an_inconsistency() {
+    let mut c = long_core(1);
+    let mut own = foreign(Offset::Close, 1);
+    own.key.session = snapshot().session;
+    assert!(c.on_order(&update(&own, 0, OrderStatus::Working)).is_err());
+}

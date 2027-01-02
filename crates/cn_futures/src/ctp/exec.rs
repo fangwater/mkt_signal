@@ -15,7 +15,7 @@ use cn_futures_target::ledger::{Ledger, Row, Transfer, UNALLOCATED};
 pub use cn_futures_target::Target;
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::{BTreeSet, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap},
     sync::Arc,
 };
 
@@ -147,6 +147,11 @@ pub struct Exec {
     wait_note: Option<WaitNote>,
     ledger: Ledger,
     ledger_events: Vec<LedgerEvent>,
+    /// Contracts where a manual close took strategy lots out early. Exec does not
+    /// reopen those lots: the strategies close them against it without an order,
+    /// and only lots their targets newly add are traded. A signal that closes and
+    /// opens again trades them, even if no quote came in between.
+    manual_closes: BTreeMap<String, ManualClose>,
     /// Contracts of the last accepted target, built at admission so the quote
     /// path only looks them up.
     contracts: Vec<Contract>,
@@ -293,6 +298,29 @@ impl YidaSettings {
         }
     }
 }
+/// Strategy lots of one contract that were closed by hand.
+#[derive(Default)]
+struct ManualClose {
+    /// Strategy lots the account lacks.
+    missing: i64,
+    /// Of those, the lots no signal has closed yet: not bought back.
+    held: i64,
+}
+impl ManualClose {
+    /// Follows the account and returns the signed lots to leave closed. Lots
+    /// newly missing were closed by hand; lots no longer missing were settled.
+    fn sync(&mut self, ledger: &Ledger, core: &crate::core::TradingCore, market: &str) -> i64 {
+        let (Ok(venue), Ok(symbol)) = (venue_of(market), symbol_of(market)) else {
+            return 0;
+        };
+        let lots = |side| core.position(venue, symbol, side).total();
+        let signed = ledger.closed_early(market, lots(Side::Buy), lots(Side::Sell));
+        let missing = signed.abs();
+        self.held = (self.held + (missing - self.missing).max(0)).min(missing);
+        self.missing = missing;
+        signed.signum() * self.held
+    }
+}
 impl Exec {
     pub fn new(config: &crate::config::Config) -> Result<Self> {
         let settings = config.exec.clone().context("exec not configured")?;
@@ -336,6 +364,7 @@ impl Exec {
             wait_note: None,
             ledger: Ledger::default(),
             ledger_events: Vec::new(),
+            manual_closes: BTreeMap::new(),
             contracts: Vec::new(),
             index: HashMap::new(),
             commands: Commands::new(),
@@ -348,6 +377,18 @@ impl Exec {
     ) -> Result<()> {
         self.ledger = Ledger::from_rows(rows)?;
         Ok(())
+    }
+    /// After a complete venue recovery: strategy lots the account no longer
+    /// holds were closed by hand, seen now or before a restart.
+    pub fn on_recovered(&mut self, core: &crate::core::TradingCore) {
+        for market in self.ledger.markets() {
+            self.manual_closes.entry(market.to_owned()).or_default();
+        }
+        let ledger = &self.ledger;
+        self.manual_closes.retain(|market, close| {
+            close.sync(ledger, core, market);
+            close.missing != 0
+        });
     }
     /// Operator cutover: credits part of the unallocated account position to
     /// `strategy` at `price` (its cost), recorded like an internal cross.
@@ -424,6 +465,12 @@ impl Exec {
                 None,
             ),
         };
+        if !own_order
+            && fill.offset != Offset::Open
+            && self.ledger.allocated(&market).signum() == -lots.signum()
+        {
+            self.manual_closes.entry(market.clone()).or_default();
+        }
         self.ledger_events
             .push(LedgerEvent::StrategyFillAllocation(FillAllocation {
                 source_id: target.map(|t| t.source_id.clone()),
@@ -483,6 +530,13 @@ impl Exec {
                 target.target_revision > last.target_revision && target.batch_id != last.batch_id,
                 "exec rejects old or conflicting target batches"
             );
+        }
+        for (market, close) in &mut self.manual_closes {
+            close.sync(&self.ledger, context.core, market);
+            let given_up = self
+                .ledger
+                .given_up(market, &target.strategy_targets(market));
+            close.held = close.held.min((close.missing - given_up).max(0));
         }
         // Like crypto targets, a new target replaces the old one at any time; an
         // in-flight FAK's late fills are attributed against the new strategy gaps.
@@ -732,6 +786,15 @@ impl Exec {
                     ledger: self.ledger.row(&contract.market),
                 }));
         }
+        // Lots closed by hand count as still held until their strategies close
+        // them; the cross above has just taken out those that did.
+        let mut closed_early = 0;
+        if let Some(close) = self.manual_closes.get_mut(contract.market.as_str()) {
+            closed_early = close.sync(&self.ledger, context.core, &contract.market);
+            if close.missing == 0 {
+                self.manual_closes.remove(contract.market.as_str());
+            }
+        }
         let Some(rule) = context.core.instrument(venue, symbol) else {
             return Ok("contract_rule_missing");
         };
@@ -761,7 +824,7 @@ impl Exec {
                 )
             }
         };
-        let delta = contract.net - account_net;
+        let delta = contract.net - account_net - closed_early;
         let side = if delta > 0 { Side::Buy } else { Side::Sell };
         let opposite = if side == Side::Buy { &short } else { &long };
         let (offset, available) = if opposite.total() > 0 {
@@ -805,6 +868,11 @@ impl Exec {
             },
             &mut self.commands,
         );
+        let reason = if closed_early != 0 && delta == 0 {
+            "manual_close_held"
+        } else {
+            reason
+        };
         for command in self.commands.iter().take(actions.remaining()) {
             let tag = self
                 .next_tag
@@ -907,6 +975,9 @@ impl Strategy for Exec {
     }
     fn ctaker_leg(&self, venue: Venue, symbol: &str, now_us: u64) -> Option<(i64, bool)> {
         let contract = &self.contracts[self.contract(venue, symbol)?];
+        if self.manual_closes.contains_key(contract.market.as_str()) {
+            return None;
+        }
         Some((contract.net, contract.algo.ctaker_ready(now_us)))
     }
     fn standing_target(&self) -> Option<Arc<Target>> {
@@ -917,6 +988,9 @@ impl Strategy for Exec {
         rows: Vec<(String, cn_futures_target::ledger::Row)>,
     ) -> Result<()> {
         Exec::restore_ledger(self, rows)
+    }
+    fn on_recovered(&mut self, core: &crate::core::TradingCore) {
+        Exec::on_recovered(self, core)
     }
     fn on_fill(&mut self, fill: &Fill, own_order: bool) {
         Exec::on_fill(self, fill, own_order)
