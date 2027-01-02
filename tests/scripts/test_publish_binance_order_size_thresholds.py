@@ -113,6 +113,38 @@ class PublicationTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "cannot overwrite"):
             publish.build_replacement(incoming, meta, before, "backfill")
 
+    def test_carry_relabels_the_month_and_only_a_rollover_replaces_it(self):
+        before = self.before()
+        main = "binance-futures:amount-thresholds"
+        with self.assertRaisesRegex(ValueError, "nothing valid"):
+            publish.build_replacement({"binance-futures": {}}, publish.carry_provenance("2027-01"), before, "carry")
+        before[main + ":meta"]["values"] = {"source_month": "2026-11", "apply_month": "2026-12",
+                                            "unit": "USDT", "csv_sha256": "old", "csv_sha256_history": '["old"]'}
+        original = json.loads(json.dumps(before))
+        carry = lambda month: publish.build_replacement(
+            {"binance-futures": {}}, publish.carry_provenance(month), before, "carry")
+        after = carry("2027-01")
+        self.assertEqual(before, original)
+        self.assertEqual(after[main], before[main]["values"])
+        meta = after[main + ":meta"]
+        self.assertEqual((meta["source_month"], meta["apply_month"], meta["carried_from"]),
+                         ("2026-12", "2027-01", "2026-12"))
+        for key, value in after.items():
+            before[key]["values"] = value
+        self.assertEqual(carry("2027-01"), after)
+        self.assertEqual(carry("2027-02")[main + ":meta"]["carried_from"], "2026-12")
+        with self.assertRaisesRegex(ValueError, "in the future"):
+            carry("2026-12")
+        fresh = publish.encode({"medium_notional_threshold": 12, "large_notional_threshold": 30})
+        incoming = {"binance-futures": {symbol: fresh for symbol in after[main]}}
+        real = {"source_month": "2026-12", "apply_month": "2027-01", "csv_sha256": "new"}
+        for mode in ("backfill", "correct"):
+            with self.assertRaisesRegex(ValueError, "only be replaced by a rollover"):
+                publish.build_replacement(incoming, real, before, mode)
+        rolled = publish.build_replacement(incoming, real, before, "rollover")
+        self.assertEqual(rolled[main], incoming["binance-futures"])
+        self.assertNotIn("carried_from", rolled[main + ":meta"])
+
 
 @unittest.skipUnless(shutil.which("redis-server") and importlib.util.find_spec("redis"),
                      "requires redis-server and redis-py; uses an isolated temporary Unix socket")
@@ -233,6 +265,20 @@ class RedisTransactionTests(unittest.TestCase):
         incoming["BTCUSDT"] = current["BTCUSDT"]
         with self.assertRaisesRegex(ValueError, "already published month"):
             publish.publish(self.client, tables, self.meta, "rollover", False, None)
+
+    def test_carry_then_rollover_round_trip(self):
+        self.client.hset(self.main + ":meta", mapping={
+            "source_month": "2026-08", "apply_month": "2026-09", "unit": "USDT", "csv_sha256": "old"})
+        values = self.client.hgetall(self.main)
+        month = publish.carry_provenance("2026-10")
+        report = publish.publish(self.client, {"binance-futures": {}}, month, "carry", True, self.root / "carry.json")
+        self.assertTrue(report["verified"])
+        self.assertEqual(self.client.hgetall(self.main), values)
+        self.assertEqual(self.client.hget(self.main + ":meta", "carried_from"), "2026-09")
+        tables = {"binance-futures": {name: self.tables["binance-futures"]["BTCUSDT"] for name in values}}
+        publish.publish(self.client, tables, self.meta, "rollover", True, self.root / "real.json")
+        self.assertEqual(self.client.hgetall(self.main), tables["binance-futures"])
+        self.assertFalse(self.client.hexists(self.main + ":meta", "carried_from"))
 
     def owned_okex(self):
         main="okex-futures:amount-thresholds"

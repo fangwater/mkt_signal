@@ -80,7 +80,30 @@ def validate_publication(tables, provenance, mode, current_month):
             raise ValueError("replace must retain BTCUSDT for the live publisher heartbeat")
 
 
+def carry_provenance(month):
+    """Months a carried publication must record so that live readers accept it."""
+    first = dt.datetime.strptime(month, "%Y-%m").date()
+    return {"source_month": (first - dt.timedelta(days=1)).strftime("%Y-%m"), "apply_month": month}
+
+
+def build_carry(venues, provenance, before):
+    """Relabel the last thresholds for a new month; `carried_from` marks them as not computed from it."""
+    after = {key: dict(entry["values"]) for key, entry in before.items()}
+    for venue in venues:
+        main = redis_key(venue, "amount_thresholds")
+        meta = after[main + ":meta"]
+        if not after[main] or meta.get("unit") != UNITS[venue] or not meta.get("apply_month"):
+            raise ValueError(f"{main}: nothing valid to carry forward")
+        if meta["apply_month"] > provenance["apply_month"]:
+            raise ValueError(f"{main}: published month is in the future")
+        if meta["apply_month"] < provenance["apply_month"]:
+            meta.update(provenance, carried_from=meta.get("carried_from") or meta["apply_month"])
+    return after
+
+
 def build_replacement(tables, provenance, before, mode):
+    if mode == "carry":
+        return build_carry(tables, provenance, before)
     after = {}
     for venue, incoming in tables.items():
         main = redis_key(venue, "amount_thresholds")
@@ -92,13 +115,17 @@ def build_replacement(tables, provenance, before, mode):
                 raise ValueError(f"{main}: rollover must cover exactly the published symbols")
             if meta.get("unit") != UNITS[venue]:
                 raise ValueError(f"{main}: rollover cannot change the quantity unit")
-            if meta.get("apply_month") == provenance["apply_month"]:
+            if meta.get("carried_from") and meta.get("apply_month") == provenance["apply_month"]:
+                pass  # The real month replaces values that were only carried forward.
+            elif meta.get("apply_month") == provenance["apply_month"]:
                 if meta.get("source_month") != provenance["source_month"] or current != incoming:
                     raise ValueError(f"{main}: rollover cannot change an already published month")
             elif meta.get("apply_month") != provenance["source_month"]:
                 raise ValueError(f"{main}: rollover must advance the published month by one")
         if mode in ("backfill", "correct"):
             meta = before[main + ":meta"]["values"]
+            if meta.get("carried_from"):
+                raise ValueError(f"{main}: carried thresholds can only be replaced by a rollover")
             if current and any(meta.get(k) != provenance[k] for k in ("source_month", "apply_month")):
                 raise ValueError(f"{main}: backfill requires matching recorded source/apply month")
             if mode == "backfill":
@@ -203,8 +230,9 @@ def publish(client, tables, provenance, mode, execute, backup, correction_from=N
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--csv", type=Path, required=True)
-    parser.add_argument("--mode", choices=("replace", "backfill", "correct", "rollover"), default="backfill")
+    parser.add_argument("--csv", type=Path, help="Required except with --mode carry")
+    parser.add_argument("--venue", choices=sorted(UNITS), help="Market whose thresholds --mode carry keeps")
+    parser.add_argument("--mode", choices=("replace", "backfill", "correct", "rollover", "carry"), default="backfill")
     parser.add_argument("--correct-from", type=Path, help="Exact before/after backup of the publication being corrected")
     parser.add_argument("--execute", action="store_true")
     parser.add_argument("--backup", type=Path)
@@ -214,8 +242,13 @@ def main():
         parser.error("--execute requires a new --backup path")
     if (args.mode == "correct") != (args.correct_from is not None):
         parser.error("--correct-from is required only with --mode correct")
-    tables, provenance = load_csv(args.csv)
+    if (args.mode == "carry") != (args.venue is not None) or (args.mode == "carry") == (args.csv is not None):
+        parser.error("--mode carry takes --venue; every other mode takes --csv")
     current_month = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m")
+    if args.mode == "carry":
+        tables, provenance = {args.venue: {}}, carry_provenance(current_month)
+    else:
+        tables, provenance = load_csv(args.csv)
     try:
         validate_publication(tables, provenance, args.mode, current_month)
     except ValueError as exc:

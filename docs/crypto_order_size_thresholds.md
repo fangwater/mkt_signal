@@ -1,10 +1,20 @@
 # Binance / OKX 月度大小单阈值发布
 
-最后更新：2026-12-04 10:17 UTC（Binance USD-M 51 币切换至 2026-12）
+最后更新：2027-01-02 13:53 UTC（Binance USD-M 52 币、OKX 19 币切换至 2027-01）
 
-OKX 换月用 `scripts/okex_order_size_rollover.sh 2026-12`：核对线上全部币种的当月文件齐全，计算，再在 JP
-预演，不写 Redis；核对预演后加 `--execute` 发布。12 月 31 日的文件通常在 1 月 1 日晚到 3 日（UTC）落盘。
-从 1 月 1 日 00:00 UTC 到发布前，依赖大小单阈值的 OKX 因子（Spread02 1min 里是 `TD_MT_008` 和 `factor_009`）不更新。
+换月由开发机 crontab 每小时整点运行 `scripts/order_size_rollover.sh --auto`，Binance USD-M 与 OKX 永续各自独立：
+
+1. 线上应用月还不是当月时，先把现有阈值原样改记为当月（`--mode carry`，ffill）。数值不变，元数据加 `carried_from`
+   记录真正的应用月。线上进程只认当月，所以不用重启就能继续推送，最多停约 3 分钟（各进程每 180 秒重读）。
+2. 上月文件齐全后计算、在 JP 预演并用真实阈值覆盖，`carried_from` 随之消失。12 月 31 日的文件通常在 1 月 1 日晚到
+   3 日（UTC）落盘；没齐或失败时保留沿用值，下一小时重试。
+3. 当月真实值已发布则直接退出。
+
+沿用期间的阈值不是样本月算出来的，`source_month` 只为满足线上校验；研究和回放要看 `carried_from`。
+日志和 CSV 在 `~/.local/state/order-size-rollover/`。手动换月：`scripts/order_size_rollover.sh binance-futures 2026-12`
+（预演），核对后加 `--execute`。
+
+2027-01-01 00:00 至 01-02 13:55 UTC 因没有换月，rx01/02/03 的 Perp 仓位停推约 38 小时，此后才加了本任务。
 
 2026-12-04 10:17 UTC，JP 以 Binance USD-M 完整 2026-11 成交重算 51 币的
 P50/P90。各币含 720 个非空 UTC 小时，合计 905,464,704 笔。`rollover` 预演后
