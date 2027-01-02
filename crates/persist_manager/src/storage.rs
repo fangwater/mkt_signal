@@ -16,12 +16,16 @@ pub struct RocksDbTuning {
     pub db_write_buffer_size_bytes: Option<usize>,
     pub max_write_buffer_number: Option<i32>,
     pub wal_ttl_seconds: Option<u64>,
+    pub max_total_wal_bytes: Option<u64>,
 }
 
 impl RocksDbTuning {
     fn apply_db_options(&self, opts: &mut Options) {
         if let Some(seconds) = self.wal_ttl_seconds {
             opts.set_wal_ttl_seconds(seconds);
+        }
+        if let Some(bytes) = self.max_total_wal_bytes {
+            opts.set_max_total_wal_size(bytes);
         }
         if let Some(limit) = self.max_open_files {
             opts.set_max_open_files(limit);
@@ -690,6 +694,76 @@ mod tests {
         drop(wal);
         drop(store);
         std::fs::remove_dir_all(path).unwrap();
+    }
+
+    #[test]
+    fn wal_limit_releases_files_pinned_by_an_idle_column_family() {
+        fn live_wal_bytes(path: &std::path::Path) -> u64 {
+            std::fs::read_dir(path)
+                .unwrap()
+                .map(|entry| entry.unwrap())
+                .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "log"))
+                .map(|entry| entry.metadata().unwrap().len())
+                .sum()
+        }
+        fn run(label: &str, max_total_wal_bytes: Option<u64>) -> u64 {
+            let path = temp_db_path(label);
+            let tuning = RocksDbTuning {
+                write_buffer_size_bytes: Some(256 * 1024),
+                max_write_buffer_number: Some(2),
+                wal_ttl_seconds: Some(600),
+                max_total_wal_bytes,
+                ..Default::default()
+            };
+            let cfs = ["busy", "idle"];
+            let store =
+                RocksDbStore::open_with_tuning(path.to_str().unwrap(), &cfs, false, &tuning)
+                    .unwrap();
+            store.put("idle", b"first", b"kept").unwrap();
+            for sequence in 0u64..2048 {
+                store
+                    .put("busy", &sequence.to_be_bytes(), &[42; 4096])
+                    .unwrap();
+            }
+            // Flushes run in the background; wait for the limit to take effect.
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            let mut next = 2048u64;
+            let mut bytes = live_wal_bytes(&path);
+            while max_total_wal_bytes.is_some()
+                && bytes > 3 * 1024 * 1024
+                && std::time::Instant::now() < deadline
+            {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+                store.put("busy", &next.to_be_bytes(), &[42; 4096]).unwrap();
+                next += 1;
+                bytes = live_wal_bytes(&path);
+            }
+            drop(store);
+            let store =
+                RocksDbStore::open_with_tuning(path.to_str().unwrap(), &cfs, false, &tuning)
+                    .unwrap();
+            let idle = store.db.cf_handle("idle").unwrap();
+            let busy = store.db.cf_handle("busy").unwrap();
+            assert_eq!(
+                store.db.get_cf(idle, b"first").unwrap().as_deref(),
+                Some(b"kept".as_slice())
+            );
+            for sequence in 0..next {
+                assert!(store
+                    .db
+                    .get_cf(busy, sequence.to_be_bytes())
+                    .unwrap()
+                    .is_some());
+            }
+            drop(store);
+            std::fs::remove_dir_all(path).unwrap();
+            bytes
+        }
+
+        let unlimited = run("wal_unlimited", None);
+        let limited = run("wal_limited", Some(1024 * 1024));
+        assert!(unlimited > 8 * 1024 * 1024, "unlimited={unlimited}");
+        assert!(limited <= 3 * 1024 * 1024, "limited={limited}");
     }
 
     #[test]

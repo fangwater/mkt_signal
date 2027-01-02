@@ -59,6 +59,7 @@ pub fn tuning() -> RocksDbTuning {
         db_write_buffer_size_bytes: Some(16 * 1024 * 1024),
         max_write_buffer_number: Some(2),
         wal_ttl_seconds: Some(600),
+        max_total_wal_bytes: None,
     }
 }
 

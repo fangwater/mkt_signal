@@ -22,6 +22,9 @@ const ROCKSDB_BLOCK_CACHE_BYTES: usize = 64 * 1024 * 1024;
 const ROCKSDB_DB_WRITE_BUFFER_BYTES: usize = 128 * 1024 * 1024;
 const ROCKSDB_WRITE_BUFFER_BYTES: usize = 16 * 1024 * 1024;
 const ROCKSDB_MAX_WRITE_BUFFER_NUMBER: i32 = 2;
+// All column families share the WAL. Without a limit, one rarely written family
+// keeps weeks of already flushed WAL files alive.
+const ROCKSDB_MAX_TOTAL_WAL_BYTES: u64 = 256 * 1024 * 1024;
 
 pub fn required_column_families() -> Vec<&'static str> {
     let mut cf_names: Vec<&'static str> = Vec::new();
@@ -43,6 +46,7 @@ pub fn default_tuning() -> RocksDbTuning {
         max_write_buffer_number: Some(ROCKSDB_MAX_WRITE_BUFFER_NUMBER),
         // Domestic collectors may finish a fixed audit cut after WAL rotation.
         wal_ttl_seconds: cn_futures::tuning().wal_ttl_seconds,
+        max_total_wal_bytes: Some(ROCKSDB_MAX_TOTAL_WAL_BYTES),
         ..Default::default()
     }
 }
