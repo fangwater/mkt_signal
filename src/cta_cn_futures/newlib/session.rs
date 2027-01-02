@@ -26,6 +26,14 @@ pub enum Kind {
     TdPr016,
     Trades020,
     Baseline137,
+    Baseline136,
+    Factor161,
+    Trades045,
+    Baseline027,
+    Baseline110,
+    Baseline160,
+    Factor098,
+    Factor124,
 }
 
 /// The kept bars of the running session, oldest first.
@@ -143,6 +151,59 @@ impl Session {
             }
             Kind::Trades020 => bar.net_buy_medium,
             Kind::Baseline137 => ratio(bar.close - bar.open, bar.volume)?,
+            Kind::Baseline136 => {
+                let (open, close) = (finite(bar.open)?, finite(bar.close)?);
+                let body = (close - open).abs();
+                let upper = finite(bar.high)? - close.max(open);
+                let lower = close.min(open) - finite(bar.low)?;
+                f64::from(u8::from(upper > body * 2.0 && lower < body))
+            }
+            Kind::Factor161 => bar.bids[0].price - back(1)?.bids[0].price,
+            Kind::Trades045 => {
+                let average = mean(&self.tail(self.bars.len().min(5), |b| b.close)?);
+                ratio(bar.close - average, average)?
+            }
+            Kind::Baseline027 => {
+                // The script starts at the fourth bar though it reads three.
+                back(3)?;
+                let range = self.tail(3, |b| b.high - b.low)?;
+                let before = range[1] - range[0];
+                if before.abs() <= FLAT {
+                    return Some(0.0);
+                }
+                let change = (range[2] - range[1] - before) / before;
+                finite(change).unwrap_or(0.0)
+            }
+            Kind::Baseline110 => self
+                .tail(14, |b| b.open.min(b.close) - b.low)?
+                .iter()
+                .sum::<f64>(),
+            Kind::Baseline160 => {
+                let previous = back(1)?.close;
+                if !(bar.close > 0.0 && previous > 0.0) {
+                    return None;
+                }
+                (bar.close / previous).ln().cos()
+            }
+            Kind::Factor098 => {
+                let prices = bar.bids.iter().map(|l| finite(l.price));
+                let prices = prices.collect::<Option<Vec<_>>>()?;
+                let high = prices.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+                let range = high - prices.iter().copied().fold(f64::INFINITY, f64::min);
+                // Equal numbers of ticks must stay equal, or rounding residue ranks them.
+                (range * 1e9).round() / 1e9
+            }
+            Kind::Factor124 => {
+                let spread = |levels: &[Level; 5]| {
+                    let m = levels.iter().map(|l| l.qty).sum::<f64>() / 5.0;
+                    levels.iter().map(|l| (l.qty - m).powi(2)).sum::<f64>() / 5.0
+                };
+                let (bid, ask) = (finite(spread(&bar.bids))?, finite(spread(&bar.asks))?);
+                if ask <= FLAT {
+                    return None;
+                }
+                bid / ask
+            }
         })
     }
 

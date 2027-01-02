@@ -16,18 +16,32 @@
       },
       "rules": [
         {
-          "factor": "fl_mshare_trend720",
-          "id": "fl_mshare_trend720_ma30",
+          "factor": "bk20_qty_acf240",
+          "id": "bk20_qty_acf240_ma30",
+          "sign": -1,
+          "NQ": "关",
+          "smoothing": 30
+        },
+        {
+          "factor": "fl_mshare_mean90",
+          "id": "fl_mshare_mean90_ma30",
           "sign": 1,
           "NQ": "关",
           "smoothing": 30
         },
         {
-          "factor": "cn_features_td_ti_033",
-          "id": "cn_features_td_ti_033_ma5",
+          "factor": "fl_mshare_trend1440",
+          "id": "fl_mshare_trend1440_ma60",
           "sign": 1,
           "NQ": "关",
-          "smoothing": 5
+          "smoothing": 60
+        },
+        {
+          "factor": "fl_mshare_trend720",
+          "id": "fl_mshare_trend720_ma60",
+          "sign": 1,
+          "NQ": "关",
+          "smoothing": 60
         }
       ]
     }

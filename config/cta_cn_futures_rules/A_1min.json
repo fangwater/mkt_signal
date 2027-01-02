@@ -1,0 +1,42 @@
+{
+  "frequencies": {
+    "1min": {
+      "enabled": true,
+      "position_algorithm": "v2",
+      "entry": {
+        "factor_long_quantile": 0.9,
+        "factor_short_quantile": 0.1,
+        "nq_change_enabled": false,
+        "nq_long_quantile": 0.5,
+        "nq_short_quantile": 0.5
+      },
+      "exits": {
+        "factor_exit_quantile_long": 0.3,
+        "factor_exit_quantile_short": 0.7
+      },
+      "rules": [
+        {
+          "factor": "px_gap_burst240",
+          "id": "px_gap_burst240_ma30",
+          "sign": 1,
+          "NQ": "关",
+          "smoothing": 30
+        },
+        {
+          "factor": "px_gap_trend720",
+          "id": "px_gap_trend720_ma60",
+          "sign": 1,
+          "NQ": "关",
+          "smoothing": 60
+        },
+        {
+          "factor": "sr_fd52a2061a",
+          "id": "sr_fd52a2061a_ma60",
+          "sign": 1,
+          "NQ": "关",
+          "smoothing": 60
+        }
+      ]
+    }
+  }
+}

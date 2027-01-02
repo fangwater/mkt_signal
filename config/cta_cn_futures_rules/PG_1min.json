@@ -16,46 +16,57 @@
       },
       "rules": [
         {
-          "factor": "bk5_dist_kurt240",
-          "id": "bk5_dist_kurt240_ma15",
-          "sign": -1,
-          "NQ": "关",
-          "smoothing": 15
-        },
-        {
-          "factor": "bk5_dist_kurt240",
-          "id": "bk5_dist_kurt240_ma60",
+          "factor": "bk20_cost_mean1440",
+          "id": "bk20_cost_mean1440_ma60",
           "sign": -1,
           "NQ": "关",
           "smoothing": 60
         },
         {
-          "factor": "fl_vol_amt_acf1440",
-          "id": "fl_vol_amt_acf1440_ma5",
-          "sign": -1,
+          "factor": "bk_micro_skew1440",
+          "id": "bk_micro_skew1440_ma15",
+          "sign": 1,
           "NQ": "关",
-          "smoothing": 5
+          "smoothing": 15
         },
         {
-          "factor": "fl_vol_amt_acf1440",
-          "id": "fl_vol_amt_acf1440_ma30",
+          "factor": "fl_cnt_amt_pos1440",
+          "id": "fl_cnt_amt_pos1440_ma60",
           "sign": -1,
+          "NQ": "关",
+          "smoothing": 60
+        },
+        {
+          "factor": "fl_small_trend720",
+          "id": "fl_small_trend720_ma60",
+          "sign": -1,
+          "NQ": "关",
+          "smoothing": 60
+        },
+        {
+          "factor": "lv4_pskew_signmean360",
+          "id": "lv4_pskew_signmean360_ma30",
+          "sign": 1,
           "NQ": "关",
           "smoothing": 30
         },
         {
-          "factor": "fl_vol_amt_acf1440",
-          "id": "fl_vol_amt_acf1440_ma60",
+          "factor": "px_twapret_kurt60",
+          "id": "px_twapret_kurt60_ma1",
           "sign": -1,
-          "NQ": "关",
-          "smoothing": 60
+          "NQ": "关"
         },
         {
-          "factor": "sr_168a5649e1",
-          "id": "sr_168a5649e1_ma15",
+          "factor": "px_vwapret_corr240",
+          "id": "px_vwapret_corr240_ma1",
           "sign": -1,
-          "NQ": "关",
-          "smoothing": 15
+          "NQ": "关"
+        },
+        {
+          "factor": "sr_3c66c1769e",
+          "id": "sr_3c66c1769e_ma1",
+          "sign": -1,
+          "NQ": "关"
         }
       ]
     }

@@ -245,11 +245,31 @@ enum Atom {
     /// H / C - 1 (`px_high`).
     HighDeviation,
     Sr0acedfaabc,
+    // Rubber, black and bond 1-minute list of 2026-12-31.
+    Sr410928effe,
+    Sr5af874513a,
+    Sr804f2242eb,
+    Sr83a6dcf3ec,
+    Sr9e0f78eea0,
+    // Seven-sector 1-minute list of 2026-12-31.
+    /// (ask - bid) / mid (`bk_spread`).
+    Spread,
+    /// imb(fifth quantities) needing only that level (`lv4_imb`).
+    FifthLevelQuantity,
+    /// `Micro` on a qualified five-level book (`bk_micro`).
+    BookMicro,
+    Sr3c66c1769e,
+    Sr51405c18a8,
+    Sr685673cdd0,
+    SrCd0fcb8261,
+    SrCfb6987df5,
+    SrF06219fd08,
+    SrFd52a2061a,
 }
 
 impl Atom {
     /// Every atom, in declaration order (the per-bar cache index).
-    const ALL: [Atom; 82] = [
+    const ALL: [Atom; 97] = [
         Self::CloseReturn,
         Self::ShadowFlow,
         Self::OpenClose,
@@ -332,6 +352,21 @@ impl Atom {
         Self::LogCount,
         Self::HighDeviation,
         Self::Sr0acedfaabc,
+        Self::Sr410928effe,
+        Self::Sr5af874513a,
+        Self::Sr804f2242eb,
+        Self::Sr83a6dcf3ec,
+        Self::Sr9e0f78eea0,
+        Self::Spread,
+        Self::FifthLevelQuantity,
+        Self::BookMicro,
+        Self::Sr3c66c1769e,
+        Self::Sr51405c18a8,
+        Self::Sr685673cdd0,
+        Self::SrCd0fcb8261,
+        Self::SrCfb6987df5,
+        Self::SrF06219fd08,
+        Self::SrFd52a2061a,
     ];
 }
 
@@ -354,6 +389,10 @@ impl Atom {
                 | Self::SrB93c4ab982
                 | Self::SrD2e15d6cb5
                 | Self::Sr0acedfaabc
+                | Self::Sr83a6dcf3ec
+                | Self::Sr9e0f78eea0
+                | Self::SrCfb6987df5
+                | Self::SrFd52a2061a
         )
     }
 }
@@ -407,6 +446,10 @@ enum Op {
     SurpriseGap(Atom, usize),
     /// The cumulative sum below its highest point of the window.
     SumDrawdown(usize),
+    /// Population standard deviation over the mean.
+    Cv(usize),
+    /// The atom over its window maximum, minus 1.
+    Drawdown(usize),
     /// Share of the squares beyond two standard deviations, each bar judged
     /// against the window ending on it.
     RunningTail(usize),
@@ -593,10 +636,69 @@ pub enum Factor {
     CnFeaturesTdPr016,
     CnFeaturesTrades020,
     CnFeaturesBaseline137,
+    // Rubber, black and bond 1-minute list of 2026-12-31.
+    Bk20EntTrend60,
+    FlCntAmtPos1440,
+    Lv4PskewSurprise15,
+    Lv4PskewTrend720,
+    Sr410928effe,
+    Sr5af874513a,
+    Sr804f2242eb,
+    Sr83a6dcf3ec,
+    Sr9e0f78eea0,
+    Gtja191191,
+    Wq101025,
+    Wq101095,
+    CnFeaturesBaseline136,
+    CnFeaturesFactor161,
+    CnFeaturesTrades045,
+    // Seven-sector 1-minute list of 2026-12-31.
+    Bk20CostMean1440,
+    Bk20QtyAcf240,
+    Bk5QtyTail240,
+    BkMicroSkew1440,
+    BkSpreadCv1440,
+    CPxVwapBk20QtyW60,
+    CnFeaturesBaseline027,
+    CnFeaturesBaseline110,
+    CnFeaturesBaseline160,
+    CnFeaturesFactor098,
+    CnFeaturesFactor124,
+    FlCntAmtSignmean360,
+    FlCntAmtTrend360,
+    FlCntTurn360,
+    FlLnetStdterm601440,
+    FlLnetTrend360,
+    FlMshareMean90,
+    FlMshareTrend1440,
+    Lv4ImbAcfslow240,
+    Lv4ImbPos15,
+    Lv4PskewSigncorr240,
+    Lv4PskewTrend1440,
+    Lv4PskewTrend240,
+    Lv4PskewTrend360,
+    Lv4PskewUpdown240,
+    PxCloseDd60,
+    PxGapTrend720,
+    PxHlTrend90,
+    PxLowerTrend240,
+    PxLowerTrend720,
+    PxShadowMean90,
+    PxShadowTail240,
+    PxTwapretKurt60,
+    PxVwapretCorr240,
+    Qlib158Kup2,
+    Sr3c66c1769e,
+    Sr51405c18a8,
+    Sr685673cdd0,
+    SrCd0fcb8261,
+    SrCfb6987df5,
+    SrF06219fd08,
+    SrFd52a2061a,
 }
 
 impl Factor {
-    pub const ALL: [Factor; 167] = [
+    pub const ALL: [Factor; 224] = [
         Self::SrCb388dfcc7,
         Self::PxOcSigncorr15,
         Self::Bk20NtlMean15,
@@ -764,6 +866,63 @@ impl Factor {
         Self::CnFeaturesTdPr016,
         Self::CnFeaturesTrades020,
         Self::CnFeaturesBaseline137,
+        Self::Bk20EntTrend60,
+        Self::FlCntAmtPos1440,
+        Self::Lv4PskewSurprise15,
+        Self::Lv4PskewTrend720,
+        Self::Sr410928effe,
+        Self::Sr5af874513a,
+        Self::Sr804f2242eb,
+        Self::Sr83a6dcf3ec,
+        Self::Sr9e0f78eea0,
+        Self::Gtja191191,
+        Self::Wq101025,
+        Self::Wq101095,
+        Self::CnFeaturesBaseline136,
+        Self::CnFeaturesFactor161,
+        Self::CnFeaturesTrades045,
+        Self::Bk20CostMean1440,
+        Self::Bk20QtyAcf240,
+        Self::Bk5QtyTail240,
+        Self::BkMicroSkew1440,
+        Self::BkSpreadCv1440,
+        Self::CPxVwapBk20QtyW60,
+        Self::CnFeaturesBaseline027,
+        Self::CnFeaturesBaseline110,
+        Self::CnFeaturesBaseline160,
+        Self::CnFeaturesFactor098,
+        Self::CnFeaturesFactor124,
+        Self::FlCntAmtSignmean360,
+        Self::FlCntAmtTrend360,
+        Self::FlCntTurn360,
+        Self::FlLnetStdterm601440,
+        Self::FlLnetTrend360,
+        Self::FlMshareMean90,
+        Self::FlMshareTrend1440,
+        Self::Lv4ImbAcfslow240,
+        Self::Lv4ImbPos15,
+        Self::Lv4PskewSigncorr240,
+        Self::Lv4PskewTrend1440,
+        Self::Lv4PskewTrend240,
+        Self::Lv4PskewTrend360,
+        Self::Lv4PskewUpdown240,
+        Self::PxCloseDd60,
+        Self::PxGapTrend720,
+        Self::PxHlTrend90,
+        Self::PxLowerTrend240,
+        Self::PxLowerTrend720,
+        Self::PxShadowMean90,
+        Self::PxShadowTail240,
+        Self::PxTwapretKurt60,
+        Self::PxVwapretCorr240,
+        Self::Qlib158Kup2,
+        Self::Sr3c66c1769e,
+        Self::Sr51405c18a8,
+        Self::Sr685673cdd0,
+        Self::SrCd0fcb8261,
+        Self::SrCfb6987df5,
+        Self::SrF06219fd08,
+        Self::SrFd52a2061a,
     ];
 
     pub fn name(self) -> &'static str {
@@ -935,6 +1094,63 @@ impl Factor {
             Self::CnFeaturesTdPr016 => "cn_features_td_pr_016",
             Self::CnFeaturesTrades020 => "cn_features_factor_trades_020",
             Self::CnFeaturesBaseline137 => "cn_features_baseline_137",
+            Self::Bk20EntTrend60 => "bk20_ent_trend60",
+            Self::FlCntAmtPos1440 => "fl_cnt_amt_pos1440",
+            Self::Lv4PskewSurprise15 => "lv4_pskew_surprise15",
+            Self::Lv4PskewTrend720 => "lv4_pskew_trend720",
+            Self::Sr410928effe => "sr_410928effe",
+            Self::Sr5af874513a => "sr_5af874513a",
+            Self::Sr804f2242eb => "sr_804f2242eb",
+            Self::Sr83a6dcf3ec => "sr_83a6dcf3ec",
+            Self::Sr9e0f78eea0 => "sr_9e0f78eea0",
+            Self::Gtja191191 => "gtja191_191",
+            Self::Wq101025 => "wq101_025",
+            Self::Wq101095 => "wq101_095",
+            Self::CnFeaturesBaseline136 => "cn_features_baseline_136",
+            Self::CnFeaturesFactor161 => "cn_features_factor_161",
+            Self::CnFeaturesTrades045 => "cn_features_factor_trades_045",
+            Self::Bk20CostMean1440 => "bk20_cost_mean1440",
+            Self::Bk20QtyAcf240 => "bk20_qty_acf240",
+            Self::Bk5QtyTail240 => "bk5_qty_tail240",
+            Self::BkMicroSkew1440 => "bk_micro_skew1440",
+            Self::BkSpreadCv1440 => "bk_spread_cv1440",
+            Self::CPxVwapBk20QtyW60 => "c_px_vwap_bk20_qty_w60",
+            Self::CnFeaturesBaseline027 => "cn_features_baseline_027",
+            Self::CnFeaturesBaseline110 => "cn_features_baseline_110",
+            Self::CnFeaturesBaseline160 => "cn_features_baseline_160",
+            Self::CnFeaturesFactor098 => "cn_features_factor_098",
+            Self::CnFeaturesFactor124 => "cn_features_factor_124",
+            Self::FlCntAmtSignmean360 => "fl_cnt_amt_signmean360",
+            Self::FlCntAmtTrend360 => "fl_cnt_amt_trend360",
+            Self::FlCntTurn360 => "fl_cnt_turn360",
+            Self::FlLnetStdterm601440 => "fl_lnet_stdterm_60_1440",
+            Self::FlLnetTrend360 => "fl_lnet_trend360",
+            Self::FlMshareMean90 => "fl_mshare_mean90",
+            Self::FlMshareTrend1440 => "fl_mshare_trend1440",
+            Self::Lv4ImbAcfslow240 => "lv4_imb_acfslow240",
+            Self::Lv4ImbPos15 => "lv4_imb_pos15",
+            Self::Lv4PskewSigncorr240 => "lv4_pskew_signcorr240",
+            Self::Lv4PskewTrend1440 => "lv4_pskew_trend1440",
+            Self::Lv4PskewTrend240 => "lv4_pskew_trend240",
+            Self::Lv4PskewTrend360 => "lv4_pskew_trend360",
+            Self::Lv4PskewUpdown240 => "lv4_pskew_updown240",
+            Self::PxCloseDd60 => "px_close_dd60",
+            Self::PxGapTrend720 => "px_gap_trend720",
+            Self::PxHlTrend90 => "px_hl_trend90",
+            Self::PxLowerTrend240 => "px_lower_trend240",
+            Self::PxLowerTrend720 => "px_lower_trend720",
+            Self::PxShadowMean90 => "px_shadow_mean90",
+            Self::PxShadowTail240 => "px_shadow_tail240",
+            Self::PxTwapretKurt60 => "px_twapret_kurt60",
+            Self::PxVwapretCorr240 => "px_vwapret_corr240",
+            Self::Qlib158Kup2 => "qlib158_KUP2",
+            Self::Sr3c66c1769e => "sr_3c66c1769e",
+            Self::Sr51405c18a8 => "sr_51405c18a8",
+            Self::Sr685673cdd0 => "sr_685673cdd0",
+            Self::SrCd0fcb8261 => "sr_cd0fcb8261",
+            Self::SrCfb6987df5 => "sr_cfb6987df5",
+            Self::SrF06219fd08 => "sr_f06219fd08",
+            Self::SrFd52a2061a => "sr_fd52a2061a",
         }
     }
 
@@ -963,6 +1179,8 @@ impl Factor {
             | Op::Tail(w)
             | Op::Std(w)
             | Op::Burst(w)
+            | Op::Cv(w)
+            | Op::Drawdown(w)
             | Op::SignMean(w)
             | Op::Run(w)
             | Op::Kurt(w)
@@ -1172,6 +1390,63 @@ impl Factor {
             Self::CnFeaturesTdPr016 => (Close, Op::Session(Old::TdPr016)),
             Self::CnFeaturesTrades020 => (Close, Op::Session(Old::Trades020)),
             Self::CnFeaturesBaseline137 => (Close, Op::Session(Old::Baseline137)),
+            Self::Bk20EntTrend60 => (BookEntropy, Op::Trend(60)),
+            Self::FlCntAmtPos1440 => (CountAmountImbalance, Op::Positive(1440)),
+            Self::Lv4PskewSurprise15 => (FifthLevelSkew, Op::Surprise(15)),
+            Self::Lv4PskewTrend720 => (FifthLevelSkew, Op::Trend(720)),
+            Self::Sr410928effe => (Sr410928effe, Op::Current),
+            Self::Sr5af874513a => (Sr5af874513a, Op::Current),
+            Self::Sr804f2242eb => (Sr804f2242eb, Op::Current),
+            Self::Sr83a6dcf3ec => (Sr83a6dcf3ec, Op::Current),
+            Self::Sr9e0f78eea0 => (Sr9e0f78eea0, Op::Current),
+            Self::Gtja191191 => (Close, Op::Formula(Formula::Gtja191)),
+            Self::Wq101025 => (Close, Op::Formula(Formula::Wq025)),
+            Self::Wq101095 => (Close, Op::Formula(Formula::Wq095)),
+            Self::CnFeaturesBaseline136 => (Close, Op::Session(Old::Baseline136)),
+            Self::CnFeaturesFactor161 => (Close, Op::Session(Old::Factor161)),
+            Self::CnFeaturesTrades045 => (Close, Op::Session(Old::Trades045)),
+            Self::Bk20CostMean1440 => (BookCost, Op::Mean(1440)),
+            Self::Bk20QtyAcf240 => (QuantityImbalance, Op::Acf(240)),
+            Self::Bk5QtyTail240 => (QuantityImbalance, Op::RunningTail(240)),
+            Self::BkMicroSkew1440 => (BookMicro, Op::Skew(1440)),
+            Self::BkSpreadCv1440 => (Spread, Op::Cv(1440)),
+            Self::CPxVwapBk20QtyW60 => (VwapDeviation, Op::CorrWith(QuantityImbalance, 60)),
+            Self::CnFeaturesBaseline027 => (Close, Op::Session(Old::Baseline027)),
+            Self::CnFeaturesBaseline110 => (Close, Op::Session(Old::Baseline110)),
+            Self::CnFeaturesBaseline160 => (Close, Op::Session(Old::Baseline160)),
+            Self::CnFeaturesFactor098 => (Close, Op::Session(Old::Factor098)),
+            Self::CnFeaturesFactor124 => (Close, Op::Session(Old::Factor124)),
+            Self::FlCntAmtSignmean360 => (CountAmountImbalance, Op::SignMean(360)),
+            Self::FlCntAmtTrend360 => (CountAmountImbalance, Op::Trend(360)),
+            Self::FlCntTurn360 => (CountImbalance, Op::Turn(360)),
+            Self::FlLnetStdterm601440 => (LargeNetShare, Op::StdTerm(60, 1440)),
+            Self::FlLnetTrend360 => (LargeNetShare, Op::Trend(360)),
+            Self::FlMshareMean90 => (MediumShare, Op::Mean(90)),
+            Self::FlMshareTrend1440 => (MediumShare, Op::Trend(1440)),
+            Self::Lv4ImbAcfslow240 => (FifthLevelQuantity, Op::AcfLag(240, 20)),
+            Self::Lv4ImbPos15 => (FifthLevelQuantity, Op::Positive(15)),
+            Self::Lv4PskewSigncorr240 => (FifthLevelSkew, Op::SignCorr(240)),
+            Self::Lv4PskewTrend1440 => (FifthLevelSkew, Op::Trend(1440)),
+            Self::Lv4PskewTrend240 => (FifthLevelSkew, Op::Trend(240)),
+            Self::Lv4PskewTrend360 => (FifthLevelSkew, Op::Trend(360)),
+            Self::Lv4PskewUpdown240 => (FifthLevelSkew, Op::UpDown(240)),
+            Self::PxCloseDd60 => (Close, Op::Drawdown(60)),
+            Self::PxGapTrend720 => (GapReturn, Op::Trend(720)),
+            Self::PxHlTrend90 => (RangeMidDeviation, Op::Trend(90)),
+            Self::PxLowerTrend240 => (LowerShadow, Op::Trend(240)),
+            Self::PxLowerTrend720 => (LowerShadow, Op::Trend(720)),
+            Self::PxShadowMean90 => (ShadowDifference, Op::Mean(90)),
+            Self::PxShadowTail240 => (ShadowDifference, Op::RunningTail(240)),
+            Self::PxTwapretKurt60 => (TwapReturn, Op::Kurt(60)),
+            Self::PxVwapretCorr240 => (VwapReturn, Op::CorrReturn(240)),
+            Self::Qlib158Kup2 => (Close, Op::Formula(Formula::Kup2)),
+            Self::Sr3c66c1769e => (Sr3c66c1769e, Op::Current),
+            Self::Sr51405c18a8 => (Sr51405c18a8, Op::Current),
+            Self::Sr685673cdd0 => (Sr685673cdd0, Op::Current),
+            Self::SrCd0fcb8261 => (SrCd0fcb8261, Op::Current),
+            Self::SrCfb6987df5 => (SrCfb6987df5, Op::Current),
+            Self::SrF06219fd08 => (SrF06219fd08, Op::Current),
+            Self::SrFd52a2061a => (SrFd52a2061a, Op::Current),
         }
     }
 }
@@ -1706,6 +1981,61 @@ fn atom(kind: Atom, bars: &VecDeque<Input>, i: usize) -> Option<f64> {
             let low = (bar.close >= bar.low).then(|| deviation(bar.close, bar.low))??;
             finite((safe_div(shadow, sign(large))? - calm) * low)
         }
+        Atom::Sr410928effe => {
+            let large = imbalance(bar.large_buy, bar.large_sell)?;
+            logabs((large * value(Atom::FifthLevelSkew)?).tanh())
+        }
+        Atom::Sr5af874513a => {
+            finite((value(Atom::FifthLevelSkew)? * value(Atom::NotionalImbalance)?).abs())
+        }
+        Atom::Sr804f2242eb => {
+            let lead = value(Atom::LargeMediumImbalance)?.max(value(Atom::UpperShadow)?);
+            finite(lead * (top_share(bar)? - value(Atom::NotionalImbalance)?).tanh())
+        }
+        Atom::Sr83a6dcf3ec => {
+            let lead = value(Atom::BookEntropy)?.max(value(Atom::GapReturn)?);
+            finite(logabs(safe_div(lead, value(Atom::TrueRange)?)?)?.tanh())
+        }
+        Atom::Sr9e0f78eea0 => {
+            let micro = value(Atom::BookMicro)? - value(Atom::VwapDeviation)?;
+            let drift = micro + value(Atom::VwapReturn)?;
+            let flow = share(bar.net_buy_medium, bar.amount)?.max(drift);
+            let side = logabs(value(Atom::BuySellVwap)?.tanh())?;
+            safe_div(side, flow).map(|ratio| -ratio)
+        }
+        Atom::Spread => book_spread(bar),
+        Atom::FifthLevelQuantity => level_imbalance(bar, 4),
+        Atom::BookMicro => book_qualified(bar).then(|| micro(bar)).flatten(),
+        Atom::Sr3c66c1769e => {
+            let flow = imbalance(bar.buy_volume, bar.sell_volume)?.max(quantity_imbalance(bar)?);
+            safe_div(-value(Atom::SmallImbalance)?, flow).map(sign)
+        }
+        Atom::Sr51405c18a8 => {
+            let near = value(Atom::NearFar)? - value(Atom::BestLevelSkew)?;
+            let side = sign(near - value(Atom::LargeSmallImbalance)?);
+            finite(side - sign(logabs(value(Atom::SmallQuantity)?)?))
+        }
+        Atom::Sr685673cdd0 => {
+            let entropy = value(Atom::BookEntropy)?;
+            let least = value(Atom::BuySellVwap)?.min(value(Atom::BookLog)?);
+            finite(least + safe_div(entropy, logabs(entropy)?)?)
+        }
+        Atom::SrCd0fcb8261 => finite(value(Atom::ShadowDifference)?.max(quantity_imbalance(bar)?)),
+        Atom::SrCfb6987df5 => {
+            let volume = exceeds(bar.volume, 0.0).then(|| bar.volume.ln_1p())?;
+            let gap = value(Atom::CountImbalance)? - value(Atom::ShadowDifference)?;
+            let flow = value(Atom::LogCount)? * value(Atom::LargeMediumImbalance)?;
+            let pace = (value(Atom::TrueRange)? + value(Atom::SmallImbalance)?).tanh();
+            safe_div(
+                -value(Atom::BuySellVwap)? + logabs(volume * volume)?,
+                gap.min(flow) * pace,
+            )
+        }
+        Atom::SrF06219fd08 => {
+            let medium = share(bar.net_buy_medium, bar.amount)?;
+            finite(quantity_imbalance(bar)? * (medium - value(Atom::LargeMediumImbalance)?))
+        }
+        Atom::SrFd52a2061a => finite(sign(value(Atom::VwapReturn)?) * value(Atom::FifthLevelSkew)?),
     }
 }
 
@@ -2015,6 +2345,20 @@ fn evaluate(factor: Factor, bars: &impl Atoms) -> Option<f64> {
             finite(bars.value(kind, last)? - bars.value(kind, last.checked_sub(lag)?)?)
         }
         Op::Surprise(w) => surprise(&window(kind, bars, w, 0)?),
+        Op::Cv(w) => {
+            let values = window(kind, bars, w, 0)?;
+            let m = mean(&values);
+            (m.abs() > 1e-12)
+                .then(|| variance(&values).sqrt() / m)
+                .and_then(finite)
+        }
+        Op::Drawdown(w) => {
+            let values = window(kind, bars, w, 0)?;
+            let peak = values.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+            exceeds(peak, 0.0)
+                .then(|| values[w - 1] / peak - 1.0)
+                .and_then(finite)
+        }
         Op::SurpriseGap(other, w) => {
             finite(surprise(&window(kind, bars, w, 0)?)? - surprise(&window(other, bars, w, 0)?)?)
         }
@@ -2119,15 +2463,16 @@ impl Windows {
         rank_min: 24,
         tie: TIE,
     };
-    /// Index 1-minute list (2026-12-21): z-score and quantile 2880 (1440),
-    /// compared exactly as the research does. `sr_c186bc4347` z-scores drift
-    /// by less than 1e-9 bar to bar; a tolerance merges distinct values.
+    /// 1-minute lists: z-score and quantile 2880 (1440). Binary and other
+    /// discrete factors repeat z-scores up to rounding, so ties need a
+    /// tolerance; it stays far below hourly because `sr_c186bc4347` z-scores
+    /// really drift by less than 1e-9 bar to bar.
     pub const MINUTE: Self = Self {
         z_window: 2880,
         z_min: 1440,
         rank_window: 2880,
         rank_min: 1440,
-        tie: 0.0,
+        tie: 1e-12,
     };
 }
 

@@ -29,6 +29,10 @@ pub enum Formula {
     Gtja045,
     Gtja163,
     Gtja178,
+    Gtja191,
+    Wq025,
+    Wq095,
+    Kup2,
 }
 
 impl Formula {
@@ -51,7 +55,10 @@ impl Formula {
             Self::Wq038 => 29,
             Self::Wq051 => 21,
             Self::Gtja045 => 183,
-            Self::Gtja163 => 39,
+            Self::Gtja163 | Self::Wq025 => 39,
+            Self::Gtja191 => 24,
+            Self::Wq095 => 100,
+            Self::Kup2 => 1,
         }
     }
 }
@@ -236,6 +243,25 @@ pub fn evaluate(formula: Formula, bars: &impl Atoms) -> Option<f64> {
             -returns(k) * mean(20, k, volume) * vwap(k) * (high(k) - close(k))
         }),
         Formula::Gtja178 => divide(change(0), close(1)) * volume(0),
+        Formula::Gtja191 => {
+            corr(5, 0, |k| mean(20, k, volume), low) + (high(0) + low(0)) / 2.0 - close(0)
+        }
+        Formula::Wq025 => rank(20, 0, |k| {
+            -returns(k) * mean(20, k, amount) * vwap(k) * (high(k) - close(k))
+        }),
+        Formula::Kup2 => divide(high(0) - open(0).max(close(0)), high(0) - low(0) + 1e-12),
+        Formula::Wq095 => {
+            // Each stage once per lag; nested windows would repeat them.
+            let stage = |n: usize, f: &dyn Fn(usize) -> f64| (0..n).map(f).collect::<Vec<_>>();
+            let traded = stage(61, &|k| mean(40, k, amount));
+            let traded = stage(43, &|k| sum(19, k, |j| traded[j]));
+            let middle = stage(43, &|k| sum(19, k, |j| (high(j) + low(j)) / 2.0));
+            let linked = stage(31, &|k| corr(13, k, |j| middle[j], |j| traded[j]));
+            let ranked = stage(12, &|k| rank(20, k, |j| linked[j]).powi(5));
+            let start = rank(20, 0, |k| open(k) - min(12, k, open));
+            // A missing side compares false.
+            f64::from(u8::from(start < rank(12, 0, |k| ranked[k])))
+        }
     };
     super::finite(value)
 }
