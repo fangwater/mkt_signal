@@ -401,6 +401,75 @@ async fn notify_once(
     Ok(())
 }
 
+fn heartbeat_text(b: &Board, now: i64) -> String {
+    let healthy =
+        |ts, interval, ok: Option<bool>| poll_fresh(ts, now, interval) && ok == Some(true);
+    let pushed = b
+        .positions
+        .iter()
+        .filter(|p| healthy(p.checked_ts_ms, b.poll_secs, p.healthy))
+        .count();
+    let mut text = format!("CTA 仓位推送：{pushed}/{} 正常\n", b.positions.len());
+    for p in &b.positions {
+        let state = if healthy(p.checked_ts_ms, b.poll_secs, p.healthy) {
+            "正常"
+        } else {
+            "异常"
+        };
+        let received = p.received_ts_ms.map_or("未知".into(), |ts| {
+            format!("{} 分钟前", now.saturating_sub(ts).max(0) / 60_000)
+        });
+        text.push_str(&format!(
+            "- {} {state}，最近收到目标：{received}\n",
+            p.account
+        ));
+    }
+    let markets = b
+        .markets
+        .iter()
+        .filter(|m| healthy(b.market_ts_ms, b.market_poll_secs, m.healthy))
+        .count();
+    let polled = b
+        .sources
+        .iter()
+        .filter(|s| poll_fresh(s.checked_ts_ms, now, b.poll_secs))
+        .count();
+    text.push_str(&format!(
+        "行情：{markets}/{} 正常；FR 盘子巡检：{polled}/{} 在更新\n当前未解决异常：{} 项",
+        b.markets.len(),
+        b.sources.len(),
+        b.issues.len()
+    ));
+    text
+}
+
+/// Time until the next multiple of `every` since the UTC epoch.
+fn until_heartbeat(now: i64, every: u64) -> Duration {
+    let every = every as i64 * 1000;
+    Duration::from_millis((every - now.rem_euclid(every)) as u64)
+}
+
+/// One message shortly after start, then one per interval; silence means the monitor is down.
+async fn heartbeat_loop(runtime: SharedRuntime, m: Monitor, sender: Arc<DingTalk>) {
+    tokio::time::sleep(Duration::from_secs(30)).await;
+    loop {
+        let text = heartbeat_text(&runtime.read().await.board, now_ms());
+        let mut failures = 0u32;
+        while sender.heartbeat(&text).await.is_err() {
+            eprintln!("FR monitor: heartbeat delivery failed; retry scheduled");
+            failures += 1;
+            if failures >= 10 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_secs(30)).await;
+        }
+        if failures < 10 {
+            println!("FR monitor: heartbeat delivered");
+        }
+        tokio::time::sleep(until_heartbeat(now_ms(), m.heartbeat_secs)).await;
+    }
+}
+
 async fn notification_loop(
     runtime: SharedRuntime,
     m: Monitor,
@@ -534,6 +603,14 @@ async fn main() -> Result<()> {
             Ok(())
         });
     }
+    if let Some(sender) = notifier.clone().filter(|_| cfg.monitor.heartbeat_secs > 0) {
+        let r = runtime.clone();
+        let m = cfg.monitor.clone();
+        jobs.spawn(async move {
+            heartbeat_loop(r, m, sender).await;
+            Ok(())
+        });
+    }
     for position in cfg.positions {
         let r = runtime.clone();
         let m = cfg.monitor.clone();
@@ -626,6 +703,34 @@ mod tests {
         assert!(!old.observed);
         assert_eq!(runtime.tracker.pending(&m, now + 92_000).len(), 3);
         assert!(runtime.board.history.back().unwrap().equity.is_none());
+    }
+
+    #[test]
+    fn heartbeat_is_aligned_and_never_reports_an_unchecked_push_as_healthy() {
+        // 2027-01-02 14:06:40 UTC -> 16:00 UTC.
+        let now = 1_798_898_800_000;
+        assert_eq!(until_heartbeat(now, 14_400), Duration::from_secs(6_800));
+        assert_eq!(
+            until_heartbeat(now + 6_800_000, 14_400),
+            Duration::from_secs(14_400)
+        );
+        let view = |account: &str, checked: i64| PositionView {
+            id: account.into(),
+            account: account.into(),
+            checked_ts_ms: checked,
+            received_ts_ms: Some(now - 180_000),
+            healthy: Some(true),
+            ..PositionView::default()
+        };
+        let board = Board {
+            poll_secs: 10,
+            positions: vec![view("rx01", now), view("rx02", now - 600_000)],
+            ..Board::default()
+        };
+        let text = heartbeat_text(&board, now);
+        assert!(text.contains("1/2 正常"));
+        assert!(text.contains("rx01 正常，最近收到目标：3 分钟前"));
+        assert!(text.contains("rx02 异常"));
     }
 
     #[tokio::test]

@@ -16,6 +16,8 @@ alert_delay_secs = 30
 asset_exposure_delay_secs = 300
 leverage_alert_tolerance = 0.10
 repeat_secs = 300
+# Status message at 00/04/08/12/16/20 UTC and after each start, healthy or not.
+heartbeat_secs = 14400
 # Same environment-variable names as CTA monitor. Read only with --execute.
 market_webhook_url_env = "CTA_DINGTALK_MARKET_WEBHOOK_URL"
 order_webhook_url_env = "CTA_DINGTALK_ORDER_WEBHOOK_URL"

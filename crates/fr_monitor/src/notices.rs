@@ -221,18 +221,6 @@ impl DingTalk {
     }
 
     pub async fn send(&self, notices: &[Notice], market: bool) -> Result<()> {
-        let index = usize::from(!market);
-        let mut url = self.urls[index].clone();
-        if let Some(secret) = &self.secrets[index] {
-            let timestamp = now_ms().to_string();
-            let mut mac = Hmac::<Sha256>::new_from_slice(secret.as_bytes())?;
-            mac.update(format!("{timestamp}\n{secret}").as_bytes());
-            let signature =
-                base64::engine::general_purpose::STANDARD.encode(mac.finalize().into_bytes());
-            url.query_pairs_mut()
-                .append_pair("timestamp", &timestamp)
-                .append_pair("sign", &signature);
-        }
         let mut content = format!("[{}] FR 运行监控\n", self.host);
         for n in notices {
             let kind = if n.recovery { "恢复" } else { "告警" };
@@ -246,6 +234,28 @@ impl DingTalk {
                 message.push_str("…详情见看板");
             }
             content.push_str(&format!("[{kind}][{}] {}\n", n.scope, message));
+        }
+        self.post(content, market).await
+    }
+
+    /// Account-side channel, like the position alerts that it vouches for.
+    pub async fn heartbeat(&self, body: &str) -> Result<()> {
+        self.post(format!("[{}] FR 运行监控 心跳\n{body}", self.host), false)
+            .await
+    }
+
+    async fn post(&self, content: String, market: bool) -> Result<()> {
+        let index = usize::from(!market);
+        let mut url = self.urls[index].clone();
+        if let Some(secret) = &self.secrets[index] {
+            let timestamp = now_ms().to_string();
+            let mut mac = Hmac::<Sha256>::new_from_slice(secret.as_bytes())?;
+            mac.update(format!("{timestamp}\n{secret}").as_bytes());
+            let signature =
+                base64::engine::general_purpose::STANDARD.encode(mac.finalize().into_bytes());
+            url.query_pairs_mut()
+                .append_pair("timestamp", &timestamp)
+                .append_pair("sign", &signature);
         }
         ensure!(content.len() <= 3800, "DingTalk notice batch too large");
         // Deliberately omit reqwest errors and response text: they may contain the secret URL.

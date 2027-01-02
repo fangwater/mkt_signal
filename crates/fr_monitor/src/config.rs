@@ -58,6 +58,8 @@ pub struct Monitor {
     /// Relative headroom above the strategy limit for all enabled leverage alerts.
     pub leverage_alert_tolerance: f64,
     pub repeat_secs: u64,
+    /// Send a status message at every multiple of this UTC interval, healthy or not; 0 disables.
+    pub heartbeat_secs: u64,
     pub request_timeout_secs: u64,
     pub market_webhook_url_env: String,
     pub order_webhook_url_env: String,
@@ -82,6 +84,7 @@ impl Default for Monitor {
             asset_exposure_delay_secs: 300,
             leverage_alert_tolerance: 0.10,
             repeat_secs: 300,
+            heartbeat_secs: 14_400,
             request_timeout_secs: 5,
             market_webhook_url_env: "CTA_DINGTALK_MARKET_WEBHOOK_URL".into(),
             order_webhook_url_env: "CTA_DINGTALK_ORDER_WEBHOOK_URL".into(),
@@ -187,6 +190,7 @@ impl Config {
             .into_iter()
             .all(|s| (1..=86_400).contains(&s))
                 && (1..=10).contains(&m.request_timeout_secs)
+                && (m.heartbeat_secs == 0 || (600..=86_400).contains(&m.heartbeat_secs))
                 && m.alert_delay_secs <= 86_400
                 && m.asset_exposure_delay_secs <= 86_400,
             "invalid monitor interval (1..86400s; HTTP timeout 1..10s)"
