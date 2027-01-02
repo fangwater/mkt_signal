@@ -60,6 +60,7 @@ cargo build --release -p persist_manager --features runtime --bin persist_manage
 | 4 | 撤掉本市场全部挂单，并重新查询交易所 | 挂单为 0 |
 | 5 | 等 `exec-pre-trade` 记录尾部回报 | 账户持仓连续 10 秒不变，在途为 0 |
 | 6 | `scripts/stop_exec_pre_trade.sh` | 进程退出，再查挂单仍为 0 |
+| 6a | 检查 `data/paced_orders/*/*.json` 中 `final_lots` 为 `null` 的记录（见下节） | 全部核实并填写，否则第 11 步必然失败 |
 | 7 | `scripts/stop_exec_persist_manager.sh` | 进程退出 |
 | 8 | 同目录写临时文件，再原子替换 `persist_manager` | SHA-256 一致 |
 | 9 | `scripts/start_exec_persist_manager.sh` | RocksDB `LOG` 出现 `recovery_finished` 和 `DB pointer` |
@@ -69,12 +70,27 @@ cargo build --release -p persist_manager --features runtime --bin persist_manage
 
 撤单命令（先 `source ./env.sh`）：
 
-- OKX：`python3 scripts/okx_swap_open_orders.py --fetch-all --max-pages 0 --cancel`
+- OKX：`python3 scripts/okx_swap_open_orders.py --inst-type SWAP --quote-ccy USDT --fetch-all --max-pages 0 --cancel`
+  （与启动撤单范围一致；管理现货的账户还要用 `--inst-type SPOT` 再查一次）
 - Binance STANDARD U 本位：`scripts/binance_cancel_all_std_um_ws_orders.py`
 - Binance 统一账户：`scripts/binance_cancel_all_unified_open_orders.py`
 - RapidX：按 `start_exec_pre_trade.sh` 中该后端的启动撤单路径，单独确认后再做
 
 Binance 脚本的参数以各自 `--help` 为准，执行前先只查询、不撤单。
+
+## Paced 未决母单
+
+停 `trade_engine` 后，`exec-pre-trade` 仍会生成没有送出的母单记录。停进程时如果有
+一条还没收尾（`final_lots: null`），启动会报 `unresolved shared order ...` 并退出，
+**重试没有用**。处理方法：
+
+1. `exec-pre-trade` 必须已停止，交易所挂单为 0。
+2. 用记录中的 `id` 作为客户订单号，逐条向交易所查询。
+3. 订单不存在（OKX `51603`），且记录写于 `trade_engine` 停止之后：成交为 0。
+   订单存在：按实际成交换算手数。查询失败或结果不明时停下，不要填写。
+4. 备份原文件，只改 `final_lots` 一个字段，写临时文件后原子替换。
+
+有成交的情况另见 `docs/rapidx_integration.md` 的说明。
 
 ## 验收
 
@@ -90,9 +106,6 @@ Binance 脚本的参数以各自 `--help` 为准，执行前先只查询、不�
 - 新程序起不来：换回备份的旧程序再启动，库格式没有变化。
 - `exec-pre-trade` 可能因启动撤单遇到已成交订单（Binance `-2011`）而退出，且不会
   自动拉起，直接重跑启动脚本。
-- 使用 Paced 的账户：停 `trade_engine` 后，`exec-pre-trade` 仍可能生成没有送出的
-  本地母单记录（`data/paced_orders`）。在途一直不归零时，先向交易所逐笔确认订单
-  不存在，再继续停机。
 - 停机前后持仓对不上：不要继续推广，先用交易所成交补录。
 
 ## 执行记录
@@ -100,3 +113,7 @@ Binance 脚本的参数以各自 `--help` 为准，执行前先只查询、不�
 | 日期 | 账户 | 停机 | WAL 前 → 后 | 重放 | 结果 |
 |---|---|---|---|---|---|
 | 2027-01-02 | `okex_exec_dzy06_17` | 75 秒 | 305 MB → 0 | 约 4 秒 | 持仓不变，通过 |
+| 2027-01-02 | `okex_exec_lixiaowen_25` | 76 秒 | 326 MB → 0 | 约 4 秒 | 持仓不变，通过 |
+| 2027-01-02 | `okex_exec_ddu01_19` | 76 秒 | 490 MB → 0 | 约 5 秒 | 持仓不变，通过 |
+| 2027-01-02 | `okex_exec_bnhyugbv_24` | 73 秒 | 1308 MB → 0 | 约 9 秒 | 持仓不变，通过 |
+| 2027-01-02 | `okex_exec_lxy03_18` | 约 13 分钟 | 1433 MB → 0 | 约 10 秒 | 一条未决 Paced 母单导致启动失败；查实 `51603` 后填 0，恢复，持仓不变 |
