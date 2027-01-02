@@ -15,12 +15,36 @@ pub struct Config {
     #[serde(default)]
     pub markets: Vec<Market>,
     pub sources: Vec<Source>,
+    /// CTA position pushes whose Exec account must keep receiving targets.
+    #[serde(default)]
+    pub positions: Vec<Position>,
+}
+
+#[derive(Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Position {
+    pub id: String,
+    pub account: String,
+    pub strategy: String,
+    /// The worker's own status file; explains why nothing is published.
+    pub state_path: PathBuf,
+    /// Exec's Redis copy of the target; its `updated_at_us` proves delivery.
+    pub exec_key: String,
+    /// Workers publish every five minutes; allow three missed rounds.
+    #[serde(default = "position_stale_secs")]
+    pub stale_secs: u64,
+}
+
+fn position_stale_secs() -> u64 {
+    900
 }
 
 #[derive(Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Monitor {
     pub bind: std::net::SocketAddr,
+    /// Local Redis holding Exec targets; read only.
+    pub redis_url: String,
     pub host_tag: String,
     pub poll_secs: u64,
     pub market_poll_secs: u64,
@@ -45,6 +69,7 @@ impl Default for Monitor {
     fn default() -> Self {
         Self {
             bind: "127.0.0.1:18180".parse().unwrap(),
+            redis_url: "redis://127.0.0.1:6379/0".into(),
             host_tag: "FR".into(),
             poll_secs: 10,
             market_poll_secs: 5,
@@ -184,6 +209,28 @@ impl Config {
             "no enabled FR sources"
         );
         let mut ids = HashSet::new();
+        let mut keys = HashSet::new();
+        for p in &self.positions {
+            ensure!(
+                !p.id.is_empty()
+                    && p.id.len() <= 96
+                    && p.id
+                        .bytes()
+                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-'))
+                    && !p.account.is_empty()
+                    && !p.strategy.is_empty()
+                    && p.state_path.is_absolute()
+                    && p.exec_key.ends_with(&format!(":{}", p.strategy))
+                    && (1..=86_400).contains(&p.stale_secs),
+                "invalid position check {}",
+                p.id
+            );
+            ensure!(
+                keys.insert(&p.id) && keys.insert(&p.exec_key),
+                "duplicate position check {}",
+                p.id
+            );
+        }
         let mut namespaces = HashSet::new();
         let mut stores = HashSet::new();
         for market in &self.markets {

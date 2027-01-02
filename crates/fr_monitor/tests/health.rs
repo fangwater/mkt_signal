@@ -445,3 +445,82 @@ fn asset_confirmation_restarts_after_outage_and_short_spikes_stay_silent() {
     assert!(tracker.pending(&m, NOW + 600_000).is_empty());
     assert!(tracker.active().is_empty());
 }
+
+mod positions {
+    use super::NOW;
+    use fr_monitor::{
+        config::{Config, Monitor},
+        positions::check,
+    };
+    use serde_json::{json, Value};
+
+    fn run(state: Value, target: Value) -> fr_monitor::checks::Check {
+        let cfg: Config = toml::from_str(include_str!("../../../config/fr_monitor.toml")).unwrap();
+        cfg.validate().unwrap();
+        assert_eq!(cfg.positions.len(), 3);
+        check(
+            &cfg.positions[0],
+            Ok(state),
+            Ok(target),
+            &Monitor::default(),
+            NOW,
+        )
+        .1
+    }
+    fn state() -> Value {
+        json!({"updated_ms":NOW,"live":true,"ready":true,"errors":{},"holdings":{"BTCUSDT":1.0},
+               "publication":{"failed":false,"pending":false}})
+    }
+    fn target(age_secs: i64, qty: Value) -> Value {
+        json!({"updated_at_us":(NOW - age_secs * 1000) * 1000,"targets":{"BTCUSDT":{"qty":qty}}})
+    }
+
+    #[test]
+    fn a_missing_threshold_month_is_reported_with_its_reason() {
+        let mut s = state();
+        s["ready"] = json!(false);
+        s["errors"] = json!({"thresholds":"threshold month does not match 2027-01"});
+        // The same fault stays quiet while the last target is still recent.
+        assert!(run(s.clone(), target(300, json!(1.0))).issues.is_empty());
+        let c = run(s, target(901, json!(1.0)));
+        assert!(c.complete);
+        assert_eq!(c.issues.len(), 1);
+        assert_eq!(c.issues[0].severity, "critical");
+        assert!(c.issues[0].message.contains("threshold month"));
+    }
+
+    #[test]
+    fn a_target_lost_after_the_worker_is_still_detected() {
+        let c = run(state(), target(901, json!(1.0)));
+        assert!(c.issues[0].message.contains("Manager 到 Exec"));
+        assert!(run(state(), target(899, json!(1.0))).issues.is_empty());
+    }
+
+    #[test]
+    fn only_a_flat_book_on_both_sides_may_be_silent() {
+        let mut s = state();
+        s["holdings"] = json!({"BTCUSDT":0.0});
+        assert!(run(s.clone(), target(9000, json!("clear")))
+            .issues
+            .is_empty());
+        assert_eq!(run(s.clone(), target(9000, json!(1.0))).issues.len(), 1);
+        s["errors"] = json!({"kafka":"down"});
+        assert_eq!(run(s, target(9000, json!("clear"))).issues.len(), 1);
+    }
+
+    #[test]
+    fn a_dead_worker_or_unreadable_target_is_unknown_not_recovered() {
+        let mut s = state();
+        s["updated_ms"] = json!(NOW - 100_000);
+        let c = run(s.clone(), target(60, json!(1.0)));
+        assert!(!c.complete);
+        assert_eq!(c.issues[0].key, "worker");
+        assert!(run(s, target(901, json!(1.0)))
+            .issues
+            .iter()
+            .any(|i| i.key == "stuck"));
+        let c = run(state(), json!({"targets":{}}));
+        assert!(!c.complete);
+        assert_eq!(c.issues[0].key, "exec");
+    }
+}

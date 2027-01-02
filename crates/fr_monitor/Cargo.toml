@@ -12,6 +12,7 @@ iceoryx2 = "0.8.1"
 hmac = "0.12"
 mkt_parsers = { path = "../mkt_parsers" }
 persist_manager = { path = "../persist_manager", features = ["runtime"] }
+redis = { version = "0.27", default-features = false }
 reqwest = { version = "0.12.19", features = ["json"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json.workspace = true

@@ -204,6 +204,8 @@ def publish(client, tables, provenance, mode, execute, backup, correction_from=N
             report["correction_from"] = str(correction_from)
         if not execute:
             return report
+        if mode == "carry" and all(after[key] == before[key]["values"] for key in keys):
+            return {**report, "unchanged": True}
         # Back up exact hashes before the single atomic multi-key transaction.
         backup.parent.mkdir(parents=True, exist_ok=True)
         with backup.open("x", encoding="utf-8") as handle:

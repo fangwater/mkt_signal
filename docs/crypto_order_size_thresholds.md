@@ -2,7 +2,9 @@
 
 最后更新：2027-01-02 13:53 UTC（Binance USD-M 52 币、OKX 19 币切换至 2027-01）
 
-换月由开发机 crontab 每小时整点运行 `scripts/order_size_rollover.sh --auto`，Binance USD-M 与 OKX 永续各自独立：
+换月分两处，Binance USD-M 与 OKX 永续各自独立。JP 的 crontab 每小时整点运行
+`~/tlen_config_shared/scripts/carry_order_size_thresholds.sh`，只做下面第 1 步，不依赖开发机。开发机（有 Tardis 数据）的
+crontab 每小时第 5 分钟运行 `scripts/order_size_rollover.sh --auto`，做全部步骤：
 
 1. 线上应用月还不是当月时，先把现有阈值原样改记为当月（`--mode carry`，ffill）。数值不变，元数据加 `carried_from`
    记录真正的应用月。线上进程只认当月，所以不用重启就能继续推送，最多停约 3 分钟（各进程每 180 秒重读）。

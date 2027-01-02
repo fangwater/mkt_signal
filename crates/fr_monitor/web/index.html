@@ -11,6 +11,7 @@
 <nav class="tab-controls" style="margin-bottom:14px" aria-label="监控分类"><button data-view="markets" class="active" aria-pressed="true">行情总览</button><button data-view="sources" aria-pressed="false">盘子总览</button></nav>
 <section class="panel" id="marketPanel"><div class="panel-head"><h2>共享行情源</h2><span class="muted" id="marketSummary">等待行情检查</span></div><div class="table-wrap"><table><thead><tr><th>交易所 / 市场</th><th>正常 / 受监控币种</th><th>受影响盘子</th><th>最近检查</th><th>状态</th></tr></thead><tbody id="marketRows"></tbody></table></div><div class="footnote">每个行情源独立检查、统一告警。点击查看逐币时间与依赖关系；行情故障不会重复计为账户异常。</div></section>
 <section class="panel hidden" id="sourcePanel"><div class="panel-head"><h2>盘子总览</h2><div class="toolbar"><input id="search" aria-label="搜索盘子" placeholder="搜索盘子…"><select id="venue" aria-label="交易所"><option value="">全部交易所</option><option>binance</option><option>gate</option><option>bitget</option><option>okex</option><option>bybit</option></select><button id="onlyIssues" aria-pressed="false">仅异常</button></div></div><div class="table-wrap"><table><thead><tr><th>盘子 / 交易所</th><th>权益 · USDT</th><th>持仓 · USDT</th><th>绝对敞口 · USDT</th><th>杠杆 / 上限</th><th>UniMMR / 开仓线</th><th>交易侧状态</th><th>依赖行情</th></tr></thead><tbody id="accounts"></tbody></table></div><div class="footnote">点击盘子查看资产与异常明细。过期或缺失数据不会计入总览合计；敞口和权益曲线不表示净值收益率。</div></section>
+<section class="panel" style="margin-top:22px"><div class="panel-head"><h2>CTA 仓位推送</h2><span class="muted">以 Exec 最后收到目标的时间为准</span></div><div class="table-wrap"><table><thead><tr><th>账户</th><th>策略</th><th>最后收到目标</th><th>告警线</th><th>状态</th></tr></thead><tbody id="positionRows"></tbody></table></div></section>
 <section class="panel" style="margin-top:22px"><div class="panel-head"><h2>告警与恢复记录</h2><span class="muted">最近 100 条 · 本次启动</span></div><div class="events" id="events"><div class="empty">暂无记录</div></div></section>
 </main><div class="drawer-shade hidden" id="shade"></div><aside class="drawer hidden" id="drawer" aria-label="盘子明细"><div class="panel-head"><h2 id="detailTitle"></h2><button id="close">关闭 ✕</button></div><div class="content" id="detail"></div></aside>
 <script>
@@ -40,6 +41,10 @@ function chart(){const h=data?.history??[],valid=h.map(x=>x[chartKey]).filter(v=
 function renderMarkets(){
  const markets=data.markets??[];
  const good=markets.filter(m=>marketFresh(m)&&m.healthy===true).length;
+ $('positionRows').innerHTML=(data.positions??[]).map(p=>{
+  const ok=pollFresh(p.checked_ts_ms,data.poll_secs)?p.healthy:null;
+  return `<tr><td><span class="account">${esc(p.account)}</span></td><td>${esc(p.strategy)}</td><td>${p.received_ts_ms?time(p.received_ts_ms):'—'}</td><td>${Math.round(p.stale_secs/60)} 分钟</td><td class="${ok===false?'bad':ok?'good':''}">${ok===false?'异常':ok?'正常':'待检查'}</td></tr>`;
+ }).join('');
  $('marketSummary').textContent=`${good} 正常 / ${markets.length} 个行情源 · 独立检查间隔 ${data.market_poll_secs}s`;
  $('marketRows').innerHTML=markets.map(m=>{
   const ready=marketFresh(m), healthy=m.symbols.filter(s=>s.healthy===true).length;

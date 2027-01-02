@@ -275,6 +275,9 @@ class RedisTransactionTests(unittest.TestCase):
         self.assertTrue(report["verified"])
         self.assertEqual(self.client.hgetall(self.main), values)
         self.assertEqual(self.client.hget(self.main + ":meta", "carried_from"), "2026-09")
+        again = publish.publish(self.client, {"binance-futures": {}}, month, "carry", True, self.root / "again.json")
+        self.assertTrue(again["unchanged"])
+        self.assertFalse((self.root / "again.json").exists())
         tables = {"binance-futures": {name: self.tables["binance-futures"]["BTCUSDT"] for name in values}}
         publish.publish(self.client, tables, self.meta, "rollover", True, self.root / "real.json")
         self.assertEqual(self.client.hgetall(self.main), tables["binance-futures"])

@@ -1633,6 +1633,7 @@ dependencies = [
  "iceoryx2",
  "mkt_parsers",
  "persist_manager",
+ "redis",
  "reqwest",
  "serde",
  "serde_json",

@@ -169,3 +169,26 @@ symbols = ["BTCUSDT", "ETHUSDT"]
 [[sources.markets]]
 venue = "bitget-futures"
 symbols = ["BTCUSDT", "ETHUSDT"]
+
+# CTA Perp position pushes. The alert fires when Exec has received no new target for
+# 15 minutes (three rounds), whatever broke: worker, thresholds, Manager or binding.
+[[positions]]
+id = "rx01_perp_s41"
+account = "rx01"
+strategy = "cta-perp-s41-bn-pos"
+state_path = "/home/ubuntu/cta-perp-s41/data/cta_perp_s41/state.json"
+exec_key = "binance_exec_rx01:binance-futures:batch_exec:cta-perp-s41-bn-pos"
+
+[[positions]]
+id = "rx02_top6"
+account = "rx02"
+strategy = "cta-top6-bn-pos"
+state_path = "/home/ubuntu/cta-perp-top6/data/cta_top6/state.json"
+exec_key = "binance_exec_lgq_rx02_27:binance-futures:batch_exec:cta-top6-bn-pos"
+
+[[positions]]
+id = "rx03_perp_s41_majors"
+account = "rx03"
+strategy = "cta-perp-s41-btc-eth-sol-bnb-bn-pos"
+state_path = "/home/ubuntu/cta-perp-s41-btc-eth-sol-bnb/data/cta_perp_s41_btc_eth_sol_bnb/state.json"
+exec_key = "binance_exec_rx03:binance-futures:batch_exec:cta-perp-s41-btc-eth-sol-bnb-bn-pos"

@@ -9,10 +9,11 @@ use axum::{
 use clap::Parser;
 use fr_monitor::{
     checks::{self, Check},
-    config::{Config, Monitor, Source},
+    config::{Config, Monitor, Position, Source},
     market::{MarketFeed, MarketView, MarketWatch},
     notices::{ActiveIssue, DingTalk, Notice, Tracker},
     now_ms,
+    positions::{self, PositionView},
 };
 use serde::Serialize;
 use serde_json::Value;
@@ -86,6 +87,7 @@ struct Board {
     notifications_enabled: bool,
     notification_error: Option<String>,
     sources: Vec<SourceView>,
+    positions: Vec<PositionView>,
     issues: Vec<ActiveIssue>,
     history: VecDeque<History>,
     events: VecDeque<Notice>,
@@ -122,6 +124,16 @@ impl Runtime {
         let now = now_ms();
         self.tracker.update(&checks, now);
         if let Some(previous) = self.board.sources.iter_mut().find(|s| s.id == view.id) {
+            *previous = view;
+        }
+        self.board.ts_ms = now;
+        self.board.issues = self.tracker.active();
+    }
+
+    fn apply_position(&mut self, view: PositionView, check: Check) {
+        let now = now_ms();
+        self.tracker.update(&[check], now);
+        if let Some(previous) = self.board.positions.iter_mut().find(|p| p.id == view.id) {
             *previous = view;
         }
         self.board.ts_ms = now;
@@ -187,7 +199,11 @@ async fn health(State(runtime): State<SharedRuntime>) -> (StatusCode, Json<Value
         .sources
         .iter()
         .all(|s| poll_fresh(s.checked_ts_ms, now, b.poll_secs));
-    let ok = market_ok && sources_ok;
+    let positions_ok = b
+        .positions
+        .iter()
+        .all(|p| poll_fresh(p.checked_ts_ms, now, b.poll_secs));
+    let ok = market_ok && sources_ok && positions_ok;
     (
         if ok {
             StatusCode::OK
@@ -195,7 +211,7 @@ async fn health(State(runtime): State<SharedRuntime>) -> (StatusCode, Json<Value
             StatusCode::SERVICE_UNAVAILABLE
         },
         Json(
-            serde_json::json!({"ok":ok,"market_ok":market_ok,"sources_ok":sources_ok,"ts_ms":b.ts_ms}),
+            serde_json::json!({"ok":ok,"market_ok":market_ok,"sources_ok":sources_ok,"positions_ok":positions_ok,"ts_ms":b.ts_ms}),
         ),
     )
 }
@@ -332,6 +348,30 @@ async fn source_loop(runtime: SharedRuntime, source: Source, m: Monitor, http: r
     }
 }
 
+async fn collect_position(p: &Position, m: &Monitor) -> (PositionView, Check) {
+    let (position, url) = (p.clone(), m.redis_url.clone());
+    let timeout = Duration::from_secs(m.request_timeout_secs);
+    let (state, target) =
+        tokio::task::spawn_blocking(move || positions::read(&position, &url, timeout))
+            .await
+            .unwrap_or_else(|_| {
+                (
+                    Err(anyhow::anyhow!("仓位检查任务失败")),
+                    Err(anyhow::anyhow!("仓位检查任务失败")),
+                )
+            });
+    positions::check(p, state, target, m, now_ms())
+}
+
+async fn position_loop(runtime: SharedRuntime, position: Position, m: Monitor) {
+    let mut timer = interval(m.poll_secs);
+    loop {
+        timer.tick().await;
+        let (view, check) = collect_position(&position, &m).await;
+        runtime.write().await.apply_position(view, check);
+    }
+}
+
 /// Webhooks run outside both collection paths, with a separate worker per channel.
 async fn notify_once(
     runtime: &SharedRuntime,
@@ -418,6 +458,7 @@ async fn main() -> Result<()> {
             .map(|s| SourceView::new(s, &cfg.monitor))
             .collect();
         state.board.sources.sort_by(|a, b| a.id.cmp(&b.id));
+        state.board.positions = cfg.positions.iter().map(PositionView::new).collect();
         state.board.poll_secs = cfg.monitor.poll_secs;
         state.board.market_poll_secs = cfg.monitor.market_poll_secs;
         state.board.stale_secs = cfg.monitor.stale_secs;
@@ -437,6 +478,10 @@ async fn main() -> Result<()> {
         while let Some(result) = jobs.join_next().await {
             let (view, checks) = result.context("FR source check failed")?;
             runtime.write().await.apply_source(view, checks);
+        }
+        for position in &cfg.positions {
+            let (view, check) = collect_position(position, &cfg.monitor).await;
+            runtime.write().await.apply_position(view, check);
         }
         {
             let mut state = runtime.write().await;
@@ -486,6 +531,14 @@ async fn main() -> Result<()> {
         let http = http.clone();
         jobs.spawn(async move {
             source_loop(r, source, m, http).await;
+            Ok(())
+        });
+    }
+    for position in cfg.positions {
+        let r = runtime.clone();
+        let m = cfg.monitor.clone();
+        jobs.spawn(async move {
+            position_loop(r, position, m).await;
             Ok(())
         });
     }
