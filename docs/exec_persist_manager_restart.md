@@ -147,6 +147,21 @@ Binance 脚本的参数以各自 `--help` 为准，执行前先只查询、不�
 | 2027-01-02 | `binance_exec_dzy_cta_alpha_16` | 76 秒 | 1012 MB → 0 | 约 10 秒 | 通过 |
 | 2027-01-02 | `binance_exec_xy_lxy21_05` | 74 秒 | 1124 MB → 0 | 约 10 秒 | 通过 |
 | 2027-01-02 | `binance_exec_trade09` | 73 秒 | 1288 MB → 0 | 约 9 秒 | 通过 |
+| 2027-01-02 | `binance_exec_trade06` | 73 秒 | 1601 MB → 0 | 约 10 秒 | 通过 |
+| 2027-01-02 | `binance_exec_trade08` | 79 秒 | 1727 MB → 0 | 约 13 秒 | 通过 |
+| 2027-01-02 | `binance_exec_trade11` | 64 秒 | 1786 MB → 0 | 约 13 秒 | 通过 |
+| 2027-01-02 | `binance_exec_trade10` | 74 秒 | 1798 MB → 0 | 约 12 秒 | 通过 |
+| 2027-01-02 | `binance_exec_trade12` | 76 秒 | 1927 MB → 0 | 约 12 秒 | 通过 |
+| 2027-01-02 | `binance_exec_trade07` | 86 秒 | 3523 MB → 0 | 约 22 秒 | 通过 |
 
 重启后 Viz 快照可能重新列出 Exec 之前未显示的历史零头（701_pan_20、pan_zy_group27_21、
 trade03 出现过）。与交易所持仓和 Manager 账本一致、且没有新委托，就不是漏记。
+
+### 漏记成交的补录
+
+`binance_exec_pan_zy_group27_21` 的 1000PEPEUSDT 在 Manager 账本里比交易所多 41285：2026-12-06
+21:55:14 UTC 的两笔卖出（订单 64947978006 / 64947978010，数量 19000 / 22285）只进了
+`trade_updates_unmatched`，没有进 `uniform_orders`。2027-01-02 按上面的顺序停机 67 秒，在
+`persist_manager` 停止后用 `native_fill_import` 补录：先在副本上演练，再 dry-run（新增 2）、
+`--apply --backup`、重复 dry-run（新增 0）。补录后交易所、Exec 和 Manager 的数量一致。
+重启后核对账本时，如果差异不随时间消失，先查 `trade_updates_unmatched`，再对照交易所成交。
