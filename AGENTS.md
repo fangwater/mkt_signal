@@ -132,6 +132,14 @@ The following is a historical snapshot verified on 2026-08-10 UTC. It proves tha
 
 Never copy passwords, API keys, or values from the remote `env.sh` into this file, chat, commits, or command output.
 
+## Exec persist_manager Maintenance
+
+Before replacing or restarting any Exec `persist_manager`, or when Exec WAL
+files fill a disk, follow `docs/exec_persist_manager_restart.md`: stop
+`trade_engine`, cancel all open orders, let `exec-pre-trade` record the tail,
+stop it, then restart `persist_manager`. Never restart `persist_manager` alone
+while the account is trading. Add each run to that document's execution log.
+
 ## Exec Delisting And Forced Close
 
 Native Exec deployments normally own one configured market. Native OKX unified
